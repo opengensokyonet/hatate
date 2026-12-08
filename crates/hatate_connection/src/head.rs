@@ -29,7 +29,7 @@ mod tests;
 mod trailers;
 
 use hatate_qpack::field_line;
-use hatate_qpack::static_section::{DynamicReferenceError, PrefixError};
+use hatate_qpack::section::{PrefixError, ReferenceError};
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use hatate_wire_qpack::QpackErrorCode;
 use iku_semantics::content_length::ContentLengthError;
@@ -79,8 +79,8 @@ pub(crate) enum DecodeHeadError {
     /// §3.2.2, §4.5.2).
     #[snafu(display("a field line refers to the dynamic table"))]
     DynamicReference {
-        /// Which part of the line refers to it.
-        source: DynamicReferenceError,
+        /// The rule that the reference breaks.
+        source: ReferenceError,
     },
     /// The section is larger than the reader allows, counting 32 octets for
     /// each field line (RFC 9114 §4.2.2).

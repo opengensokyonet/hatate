@@ -471,7 +471,7 @@ mod tests {
     fn a_field_section_within_the_limit_whose_encoding_is_longer_is_accepted() {
         use hatate_qpack::{
             field_line::FieldLine,
-            static_section::{SectionPrefix, write_static_section},
+            section::{SectionPrefix, write_static_section},
             string_literal::StringLiteral,
         };
         let mut played = played(Role::Server);

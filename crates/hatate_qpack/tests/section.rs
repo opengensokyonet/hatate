@@ -4,20 +4,35 @@ use bytes::{Bytes, BytesMut};
 use hatate_qpack::{
     field_line::{FieldLine, TableIndex},
     integer::{PrefixedField, PrefixedInt},
-    static_section::{
-        DynamicReferenceError, Field, FieldBytes, Fields, PrefixError, ReadError, SectionPrefix,
-        StaticSection, WriteError, read_static_section, write_static_section,
+    section::{
+        DynamicReferenceError, EmptyTable, Field, FieldBytes, Fields, PrefixError, ReadError,
+        ReferenceError, Section, SectionPrefix, SectionStatus, WriteError, read_section,
+        write_static_section,
     },
     static_table::Index,
 };
 use support::{huffman, raw};
 
+type Static<'t, S, H> = Section<'t, S, H, EmptyTable>;
+
+/// A section against the empty table, which is never blocked.
+fn section<S: bytes::Buf + nitori_io::SplitTo, H>(
+    wire: S,
+    max_literal_len: usize,
+    max_section_size: usize,
+) -> Result<Static<'static, S, H>, PrefixError> {
+    read_section(wire, &EmptyTable, max_literal_len, max_section_size).map(|status| match status {
+        SectionStatus::Ready(section) => section,
+        SectionStatus::Blocked { .. } => panic!("the empty table blocked a section"),
+    })
+}
+
 fn read(
     wire: &[u8],
     max_literal_len: usize,
     max_section_size: usize,
-) -> Result<Fields<&[u8], BytesMut>, PrefixError> {
-    read_static_section(wire, max_literal_len, max_section_size).map(|section| section.fields)
+) -> Result<Fields<'static, &[u8], BytesMut, EmptyTable>, PrefixError> {
+    section(wire, max_literal_len, max_section_size).map(|section| section.fields)
 }
 
 fn static_index(number: u64) -> TableIndex {
@@ -26,7 +41,7 @@ fn static_index(number: u64) -> TableIndex {
     }
 }
 
-fn never_index(field: &Field<impl Sized, impl Sized>) -> bool {
+fn never_index(field: &Field<impl Sized, impl Sized, impl Sized>) -> bool {
     match field.line {
         FieldLine::Indexed { .. } => false,
         FieldLine::LiteralWithNameReference { never_index, .. }
@@ -34,16 +49,21 @@ fn never_index(field: &Field<impl Sized, impl Sized>) -> bool {
     }
 }
 
-fn zero() -> SectionPrefix {
+fn zero_prefix() -> SectionPrefix {
     SectionPrefix::default()
 }
 
 #[test]
 fn appendix_b1_reads_and_writes_a_complete_section() {
     let wire = b"\x00\x00\x51\x0b/index.html";
-    let StaticSection { prefix, mut fields } =
-        read_static_section::<_, BytesMut>(&wire[..], 11, 48).unwrap();
+    let Section {
+        prefix,
+        required_insert_count,
+        base,
+        mut fields,
+    } = section::<_, BytesMut>(&wire[..], 11, 48).unwrap();
     assert_eq!(prefix, SectionPrefix::default());
+    assert_eq!((required_insert_count, base), (0, 0));
     let field = fields.next().unwrap().unwrap();
     assert_eq!(field.name, FieldBytes::Static(b":path"));
     let FieldBytes::Input(value) = field.value else {
@@ -75,11 +95,11 @@ fn prefix_is_eager_and_section_errors_are_terminal() {
     ));
     assert!(matches!(
         read(&[1, 0][..], 0, 0),
-        Err(PrefixError::NonzeroInsertCount { .. })
+        Err(PrefixError::ImpossibleInsertCount { .. })
     ));
     assert!(matches!(
         read(&[0, 0x80][..], 0, 0),
-        Err(PrefixError::NegativeBase)
+        Err(PrefixError::NegativeBase { .. })
     ));
     for wire in [&[0, 0][..], &[0, 1], &[0, 0x7f, 0x80, 0]] {
         let mut empty = read(wire, 0, 0).unwrap();
@@ -91,7 +111,12 @@ fn prefix_is_eager_and_section_errors_are_terminal() {
     assert!(matches!(fields.next(), Some(Err(ReadError::Line { .. }))));
     assert!(fields.next().is_none());
     let mut out = Vec::new();
-    write_static_section(&mut out, &zero(), Vec::<FieldLine<Bytes, Bytes>>::new()).unwrap();
+    write_static_section(
+        &mut out,
+        &zero_prefix(),
+        Vec::<FieldLine<Bytes, Bytes>>::new(),
+    )
+    .unwrap();
     assert_eq!(out, [0, 0]);
 }
 
@@ -102,8 +127,9 @@ fn padded_prefixes_read_back_and_write_their_original_octets() {
         &[0x00, 0x7f, 0x80, 0x00],
         &[0x00, 0x7f, 0x81, 0x80, 0x80, 0x00],
     ] {
-        let StaticSection { prefix, mut fields } =
-            read_static_section::<_, BytesMut>(wire, 0, 0).unwrap();
+        let Section {
+            prefix, mut fields, ..
+        } = section::<_, BytesMut>(wire, 0, 0).unwrap();
         assert!(fields.next().is_none());
         assert!(!prefix.is_negative());
         assert_eq!(prefix.encoded_insert_count().value(), PrefixedInt::ZERO);
@@ -178,8 +204,7 @@ fn resolved_sizes_and_per_literal_limits_are_independent() {
 #[test]
 fn repeated_names_keep_their_order_storage_and_never_index_bit() {
     let wire = Bytes::from_static(b"\x00\x00\x71\x01A\x51\x81\x1f\x31x\x01z");
-    let StaticSection { prefix, fields } =
-        read_static_section::<_, BytesMut>(wire.clone(), 1, 256).unwrap();
+    let Section { prefix, fields, .. } = section::<_, BytesMut>(wire.clone(), 1, 256).unwrap();
     let fields = fields.collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(fields.len(), 3);
     assert!(
@@ -209,22 +234,32 @@ fn dynamic_references_fail_before_reading_an_associated_value() {
         let wire = [0, 0, 0xd1, tag, 0xff];
         let mut fields = read(&wire[..], 0, 128).unwrap();
         assert!(fields.next().unwrap().is_ok());
-        let Some(Err(ReadError::DynamicReference { source })) = fields.next() else {
+        let Some(Err(ReadError::Reference { source })) = fields.next() else {
             panic!()
         };
-        assert_eq!(
-            source,
-            if indexed {
-                DynamicReferenceError::Field
-            } else {
-                DynamicReferenceError::Name
+        // With no entries, Base is 0: a relative index has nothing below
+        // Base, and a post-Base index is not below the Required Insert Count.
+        let relative = matches!(tag, 0x80 | 0x40);
+        let zero = PrefixedInt::ZERO;
+        let expected = if relative {
+            ReferenceError::RelativeIndexOutOfRange {
+                index: zero,
+                base: 0,
             }
-        );
+        } else {
+            ReferenceError::NotRequired {
+                absolute_index: 0,
+                required_insert_count: 0,
+            }
+        };
+        assert_eq!(source, expected);
         assert!(fields.next().is_none());
-        let index = PrefixedField::shortest(PrefixedInt::ZERO);
-        let reference = match tag {
-            0x80 | 0x40 => TableIndex::Relative { index },
-            _ => TableIndex::PostBase { index },
+        // The writer takes no dynamic reference, in either place.
+        let index = PrefixedField::shortest(zero);
+        let reference = if relative {
+            TableIndex::Relative { index }
+        } else {
+            TableIndex::PostBase { index }
         };
         let bad = if indexed {
             FieldLine::Indexed { index: reference }
@@ -242,9 +277,14 @@ fn dynamic_references_fail_before_reading_an_associated_value() {
             },
             bad,
         ];
+        let place = if indexed {
+            DynamicReferenceError::Field
+        } else {
+            DynamicReferenceError::Name
+        };
         assert!(matches!(
-            write_static_section(&mut out, &zero(), lines),
-            Err(WriteError::DynamicReference { index: 1, source: error }) if error == source
+            write_static_section(&mut out, &zero_prefix(), lines),
+            Err(WriteError::DynamicReference { index: 1, source: error }) if error == place
         ));
         assert_eq!(out, b"unchanged");
     }
@@ -269,7 +309,7 @@ fn all_short_destinations_are_untouched_and_exact_fit_preserves_choices() {
     for capacity in 0..expected.len() {
         let mut buf = [0xa5; 7];
         let mut dst = &mut buf[..capacity];
-        let error = write_static_section(&mut dst, &zero(), rows()).unwrap_err();
+        let error = write_static_section(&mut dst, &zero_prefix(), rows()).unwrap_err();
         assert!(
             matches!(error, WriteError::InsufficientCapacity {source} if source.required()==7 && source.available()==capacity)
         );
@@ -277,10 +317,10 @@ fn all_short_destinations_are_untouched_and_exact_fit_preserves_choices() {
         assert_eq!(buf, [0xa5; 7]);
     }
     let mut buf = BytesMut::new();
-    write_static_section(&mut buf, &zero(), rows()).unwrap();
+    write_static_section(&mut buf, &zero_prefix(), rows()).unwrap();
     assert_eq!(buf.as_ref(), expected);
     let mut exact = [0; 7];
-    write_static_section(&mut &mut exact[..], &zero(), rows()).unwrap();
+    write_static_section(&mut &mut exact[..], &zero_prefix(), rows()).unwrap();
     assert_eq!(exact, expected);
 }
 
@@ -338,7 +378,7 @@ fn capacity_can_be_reported_conservatively_after_the_first_write() {
             rest: &mut section,
             advanced: false,
         },
-        &zero(),
+        &zero_prefix(),
         [line()],
     )
     .unwrap();
@@ -359,7 +399,7 @@ fn segmented_destination_can_cross_several_encoded_chunks() {
         rest: &mut storage,
         advanced: false,
     };
-    write_static_section(&mut dst, &zero(), [line]).unwrap();
+    write_static_section(&mut dst, &zero_prefix(), [line]).unwrap();
     let length = 1500 - dst.rest.len();
     let mut fields = read(&storage[..length], 670, 1372).unwrap();
     let field = fields.next().unwrap().unwrap();
@@ -387,7 +427,7 @@ fn literal(value: &'static [u8]) -> Line {
 /// The octets of a section of these lines, written as they stand.
 fn written(lines: &[Line]) -> Vec<u8> {
     let mut out = Vec::new();
-    write_static_section(&mut out, &zero(), lines.iter().cloned()).unwrap();
+    write_static_section(&mut out, &zero_prefix(), lines.iter().cloned()).unwrap();
     out
 }
 
@@ -433,7 +473,7 @@ impl Iterator for Rewalked<'_> {
 /// result and the octets left in the destination.
 fn rewalk(normal: &[Line], changed: &[Line]) -> (Result<(), WriteError>, Vec<u8>) {
     let mut out = Vec::new();
-    let result = write_static_section(&mut out, &zero(), Rewalked::new(normal, changed));
+    let result = write_static_section(&mut out, &zero_prefix(), Rewalked::new(normal, changed));
     (result, out)
 }
 
@@ -484,12 +524,12 @@ fn lines_cloned_borrowed_or_moved_write_the_same_section() {
     }
     let lines = vec![indexed(17), literal(b"value"), indexed(25)];
     let mut by_iter = Vec::new();
-    write_static_section(&mut by_iter, &zero(), lines.iter().cloned()).unwrap();
+    write_static_section(&mut by_iter, &zero_prefix(), lines.iter().cloned()).unwrap();
     let entries: Vec<Entry> = lines.iter().cloned().map(|line| Entry { line }).collect();
     let mut by_field = Vec::new();
     write_static_section(
         &mut by_field,
-        &zero(),
+        &zero_prefix(),
         entries.iter().map(|entry| FieldLine::from(&entry.line)),
     )
     .unwrap();
@@ -497,6 +537,6 @@ fn lines_cloned_borrowed_or_moved_write_the_same_section() {
     assert_eq!(by_iter[..2], [0, 0]);
     // Lines given by value are consumed by the walks.
     let mut again = Vec::new();
-    write_static_section(&mut again, &zero(), lines).unwrap();
+    write_static_section(&mut again, &zero_prefix(), lines).unwrap();
     assert_eq!(again, by_iter);
 }

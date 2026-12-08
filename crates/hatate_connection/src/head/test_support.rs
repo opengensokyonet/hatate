@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::field_line::FieldLine;
-use hatate_qpack::static_section::{SectionPrefix, write_static_section};
+use hatate_qpack::section::{SectionPrefix, write_static_section};
 use hatate_qpack::string_literal::StringLiteral;
 use iku_semantics::field::{FieldName, FieldSection, FieldValue};
 

@@ -46,8 +46,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "static_section"
-path = "fuzz_targets/static_section.rs"
+name = "section"
+path = "fuzz_targets/section.rs"
 test = false
 doc = false
 bench = false

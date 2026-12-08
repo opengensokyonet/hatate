@@ -12,8 +12,9 @@ use alloc::vec::Vec;
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::field_line::{FieldLine, TableIndex};
 use hatate_qpack::integer::PrefixedField;
-use hatate_qpack::static_section::{
-    Field, FieldBytes, ReadError, SectionPrefix, read_static_section, write_static_section,
+use hatate_qpack::section::{
+    EmptyTable, Field, FieldBytes, ReadError, SectionPrefix, SectionStatus,
+    read_section as read_qpack_section, write_static_section,
 };
 use hatate_qpack::static_table::{ENTRIES, Index};
 use hatate_qpack::string_literal::StringLiteral;
@@ -108,8 +109,17 @@ pub(super) fn read_section(
     maximum_size: usize,
     kind: MessageKind,
 ) -> Result<Section, DecodeHeadError> {
-    let section = read_static_section::<Bytes, Vec<u8>>(payload, maximum_size, maximum_size)
-        .context(PrefixSnafu)?;
+    // The connection allows no dynamic table, so its sections are read
+    // against the empty one.
+    let SectionStatus::Ready(section) =
+        read_qpack_section::<_, Vec<u8>, _>(payload, &EmptyTable, maximum_size, maximum_size)
+            .context(PrefixSnafu)?
+    else {
+        // invariant: the empty table has no insertions, and the Required
+        // Insert Count of a section is zero or an error against it, so no
+        // section is blocked.
+        unreachable!("a section is blocked by the empty table");
+    };
     let mut pseudo = PseudoHeaders::default();
     let mut fields = FieldSection::new();
     let mut malformed = None;
@@ -135,21 +145,22 @@ fn decode_error(error: ReadError) -> DecodeHeadError {
         // by the section limit first: each line has charged its 32 octets
         // before its literals are read, so the two limits never tie.
         ReadError::SectionTooLarge => DecodeHeadError::TooLarge,
-        ReadError::DynamicReference { source } => DecodeHeadError::DynamicReference { source },
+        ReadError::Reference { source } => DecodeHeadError::DynamicReference { source },
     }
 }
 
-fn octets(bytes: FieldBytes<Bytes, Vec<u8>>) -> Bytes {
+fn octets(bytes: FieldBytes<Bytes, Vec<u8>, Bytes>) -> Bytes {
     match bytes {
         FieldBytes::Static(bytes) => Bytes::from_static(bytes),
         FieldBytes::Input(bytes) => bytes,
         FieldBytes::Huffman(bytes) => Bytes::from(bytes),
+        FieldBytes::Dynamic(bytes) => bytes,
     }
 }
 
 fn accept_line(
     line: usize,
-    field: Field<Bytes, Vec<u8>>,
+    field: Field<Bytes, Vec<u8>, Bytes>,
     kind: MessageKind,
     seen_field: &mut bool,
     pseudo: &mut PseudoHeaders,

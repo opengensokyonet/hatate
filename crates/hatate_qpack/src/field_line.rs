@@ -71,7 +71,7 @@ pub enum FieldLine<S = Bytes, H = Bytes> {
 /// The line with the octets of its literals borrowed as slices, keeping
 /// every detail of their encoding: to write a line held in storage such as
 /// `BytesMut` without copying its octets
-/// ([`write_static_section`](crate::static_section::write_static_section)).
+/// ([`write_static_section`](crate::section::write_static_section)).
 impl<'a, S: AsRef<[u8]>, H: AsRef<[u8]>> From<&'a FieldLine<S, H>>
     for FieldLine<&'a [u8], &'a [u8]>
 {
