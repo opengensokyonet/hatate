@@ -1,13 +1,14 @@
 //! The parts of a connection: what it is made of, declared for the driver,
 //! and the driver they compose.
+use alloc::vec::Vec;
 use core::{
     future::Future,
     marker::PhantomData,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
-use hatate_wire::{Role, frame::GoawayId};
+use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 
 use nitori_driver::{
     component::{ArgsOf, Build, Component, Part, PartList},
@@ -16,23 +17,23 @@ use nitori_driver::{
     export_needs,
     id::Numbered,
     need::{Pos, View},
-    nitori_hetero::list,
+    nitori_hetero::{List, list, list_pat},
     part,
     structure::KeyAddress,
 };
 
 use crate::{
     clock::StoppedClock,
-    error::{ConnectionEnd, SendGoawayError},
+    error::{ConnectionEnd, ConnectionError, SendGoawayError},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     qpack_table::{DecoderTable, EncoderTable, QpackTables},
-    quic::{QuicLayer, StreamId},
+    quic::{BidirectionalStream, QuicLayer, StreamId},
     request::{__nitori_CallKind_ReadRequest, ReadRequest},
     session::{
         __nitori_CallKind_Accept, __nitori_CallKind_AcceptRequests, __nitori_CallKind_Closer,
         __nitori_CallKind_LocalStreams, Accept, AcceptRequests, Closer, LocalStreams,
     },
-    state::{Closing, Incoming, LocalSide, PeerSide, Quic},
+    state::{Closing, Incoming, LocalSide, PeerSide, Quic, ReceivedRequestParts},
     structure::{
         __nitori_HandleRequest_ConnectionHandler, __nitori_HandleRequest_PeerHandler,
         __nitori_HandleRequest_RequestHandler, Connection, ConnectionHandler, ConnectionStart,
@@ -161,18 +162,29 @@ composition! {
 /// The connection ends when its layer ends, which is
 /// [`ConnectionEnd::LayerEnded`], or with an error: the layer is closed with
 /// the code of the error ([RFC 9114 §8]), which is
-/// [`ConnectionEnd::Failed`]. Once it completed, the observations of the
-/// connection give nothing, and `send_goaway` fails; the future is not
-/// polled again.
+/// [`ConnectionEnd::Failed`], or when the application closes it
+/// ([`ConnectionEnd::Closed`]). The future is not polled again once it
+/// completed; the connection keeps how it ended for the handles to read.
+///
+/// The application reaches the connection through handles: the host puts
+/// the driver in a [`SharedState`](nitori_sync::SharedState) wrapper it
+/// chooses, spawns a [`SharedConnectionDriver`] on a clone of the wrapper, and
+/// gives the application a [`ConnectionHandle`] on another clone.
 ///
 /// With the `std` feature the driver is `Send` when the streams and the
 /// layer are.
 ///
+/// [`ConnectionHandle`]: crate::ConnectionHandle
+/// [`SharedConnectionDriver`]: crate::SharedConnectionDriver
 /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
 pub struct ConnectionDriver<Y: QuicLayer + 'static> {
     driver: Driver<Http3<Y>>,
-    /// Whether the future completed.
-    ended: bool,
+    role: Role,
+    /// How the connection ended, once the future completed.
+    end: Option<ConnectionEnd>,
+    /// The wakers of the tasks of the application waiting to open a request
+    /// stream.
+    opening: Vec<Waker>,
 }
 
 impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
@@ -186,15 +198,25 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
                 list![(), ()],
                 WakePriority::Ordinary,
             ),
-            ended: false,
+            role,
+            end: None,
+            opening: Vec::new(),
         }
     }
 
-    /// Reads a field of the peer's state, or `None` once the connection ended.
+    /// The role of this endpoint.
+    pub(crate) const fn role(&self) -> Role {
+        self.role
+    }
+
+    /// How the connection ended, if it did.
+    pub(crate) const fn end(&self) -> Option<&ConnectionEnd> {
+        self.end.as_ref()
+    }
+
+    /// Reads a field of the peer's state, or `None` if the driver cannot be
+    /// entered.
     fn peer<T>(&mut self, read: impl FnOnce(&PeerSide) -> T) -> Option<T> {
-        if self.ended {
-            return None;
-        }
         self.driver
             .operate(&KeyAddress::here(), |view| {
                 read(ViewField::<PeerSide>::field(&view))
@@ -204,30 +226,29 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     }
 
     /// The identifier of the last GOAWAY frame the peer sent ([RFC 9114
-    /// §5.2]), or `None` if it sent none or the connection ended.
+    /// §5.2]), or `None` if it sent none.
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-    pub fn peer_goaway(&mut self) -> Option<GoawayId> {
+    pub(crate) fn peer_goaway(&mut self) -> Option<GoawayId> {
         self.peer(|peer| peer.goaway).flatten()
     }
 
     /// The highest Push ID the peer allowed with MAX_PUSH_ID ([RFC 9114
-    /// §7.2.7]), or `None` if it sent none or the connection ended.
+    /// §7.2.7]), or `None` if it sent none.
     ///
     /// [RFC 9114 §7.2.7]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.7
-    pub fn peer_max_push_id(&mut self) -> Option<hatate_wire::frame::PushId> {
+    pub(crate) fn peer_max_push_id(&mut self) -> Option<hatate_wire::frame::PushId> {
         self.peer(|peer| peer.max_push_id).flatten()
     }
 
-    /// Whether the peer's SETTINGS frame arrived: `false` once the
-    /// connection ended.
-    pub fn peer_settings_received(&mut self) -> bool {
+    /// Whether the peer's SETTINGS frame arrived.
+    pub(crate) fn peer_settings_received(&mut self) -> bool {
         self.peer(|peer| peer.settings.is_some()).unwrap_or(false)
     }
 
     /// The peer's SETTINGS_MAX_FIELD_SECTION_SIZE, if its SETTINGS frame
-    /// arrived and had one, and the connection has not ended.
-    pub fn peer_max_field_section_size(
+    /// arrived and had one.
+    pub(crate) fn peer_max_field_section_size(
         &mut self,
     ) -> Option<hatate_wire::settings::MaxFieldSectionSize> {
         self.peer(|peer| {
@@ -240,8 +261,8 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     }
 
     /// The peer's SETTINGS_QPACK_MAX_TABLE_CAPACITY, if its SETTINGS frame
-    /// arrived and had one, and the connection has not ended.
-    pub fn peer_qpack_max_table_capacity(
+    /// arrived and had one.
+    pub(crate) fn peer_qpack_max_table_capacity(
         &mut self,
     ) -> Option<hatate_wire_qpack::QpackMaxTableCapacity> {
         self.peer(|peer| {
@@ -254,8 +275,10 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     }
 
     /// The peer's SETTINGS_QPACK_BLOCKED_STREAMS, if its SETTINGS frame
-    /// arrived and had one, and the connection has not ended.
-    pub fn peer_qpack_blocked_streams(&mut self) -> Option<hatate_wire_qpack::QpackBlockedStreams> {
+    /// arrived and had one.
+    pub(crate) fn peer_qpack_blocked_streams(
+        &mut self,
+    ) -> Option<hatate_wire_qpack::QpackBlockedStreams> {
         self.peer(|peer| {
             peer.settings
                 .as_ref()?
@@ -268,32 +291,152 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     /// Has the connection send a GOAWAY frame with `id` on its control
     /// stream ([RFC 9114 §5.2]).
     ///
-    /// A server names a client-initiated bidirectional stream, a client a
-    /// Push ID; either may only lower the identifier from one frame to the
-    /// next. Only the frame asked for last is sent if several are asked for
-    /// before the control stream takes them. The frame is written once the
-    /// connection has opened its control stream and both QPACK streams,
-    /// which a peer that lets it open three unidirectional streams allows
-    /// ([RFC 9114 §6.2]); until then it waits.
-    ///
     /// # Errors
     ///
     /// [`SendGoawayError`]: for the identifier, or the connection having
     /// ended.
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-    /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
-    pub fn send_goaway(&mut self, id: GoawayId) -> Result<(), SendGoawayError> {
-        if self.ended {
-            return Err(SendGoawayError::ConnectionEnded);
+    pub(crate) fn send_goaway(&mut self, id: GoawayId) -> Result<(), SendGoawayError> {
+        if let Some(end) = &self.end {
+            return Err(SendGoawayError::ConnectionEnded { end: end.clone() });
         }
-        self.driver
+        let outcome = self
+            .driver
             .operate(&KeyAddress::here(), |view| {
                 let role = ViewField::<Quic<Y>>::field(&view).role;
                 ViewField::<LocalSide>::into_field(view).request_goaway(id, role)
             })
-            .map_err(|_| SendGoawayError::ConnectionEnded)?
-            .ok_or(SendGoawayError::ConnectionEnded)?
+            .ok()
+            .flatten();
+        // invariant: the root of a connection lives until the driver is
+        // dropped or a panic unwound through it, which the caller does not
+        // go on after.
+        outcome.expect("the root of a connection is entered")
+    }
+
+    /// Records that the application closes the connection with `code`
+    /// ([RFC 9114 §5.2], [RFC 9114 §8]): it ends with
+    /// [`ConnectionEnd::Closed`] unless something else ended it first.
+    ///
+    /// # Errors
+    ///
+    /// How the connection ended, if it did.
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
+    pub(crate) fn close(&mut self, code: ErrorCode) -> Result<(), ConnectionEnd> {
+        if let Some(end) = &self.end {
+            return Err(end.clone());
+        }
+        self.record(|closing| closing.close(code));
+        Ok(())
+    }
+
+    /// Fails the connection with `error`, as a call of the driver does,
+    /// unless it ended or failed before. The failure is a rule of HTTP/3
+    /// that the peer broke on a stream the application reads.
+    pub(crate) fn fail(&mut self, error: ConnectionError) {
+        if self.end.is_none() {
+            self.record(|closing| closing.fail(error));
+        }
+    }
+
+    fn record(&mut self, record: impl FnOnce(&mut Closing)) {
+        // invariant: as in `send_goaway`; and when the root is not
+        // entered, no call is left to close the layer.
+        let _ = self.driver.operate(&KeyAddress::here(), |view| {
+            record(ViewField::<Closing>::into_field(view));
+        });
+    }
+
+    /// The request queued first, waiting for one, for a task of the
+    /// application: its waker is woken when a request arrives or the
+    /// connection ended.
+    ///
+    /// # Errors
+    ///
+    /// How the connection ended, if it did.
+    pub(crate) fn poll_request(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<ReceivedRequestParts<Y>, ConnectionEnd>> {
+        if let Some(end) = &self.end {
+            return Poll::Ready(Err(end.clone()));
+        }
+        let polled = self
+            .driver
+            .operate(&KeyAddress::here(), |view| {
+                ViewField::<Incoming<Y>>::into_field(view).poll_next(cx)
+            })
+            .ok()
+            .flatten();
+        match polled {
+            Some(Poll::Ready(request)) => Poll::Ready(Ok(request)),
+            Some(Poll::Pending) | None => Poll::Pending,
+        }
+    }
+
+    /// Opens a bidirectional stream for a request, for a task of the
+    /// application: the waker of `cx` is woken when the peer allows another
+    /// stream, or when another task that waited to open one is done, or the
+    /// connection ended.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenRequestError`]: the connection ended, or the peer sent GOAWAY.
+    pub(crate) fn poll_open_request(&mut self, cx: &mut Context<'_>) -> Poll<OpenedRequest<Y>> {
+        if let Some(end) = &self.end {
+            return Poll::Ready(Err(OpenRequestError::Ended { end: end.clone() }));
+        }
+        let polled = self
+            .driver
+            .operate(&KeyAddress::here(), |view| {
+                let list_pat![quic, peer] = view.into_fields::<List![Quic<Y>, PeerSide]>();
+                if let Some(goaway) = peer.goaway {
+                    return Poll::Ready(Err(OpenRequestError::Goaway { goaway }));
+                }
+                match quic.layer.poll_open_bidirectional(cx) {
+                    Poll::Ready(Ok(stream)) => Poll::Ready(Ok(Some(stream))),
+                    // The layer ended: the connection completes soon, and
+                    // wakes the task.
+                    Poll::Ready(Err(_)) => Poll::Ready(Ok(None)),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .ok()
+            .flatten();
+        match polled {
+            Some(Poll::Ready(Ok(Some(stream)))) => {
+                self.wake_openers();
+                Poll::Ready(Ok(stream))
+            }
+            Some(Poll::Ready(Ok(None))) | None => {
+                self.wait_to_open(cx);
+                Poll::Pending
+            }
+            Some(Poll::Ready(Err(error))) => Poll::Ready(Err(error)),
+            Some(Poll::Pending) => {
+                self.wait_to_open(cx);
+                Poll::Pending
+            }
+        }
+    }
+
+    /// Remembers the waker of a task waiting to open a stream. The layer
+    /// keeps the waker of the last poll only, so the tasks wake each other.
+    fn wait_to_open(&mut self, cx: &Context<'_>) {
+        if !self.opening.iter().any(|waker| waker.will_wake(cx.waker())) {
+            self.opening.push(cx.waker().clone());
+        }
+    }
+
+    /// Wakes the tasks waiting to open a stream, to look again: one of them
+    /// opened a stream, or gave up waiting.
+    pub(crate) fn wake_openers(&mut self) {
+        for waker in self.opening.drain(..) {
+            waker.wake();
+        }
     }
 
     /// How the connection ended, once its closing call has settled it.
@@ -306,6 +449,35 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             .flatten()
             .flatten()
     }
+
+    /// Wakes the tasks of the application that wait for the connection.
+    fn wake_applications(&mut self) {
+        let _ = self.driver.operate(&KeyAddress::here(), |view| {
+            ViewField::<Incoming<Y>>::into_field(view).wake_all();
+        });
+        self.wake_openers();
+    }
+}
+
+/// A request stream a task of the application opened, or why it could not.
+pub(crate) type OpenedRequest<Y> = Result<
+    BidirectionalStream<<Y as QuicLayer>::ReceiveStream, <Y as QuicLayer>::SendStream>,
+    OpenRequestError,
+>;
+
+/// Why a task of the application cannot open a request stream.
+#[derive(Debug)]
+pub(crate) enum OpenRequestError {
+    /// The connection ended.
+    Ended {
+        /// How.
+        end: ConnectionEnd,
+    },
+    /// The peer sent a GOAWAY frame.
+    Goaway {
+        /// The identifier of the last one.
+        goaway: GoawayId,
+    },
 }
 
 #[cfg(test)]
@@ -313,17 +485,10 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     /// The request queued first, without waiting, as the application takes
     /// it over.
     pub(crate) fn take_request(&mut self) -> Option<crate::state::ReceivedRequestParts<Y>> {
-        self.driver
-            .operate(&KeyAddress::here(), |view| {
-                let incoming = ViewField::<Incoming<Y>>::into_field(view);
-                match incoming.poll_next(&mut Context::from_waker(core::task::Waker::noop())) {
-                    Poll::Ready(request) => Some(request),
-                    Poll::Pending => None,
-                }
-            })
-            .ok()
-            .flatten()
-            .flatten()
+        match self.poll_request(&mut Context::from_waker(core::task::Waker::noop())) {
+            Poll::Ready(Ok(request)) => Some(request),
+            Poll::Ready(Err(_)) | Poll::Pending => None,
+        }
     }
 
     /// Whether the node of the request stream `id` is in the tree.
@@ -342,7 +507,10 @@ impl<Y: QuicLayer + 'static> Future for ConnectionDriver<Y> {
     ///
     /// When polled again after it completed.
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
-        assert!(!self.ended, "a connection is not polled after it ended");
+        assert!(
+            self.end.is_none(),
+            "a connection is not polled after it ended"
+        );
         // invariant: nothing ends the root of the tree, so the driver is
         // pending until an earlier poll panicked, which unwinds the caller.
         let Poll::Pending = Pin::new(&mut self.driver).poll(cx) else {
@@ -350,7 +518,8 @@ impl<Y: QuicLayer + 'static> Future for ConnectionDriver<Y> {
         };
         match self.take_end() {
             Some(end) => {
-                self.ended = true;
+                self.end = Some(end.clone());
+                self.wake_applications();
                 Poll::Ready(end)
             }
             None => Poll::Pending,

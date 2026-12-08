@@ -1,9 +1,8 @@
 //! SETTINGS and GOAWAY between two connections (RFC 9114 §7.2.4, §5.2).
 mod common;
 
-use common::{CONTROL_WITH_SETTINGS, played, settle};
+use common::{CONTROL_WITH_SETTINGS, Connection, played, settle};
 use hatate_connection::{
-    ConnectionDriver,
     error::{ConnectionEnd, ConnectionError, SendGoawayError},
     test_support::memory_layers,
 };
@@ -24,8 +23,8 @@ fn id(value: u32) -> GoawayId {
 fn the_settings_of_two_connections_arrive_at_each_other() {
     let (client_layer, server_layer) = memory_layers();
     let (client_observer, server_observer) = (client_layer.clone(), server_layer.clone());
-    let mut client = ConnectionDriver::new(client_layer, Role::Client);
-    let mut server = ConnectionDriver::new(server_layer, Role::Server);
+    let mut client = Connection::new(client_layer, Role::Client);
+    let mut server = Connection::new(server_layer, Role::Server);
     assert_eq!(settle(&mut [&mut client, &mut server]), [None, None]);
     for driver in [&mut client, &mut server] {
         assert!(driver.peer_settings_received());
@@ -68,8 +67,8 @@ fn a_connection_opens_its_control_and_qpack_streams_with_their_types() {
 #[test]
 fn a_goaway_frame_is_sent_and_kept() {
     let (client_layer, server_layer) = memory_layers();
-    let mut client = ConnectionDriver::new(client_layer, Role::Client);
-    let mut server = ConnectionDriver::new(server_layer, Role::Server);
+    let mut client = Connection::new(client_layer, Role::Client);
+    let mut server = Connection::new(server_layer, Role::Server);
     settle(&mut [&mut client, &mut server]);
     server.send_goaway(id(8)).unwrap();
     settle(&mut [&mut client, &mut server]);
@@ -170,12 +169,12 @@ fn a_goaway_frame_asked_for_may_not_raise_the_identifier() {
 
 #[test]
 fn a_server_names_a_request_stream_in_a_goaway_frame_and_a_client_a_push_id() {
-    let mut server = played(Role::Server);
+    let server = played(Role::Server);
     assert_eq!(
         server.driver.send_goaway(id(6)),
         Err(SendGoawayError::NotRequestStream { id: id(6) })
     );
-    let mut client = played(Role::Client);
+    let client = played(Role::Client);
     client.driver.send_goaway(id(6)).unwrap();
 }
 
@@ -193,7 +192,13 @@ fn a_goaway_frame_is_refused_once_the_connection_ended() {
     assert!(played.settle());
     assert_eq!(
         played.driver.send_goaway(id(4)),
-        Err(SendGoawayError::ConnectionEnded)
+        Err(SendGoawayError::ConnectionEnded {
+            end: ConnectionEnd::Failed {
+                error: ConnectionError::ControlStream {
+                    code: ErrorCode::H3_MISSING_SETTINGS
+                }
+            }
+        })
     );
     played.settle();
     assert_eq!(

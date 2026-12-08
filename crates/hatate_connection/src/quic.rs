@@ -55,6 +55,9 @@ pub enum LayerEnd {
     ConnectionClosed,
 }
 
+/// The chunks the receiving ends of the layer `Y` give ([`ReadChunk`]).
+pub type Chunk<Y> = <<<Y as QuicLayer>::ReceiveStream as Receiver>::Family as ReadChunk>::Chunk;
+
 /// A bidirectional stream ([RFC 9000 §2.1]): the ends of its two
 /// directions, which the connection reads and writes on their own.
 ///

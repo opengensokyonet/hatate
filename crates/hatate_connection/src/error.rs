@@ -51,12 +51,13 @@ pub enum ConnectionError {
         /// The kind of stream.
         kind: SingleStreamKind,
     },
-    /// The peer opened a push stream or cancelled a push, although this
-    /// endpoint sent no MAX_PUSH_ID and promises no push ([RFC 9114 §4.6],
-    /// [RFC 9114 §7.2.3]).
+    /// The peer opened a push stream, promised a push or cancelled one,
+    /// although this endpoint sent no MAX_PUSH_ID and allows no push
+    /// ([RFC 9114 §4.6], [RFC 9114 §7.2.3], [RFC 9114 §7.2.5]).
     ///
     /// [RFC 9114 §4.6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.6
     /// [RFC 9114 §7.2.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.3
+    /// [RFC 9114 §7.2.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.5
     #[snafu(display("the peer used a push, and no push is allowed"))]
     PushNotAllowed,
     /// A critical stream this endpoint opened could not be opened or
@@ -114,11 +115,13 @@ pub enum ConnectionError {
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
     #[snafu(display("the peer, a server, opened a bidirectional stream"))]
     ServerBidirectionalStream,
-    /// The start of a request stream of the peer is not valid: a frame that
-    /// is not allowed there, or one cut short ([RFC 9114 §7.1]).
+    /// A request stream of the peer carries a frame that is not valid there,
+    /// or one cut short, in either direction of the stream: the request
+    /// frames a server reads, the response frames a client reads
+    /// ([RFC 9114 §7.1]).
     ///
     /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
-    #[snafu(display("a request stream of the peer does not start validly ({code})"))]
+    #[snafu(display("a request stream of the peer carries an invalid frame ({code})"))]
     RequestStream {
         /// The code of the failure.
         code: ErrorCode,
@@ -129,15 +132,28 @@ pub enum ConnectionError {
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     #[snafu(display("a request stream of the peer does not start with a HEADERS frame"))]
     RequestWithoutHeaders,
-    /// The field section of a request does not decode with the QPACK
-    /// state of this endpoint ([RFC 9204 §2.2.3], [RFC 9204 §4.5.1],
-    /// [RFC 9204 §4.5.2]).
+    /// The field section of a message, a head or trailers, does not decode
+    /// with the QPACK state of this endpoint ([RFC 9204 §2.2.3],
+    /// [RFC 9204 §4.5.1], [RFC 9204 §4.5.2]).
     ///
     /// [RFC 9204 §2.2.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.3
     /// [RFC 9204 §4.5.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1
     /// [RFC 9204 §4.5.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.2
-    #[snafu(display("the field section of a request cannot be decompressed"))]
+    #[snafu(display("a field section of the peer cannot be decompressed"))]
     FieldSectionDecompression,
+    /// A response stream of the peer does not carry a HEADERS frame where
+    /// one is due: the first frame, or the one after an informational
+    /// response, is another frame ([RFC 9114 §4.1]).
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    #[snafu(display("a response stream of the peer has a frame where HEADERS is due"))]
+    ResponseWithoutHeaders,
+    /// A DATA or HEADERS frame follows the trailers of a message
+    /// ([RFC 9114 §4.1]).
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    #[snafu(display("a DATA or HEADERS frame follows the trailers of a message"))]
+    FrameAfterTrailers,
     /// The QPACK encoder stream of the peer failed.
     #[snafu(display("the QPACK encoder stream of the peer failed ({code})"))]
     QpackEncoderStream {
@@ -180,7 +196,9 @@ impl ConnectionError {
             | Self::QpackDecoderStream { code }
             | Self::RequestStream { code } => *code,
             Self::ServerBidirectionalStream => ErrorCode::H3_STREAM_CREATION_ERROR,
-            Self::RequestWithoutHeaders => ErrorCode::H3_FRAME_UNEXPECTED,
+            Self::RequestWithoutHeaders
+            | Self::ResponseWithoutHeaders
+            | Self::FrameAfterTrailers => ErrorCode::H3_FRAME_UNEXPECTED,
             Self::FieldSectionDecompression => QpackErrorCode::DecompressionFailed.into(),
             Self::DuplicateStream { .. } => ErrorCode::H3_STREAM_CREATION_ERROR,
             Self::LocalStreamClosed { .. } => ErrorCode::H3_CLOSED_CRITICAL_STREAM,
@@ -214,6 +232,17 @@ pub enum ConnectionEnd {
         /// Why it failed.
         error: ConnectionError,
     },
+    /// The application of this endpoint closed the connection
+    /// ([`ConnectionHandle::close`]), and this endpoint closed the layer with
+    /// the code it gave ([RFC 9114 §5.2], [RFC 9114 §8]).
+    ///
+    /// [`ConnectionHandle::close`]: crate::ConnectionHandle::close
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
+    Closed {
+        /// The code the application closed it with.
+        code: ErrorCode,
+    },
 }
 
 /// Why a GOAWAY frame cannot be sent ([RFC 9114 §5.2]).
@@ -224,7 +253,10 @@ pub enum ConnectionEnd {
 pub enum SendGoawayError {
     /// The connection has ended: there is no control stream to send on.
     #[snafu(display("the connection has ended"))]
-    ConnectionEnded,
+    ConnectionEnded {
+        /// How it ended.
+        end: ConnectionEnd,
+    },
     /// The identifier is larger than that of the GOAWAY frame asked for
     /// before: an endpoint may only lower it ([RFC 9114 §5.2]).
     ///
@@ -247,4 +279,24 @@ pub enum SendGoawayError {
         /// The identifier asked for.
         id: GoawayId,
     },
+}
+
+/// A message that breaks a rule of HTTP/3 that its field section shows
+/// ([RFC 9114 §4.1.2]): a field that is not valid or not allowed, a
+/// pseudo-header field that is missing, misplaced or repeated, a head that
+/// no request or response makes. The rule is in the source chain, for the
+/// log; the error of a stream that reads such a message tells
+/// the peer H3_MESSAGE_ERROR.
+///
+/// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
+#[derive(Debug, Snafu)]
+#[snafu(display("the message is malformed"))]
+pub struct MalformedMessageError {
+    source: crate::head::MalformedError,
+}
+
+impl MalformedMessageError {
+    pub(crate) const fn new(source: crate::head::MalformedError) -> Self {
+        Self { source }
+    }
 }

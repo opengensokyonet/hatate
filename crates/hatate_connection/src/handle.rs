@@ -1,0 +1,331 @@
+//! The application's handle on a connection ([`ConnectionHandle`]): what a
+//! server accepts, what a client sends, and what either observes and asks of
+//! the connection.
+use bytes::BytesMut;
+use core::future::poll_fn;
+
+use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
+use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
+use iku_semantics::head::RequestHead;
+use snafu::Snafu;
+
+use crate::{
+    SharedConnection,
+    body::{BodyWriteError, BodyWriter},
+    client::{ResponseReceiver, SentRequest},
+    codeless::{CodelessReceiveStream, StoppedOnDrop},
+    composition::OpenRequestError,
+    error::{ConnectionEnd, SendGoawayError},
+    head,
+    message::{SendEnd, remove_what_http3_does_not_carry},
+    quic::{BidirectionalStream, SendStream},
+    server::ReceivedRequest,
+};
+
+/// Why a request could not be accepted.
+#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum AcceptRequestError {
+    /// The connection ended.
+    #[snafu(display("the connection ended"))]
+    ConnectionEnded {
+        /// How it ended.
+        end: ConnectionEnd,
+    },
+    /// This endpoint is a client: only a server accepts requests ([RFC 9114
+    /// §3]).
+    ///
+    /// [RFC 9114 §3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3
+    #[snafu(display("a client accepts no requests"))]
+    NotServer,
+}
+
+/// Why a request could not be sent.
+#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum SendRequestError {
+    /// The connection ended.
+    #[snafu(display("the connection ended"))]
+    ConnectionEnded {
+        /// How it ended.
+        end: ConnectionEnd,
+    },
+    /// This endpoint is a server: only a client sends requests ([RFC 9114
+    /// §3]).
+    ///
+    /// [RFC 9114 §3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3
+    #[snafu(display("a server sends no requests"))]
+    NotClient,
+    /// The server sent a GOAWAY frame: no new request is sent on the
+    /// connection ([RFC 9114 §5.2]).
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    #[snafu(display("the server sent a GOAWAY frame"))]
+    Goaway {
+        /// The identifier of the last GOAWAY frame.
+        goaway: GoawayId,
+    },
+    /// The head could not be written to the stream: the peer stopped it
+    /// ([RFC 9000 §3.5]), or the transport failed it, and the connection has
+    /// not ended.
+    ///
+    /// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
+    #[snafu(display("the stream cannot be written"))]
+    Stream,
+}
+
+/// Why the connection could not be closed.
+#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum CloseError {
+    /// The connection had ended.
+    #[snafu(display("the connection ended"))]
+    ConnectionEnded {
+        /// How it ended.
+        end: ConnectionEnd,
+    },
+}
+
+/// Wakes the tasks that wait to open a stream when dropped: the one that was
+/// the last to wait on the layer, and whom it wakes, may be this one.
+struct OpenWaiter<S: SharedConnection>(Option<S>);
+
+impl<S: SharedConnection> Drop for OpenWaiter<S> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take() {
+            shared.with(|driver| driver.wake_openers());
+        }
+    }
+}
+
+/// The application's handle on an HTTP/3 connection whose
+/// [`ConnectionDriver`](crate::ConnectionDriver) is in the wrapper `S`, which
+/// the host spawns a [`SharedConnectionDriver`](crate::SharedConnectionDriver)
+/// on. A clone is a handle on the same connection.
+///
+/// A server takes the requests of its clients with
+/// [`accept_request`](Self::accept_request); a client sends them with
+/// [`send_request`](Self::send_request) ([RFC 9114 §4.1]). Either may send a
+/// GOAWAY frame, close the connection, and look at what the peer's control
+/// stream told it.
+///
+/// Each operation borrows the connection for as long as it runs, not while
+/// it waits. What waits is woken by the connection, so the handle needs the
+/// future that drives it to be polled.
+///
+/// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+pub struct ConnectionHandle<S: SharedConnection> {
+    shared: S,
+}
+
+impl<S: SharedConnection> Clone for ConnectionHandle<S> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<S: SharedConnection> ConnectionHandle<S> {
+    /// A handle on the connection in `shared`.
+    pub const fn new(shared: S) -> Self {
+        Self { shared }
+    }
+
+    /// Waits for the next request of a client ([RFC 9114 §4.1]), whose head
+    /// is read and which has not been taken by another call.
+    ///
+    /// Any number of tasks may wait; each request goes to one. The requests
+    /// come in the order their heads were read, which is not the order of
+    /// their streams.
+    ///
+    /// # Errors
+    ///
+    /// [`AcceptRequestError`]: this endpoint is a client, or the connection
+    /// ended.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future loses nothing: the request stays for the next
+    /// call.
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    pub async fn accept_request(&self) -> Result<ReceivedRequest<S>, AcceptRequestError> {
+        if self.shared.with(|driver| driver.role()) != Role::Server {
+            return Err(AcceptRequestError::NotServer);
+        }
+        let parts = poll_fn(|cx| self.shared.with(|driver| driver.poll_request(cx)))
+            .await
+            .map_err(|end| AcceptRequestError::ConnectionEnded { end })?;
+        Ok(ReceivedRequest::new(self.shared.clone(), parts))
+    }
+
+    /// Sends a request ([RFC 9114 §4.1]): opens a request stream, waiting
+    /// while the server allows no more streams, and writes the head.
+    ///
+    /// The connection-specific fields of the head are not written ([RFC 9114
+    /// §4.2]); `TE` is kept when it holds nothing but `trailers`. The head
+    /// is not checked against the size the server allows with
+    /// SETTINGS_MAX_FIELD_SECTION_SIZE, which an endpoint SHOULD NOT exceed
+    /// ([RFC 9114 §4.2.2]).
+    ///
+    /// # Errors
+    ///
+    /// [`SendRequestError`]: this endpoint is a server, the server sent a
+    /// GOAWAY frame ([RFC 9114 §5.2]), the connection ended, or the head
+    /// could not be written.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future before the stream was opened loses nothing. After
+    /// that, it drops the stream with the head half written, which is reset
+    /// with H3_REQUEST_CANCELLED.
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
+    /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    pub async fn send_request(
+        &self,
+        mut head: RequestHead,
+    ) -> Result<SentRequest<S>, SendRequestError> {
+        if self.shared.with(|driver| driver.role()) != Role::Client {
+            return Err(SendRequestError::NotClient);
+        }
+        let mut waiter = OpenWaiter(Some(self.shared.clone()));
+        let opened = poll_fn(|cx| self.shared.with(|driver| driver.poll_open_request(cx)))
+            .await
+            .map_err(|error| match error {
+                OpenRequestError::Ended { end } => SendRequestError::ConnectionEnded { end },
+                OpenRequestError::Goaway { goaway } => SendRequestError::Goaway { goaway },
+            })?;
+        // Opening woke the other tasks that wait to open a stream.
+        waiter.0 = None;
+        let BidirectionalStream { receive, send } = opened;
+        let id = send.stream_id();
+        remove_what_http3_does_not_carry(head.fields_mut(), true);
+        let mut section = BytesMut::new();
+        head::encode_request_head(&head, &mut section);
+        let mut body = BodyWriter::new(self.shared.clone(), SendEnd::new(send));
+        let response = ResponseReceiver {
+            shared: self.shared.clone(),
+            receive: StoppedOnDrop::new(
+                CodelessReceiveStream::new(receive),
+                ErrorCode::H3_REQUEST_CANCELLED,
+            ),
+            method: head.method().clone(),
+        };
+        // On failure the writer and the receiver are dropped, which resets
+        // the stream and stops the server.
+        body.send_head(section)
+            .await
+            .map_err(|failure| match failure {
+                BodyWriteError::ConnectionEnded { end } => {
+                    SendRequestError::ConnectionEnded { end }
+                }
+                BodyWriteError::Stream => SendRequestError::Stream,
+                // invariant: the writer was made a moment ago, and nothing
+                // wrote to it before.
+                BodyWriteError::Abandoned => unreachable!("a new writer is not abandoned"),
+            })?;
+        Ok(SentRequest { id, body, response })
+    }
+
+    /// Has the connection send a GOAWAY frame with `id` on its control
+    /// stream ([RFC 9114 §5.2]).
+    ///
+    /// A server names a client-initiated bidirectional stream: the requests
+    /// on it and on the streams above it are not and will not be processed,
+    /// and a request on such a stream that arrives later is turned away with
+    /// H3_REQUEST_REJECTED. A client names a Push ID. Either may only lower
+    /// the identifier from one frame to the next. Only the frame asked for
+    /// last is sent if several are asked for before the control stream takes
+    /// them. The frame is written once the connection has opened its control
+    /// stream and both QPACK streams, which a peer that lets it open three
+    /// unidirectional streams allows ([RFC 9114 §6.2]); until then it waits.
+    ///
+    /// # Errors
+    ///
+    /// [`SendGoawayError`]: for the identifier, or the connection having
+    /// ended.
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
+    pub fn send_goaway(&self, id: GoawayId) -> Result<(), SendGoawayError> {
+        self.shared.with(|driver| driver.send_goaway(id))
+    }
+
+    /// Closes the connection with the application error `code` ([RFC 9114
+    /// §5.2], [RFC 9114 §8]): the layer is closed with it, and the connection
+    /// ends with [`ConnectionEnd::Closed`] unless something ended it first.
+    /// The operations that wait fail once it ended.
+    ///
+    /// # Errors
+    ///
+    /// [`CloseError`]: the connection had ended.
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
+    pub fn close(&self, code: ErrorCode) -> Result<(), CloseError> {
+        self.shared
+            .with(|driver| driver.close(code))
+            .map_err(|end| CloseError::ConnectionEnded { end })
+    }
+
+    /// How the connection ended, once it did.
+    pub fn end(&self) -> Option<ConnectionEnd> {
+        self.shared.with(|driver| driver.end().cloned())
+    }
+
+    /// The identifier of the last GOAWAY frame the peer sent ([RFC 9114
+    /// §5.2]), or `None` if it sent none.
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    pub fn peer_goaway(&self) -> Option<GoawayId> {
+        self.shared.with(|driver| driver.peer_goaway())
+    }
+
+    /// The highest Push ID the peer allowed with MAX_PUSH_ID ([RFC 9114
+    /// §7.2.7]), or `None` if it sent none.
+    ///
+    /// [RFC 9114 §7.2.7]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.7
+    pub fn peer_max_push_id(&self) -> Option<hatate_wire::frame::PushId> {
+        self.shared.with(|driver| driver.peer_max_push_id())
+    }
+
+    /// Whether the peer's SETTINGS frame arrived ([RFC 9114 §7.2.4]).
+    ///
+    /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
+    pub fn peer_settings_received(&self) -> bool {
+        self.shared.with(|driver| driver.peer_settings_received())
+    }
+
+    /// The peer's SETTINGS_MAX_FIELD_SECTION_SIZE, if its SETTINGS frame
+    /// arrived and had one ([RFC 9114 §7.2.4.1]).
+    ///
+    /// [RFC 9114 §7.2.4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4.1
+    pub fn peer_max_field_section_size(
+        &self,
+    ) -> Option<hatate_wire::settings::MaxFieldSectionSize> {
+        self.shared
+            .with(|driver| driver.peer_max_field_section_size())
+    }
+
+    /// The peer's SETTINGS_QPACK_MAX_TABLE_CAPACITY, if its SETTINGS frame
+    /// arrived and had one ([RFC 9204 §5]).
+    ///
+    /// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
+    pub fn peer_qpack_max_table_capacity(&self) -> Option<QpackMaxTableCapacity> {
+        self.shared
+            .with(|driver| driver.peer_qpack_max_table_capacity())
+    }
+
+    /// The peer's SETTINGS_QPACK_BLOCKED_STREAMS, if its SETTINGS frame
+    /// arrived and had one ([RFC 9204 §5]).
+    ///
+    /// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
+    pub fn peer_qpack_blocked_streams(&self) -> Option<QpackBlockedStreams> {
+        self.shared
+            .with(|driver| driver.peer_qpack_blocked_streams())
+    }
+}

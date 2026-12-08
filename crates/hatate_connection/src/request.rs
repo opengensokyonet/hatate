@@ -6,9 +6,10 @@ use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{FrameType, RequestFrameType},
     stream::{
-        ReceivedStream,
+        FrameStream, ReceivedStream,
         class::ClientInitiatedBidirectional,
         codec::{ReadBidirectionalStreamError, ReceivedBidirectionalStream},
+        kind::RequestStreamKind,
     },
 };
 use nitori_call::{LentAccess, OnReceiver, ReceiverAccess, call};
@@ -27,12 +28,12 @@ use nitori_io::{
 };
 
 use crate::{
-    codeless::CodelessReceiveStream,
+    codeless::{CodelessReceiveStream, StoppedOnDrop},
     error::ConnectionError,
     head,
     peer::Parts,
     quic::{QuicLayer, ReceiveStream, SendStream},
-    state::{Closing, Incoming, ReceivedRequestParts, RequestFrames},
+    state::{Closing, Incoming, ReceivedRequestParts},
     structure::{Connection, RequestAsk, RequestStart, RequestStream, WakePriority},
 };
 
@@ -68,6 +69,14 @@ where
         Ok(Self(bytes))
     }
 }
+
+/// The frames of a request stream as its head is read.
+type ReadFrames<Y> = FrameStream<
+    Parts,
+    RequestStreamKind,
+    CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>,
+    (),
+>;
 
 /// How reading a request stream ended without a request.
 #[derive(Debug, PartialEq, Eq)]
@@ -105,7 +114,7 @@ impl Refusal {
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 async fn read_head<Y: QuicLayer>(
     receive: Y::ReceiveStream,
-) -> Result<(RequestFrames<Y>, iku_semantics::head::RequestHead), Refusal> {
+) -> Result<(ReadFrames<Y>, iku_semantics::head::RequestHead), Refusal> {
     type Stream<Y> = CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>;
     let start =
         <ReceivedBidirectionalStream<Parts, ClientInitiatedBidirectional, Stream<Y>, ()> as DecodeFrom<
@@ -241,7 +250,10 @@ pub(crate) async fn read_request<
             Ok((frames, head)) => incoming.push(ReceivedRequestParts {
                 id,
                 head,
-                frames,
+                // The application that takes the request does not need the
+                // rest of it, if it drops the body before it ended
+                // (RFC 9114 §4.1.1).
+                frames: frames.map_io(|stream| StoppedOnDrop::new(stream, ErrorCode::H3_NO_ERROR)),
                 send,
             }),
             Err(Refusal::Stream(code)) => send.reset(code),

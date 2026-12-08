@@ -13,30 +13,33 @@ extern crate alloc;
 #[cfg(any(test, feature = "test-support"))]
 extern crate std;
 
+mod body;
+mod client;
 mod clock;
 mod codeless;
 mod composition;
 pub mod error;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        unused_imports,
-        reason = "the application handles of batch 8 write heads, and read responses and trailers"
-    )
-)]
+mod handle;
 mod head;
+mod message;
 mod peer;
 mod qpack_table;
 pub mod quic;
 mod request;
+mod server;
 mod session;
+mod shared;
 mod state;
 mod structure;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub use body::{BodyReadError, BodyReader, BodyWriteError, BodyWriter};
+pub use client::{ReceiveResponseError, ReceivedResponse, ResponseReceiver, SentRequest};
 pub use composition::ConnectionDriver;
+pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, SendRequestError};
+pub use server::{ReceivedRequest, ResponseSender, SendResponseError};
+pub use shared::{SharedConnection, SharedConnectionDriver};
 
 /// The largest capacity this endpoint lets the peer's encoder give the
 /// dynamic table, which SETTINGS_QPACK_MAX_TABLE_CAPACITY tells the peer

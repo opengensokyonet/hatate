@@ -1,11 +1,12 @@
 //! The components of the connection node: what is shared among its calls
 //! and the nodes below it.
-use alloc::collections::VecDeque;
+use alloc::{collections::VecDeque, vec::Vec};
 use core::task::{Context, Poll, Waker};
 
 use frunk_core::HList;
 use hatate_wire::{
     Part, Role,
+    error_code::ErrorCode,
     frame::{GoawayId, PushId},
     settings::set::{Settings, SettingsOf},
     stream::{FrameStream, kind::RequestStreamKind},
@@ -14,7 +15,7 @@ use iku_semantics::head::RequestHead;
 use nitori_driver::id::Numbered;
 
 use crate::{
-    codeless::CodelessReceiveStream,
+    codeless::StoppedOnDrop,
     error::{ConnectionEnd, ConnectionError, SendGoawayError},
     quic::{QuicLayer, StreamId},
 };
@@ -41,32 +42,54 @@ impl<Y> Quic<Y> {
     }
 }
 
-/// What ends the connection: the first failure, and the call waiting for it,
-/// and how the connection ended once the closing call has settled it.
+/// Why the connection is closed: the failure that ended it, or the
+/// application closing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CloseReason {
+    /// A failure of the connection.
+    Failure(ConnectionError),
+    /// The application closed the connection with the code.
+    Application(ErrorCode),
+}
+
+/// What ends the connection: the first reason to close it, and the call
+/// waiting for one, and how the connection ended once the closing call has
+/// settled it.
 #[derive(Debug, Default, Numbered)]
 pub struct Closing {
-    pub(crate) failure: Option<ConnectionError>,
+    pub(crate) reason: Option<CloseReason>,
     /// How the connection ended, which the driver takes to complete with.
     pub(crate) end: Option<ConnectionEnd>,
     waker: Option<Waker>,
 }
 
 impl Closing {
-    /// Records the failure that ends the connection, unless an earlier one
-    /// does, and wakes the call that closes the layer.
+    /// Records the failure that ends the connection, unless an earlier
+    /// reason does, and wakes the call that closes the layer.
     pub(crate) fn fail(&mut self, error: ConnectionError) {
-        if self.failure.is_none() {
-            self.failure = Some(error);
+        self.record(CloseReason::Failure(error));
+    }
+
+    /// Records that the application closes the connection with `code`,
+    /// unless an earlier reason ends it, and wakes the call that closes the
+    /// layer.
+    pub(crate) fn close(&mut self, code: ErrorCode) {
+        self.record(CloseReason::Application(code));
+    }
+
+    fn record(&mut self, reason: CloseReason) {
+        if self.reason.is_none() {
+            self.reason = Some(reason);
         }
         if let Some(waker) = self.waker.take() {
             waker.wake();
         }
     }
 
-    /// Waits for a failure: `Ready` with it once there is one.
-    pub(crate) fn poll_failure(&mut self, cx: &mut Context<'_>) -> Poll<ConnectionError> {
-        if let Some(error) = &self.failure {
-            return Poll::Ready(error.clone());
+    /// Waits for a reason to close: `Ready` with it once there is one.
+    pub(crate) fn poll_reason(&mut self, cx: &mut Context<'_>) -> Poll<CloseReason> {
+        if let Some(reason) = &self.reason {
+            return Poll::Ready(reason.clone());
         }
         self.waker = Some(cx.waker().clone());
         Poll::Pending
@@ -173,19 +196,16 @@ impl LocalSide {
     }
 }
 
-/// The frames of a request stream whose first frame, HEADERS, was read whole.
+/// The frames of a request stream whose first frame, HEADERS, was read whole,
+/// and that stops the peer when it is dropped.
 pub(crate) type RequestFrames<Y> = FrameStream<
     HList![Part],
     RequestStreamKind,
-    CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>,
+    StoppedOnDrop<<Y as QuicLayer>::ReceiveStream>,
     (),
 >;
 
 /// A request whose head was read: what the application takes over.
-#[allow(
-    dead_code,
-    reason = "the application handle that takes requests over reads them"
-)]
 pub(crate) struct ReceivedRequestParts<Y: QuicLayer> {
     /// The identifier of the stream.
     pub(crate) id: StreamId,
@@ -202,12 +222,12 @@ pub(crate) struct ReceivedRequestParts<Y: QuicLayer> {
 pub struct IncomingTag;
 
 /// The requests whose head was read and that the application has not taken
-/// over, and the waker of the call waiting for one. A request is queued once
-/// its head is read, so the number queued is limited by the streams the peer
-/// may open.
+/// over, and the wakers of the tasks of the application waiting for one. A
+/// request is queued once its head is read, so the number queued is limited
+/// by the streams the peer may open.
 pub struct Incoming<Y: QuicLayer> {
     queue: VecDeque<ReceivedRequestParts<Y>>,
-    waker: Option<Waker>,
+    wakers: Vec<Waker>,
 }
 
 impl<Y: QuicLayer> Numbered for Incoming<Y> {
@@ -218,25 +238,33 @@ impl<Y: QuicLayer> Incoming<Y> {
     pub(crate) const fn new() -> Self {
         Self {
             queue: VecDeque::new(),
-            waker: None,
+            wakers: Vec::new(),
         }
     }
 
-    /// Queues a request, and wakes the call waiting for one.
+    /// Queues a request, and wakes the tasks waiting for one: each looks
+    /// again, and the first takes it.
     pub(crate) fn push(&mut self, request: ReceivedRequestParts<Y>) {
         self.queue.push_back(request);
-        if let Some(waker) = self.waker.take() {
+        self.wake_all();
+    }
+
+    /// Wakes the tasks waiting for a request, for the connection ended.
+    pub(crate) fn wake_all(&mut self) {
+        for waker in self.wakers.drain(..) {
             waker.wake();
         }
     }
 
-    /// The request that was queued first, waiting for one.
-    #[allow(dead_code, reason = "taken over by the application handle")]
+    /// The request that was queued first, waiting for one. Any number of
+    /// tasks may wait: each is woken when a request is queued.
     pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<ReceivedRequestParts<Y>> {
         match self.queue.pop_front() {
             Some(request) => Poll::Ready(request),
             None => {
-                self.waker = Some(cx.waker().clone());
+                if !self.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
+                    self.wakers.push(cx.waker().clone());
+                }
                 Poll::Pending
             }
         }

@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "An HTTP/3 connection as a nitori driver: the control and QPACK streams over an interface to QUIC"
+description = "An HTTP/3 connection as a nitori driver over an interface to QUIC: its streams, and handles for requests and responses"
 
 [features]
 default = []
 # Driver futures that are `Send` when what they hold is.
-std = ["nitori_driver/std"]
+std = ["nitori_driver/std", "nitori_sync/std"]
 # In-memory pair of QUIC layers for testing a connection.
 test-support = ["std"]
 
@@ -26,6 +26,7 @@ nitori_clock.workspace = true
 nitori_codec.workspace = true
 nitori_driver.workspace = true
 nitori_io.workspace = true
+nitori_sync.workspace = true
 sakuya_var_int.workspace = true
 snafu.workspace = true
 

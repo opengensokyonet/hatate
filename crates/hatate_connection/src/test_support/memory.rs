@@ -30,11 +30,16 @@ struct Pipe {
     reset: Option<ErrorCode>,
     /// The code the transport failed the reading end with.
     transport_failure: Option<ErrorCode>,
+    /// The layer was closed: the stream is gone with it.
+    layer_closed: bool,
 }
 
 impl Pipe {
     /// What a read of the stream meets, if it cannot go on.
     fn read_failure(&self) -> Option<MemoryReadError> {
+        if self.layer_closed {
+            return Some(MemoryReadError::LayerClosed);
+        }
         if let Some(code) = self.transport_failure {
             return Some(MemoryReadError::TransportFailed { code });
         }
@@ -87,12 +92,31 @@ struct World {
     /// How many bidirectional streams in all each end may open, if there is
     /// a limit: what the peer allowed with MAX_STREAMS.
     bidirectional_limit: [Option<u64>; ENDS],
+    /// The pipes of the streams opened, which fail when the layer closes.
+    pipes: Vec<alloc::sync::Weak<Mutex<Pipe>>>,
 }
 
 /// A bidirectional stream of the in-memory layer.
 pub type MemoryBidirectionalStream = BidirectionalStream<MemoryReceiveStream, MemorySendStream>;
 
 impl World {
+    /// A pipe of a new stream, which fails with the layer when it is closed.
+    fn new_pipe(&mut self) -> SharedPipe {
+        let pipe = SharedPipe::default();
+        self.pipes.push(Arc::downgrade(&pipe));
+        pipe
+    }
+
+    /// Fails the streams opened: the layer is closed.
+    fn fail_streams(&mut self) {
+        self.pipes.retain(|pipe| pipe.strong_count() > 0);
+        for pipe in self.pipes.iter().filter_map(alloc::sync::Weak::upgrade) {
+            let mut pipe = lock(&pipe);
+            pipe.layer_closed = true;
+            pipe.wake_reader();
+        }
+    }
+
     fn wake_all(&mut self) {
         for waker in self
             .accepting
@@ -128,12 +152,14 @@ pub enum MemoryReadError {
         /// The code of the failure.
         code: ErrorCode,
     },
+    /// The connection was closed, and the stream with it.
+    LayerClosed,
 }
 
 impl ErrorCodeOf<ErrorCode> for MemoryReadError {
     fn error_code(&self) -> Option<ErrorCode> {
         match self {
-            Self::Reset { .. } => None,
+            Self::Reset { .. } | Self::LayerClosed => None,
             Self::TransportFailed { code } => Some(*code),
         }
     }
@@ -147,6 +173,8 @@ pub enum MemoryWriteError {
         /// The code of the peer.
         code: ErrorCode,
     },
+    /// The connection was closed, and the stream with it.
+    LayerClosed,
 }
 
 /// One end of an in-memory QUIC connection. A clone is the same end, which
@@ -204,7 +232,7 @@ impl MemoryLayer {
         let id = StreamId::new(
             VarInt::new(count * 4 + 2 + self.end as u64).expect("a test opens few streams"),
         );
-        let pipe = SharedPipe::default();
+        let pipe = world.new_pipe();
         if let Some((from, code)) = world.stopping[self.end]
             && count >= from
         {
@@ -260,8 +288,8 @@ fn open_bidirectional(world: &mut World, end: usize) -> MemoryBidirectionalStrea
     // RFC 9000 §2.1: bit 0 is the initiator (0 client), bit 1 the direction
     // (0 bidirectional); the rest counts.
     let id = StreamId::new(VarInt::new(count * 4 + end as u64).expect("a test opens few streams"));
-    let to_peer = SharedPipe::default();
-    let from_peer = SharedPipe::default();
+    let to_peer = world.new_pipe();
+    let from_peer = world.new_pipe();
     world.opened_bidirectional[end].push_back(BidirectionalStream {
         receive: MemoryReceiveStream {
             id,
@@ -353,6 +381,7 @@ impl QuicLayer for MemoryLayer {
         let mut world = lock(&self.world);
         if world.closed.is_none() {
             world.closed = Some((self.end, code));
+            world.fail_streams();
         }
         world.wake_all();
     }
@@ -550,6 +579,9 @@ impl Write<()> for MemorySendStream {
             return Poll::Ready(Ok(None));
         };
         let mut pipe = lock(&this.pipe);
+        if pipe.layer_closed {
+            return Poll::Ready(Err(MemoryWriteError::LayerClosed));
+        }
         if let Some(code) = pipe.stopped {
             return Poll::Ready(Err(MemoryWriteError::Stopped { code }));
         }
@@ -573,6 +605,9 @@ impl SendStream for MemorySendStream {
 
     fn finish(&mut self) -> Result<(), MemoryWriteError> {
         let mut pipe = lock(&self.pipe);
+        if pipe.layer_closed {
+            return Err(MemoryWriteError::LayerClosed);
+        }
         if let Some(code) = pipe.stopped {
             return Err(MemoryWriteError::Stopped { code });
         }

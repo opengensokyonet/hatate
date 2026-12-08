@@ -54,6 +54,7 @@ dependencies = [
  "nitori_codec",
  "nitori_driver",
  "nitori_io",
+ "nitori_sync",
  "sakuya_var_int",
  "snafu",
 ]
@@ -230,6 +231,11 @@ dependencies = [
  "pin-project-lite",
  "snafu",
 ]
+
+[[package]]
+name = "nitori_sync"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=d33b72af6adc3d0e55616aa09ef3b7d5d35aac71#d33b72af6adc3d0e55616aa09ef3b7d5d35aac71"
 
 [[package]]
 name = "pin-project-lite"

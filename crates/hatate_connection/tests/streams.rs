@@ -2,9 +2,8 @@
 //! end of the layer.
 mod common;
 
-use common::{CONTROL_WITH_SETTINGS, played, settle};
+use common::{CONTROL_WITH_SETTINGS, Connection, played, settle};
 use hatate_connection::{
-    ConnectionDriver,
     error::{ConnectionEnd, ConnectionError},
     quic::{LayerEnd, SendStream},
     test_support::memory_layers,
@@ -111,8 +110,8 @@ fn the_end_of_the_layer_ends_the_connection_without_an_error() {
 fn a_connection_closed_by_the_peer_ends_the_connection() {
     let (client_layer, server_layer) = memory_layers();
     let client_observer = client_layer.clone();
-    let mut client = ConnectionDriver::new(client_layer, Role::Client);
-    let mut server = ConnectionDriver::new(server_layer, Role::Server);
+    let mut client = Connection::new(client_layer, Role::Client);
+    let mut server = Connection::new(server_layer, Role::Server);
     settle(&mut [&mut client, &mut server]);
     // The client opens a second control stream whose first frame is not
     // SETTINGS. That frame is read before the stream is known to be a second

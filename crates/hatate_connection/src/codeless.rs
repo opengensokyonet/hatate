@@ -123,3 +123,54 @@ impl<F: Skip> Skip for Codeless<F> {
         F::poll_skip(host, cx, maximum).map_err(CodelessReadError)
     }
 }
+
+/// The receiving end of a request stream, read without codes
+/// ([`CodelessReceiveStream`]), that stops the peer from sending when it is
+/// dropped: the one who holds it has not read the stream to its end, and the
+/// peer is told with `code` that it need not send the rest.
+///
+/// It is given up with [`stop`](Self::stop) for another code, or
+/// [`done`](Self::done) when nothing is left to stop.
+pub(crate) struct StoppedOnDrop<S: ReceiveStream> {
+    stream: CodelessReceiveStream<S>,
+    code: Option<ErrorCode>,
+}
+
+impl<S: ReceiveStream> StoppedOnDrop<S> {
+    pub(crate) const fn new(stream: CodelessReceiveStream<S>, code: ErrorCode) -> Self {
+        Self {
+            stream,
+            code: Some(code),
+        }
+    }
+
+    /// Stops the peer from sending with `code` now, and not when dropped.
+    pub(crate) fn stop(mut self, code: ErrorCode) {
+        self.code = Some(code);
+    }
+
+    /// Gives the stream up without stopping the peer: it sent all it had, or
+    /// the connection is closing.
+    pub(crate) fn done(mut self) {
+        self.code = None;
+    }
+}
+
+impl<S: ReceiveStream> Drop for StoppedOnDrop<S> {
+    fn drop(&mut self) {
+        if let Some(code) = self.code {
+            self.stream.stop_sending(code);
+        }
+    }
+}
+
+impl<S: ReceiveStream> Receiver for StoppedOnDrop<S> {
+    type Family = <CodelessReceiveStream<S> as Receiver>::Family;
+
+    fn view<'v>(self: Pin<&'v mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'v>
+    where
+        Self::Family: 'v,
+    {
+        Pin::new(&mut self.get_mut().stream).view()
+    }
+}

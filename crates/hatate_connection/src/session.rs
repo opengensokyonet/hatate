@@ -35,7 +35,7 @@ use crate::{
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
     qpack_table::QpackTables,
     quic::{BidirectionalStream, QuicLayer, ReceiveStream, SendStream},
-    state::{Closing, LocalSide, Quic},
+    state::{CloseReason, Closing, LocalSide, Quic},
     structure::{Connection, ConnectionAsk, ConnectionStart, WakePriority},
 };
 
@@ -373,8 +373,8 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, Connection<Y>> for Clos
 }
 
 /// Ends the connection and records how: when the layer ends on its own
-/// ([RFC 9001 §4.6.2]), or, with the code of the failure that is recorded,
-/// by closing the layer. A layer that has ended cannot be closed: it ended
+/// ([RFC 9001 §4.6.2]), or, with the code of the failure or of the
+/// application's close that is recorded, by closing the layer. A layer that has ended cannot be closed: it ended
 /// the connection first, whatever failure is recorded.
 ///
 /// [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2
@@ -391,11 +391,15 @@ pub(crate) async fn closer<
             let list_pat![quic, closing] = view.needs();
             let end = match quic.layer.poll_ended(cx) {
                 Poll::Ready(end) => ConnectionEnd::LayerEnded { end },
-                Poll::Pending => match closing.poll_failure(cx) {
+                Poll::Pending => match closing.poll_reason(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(error) => {
+                    Poll::Ready(CloseReason::Failure(error)) => {
                         quic.layer.close(error.code());
                         ConnectionEnd::Failed { error }
+                    }
+                    Poll::Ready(CloseReason::Application(code)) => {
+                        quic.layer.close(code);
+                        ConnectionEnd::Closed { code }
                     }
                 },
             };
