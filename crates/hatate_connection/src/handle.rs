@@ -17,7 +17,7 @@ use crate::{
     composition::OpenRequestError,
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, StreamWriteError},
     head,
-    message::{SendEnd, remove_host_for_authority, remove_what_http3_does_not_carry},
+    message::{CancelOnDrop, SendEnd, remove_host_for_authority, remove_what_http3_does_not_carry},
     quic::{BidirectionalStream, SendStream},
     server::ReceivedRequest,
 };
@@ -246,6 +246,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
                 StopOnDrop::With(ErrorCode::H3_REQUEST_CANCELLED),
             ),
             method: head.method().clone(),
+            cancellation: CancelOnDrop::new(self.shared.clone(), id),
         };
         // On failure the writer and the receiver are dropped, which resets
         // the stream and stops the server.

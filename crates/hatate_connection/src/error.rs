@@ -134,8 +134,11 @@ pub enum ConnectionError {
     RequestWithoutHeaders,
     /// The field section of a message, a head or trailers, does not decode
     /// with the QPACK state of this endpoint ([RFC 9204 §2.2.3],
-    /// [RFC 9204 §4.5.1], [RFC 9204 §4.5.2]).
+    /// [RFC 9204 §4.5.1], [RFC 9204 §4.5.2]), or it is blocked on the dynamic
+    /// table when as many streams are as this endpoint allows
+    /// ([RFC 9204 §2.1.2]).
     ///
+    /// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
     /// [RFC 9204 §2.2.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.3
     /// [RFC 9204 §4.5.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1
     /// [RFC 9204 §4.5.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.2
@@ -175,6 +178,18 @@ pub enum ConnectionError {
     QpackEncoderInstruction {
         /// Why the table cannot take it.
         source: EncoderInstructionError,
+    },
+    /// The instructions of this endpoint's decoder pile up unwritten on the
+    /// QPACK decoder stream ([RFC 9204 §4.4]): the peer lets no more of them
+    /// through while it goes on opening streams, which this endpoint takes
+    /// as too much load ([RFC 9114 §8.1]).
+    ///
+    /// [RFC 9114 §8.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1
+    /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
+    #[snafu(display("more than {limit} instructions of the QPACK decoder wait to be written"))]
+    QpackDecoderBacklog {
+        /// The most instructions that may wait.
+        limit: usize,
     },
     /// The QPACK decoder stream of the peer failed.
     #[snafu(display("the QPACK decoder stream of the peer failed ({code})"))]
@@ -216,6 +231,7 @@ impl ConnectionError {
             | Self::MaxPushIdDecreased { .. } => ErrorCode::H3_ID_ERROR,
             Self::QpackEncoderInstruction { .. } => QpackErrorCode::EncoderStreamError.into(),
             Self::QpackDecoderInstruction { .. } => QpackErrorCode::DecoderStreamError.into(),
+            Self::QpackDecoderBacklog { .. } => ErrorCode::H3_EXCESSIVE_LOAD,
         }
     }
 }

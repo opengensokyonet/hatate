@@ -48,12 +48,30 @@ pub use shared::{SharedConnection, SharedConnectionDriver};
 
 /// The largest capacity this endpoint lets the peer's encoder give the
 /// dynamic table, which SETTINGS_QPACK_MAX_TABLE_CAPACITY tells the peer
-/// ([RFC 9204 §5]): 0 for now, so the table stays empty. The table of the
-/// decoder holds it, and what sends it and what limits the peer's encoder
-/// stream read it from there.
+/// ([RFC 9204 §5]). The table of the decoder holds it, and what sends it and
+/// what limits the peer's encoder stream read it from there.
 ///
 /// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
-pub(crate) const MAXIMUM_TABLE_CAPACITY: sakuya_var_int::VarInt = sakuya_var_int::VarInt::ZERO;
+pub(crate) const MAXIMUM_TABLE_CAPACITY: sakuya_var_int::VarInt =
+    sakuya_var_int::VarInt::from_u32(4096);
+
+/// The most streams the peer's encoder may leave blocked on the dynamic
+/// table at once, which SETTINGS_QPACK_BLOCKED_STREAMS tells the peer
+/// ([RFC 9204 §2.1.2], [RFC 9204 §5]). A blocked stream holds the payload of
+/// its field section, at most [`MAXIMUM_FIELD_SECTION_PAYLOAD`] long, in
+/// memory until the table has the entries it needs, so the field sections
+/// buffered this way are no more than this many payloads.
+///
+/// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
+/// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
+pub(crate) const MAXIMUM_BLOCKED_STREAMS: sakuya_var_int::VarInt =
+    sakuya_var_int::VarInt::from_u32(16);
+
+/// The most instructions of this endpoint's decoder that wait to be written
+/// to the QPACK decoder stream. A peer that gives the stream no room to write
+/// while it keeps opening streams makes the instructions pile up, and the
+/// connection fails with H3_EXCESSIVE_LOAD when they pass this.
+pub(crate) const MAXIMUM_PENDING_DECODER_INSTRUCTIONS: usize = 1024;
 
 /// The largest field section this endpoint takes, which
 /// SETTINGS_MAX_FIELD_SECTION_SIZE tells the peer ([RFC 9114 §4.2.2]). The

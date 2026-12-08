@@ -17,7 +17,7 @@ use crate::{
     codeless::Answered,
     error::{AbandonedError, ConnectionEndedError, StreamWriteError},
     head,
-    message::{SendEnd, headers_frame, remove_what_http3_does_not_carry},
+    message::{CancelOnDrop, SendEnd, headers_frame, remove_what_http3_does_not_carry},
     quic::StreamId,
     state::ReceivedRequestParts,
 };
@@ -70,7 +70,12 @@ impl<S: SharedConnection> ReceivedRequest<S> {
         Self {
             id,
             head,
-            body: BodyReader::new(shared.clone(), frames, content),
+            body: BodyReader::new(
+                shared.clone(),
+                frames,
+                content,
+                CancelOnDrop::new(shared.clone(), id),
+            ),
             response: ResponseSender {
                 shared,
                 send: SendEnd::new(send),

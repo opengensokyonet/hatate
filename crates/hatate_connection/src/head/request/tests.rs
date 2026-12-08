@@ -1,6 +1,7 @@
+use super::super::test_support::decode_request_head;
 use super::super::test_support::{fields, section};
 use super::super::{DecodeHeadError, MalformedError};
-use super::{decode_request_head, encode_request_head};
+use super::encode_request_head;
 use alloc::{vec, vec::Vec};
 use bytes::{Bytes, BytesMut};
 use iku_semantics::head::{RequestHead, RequestHeadError};

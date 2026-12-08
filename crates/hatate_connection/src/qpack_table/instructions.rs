@@ -1,0 +1,276 @@
+//! The instructions of this endpoint's decoder that wait to be written to
+//! the QPACK decoder stream ([RFC 9204 §4.4]).
+//!
+//! What the decoder tells the encoder is queued here by the readers of the
+//! request streams and written by the call that owns the stream. Insert Count
+//! Increment is not queued: it is made when the instructions are taken, from
+//! the insertions the encoder has not been told of.
+//!
+//! [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
+use alloc::{collections::VecDeque, vec::Vec};
+use core::{
+    num::NonZeroU64,
+    task::{Context, Poll, Waker},
+};
+
+use hatate_qpack::{
+    decoder_instruction::{
+        DecoderInstruction, DecoderStream, DecoderStreamLimits, EncodeDecoderInstructionError,
+        Increment, InsertCountIncrement, SectionAcknowledgment, StreamCancellation,
+        StreamId as InstructionStreamId,
+    },
+    integer::PrefixedField,
+};
+use nitori_call::{ReceiverAccess, call};
+use nitori_io::{Value, Write};
+use snafu::Snafu;
+
+use crate::quic::StreamId;
+
+/// More instructions wait to be written than the connection puts up with:
+/// the peer does not let the decoder stream drain while it keeps opening
+/// streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("more than {maximum} decoder instructions wait to be written"))]
+pub(crate) struct DecoderBacklogError {
+    /// The most instructions that may wait.
+    pub(crate) maximum: usize,
+}
+
+/// An instruction that waits to be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Queued {
+    /// A Section Acknowledgment for a field section with the Required Insert
+    /// Count that is given ([RFC 9204 §4.4.1]).
+    ///
+    /// [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
+    Acknowledgment {
+        stream: StreamId,
+        required_insert_count: u64,
+    },
+    /// A Stream Cancellation ([RFC 9204 §4.4.2]).
+    ///
+    /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
+    Cancellation { stream: StreamId },
+}
+
+/// The instructions of the decoder that wait to be written, and how many
+/// insertions the encoder has been told of.
+#[derive(Debug)]
+pub(crate) struct DecoderInstructions {
+    maximum: usize,
+    queue: VecDeque<Queued>,
+    /// The Known Received Count the peer's encoder has from this decoder: the
+    /// insertions that the Insert Count Increments written so far, and the
+    /// Section Acknowledgments, count ([RFC 9204 §2.1.4]).
+    ///
+    /// [RFC 9204 §2.1.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.4
+    told: u64,
+    /// The call that writes the instructions, waiting for some.
+    waker: Option<Waker>,
+}
+
+impl DecoderInstructions {
+    /// No instruction waits, and `maximum` may.
+    pub(crate) const fn new(maximum: usize) -> Self {
+        Self {
+            maximum,
+            queue: VecDeque::new(),
+            told: 0,
+            waker: None,
+        }
+    }
+
+    fn push(&mut self, instruction: Queued) -> Result<(), DecoderBacklogError> {
+        if self.queue.len() >= self.maximum {
+            return Err(DecoderBacklogError {
+                maximum: self.maximum,
+            });
+        }
+        self.queue.push_back(instruction);
+        self.wake();
+        Ok(())
+    }
+
+    /// Queues the Section Acknowledgment for a field section on `stream`
+    /// whose Required Insert Count is not 0 ([RFC 9204 §4.4.1]).
+    ///
+    /// # Errors
+    ///
+    /// [`DecoderBacklogError`], when too many instructions wait.
+    ///
+    /// [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
+    pub(crate) fn acknowledge(
+        &mut self,
+        stream: StreamId,
+        required_insert_count: u64,
+    ) -> Result<(), DecoderBacklogError> {
+        self.push(Queued::Acknowledgment {
+            stream,
+            required_insert_count,
+        })
+    }
+
+    /// Queues the Stream Cancellation for `stream`, whose reading was
+    /// stopped or which was reset ([RFC 9204 §4.4.2]).
+    ///
+    /// # Errors
+    ///
+    /// [`DecoderBacklogError`], when too many instructions wait.
+    ///
+    /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
+    pub(crate) fn cancel(&mut self, stream: StreamId) -> Result<(), DecoderBacklogError> {
+        self.push(Queued::Cancellation { stream })
+    }
+
+    /// Wakes the call that writes: there is something to write, or there may
+    /// be, as the table received insertions.
+    pub(crate) fn wake(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// The octets of the instructions to write next, once there are any: the
+    /// queued ones in order, and then an Insert Count Increment for the
+    /// `inserted` insertions of the table that the encoder was not told of
+    /// ([RFC 9204 §4.4.3]).
+    ///
+    /// [RFC 9204 §4.4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.3
+    pub(crate) fn poll_octets(&mut self, cx: &Context<'_>, inserted: u64) -> Poll<Vec<u8>> {
+        let mut instructions = Vec::with_capacity(self.queue.len() + 1);
+        for queued in self.queue.drain(..) {
+            instructions.push(match queued {
+                Queued::Acknowledgment {
+                    stream,
+                    required_insert_count,
+                } => {
+                    // A section acknowledged raises what the encoder knows to
+                    // the insertions it required (§4.4.1).
+                    self.told = self.told.max(required_insert_count);
+                    DecoderInstruction::SectionAcknowledgment(SectionAcknowledgment {
+                        stream_id: plain(PrefixedField::shortest(instruction_stream(stream))),
+                    })
+                }
+                Queued::Cancellation { stream } => {
+                    DecoderInstruction::StreamCancellation(StreamCancellation {
+                        stream_id: plain(PrefixedField::shortest(instruction_stream(stream))),
+                    })
+                }
+            });
+        }
+        if let Some(untold) = inserted.checked_sub(self.told).and_then(NonZeroU64::new) {
+            self.told = inserted;
+            instructions.push(DecoderInstruction::InsertCountIncrement(
+                InsertCountIncrement {
+                    increment: plain(PrefixedField::shortest(Increment::new(untold))),
+                },
+            ));
+        }
+        if instructions.is_empty() {
+            match &mut self.waker {
+                Some(waker) => waker.clone_from(cx.waker()),
+                None => self.waker = Some(cx.waker().clone()),
+            }
+            return Poll::Pending;
+        }
+        let mut octets = Vec::new();
+        octets
+            .sync_write_instructions_unpin(instructions)
+            .expect("a vector takes every instruction");
+        Poll::Ready(octets)
+    }
+}
+
+/// A field of an instruction without metadata.
+const fn plain<V>(value: V) -> Value<V, ()> {
+    Value {
+        value,
+        metadata: (),
+    }
+}
+
+/// `stream` as the instructions carry it.
+fn instruction_stream(stream: StreamId) -> InstructionStreamId {
+    // invariant: a stream identifier of QUIC is below 2^62, as the
+    // identifiers of the instructions are.
+    InstructionStreamId::try_from(stream.get().get()).expect("a stream identifier is below 2^62")
+}
+
+/// Writes the instructions one after the other.
+#[call(sync)]
+async fn write_instructions<G: Write<(), Report = ()>, A: ReceiverAccess<Family = G>>(
+    io: &mut A,
+    instructions: Vec<DecoderInstruction>,
+) -> Result<(), EncodeDecoderInstructionError<G::Error>> {
+    let mut stream = DecoderStream::new(io, DecoderStreamLimits::default());
+    for instruction in instructions {
+        stream.write_instruction(instruction).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use sakuya_var_int::VarInt;
+
+    use super::*;
+
+    fn stream(number: u32) -> StreamId {
+        StreamId::new(VarInt::from_u32(number))
+    }
+
+    fn octets(instructions: &mut DecoderInstructions, inserted: u64) -> Option<Vec<u8>> {
+        match instructions.poll_octets(&Context::from_waker(Waker::noop()), inserted) {
+            Poll::Ready(octets) => Some(octets),
+            Poll::Pending => None,
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_while_nothing_is_queued_or_inserted() {
+        let mut instructions = DecoderInstructions::new(8);
+        assert_eq!(octets(&mut instructions, 0), None);
+    }
+
+    #[test]
+    fn the_queued_instructions_are_written_in_order() {
+        let mut instructions = DecoderInstructions::new(8);
+        instructions.acknowledge(stream(4), 1).unwrap();
+        instructions.cancel(stream(8)).unwrap();
+        // RFC 9204 Appendix B.2 and B.4: acknowledge stream 4, cancel stream 8;
+        // the insertion that the acknowledgment counts is not told again.
+        assert_eq!(octets(&mut instructions, 1), Some(vec![0x84, 0x48]));
+        assert_eq!(octets(&mut instructions, 1), None);
+    }
+
+    #[test]
+    fn the_insertions_the_encoder_was_not_told_of_are_an_increment() {
+        let mut instructions = DecoderInstructions::new(8);
+        assert_eq!(octets(&mut instructions, 2), Some(vec![0x02]));
+        assert_eq!(octets(&mut instructions, 2), None);
+        assert_eq!(octets(&mut instructions, 5), Some(vec![0x03]));
+    }
+
+    #[test]
+    fn an_acknowledgment_counts_the_insertions_it_required() {
+        let mut instructions = DecoderInstructions::new(8);
+        instructions.acknowledge(stream(0), 3).unwrap();
+        // Three of the four insertions are told by the acknowledgment.
+        assert_eq!(octets(&mut instructions, 4), Some(vec![0x80, 0x01]));
+    }
+
+    #[test]
+    fn more_instructions_than_the_maximum_do_not_queue() {
+        let mut instructions = DecoderInstructions::new(2);
+        instructions.cancel(stream(0)).unwrap();
+        instructions.cancel(stream(4)).unwrap();
+        assert_eq!(
+            instructions.cancel(stream(8)),
+            Err(DecoderBacklogError { maximum: 2 })
+        );
+        assert_eq!(octets(&mut instructions, 0), Some(vec![0x40, 0x44]));
+        instructions.cancel(stream(8)).unwrap();
+    }
+}

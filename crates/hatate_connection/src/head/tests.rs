@@ -1,10 +1,11 @@
 //! The failures of QPACK and the size limit, which the three kinds of section
 //! share.
 
-use super::test_support::{fields, section};
+use super::test_support::{
+    decode_request_head, decode_response_head, decode_trailers, fields, section,
+};
 use super::{
-    DecodeHeadError, MalformedError, decode_request_head, decode_response_head, decode_trailers,
-    encode_request_head, encode_response_head, encode_trailers,
+    DecodeHeadError, MalformedError, encode_request_head, encode_response_head, encode_trailers,
 };
 use alloc::vec;
 use bytes::{Bytes, BytesMut};

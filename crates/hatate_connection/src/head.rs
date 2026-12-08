@@ -2,10 +2,10 @@
 //! field section ([RFC 9204 §4.5]) read into the values of `iku_semantics`
 //! and written back from them ([RFC 9114 §4]).
 //!
-//! The connection has no dynamic table, so a section is always read and
-//! written in the static mode of `hatate_qpack`: the prefix is zero, and a
-//! reference to the dynamic table is a failure of decompression. What is
-//! read is checked against the rules of RFC 9114 §4.1.2 that a single
+//! A section is read against the dynamic table of the decoder, which the
+//! caller gives, and written in the static mode of `hatate_qpack`: this
+//! endpoint's encoder refers to the static table only, so the prefix is zero
+//! and the lines are literals or static references. What is read is checked against the rules of RFC 9114 §4.1.2 that a single
 //! section can break; the rules that relate the message to its stream
 //! (the length of the content, the order of the frames) belong to the
 //! readers of the stream.
@@ -47,6 +47,57 @@ pub(crate) use request::{decode_request_head, encode_request_head};
 pub(crate) use response::{decode_response_head, encode_response_head};
 pub(crate) use trailers::{decode_trailers, encode_trailers};
 
+/// A field section read against the dynamic table, as the head or the
+/// trailers of a message: its value if the table has the entries the section
+/// requires, or the number of insertions that it waits for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Decoded<T> {
+    /// The section was read.
+    Ready {
+        /// What the section is.
+        value: T,
+        /// The Required Insert Count of the section ([RFC 9204 §4.5.1.1]),
+        /// which is not 0 when the section refers to the dynamic table: then
+        /// the decoder acknowledges it ([RFC 9204 §4.4.1]).
+        ///
+        /// [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
+        /// [RFC 9204 §4.5.1.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1.1
+        required_insert_count: u64,
+    },
+    /// The table has fewer insertions than the section requires
+    /// ([RFC 9204 §2.1.2]): it is read again when it has them.
+    ///
+    /// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
+    Blocked {
+        /// The insertions the section requires.
+        required_insert_count: u64,
+    },
+}
+
+impl<T> Decoded<T> {
+    /// What the section is, made into something else by `make`, which can
+    /// fail: the failure is not blocking.
+    pub(crate) fn and_then<U, E>(
+        self,
+        make: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<Decoded<U>, E> {
+        Ok(match self {
+            Self::Ready {
+                value,
+                required_insert_count,
+            } => Decoded::Ready {
+                value: make(value)?,
+                required_insert_count,
+            },
+            Self::Blocked {
+                required_insert_count,
+            } => Decoded::Blocked {
+                required_insert_count,
+            },
+        })
+    }
+}
+
 /// A field section that could not be read as the head or the trailers of a
 /// message.
 ///
@@ -61,8 +112,8 @@ pub(crate) use trailers::{decode_trailers, encode_trailers};
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(self)))]
 pub(crate) enum DecodeHeadError {
-    /// The prefix of the section is not valid for a connection without a
-    /// dynamic table (RFC 9204 §4.5.1).
+    /// The prefix of the section is not valid for the dynamic table
+    /// (RFC 9204 §4.5.1).
     #[snafu(display("the field section prefix is not valid"))]
     Prefix {
         /// The failure of the prefix.
@@ -75,8 +126,8 @@ pub(crate) enum DecodeHeadError {
         /// The failure of the line.
         source: field_line::ReadError,
     },
-    /// A field line refers to the dynamic table, which is empty (RFC 9204
-    /// §3.2.2, §4.5.2).
+    /// A field line refers to an entry of the dynamic table that the section
+    /// may not refer to (RFC 9204 §2.2.3, §3.2.5, §4.5.2).
     #[snafu(display("a field line refers to the dynamic table"))]
     DynamicReference {
         /// The rule that the reference breaks.

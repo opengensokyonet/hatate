@@ -1,6 +1,7 @@
+use super::super::test_support::decode_response_head;
 use super::super::test_support::{fields, section};
 use super::super::{DecodeHeadError, MalformedError};
-use super::{decode_response_head, encode_response_head};
+use super::encode_response_head;
 use bytes::{Bytes, BytesMut};
 use iku_semantics::head::ResponseHead;
 use iku_semantics::status::{ParseStatusCodeError, StatusCode};

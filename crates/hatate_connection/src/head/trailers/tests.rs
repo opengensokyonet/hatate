@@ -1,6 +1,7 @@
+use super::super::test_support::decode_trailers;
 use super::super::test_support::{fields, section};
 use super::super::{DecodeHeadError, MalformedError};
-use super::{decode_trailers, encode_trailers};
+use super::encode_trailers;
 use bytes::{Bytes, BytesMut};
 use iku_semantics::field::FieldSection;
 

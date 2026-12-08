@@ -29,9 +29,10 @@ use crate::{
     },
     head,
     message::{
-        SectionRead, SendEnd, frame_head, headers_frame, maximum_section_size, read_section,
-        remove_what_http3_does_not_carry, stream_read_failure,
+        CancelOnDrop, SectionRead, SendEnd, decode_section, frame_head, headers_frame,
+        maximum_section_size, read_section, remove_what_http3_does_not_carry, stream_read_failure,
     },
+    qpack_table::DecodeFailure,
     quic::{Chunk, QuicLayer},
     state::RequestFrames,
 };
@@ -167,6 +168,13 @@ enum Stage {
 /// [`trailers`](Self::trailers) gives, are read before the first read that
 /// returns `None`, and that read waits for the end of the stream after them.
 ///
+/// # Trailers and the dynamic table
+///
+/// A trailer section that refers to entries of the QPACK dynamic table that
+/// the peer's encoder has not yet sent waits for them, in the read that
+/// reads it ([RFC 9204 §2.2.1]). The connection fails if more streams wait
+/// than this endpoint allows ([RFC 9204 §2.1.2]).
+///
 /// # Dropping
 ///
 /// Dropped before the stream ended, the reader stops the peer from sending
@@ -175,7 +183,9 @@ enum Stage {
 /// of the request ([RFC 9114 §4.1]), and with H3_REQUEST_CANCELLED if it was
 /// not, for the request is abandoned ([RFC 9114 §4.1.1]). The response body of
 /// a client stops the server with H3_REQUEST_CANCELLED, for the client does
-/// not want it any more ([RFC 9114 §4.1.1]).
+/// not want it any more ([RFC 9114 §4.1.1]). It also tells the peer's QPACK
+/// encoder that the stream is no longer read, as it does when the stream
+/// fails or the peer resets it ([RFC 9204 §4.4.2]).
 ///
 /// # Cancellation
 ///
@@ -189,6 +199,9 @@ enum Stage {
 /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
 /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
+/// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
+/// [RFC 9204 §2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.1
+/// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 pub struct BodyReader<S: SharedConnection> {
     shared: S,
     /// The frames of the stream, until the stream is done with.
@@ -201,12 +214,20 @@ pub struct BodyReader<S: SharedConnection> {
     received: u64,
     /// The trailers, once read.
     trailers: Option<FieldSection>,
+    /// Tells the peer's QPACK encoder, when dropped, that the stream is no
+    /// longer read; disarmed when the stream ended or the connection fails.
+    cancellation: CancelOnDrop<S>,
 }
 
 impl<S: SharedConnection> BodyReader<S> {
     /// The content of the message whose head is the HEADERS frame `frames`
     /// is at.
-    pub(crate) const fn new(shared: S, frames: RequestFrames<S::Layer>, content: Content) -> Self {
+    pub(crate) const fn new(
+        shared: S,
+        frames: RequestFrames<S::Layer>,
+        content: Content,
+        cancellation: CancelOnDrop<S>,
+    ) -> Self {
         Self {
             shared,
             frames: Some(frames),
@@ -215,6 +236,7 @@ impl<S: SharedConnection> BodyReader<S> {
             content,
             received: 0,
             trailers: None,
+            cancellation,
         }
     }
 
@@ -298,7 +320,7 @@ impl<S: SharedConnection> BodyReader<S> {
                     if self.stage == Stage::Trailers {
                         return Err(self.fail_connection(ConnectionError::FrameAfterTrailers));
                     }
-                    self.take_trailers(read)?;
+                    self.take_trailers(read).await?;
                     self.stage = Stage::Trailers;
                 }
                 Next::PushPromise => {
@@ -321,6 +343,7 @@ impl<S: SharedConnection> BodyReader<S> {
     /// The message ended with the stream: whether the content has the length
     /// announced.
     fn end(&mut self) -> Result<Option<Chunk<S::Layer>>, BodyReadError> {
+        self.cancellation.disarm();
         if let Some(frames) = self.frames.take() {
             frames.into_io().done();
         }
@@ -339,8 +362,9 @@ impl<S: SharedConnection> BodyReader<S> {
         }
     }
 
-    /// Reads the trailers from the section the stream gave.
-    fn take_trailers(&mut self, read: SectionRead) -> Result<(), BodyReadError> {
+    /// Reads the trailers from the section the stream gave, against the
+    /// dynamic table, which it waits for if it must.
+    async fn take_trailers(&mut self, read: SectionRead) -> Result<(), BodyReadError> {
         let bytes = match read {
             SectionRead::TooLarge => {
                 return Err(
@@ -350,36 +374,43 @@ impl<S: SharedConnection> BodyReader<S> {
             SectionRead::Failed(code) => return Err(self.read_failed(code)),
             SectionRead::Section(bytes) => bytes,
         };
-        match head::decode_trailers(bytes, maximum_section_size()) {
-            Ok(trailers) => {
+        let decoded = decode_section(&self.shared, self.cancellation.stream(), |table| {
+            head::decode_trailers(bytes.clone(), maximum_section_size(), table)
+        })
+        .await;
+        match decoded {
+            Ok(Ok(trailers)) => {
                 self.trailers = Some(trailers);
                 Ok(())
             }
-            Err(error) if error.fails_connection() => {
-                Err(self.fail_connection(ConnectionError::FieldSectionDecompression))
-            }
-            Err(error) => {
+            Ok(Err(failure)) => {
+                if let Some(error) = failure.connection_error() {
+                    return Err(self.fail_connection(error));
+                }
                 // Trailers over the limit are malformed, as the payload over
                 // the limit is ([RFC 9114 §10.5.1]).
                 //
                 // [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
-                let code = error.error_code().unwrap_or(ErrorCode::H3_MESSAGE_ERROR);
-                let failure = match error {
-                    head::DecodeHeadError::Malformed { source } => {
+                let failure = match failure {
+                    DecodeFailure::Head(head::DecodeHeadError::Malformed { source }) => {
                         BodyReadError::MalformedTrailers {
                             source: MalformedMessageError::new(source),
                         }
                     }
                     _ => BodyReadError::TrailersTooLarge,
                 };
-                Err(self.stop_stream(code, failure))
+                Err(self.stop_stream(ErrorCode::H3_MESSAGE_ERROR, failure))
             }
+            // The connection ended while the trailers waited for the table:
+            // the stream failed because of that.
+            Err(_) => Err(self.stream_failed()),
         }
     }
 
     /// The peer broke a rule that ends the connection: fails it.
     fn fail_connection(&mut self, error: ConnectionError) -> BodyReadError {
         self.stage = Stage::Failed;
+        self.cancellation.disarm();
         // The connection closes, and with it the stream.
         if let Some(frames) = self.frames.take() {
             frames.into_io().done();

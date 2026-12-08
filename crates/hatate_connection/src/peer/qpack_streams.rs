@@ -54,7 +54,7 @@ where
             })?;
         host.with(|mut view| {
             let list_pat![_, _, tables, _, _] = view.needs();
-            tables.decoder.apply(&instruction)
+            tables.apply_encoder_instruction(&instruction)
         })
         .map_err(|source| ConnectionError::QpackEncoderInstruction { source })?;
     }

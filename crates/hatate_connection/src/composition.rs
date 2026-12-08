@@ -25,13 +25,15 @@ use nitori_driver::{
 use crate::{
     clock::StoppedClock,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
+    head::{DecodeHeadError, Decoded},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
-    qpack_table::{DecoderTable, EncoderTable, QpackTables},
+    qpack_table::{DecodeFailure, DecoderTable, QpackTables},
     quic::{BidirectionalStream, QuicLayer, StreamId},
     request::{__nitori_CallKind_ReadRequest, ReadRequest},
     session::{
         __nitori_CallKind_Accept, __nitori_CallKind_AcceptRequests, __nitori_CallKind_Closer,
-        __nitori_CallKind_LocalStreams, Accept, AcceptRequests, Closer, LocalStreams,
+        __nitori_CallKind_LocalStreams, __nitori_CallKind_SendDecoderInstructions, Accept,
+        AcceptRequests, Closer, LocalStreams, SendDecoderInstructions,
     },
     state::{Closing, Incoming, LocalSide, PeerSide, Quic, ReceivedRequestParts},
     structure::{
@@ -55,8 +57,8 @@ impl<Y> Numbered for Core<Y> {
 #[derive(Numbered)]
 pub struct QpackTag;
 
-/// QPACK, as a part of the connection: the state of the encoder and of the
-/// decoder, whose dynamic table has the capacity 0 for now.
+/// QPACK, as a part of the connection: the state of the encoder, and of the
+/// decoder with its dynamic table.
 pub(crate) struct Qpack<Y>(PhantomData<fn() -> Y>);
 
 impl<Y> Numbered for Qpack<Y> {
@@ -68,7 +70,13 @@ part! {
         type Args = ();
         components [Connection<Y>: [Quic<Y>, Closing, PeerSide, LocalSide, Incoming<Y>]];
         calls [
-            Connection<Y>: [LocalStreams<Y>, Accept<Y>, AcceptRequests<Y>, Closer<Y>],
+            Connection<Y>: [
+                LocalStreams<Y>,
+                SendDecoderInstructions<Y>,
+                Accept<Y>,
+                AcceptRequests<Y>,
+                Closer<Y>
+            ],
             PeerUnidirectional<Y>: [PeerStream<Y>],
             RequestStream<Y>: [ReadRequest<Y>]
         ];
@@ -128,14 +136,7 @@ empty_component!(Core, Closing, Closing::default());
 empty_component!(Core, PeerSide, PeerSide::new());
 empty_component!(Core, LocalSide, LocalSide::default());
 empty_component!(Core, Incoming<Y>, Incoming::new());
-empty_component!(
-    Qpack,
-    QpackTables,
-    QpackTables {
-        decoder: DecoderTable::new(crate::MAXIMUM_TABLE_CAPACITY),
-        encoder: EncoderTable::new(),
-    }
-);
+empty_component!(Qpack, QpackTables, QpackTables::new());
 
 /// The composition of an HTTP/3 connection on a layer `Y` of QUIC.
 struct Http3<Y>(PhantomData<fn() -> Y>);
@@ -320,8 +321,8 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             return Err(ConnectionEndedError { end: end.clone() }.into());
         }
         self.enter(|view| {
-            let list_pat![quic, local, incoming] =
-                view.into_fields::<List![Quic<Y>, LocalSide, Incoming<Y>]>();
+            let list_pat![quic, local, incoming, tables, closing] =
+                view.into_fields::<List![Quic<Y>, LocalSide, Incoming<Y>, QpackTables, Closing]>();
             let role = quic.role;
             // A client names a Push ID, and has no requests to turn away.
             let accepted = if role == Role::Server {
@@ -332,8 +333,9 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             local.request_goaway(id, role, accepted)?;
             if role == Role::Server {
                 // The requests whose heads were read, and wait for the
-                // application, are not processed either.
-                incoming.reject_from(id);
+                // application, are not processed either, and their streams
+                // are no longer read.
+                incoming.reject_from(id, |stream| tables.cancel_stream(closing, stream));
             }
             Ok(())
         })
@@ -364,6 +366,50 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
         if self.end.is_none() {
             self.record(|closing| closing.fail(error));
         }
+    }
+
+    /// Reads the field section of the stream `stream` with `decode` against
+    /// the decoder's dynamic table, for a task of the application: the waker
+    /// of `cx` is woken when the table has the entries the section
+    /// requires, which it waits for, or when the connection ended.
+    ///
+    /// # Errors
+    ///
+    /// How the connection ended, if it did.
+    pub(crate) fn poll_decode_section<T>(
+        &mut self,
+        cx: &Context<'_>,
+        stream: StreamId,
+        decode: impl FnOnce(&DecoderTable) -> Result<Decoded<T>, DecodeHeadError>,
+    ) -> Poll<Result<Result<T, DecodeFailure>, ConnectionEnd>> {
+        if let Some(end) = &self.end {
+            return Poll::Ready(Err(end.clone()));
+        }
+        self.enter(|view| {
+            let list_pat![tables, closing] = view.into_fields::<List![QpackTables, Closing]>();
+            tables.poll_decode(closing, cx, stream, decode)
+        })
+        .map(Ok)
+    }
+
+    /// Tells the peer's encoder that the application stopped reading the
+    /// request stream `stream` before the end of it, or that the peer reset
+    /// it ([RFC 9204 §2.2.2.2]). It does nothing when the connection is
+    /// ending or ended, which the peer's encoder is told of by the close; it
+    /// is also called when the stream is dropped, so it does not panic when
+    /// an earlier entry of the driver panicked.
+    ///
+    /// [RFC 9204 §2.2.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2
+    pub(crate) fn cancel_stream(&mut self, stream: StreamId) {
+        if self.end.is_some() {
+            return;
+        }
+        let _ = self.try_enter(|view| {
+            let list_pat![tables, closing] = view.into_fields::<List![QpackTables, Closing]>();
+            if closing.reason.is_none() {
+                tables.cancel_stream(closing, stream);
+            }
+        });
     }
 
     fn record(&mut self, record: impl FnOnce(&mut Closing)) {
@@ -449,9 +495,11 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
         self.enter(|view| ViewField::<Closing>::into_field(view).end.take())
     }
 
-    /// Wakes the tasks of the application that wait for the connection.
+    /// Wakes the tasks of the application that wait for the connection: for
+    /// a request, to open a stream, or for the table of QPACK.
     fn wake_applications(&mut self) {
         self.enter(|view| ViewField::<Incoming<Y>>::into_field(view).wake_all());
+        self.enter(|view| ViewField::<QpackTables>::into_field(view).wake_blocked());
         self.wake_openers();
     }
 

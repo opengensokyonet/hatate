@@ -3,6 +3,7 @@
 //! and what a head written to the peer may hold.
 use alloc::vec::Vec;
 use bytes::{Buf, Bytes, BytesMut};
+use core::future::poll_fn;
 use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
     frame::Http3FrameType,
@@ -24,8 +25,12 @@ use sakuya_var_int::{VarInt, VarIntField};
 
 use crate::{
     SharedConnection,
-    error::{AbandonedError, ConnectionEndedError, StreamReadError, StreamWriteError},
-    quic::{QuicLayer, SendStream},
+    error::{
+        AbandonedError, ConnectionEnd, ConnectionEndedError, StreamReadError, StreamWriteError,
+    },
+    head::{DecodeHeadError, Decoded},
+    qpack_table::{DecodeFailure, DecoderTable},
+    quic::{QuicLayer, SendStream, StreamId},
     state::RequestFrames,
 };
 
@@ -277,4 +282,75 @@ pub(crate) fn maximum_section_size() -> usize {
 /// payloads of frames count it.
 fn maximum_payload_length() -> u64 {
     u64::from(crate::MAXIMUM_FIELD_SECTION_PAYLOAD)
+}
+
+/// Reads a field section of the request stream `stream` with `decode` against
+/// the decoder's dynamic table, for a reader of the application: it waits
+/// while the table lacks the entries the section requires ([RFC 9204
+/// §2.2.1]), and the section is acknowledged once it is read ([RFC 9204
+/// §4.4.1]).
+///
+/// `decode` is called again, from the start of the section, each time the
+/// table has received more.
+///
+/// # Errors
+///
+/// How the connection ended, if it did before the section was read; or why
+/// the section could not be.
+///
+/// [RFC 9204 §2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.1
+/// [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
+pub(crate) async fn decode_section<S: SharedConnection, T>(
+    shared: &S,
+    stream: StreamId,
+    decode: impl Fn(&DecoderTable) -> Result<Decoded<T>, DecodeHeadError>,
+) -> Result<Result<T, DecodeFailure>, ConnectionEnd> {
+    poll_fn(|cx| shared.with(|driver| driver.poll_decode_section(cx, stream, &decode))).await
+}
+
+/// Tells the peer's QPACK encoder, when dropped, that this endpoint stopped
+/// reading a request stream, or that the peer reset it ([RFC 9204
+/// §2.2.2.2], [RFC 9204 §4.4.2]): the reader of the stream holds one until
+/// the stream ended, or the connection is failing, and drops it with the
+/// reader; whatever stops the reading of the stream, the writer of the
+/// instruction is told. It also removes the stream from the blocked ones.
+///
+/// [RFC 9204 §2.2.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2
+/// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
+pub(crate) struct CancelOnDrop<S: SharedConnection> {
+    shared: S,
+    stream: StreamId,
+    /// Whether dropping it tells the encoder.
+    armed: bool,
+}
+
+impl<S: SharedConnection> CancelOnDrop<S> {
+    /// For the request stream `stream`, whose reading is yet to be done.
+    pub(crate) const fn new(shared: S, stream: StreamId) -> Self {
+        Self {
+            shared,
+            stream,
+            armed: true,
+        }
+    }
+
+    /// The request stream.
+    pub(crate) const fn stream(&self) -> StreamId {
+        self.stream
+    }
+
+    /// The stream was read to its end, or the connection fails: dropping this
+    /// tells nothing.
+    pub(crate) const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<S: SharedConnection> Drop for CancelOnDrop<S> {
+    fn drop(&mut self) {
+        if self.armed {
+            let stream = self.stream;
+            self.shared.with(|driver| driver.cancel_stream(stream));
+        }
+    }
 }

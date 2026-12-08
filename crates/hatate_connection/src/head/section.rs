@@ -1,9 +1,9 @@
 //! What the head of a request, the head of a response and a trailer section
-//! share: the field lines of a static field section, with the pseudo-header
-//! fields kept apart from the fields.
+//! share: the field lines of a field section, with the pseudo-header fields
+//! kept apart from the fields.
 
 use super::{
-    ConnectionSpecificFieldSnafu, DecodeHeadError, DuplicatePseudoHeaderSnafu,
+    ConnectionSpecificFieldSnafu, DecodeHeadError, Decoded, DuplicatePseudoHeaderSnafu,
     InvalidFieldNameSnafu, InvalidFieldValueSnafu, MalformedError, PrefixSnafu,
     PseudoHeaderAfterFieldSnafu, PseudoHeaderInTrailersSnafu, RequestPseudoHeaderInResponseSnafu,
     ResponsePseudoHeaderInRequestSnafu, UnknownPseudoHeaderSnafu, UppercaseFieldNameSnafu,
@@ -13,7 +13,7 @@ use bytes::{Bytes, BytesMut};
 use hatate_qpack::field_line::{FieldLine, TableIndex};
 use hatate_qpack::integer::PrefixedField;
 use hatate_qpack::section::{
-    EmptyTable, Field, FieldBytes, ReadError, SectionPrefix, SectionStatus,
+    DynamicTable, Field, FieldBytes, ReadError, SectionPrefix, SectionStatus,
     read_section as read_qpack_section, write_static_section,
 };
 use hatate_qpack::static_table::{ENTRIES, Index};
@@ -99,27 +99,32 @@ pub(super) struct Section {
 }
 
 /// Reads the field section `payload`, which is a whole HEADERS frame
-/// payload, and sorts its lines.
+/// payload, against `table`, and sorts its lines.
 ///
 /// The whole section is read, also after a line breaks a rule of HTTP, so
 /// that a failure of QPACK further on is the failure that is reported: it is
-/// the more serious one.
+/// the more serious one. A section that needs entries the table has not
+/// received is [blocked](Decoded::Blocked), and no line of it is read.
 pub(super) fn read_section(
     payload: Bytes,
     maximum_size: usize,
     kind: MessageKind,
-) -> Result<Section, DecodeHeadError> {
-    // The connection allows no dynamic table, so its sections are read
-    // against the empty one.
-    let SectionStatus::Ready(section) =
-        read_qpack_section::<_, Vec<u8>, _>(payload, &EmptyTable, maximum_size, maximum_size)
+    table: &impl DynamicTable<Bytes = Bytes>,
+) -> Result<Decoded<Section>, DecodeHeadError> {
+    let section =
+        match read_qpack_section::<_, Vec<u8>, _>(payload, table, maximum_size, maximum_size)
             .context(PrefixSnafu)?
-    else {
-        // invariant: the empty table has no insertions, and the Required
-        // Insert Count of a section is zero or an error against it, so no
-        // section is blocked.
-        unreachable!("a section is blocked by the empty table");
-    };
+        {
+            SectionStatus::Ready(section) => section,
+            SectionStatus::Blocked {
+                required_insert_count,
+            } => {
+                return Ok(Decoded::Blocked {
+                    required_insert_count,
+                });
+            }
+        };
+    let required_insert_count = section.required_insert_count;
     let mut pseudo = PseudoHeaders::default();
     let mut fields = FieldSection::new();
     let mut malformed = None;
@@ -133,7 +138,10 @@ pub(super) fn read_section(
     }
     match malformed {
         Some(source) => Err(DecodeHeadError::Malformed { source }),
-        None => Ok(Section { pseudo, fields }),
+        None => Ok(Decoded::Ready {
+            value: Section { pseudo, fields },
+            required_insert_count,
+        }),
     }
 }
 

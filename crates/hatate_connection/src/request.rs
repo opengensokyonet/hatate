@@ -1,5 +1,6 @@
 //! The node of a request stream a client opened: reading the head of the
 //! request, and then handing the request over or refusing it.
+use bytes::Bytes;
 use frunk_core::coproduct::Coproduct;
 use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
@@ -24,13 +25,15 @@ use nitori_driver::{
 use crate::{
     codeless::{Answered, CodelessReceiveStream, StopOnDrop, StoppedOnDrop},
     error::ConnectionError,
-    head,
-    message::{SectionRead, maximum_section_size, read_section},
+    message::{SectionRead, read_section},
     peer::Parts,
+    qpack_table::QpackTables,
     quic::{QuicLayer, ReceiveStream, SendStream},
     state::{Closing, Incoming, LocalSide, ReceivedRequestParts, RequestFrames},
     structure::{Connection, RequestAsk, RequestStart, RequestStream, WakePriority},
 };
+
+mod decode;
 
 /// How reading a request stream ended without a request.
 #[derive(Debug, PartialEq, Eq)]
@@ -58,7 +61,8 @@ impl Refusal {
 }
 
 /// Reads the start of the request stream `receive` and the HEADERS frame
-/// that is its first frame, to the head of the request ([RFC 9114 §4.1]).
+/// that is its first frame, to the field section of the head of the request,
+/// which is not decoded yet ([RFC 9114 §4.1]).
 ///
 /// The stream ends up at the end of that frame, with its receiving end
 /// stopping the peer with `on_drop` when it is dropped. When the request is
@@ -67,10 +71,10 @@ impl Refusal {
 /// ended, for the peer sends no more then.
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-async fn read_head<Y: QuicLayer>(
+async fn read_head_section<Y: QuicLayer>(
     receive: Y::ReceiveStream,
     on_drop: StopOnDrop,
-) -> Result<(RequestFrames<Y>, iku_semantics::head::RequestHead), Refusal> {
+) -> Result<(RequestFrames<Y>, Bytes), Refusal> {
     type Stream<Y> = CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>;
     let start =
         <ReceivedBidirectionalStream<Parts, ClientInitiatedBidirectional, Stream<Y>, ()> as DecodeFrom<
@@ -128,29 +132,7 @@ async fn read_head<Y: QuicLayer>(
             return Err(Refusal::of_read_failure(code));
         }
     };
-    match head::decode_request_head(bytes, maximum_section_size()) {
-        // This endpoint does not send SETTINGS_ENABLE_CONNECT_PROTOCOL, so a
-        // request with `:protocol` is malformed ([RFC 8441 §4], [RFC 9220
-        // §3]).
-        //
-        // [RFC 8441 §4]: https://www.rfc-editor.org/rfc/rfc8441.html#section-4
-        // [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
-        Ok(head) if head.protocol().is_some() => {
-            Err(refuse::<Y>(frames, ErrorCode::H3_MESSAGE_ERROR))
-        }
-        Ok(head) => Ok((frames, head)),
-        Err(error) if error.fails_connection() => {
-            frames.into_io().done();
-            Err(Refusal::Connection(
-                ConnectionError::FieldSectionDecompression,
-            ))
-        }
-        // A section over the limit is malformed, as a payload over the
-        // limit of the payloads is ([RFC 9114 §10.5.1]).
-        //
-        // [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
-        Err(_) => Err(refuse::<Y>(frames, ErrorCode::H3_MESSAGE_ERROR)),
-    }
+    Ok((frames, bytes))
 }
 
 /// Stops the peer from sending on the stream with `code`, as the refusal of
@@ -166,6 +148,7 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, RequestStream<Y>> for R
         Mut<Closing>,
         Ref<LocalSide>,
         Mut<Incoming<Y>>,
+        Mut<QpackTables>,
         OwnAddress<KeyAddress<Connection<Y>, RequestStream<Y>>>,
         Requests<NodeRequest<Connection<Y>, RequestStream<Y>>>
     ];
@@ -199,9 +182,16 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, RequestStream<Y>> for R
 /// whose head was read after a GOAWAY frame that names its stream was asked
 /// for is turned away as well ([RFC 9114 §5.2]).
 ///
+/// The head is decoded against the dynamic table of the decoder
+/// ([`decode`]): a head that needs entries the peer's encoder has not sent
+/// yet waits for them here, with its payload in memory ([RFC 9204 §2.2.1]).
+/// A request refused with an error of the stream, or turned away, is a stream
+/// this endpoint stops reading, which the peer's encoder is told of
+/// ([RFC 9204 §4.4.2]); one that ended before its first frame is not.
+///
 /// A first frame that no part has is turned away although [RFC 9114 §4.1]
 /// and [RFC 9114 §9] have the endpoint ignore such frames: this deviates
-/// from them (see `read_head`).
+/// from them (see `read_head_section`).
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
@@ -210,6 +200,8 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, RequestStream<Y>> for R
 /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
 /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 /// [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
+/// [RFC 9204 §2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.1
+/// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 #[call]
 pub(crate) async fn read_request<
     Y: QuicLayer + 'static,
@@ -225,9 +217,13 @@ pub(crate) async fn read_request<
     // request if it drops the body before it answered (RFC 9114 §4.1,
     // §4.1.1).
     let answered = Answered::default();
-    let outcome = read_head::<Y>(receive, StopOnDrop::UnlessAnswered(answered.clone())).await;
+    let read = read_head_section::<Y>(receive, StopOnDrop::UnlessAnswered(answered.clone())).await;
+    let outcome = match read {
+        Ok((frames, section)) => decode::decode_head(host, id, frames, section).await,
+        Err(refusal) => Err(refusal),
+    };
     host.with(|mut view| {
-        let list_pat![closing, local, incoming, own, requests] = view.needs();
+        let list_pat![closing, local, incoming, tables, own, requests] = view.needs();
         match outcome {
             Ok((frames, head)) => {
                 let parts = ReceivedRequestParts {
@@ -242,11 +238,20 @@ pub(crate) async fn read_request<
                 // (RFC 9114 §5.2).
                 if local.rejects(id) {
                     parts.reject();
+                    tables.cancel_stream(closing, id);
                 } else {
                     incoming.push(parts);
                 }
             }
-            Err(Refusal::Stream(code)) => send.reset(code),
+            Err(Refusal::Stream(code)) => {
+                send.reset(code);
+                // A stream that ended in the middle of nothing has no section
+                // outstanding; any other this endpoint stops reading, or the
+                // peer reset.
+                if code != ErrorCode::H3_REQUEST_INCOMPLETE {
+                    tables.cancel_stream(closing, id);
+                }
+            }
             Err(Refusal::Connection(error)) => closing.fail(error),
         }
         requests.push(NodeRequest::new(own.clone(), RequestAsk::End));
@@ -791,8 +796,9 @@ mod tests {
     #[test]
     fn a_field_section_qpack_cannot_decompress_fails_the_connection() {
         let mut played = played(Role::Server);
-        // A prefix that needs one entry of a dynamic table, which has none.
-        let _stream = played.request(&headers_frame(&[0x02, 0x00, 0x80]));
+        // An Encoded Insert Count of 257, above the 256 that a table of the
+        // largest capacity (4096, 128 entries) can have encoded.
+        let _stream = played.request(&headers_frame(&[0xff, 0x02, 0x00, 0x80]));
         assert!(played.settle());
         assert_eq!(
             played.end,

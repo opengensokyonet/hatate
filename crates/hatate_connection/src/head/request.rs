@@ -4,13 +4,14 @@
 use super::section::{Lines, MessageKind, PseudoHeaders, Section, read_section};
 use super::{
     AuthorityHostMismatchSnafu, ConnectWithPathSnafu, ConnectWithSchemeSnafu,
-    ConnectWithoutAuthoritySnafu, DecodeHeadError, EmptyPathSnafu, InconsistentRequestSnafu,
-    InvalidAuthoritySnafu, InvalidContentLengthSnafu, InvalidHostSnafu, InvalidMethodSnafu,
-    InvalidPathSnafu, InvalidProtocolSnafu, InvalidSchemeSnafu, MalformedError, MalformedSnafu,
-    MissingMethodSnafu, MissingPathSnafu, MissingSchemeSnafu, SchemeWithoutAuthoritySnafu,
-    TeOtherThanTrailersSnafu,
+    ConnectWithoutAuthoritySnafu, DecodeHeadError, Decoded, EmptyPathSnafu,
+    InconsistentRequestSnafu, InvalidAuthoritySnafu, InvalidContentLengthSnafu, InvalidHostSnafu,
+    InvalidMethodSnafu, InvalidPathSnafu, InvalidProtocolSnafu, InvalidSchemeSnafu, MalformedError,
+    MalformedSnafu, MissingMethodSnafu, MissingPathSnafu, MissingSchemeSnafu,
+    SchemeWithoutAuthoritySnafu, TeOtherThanTrailersSnafu,
 };
 use bytes::{Bytes, BytesMut};
+use hatate_qpack::section::DynamicTable;
 use iku_semantics::content_length::ContentLength;
 use iku_semantics::field::FieldSection;
 use iku_semantics::head::RequestHead;
@@ -22,7 +23,8 @@ use iku_semantics::te;
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use snafu::{OptionExt, ResultExt};
 
-/// Reads the head of a request from the payload of a HEADERS frame.
+/// Reads the head of a request from the payload of a HEADERS frame, against
+/// the dynamic table `table`.
 ///
 /// `maximum_size` limits the section as RFC 9114 §4.2.2 counts it, and the
 /// length of each literal in it.
@@ -36,9 +38,10 @@ use snafu::{OptionExt, ResultExt};
 pub(crate) fn decode_request_head(
     payload: Bytes,
     maximum_size: usize,
-) -> Result<RequestHead, DecodeHeadError> {
-    let Section { pseudo, fields } = read_section(payload, maximum_size, MessageKind::Request)?;
-    request_head(pseudo, fields).context(MalformedSnafu)
+    table: &impl DynamicTable<Bytes = Bytes>,
+) -> Result<Decoded<RequestHead>, DecodeHeadError> {
+    read_section(payload, maximum_size, MessageKind::Request, table)?
+        .and_then(|Section { pseudo, fields }| request_head(pseudo, fields).context(MalformedSnafu))
 }
 
 fn request_head(

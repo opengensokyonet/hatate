@@ -2,10 +2,11 @@
 
 use super::section::{Lines, MessageKind, PseudoHeaders, Section, read_section};
 use super::{
-    DecodeHeadError, InvalidContentLengthSnafu, InvalidStatusSnafu, MalformedError, MalformedSnafu,
-    MissingStatusSnafu,
+    DecodeHeadError, Decoded, InvalidContentLengthSnafu, InvalidStatusSnafu, MalformedError,
+    MalformedSnafu, MissingStatusSnafu,
 };
 use bytes::{Bytes, BytesMut};
+use hatate_qpack::section::DynamicTable;
 use iku_semantics::content_length::ContentLength;
 use iku_semantics::field::FieldSection;
 use iku_semantics::head::ResponseHead;
@@ -13,16 +14,18 @@ use iku_semantics::status::StatusCode;
 use snafu::{OptionExt, ResultExt};
 
 /// Reads the head of a response, final or interim, from the payload of a
-/// HEADERS frame.
+/// HEADERS frame, against the dynamic table `table`.
 ///
 /// `maximum_size` limits the section as RFC 9114 §4.2.2 counts it, and the
 /// length of each literal in it.
 pub(crate) fn decode_response_head(
     payload: Bytes,
     maximum_size: usize,
-) -> Result<ResponseHead, DecodeHeadError> {
-    let Section { pseudo, fields } = read_section(payload, maximum_size, MessageKind::Response)?;
-    response_head(pseudo, fields).context(MalformedSnafu)
+    table: &impl DynamicTable<Bytes = Bytes>,
+) -> Result<Decoded<ResponseHead>, DecodeHeadError> {
+    read_section(payload, maximum_size, MessageKind::Response, table)?.and_then(
+        |Section { pseudo, fields }| response_head(pseudo, fields).context(MalformedSnafu),
+    )
 }
 
 fn response_head(

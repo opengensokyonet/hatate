@@ -1,5 +1,7 @@
-//! The instructions of the peer's QPACK streams while the dynamic table
-//! has the capacity 0 (RFC 9204 §3.2, §4.3, §4.4).
+//! The instructions of the peer's QPACK streams that do not fit what this
+//! endpoint's tables are: its encoder uses no dynamic table, and the table of
+//! its decoder starts with the capacity 0 and may be set to 4096 (RFC 9204
+//! §3.2, §4.3, §4.4). The instructions that do fit are in `qpack_dynamic`.
 mod common;
 
 use common::{CONTROL_WITH_SETTINGS, played};
@@ -64,13 +66,18 @@ fn a_capacity_of_0_and_no_instruction_are_fine() {
 
 #[test]
 fn a_capacity_above_the_maximum_is_a_qpack_encoder_stream_error() {
-    // Set Dynamic Table Capacity 1, with a maximum of 0.
-    let played = with_instructions(0x02, &[0x21]);
+    // Set Dynamic Table Capacity 4097, with a maximum of 4096 (31 and then
+    // 4066 in 7-bit groups).
+    let played = with_instructions(0x02, &[0x3f, 0xe2, 0x1f]);
     assert_eq!(played.closed_with(), Some(ENCODER_STREAM_ERROR));
+    // And 4096 is the maximum itself.
+    let played = with_instructions(0x02, &[0x3f, 0xe1, 0x1f]);
+    assert_eq!(played.closed_with(), None);
 }
 
 #[test]
 fn an_insertion_into_a_table_of_no_capacity_is_a_qpack_encoder_stream_error() {
+    // The capacity is 0 until the encoder sets it.
     // Insert With Literal Name: "x" with the empty value; Insert With Name
     // Reference to the static name of index 1 (:path) with the value "x";
     // Duplicate of the entry at relative index 0.
@@ -88,14 +95,14 @@ fn an_insertion_into_a_table_of_no_capacity_is_a_qpack_encoder_stream_error() {
 #[test]
 fn a_section_acknowledgment_is_a_qpack_decoder_stream_error() {
     // Section Acknowledgment of stream 4: no field section of this
-    // endpoint refers to the table.
+    // endpoint's encoder refers to the dynamic table.
     let played = with_instructions(0x03, &[0x84]);
     assert_eq!(played.closed_with(), Some(DECODER_STREAM_ERROR));
 }
 
 #[test]
 fn an_insert_count_increment_is_a_qpack_decoder_stream_error() {
-    // Insert Count Increment 1: nothing was inserted.
+    // Insert Count Increment 1: this endpoint's encoder inserted nothing.
     let played = with_instructions(0x03, &[0x01]);
     assert_eq!(played.closed_with(), Some(DECODER_STREAM_ERROR));
 }

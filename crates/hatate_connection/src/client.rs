@@ -19,8 +19,11 @@ use crate::{
     codeless::StoppedOnDrop,
     error::{ConnectionEndedError, ConnectionError, MalformedMessageError, StreamReadError},
     head,
-    message::{SectionRead, maximum_section_size, stream_read_failure},
+    message::{
+        CancelOnDrop, SectionRead, decode_section, maximum_section_size, stream_read_failure,
+    },
     peer::Parts,
+    qpack_table::DecodeFailure,
     quic::{QuicLayer, StreamId},
     state::RequestFrames,
 };
@@ -107,16 +110,21 @@ pub enum ReceiveResponseError {
 ///
 /// Dropped before [`receive`](Self::receive) completed, the receiver stops
 /// the server from sending the response with H3_REQUEST_CANCELLED ([RFC 9114
-/// §4.1.1]).
+/// §4.1.1]), and tells the server's QPACK encoder that the stream is no
+/// longer read ([RFC 9204 §4.4.2]).
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
+/// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 pub struct ResponseReceiver<S: SharedConnection> {
     pub(crate) shared: S,
     pub(crate) receive: StoppedOnDrop<<S::Layer as QuicLayer>::ReceiveStream>,
     /// The method of the request, which says whether the response has
     /// content.
     pub(crate) method: Method,
+    /// Tells the encoder of the server, when dropped, that the stream is no
+    /// longer read.
+    pub(crate) cancellation: CancelOnDrop<S>,
 }
 
 /// A response: its head, and its content with the trailers.
@@ -139,7 +147,10 @@ impl<S: SharedConnection> ResponseReceiver<S> {
     /// A PUSH_PROMISE frame fails the connection with H3_ID_ERROR, since
     /// this endpoint allows no push ([RFC 9114 §4.6], [RFC 9114 §7.2.5]); a
     /// DATA frame before the final response fails it with H3_FRAME_UNEXPECTED
-    /// ([RFC 9114 §4.1]).
+    /// ([RFC 9114 §4.1]). A head that refers to entries of the QPACK dynamic
+    /// table that the server's encoder has not yet sent waits for them
+    /// ([RFC 9204 §2.2.1]); the connection fails if more streams wait than
+    /// this endpoint allows ([RFC 9204 §2.1.2]).
     ///
     /// # Errors
     ///
@@ -153,11 +164,14 @@ impl<S: SharedConnection> ResponseReceiver<S> {
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §4.6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.6
     /// [RFC 9114 §7.2.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.5
+    /// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
+    /// [RFC 9204 §2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.1
     pub async fn receive(self) -> Result<ReceivedResponse<S>, ReceiveResponseError> {
         let Self {
             shared,
             receive,
             method,
+            mut cancellation,
         } = self;
         type Frames<Y> = FrameStream<
             Parts,
@@ -168,7 +182,11 @@ impl<S: SharedConnection> ResponseReceiver<S> {
         let first = Frames::<S::Layer>::read::<OnReceiver, _>(receive, Role::Client).await;
         let mut frames = match first {
             Ok(Some(frames)) => frames,
-            Ok(None) => return Err(ReceiveResponseError::Incomplete),
+            Ok(None) => {
+                // The stream ended: there is nothing more to cancel.
+                cancellation.disarm();
+                return Err(ReceiveResponseError::Incomplete);
+            }
             Err(error) => return Err(read_failed(&shared, None, error.error_code())),
         };
         // The first frame may be one of a type this endpoint does not know,
@@ -179,7 +197,8 @@ impl<S: SharedConnection> ResponseReceiver<S> {
             current = false;
             match next {
                 Next::Headers(read) => {
-                    let (head, read_frames) = response_head(&shared, frames, read)?;
+                    let (head, read_frames) =
+                        response_head(&shared, cancellation.stream(), frames, read).await?;
                     frames = read_frames;
                     if head.status().class() == StatusClass::Informational {
                         if head.status().get() == 101 {
@@ -189,7 +208,7 @@ impl<S: SharedConnection> ResponseReceiver<S> {
                         continue;
                     }
                     let content = response_content(&method, &head);
-                    let body = BodyReader::new(shared, frames, content);
+                    let body = BodyReader::new(shared, frames, content, cancellation);
                     return Ok(ReceivedResponse { head, body });
                 }
                 Next::Data { .. } => {
@@ -202,7 +221,10 @@ impl<S: SharedConnection> ResponseReceiver<S> {
                 Next::PushPromise => {
                     return Err(fail(&shared, Some(frames), ConnectionError::PushNotAllowed));
                 }
-                Next::End => return Err(ReceiveResponseError::Incomplete),
+                Next::End => {
+                    cancellation.disarm();
+                    return Err(ReceiveResponseError::Incomplete);
+                }
                 Next::Failed(code) => return Err(read_failed(&shared, Some(frames), code)),
             }
         }
@@ -269,10 +291,12 @@ fn read_failed<S: SharedConnection>(
     }
 }
 
-/// The head of a response from the section a stream gave. The stream is given
-/// up if the head is not one the client takes.
-fn response_head<S: SharedConnection>(
+/// The head of a response from the section the stream `stream` gave, read
+/// against the dynamic table, which it waits for if it must. The stream is
+/// given up if the head is not one the client takes.
+async fn response_head<S: SharedConnection>(
     shared: &S,
+    stream: StreamId,
     frames: RequestFrames<S::Layer>,
     read: SectionRead,
 ) -> Result<(ResponseHead, RequestFrames<S::Layer>), ReceiveResponseError> {
@@ -284,22 +308,28 @@ fn response_head<S: SharedConnection>(
         }
         SectionRead::Failed(code) => return Err(read_failed(shared, Some(frames), code)),
     };
-    match head::decode_response_head(bytes, maximum_section_size()) {
-        Ok(head) => Ok((head, frames)),
-        Err(error) if error.fails_connection() => Err(fail(
-            shared,
-            Some(frames),
-            ConnectionError::FieldSectionDecompression,
-        )),
-        Err(head::DecodeHeadError::Malformed { source }) => {
-            stop::<S::Layer>(frames, ErrorCode::H3_MESSAGE_ERROR);
-            Err(ReceiveResponseError::MalformedResponse {
-                source: MalformedMessageError::new(source),
-            })
-        }
-        Err(_) => {
-            stop::<S::Layer>(frames, ErrorCode::H3_MESSAGE_ERROR);
-            Err(ReceiveResponseError::HeadTooLarge)
-        }
+    let decoded = decode_section(shared, stream, |table| {
+        head::decode_response_head(bytes.clone(), maximum_section_size(), table)
+    })
+    .await;
+    match decoded {
+        Ok(Ok(head)) => Ok((head, frames)),
+        Ok(Err(failure)) => Err(match failure.connection_error() {
+            Some(error) => fail(shared, Some(frames), error),
+            None => {
+                stop::<S::Layer>(frames, ErrorCode::H3_MESSAGE_ERROR);
+                match failure {
+                    DecodeFailure::Head(head::DecodeHeadError::Malformed { source }) => {
+                        ReceiveResponseError::MalformedResponse {
+                            source: MalformedMessageError::new(source),
+                        }
+                    }
+                    _ => ReceiveResponseError::HeadTooLarge,
+                }
+            }
+        }),
+        // The connection ended while the head waited for the table: the
+        // stream failed because of that.
+        Err(_) => Err(read_failed(shared, Some(frames), None)),
     }
 }

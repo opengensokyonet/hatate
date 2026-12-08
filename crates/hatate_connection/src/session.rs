@@ -76,22 +76,24 @@ fn stream_type_bytes(ty: VarInt) -> Vec<u8> {
 
 /// The bytes that start the control stream: its type and this endpoint's
 /// SETTINGS frame ([RFC 9114 §6.2.1], [RFC 9114 §7.2.4]), which tells the
-/// peer there is no dynamic table and how large a field section may be
+/// peer how large the dynamic table may be and how many streams may be
+/// blocked on it ([RFC 9204 §5]), and how large a field section may be
 /// ([RFC 9114 §4.2.2]).
 ///
 /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
-///
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
-fn control_stream_start(maximum_table_capacity: QpackMaxTableCapacity) -> Vec<u8> {
+/// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
+fn control_stream_start(
+    maximum_table_capacity: QpackMaxTableCapacity,
+    maximum_blocked_streams: QpackBlockedStreams,
+) -> Vec<u8> {
     let payload = SettingsPayload::<Settings>::new(alloc::vec![
         setting(maximum_table_capacity),
         setting(MaxFieldSectionSize::new(VarIntField::shortest(
             VarInt::from_u32(crate::MAXIMUM_FIELD_SECTION_SIZE)
         ))),
-        setting(QpackBlockedStreams::new(VarIntField::shortest(
-            VarInt::ZERO
-        ))),
+        setting(maximum_blocked_streams),
     ])
     .expect("the settings do not repeat");
     let frame: SettingsFrame<Settings> =
@@ -133,19 +135,18 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, Connection<Y>> for Loca
 /// writes what it is asked to on the control stream.
 ///
 /// The control stream carries SETTINGS first ([RFC 9114 §6.2.1]); the QPACK
-/// encoder and decoder streams carry their type and nothing else while the
-/// dynamic table has the capacity 0 ([RFC 9204 §4.2]). The three streams
-/// stay open as long as the connection does. A GOAWAY frame
-/// ([RFC 9114 §5.2]) is written only once all three are open: a peer whose
-/// limit of unidirectional streams is below 3 breaks [RFC 9114 §6.2], and
-/// leaves the frame waiting.
+/// encoder stream carries its type and nothing else, for this endpoint's
+/// encoder uses no dynamic table ([RFC 9204 §4.2]). The QPACK decoder
+/// stream, which carries the decoder's instructions, is opened after these
+/// two, by [`send_decoder_instructions`]; the streams stay open as long as
+/// the connection does. A GOAWAY frame ([RFC 9114 §5.2]) is written once
+/// the control stream and the encoder stream are open.
 ///
-/// When one of the three cannot be opened or written, the connection fails
+/// When one of the streams cannot be opened or written, the connection fails
 /// with H3_CLOSED_CRITICAL_STREAM ([RFC 9114 §6.2.1], [RFC 9204 §4.2]);
 /// unless the layer has ended, which ends the connection as it is.
 ///
 /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-/// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 /// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 #[call]
@@ -163,8 +164,8 @@ pub(crate) async fn local_streams<
     });
 }
 
-/// Opens the three streams and writes the control stream, until a write
-/// fails.
+/// Opens the control stream and the encoder stream and writes the control
+/// stream, until a write fails.
 async fn run_local_streams<
     Y: QuicLayer + 'static,
     W: CallFamily<C = LocalStreams<Y>, K = Connection<Y>, Q: Composition<Priority = WakePriority>>,
@@ -179,7 +180,10 @@ async fn run_local_streams<
     write_to(
         &mut control,
         SingleStreamKind::Control,
-        control_stream_start(QpackMaxTableCapacity::new(VarIntField::shortest(capacity))),
+        control_stream_start(
+            QpackMaxTableCapacity::new(VarIntField::shortest(capacity)),
+            QpackBlockedStreams::new(VarIntField::shortest(crate::MAXIMUM_BLOCKED_STREAMS)),
+        ),
     )
     .await?;
     let mut encoder = open(host, SingleStreamKind::QpackEncoder).await?;
@@ -189,13 +193,10 @@ async fn run_local_streams<
         stream_type_bytes(QpackStreamType::Encoder.value()),
     )
     .await?;
-    let mut decoder = open(host, SingleStreamKind::QpackDecoder).await?;
-    write_to(
-        &mut decoder,
-        SingleStreamKind::QpackDecoder,
-        stream_type_bytes(QpackStreamType::Decoder.value()),
-    )
-    .await?;
+    host.with(|mut view| {
+        let list_pat![_, local, _, _] = view.needs();
+        local.open_earlier_streams();
+    });
     loop {
         let id = poll_fn(|cx| {
             host.with(|mut view| {
@@ -225,6 +226,100 @@ where
     })
     .await
     .map_err(|_| ConnectionError::LocalStreamClosed { kind })
+}
+
+#[export_needs]
+impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, Connection<Y>>
+    for SendDecoderInstructions<Y>
+{
+    type Needs = List![Mut<Quic<Y>>, Mut<LocalSide>, Mut<QpackTables>, Mut<Closing>];
+    type Plan = Declared<Self>;
+    type Op = Self;
+    fn start(_: &mut ConnectionStart<Y>) -> Self {
+        SendDecoderInstructions::new()
+    }
+}
+
+/// Opens this endpoint's QPACK decoder stream and writes the instructions of
+/// the decoder to it as they come ([RFC 9204 §4.2], [RFC 9204 §4.4]).
+///
+/// The stream is opened after the control stream and the encoder stream. The
+/// instructions are the ones the readers of the request streams queue and the
+/// Insert Count Increment the insertions call for; they are written in the
+/// order they were queued. This call writes on its own, so that a peer that
+/// leaves the decoder stream without room holds up nothing else; what then
+/// piles up is limited ([`QpackDecoderBacklog`]).
+///
+/// When the stream cannot be opened or written, the connection fails with
+/// H3_CLOSED_CRITICAL_STREAM, as for the other streams of this endpoint;
+/// unless the layer has ended, which ends the connection as it is.
+///
+/// [`QpackDecoderBacklog`]: ConnectionError::QpackDecoderBacklog
+/// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
+/// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
+#[call]
+pub(crate) async fn send_decoder_instructions<
+    Y: QuicLayer + 'static,
+    W: CallFamily<
+            C = SendDecoderInstructions<Y>,
+            K = Connection<Y>,
+            Q: Composition<Priority = WakePriority>,
+        >,
+>(
+    host: &mut impl LentAccess<Family = W>,
+) {
+    host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
+    let Err(error) = run_send_decoder_instructions(host).await;
+    host.with(|mut view| {
+        let list_pat![_, _, _, closing] = view.needs();
+        closing.fail(error);
+    });
+}
+
+/// Opens the decoder stream and writes the instructions, until a write
+/// fails.
+async fn run_send_decoder_instructions<
+    Y: QuicLayer + 'static,
+    W: CallFamily<
+            C = SendDecoderInstructions<Y>,
+            K = Connection<Y>,
+            Q: Composition<Priority = WakePriority>,
+        >,
+>(
+    host: &mut impl LentAccess<Family = W>,
+) -> Result<!, ConnectionError> {
+    poll_fn(|cx| {
+        host.with(|mut view| {
+            let list_pat![_, local, _, _] = view.needs();
+            local.poll_earlier_streams_open(cx)
+        })
+    })
+    .await;
+    let kind = SingleStreamKind::QpackDecoder;
+    let mut stream = poll_fn(|cx| {
+        host.with(|mut view| {
+            let list_pat![quic, _, _, _] = view.needs();
+            quic.layer.poll_open_unidirectional(cx)
+        })
+    })
+    .await
+    .map_err(|_| ConnectionError::LocalStreamClosed { kind })?;
+    write_to(
+        &mut stream,
+        kind,
+        stream_type_bytes(QpackStreamType::Decoder.value()),
+    )
+    .await?;
+    loop {
+        let octets = poll_fn(|cx| {
+            host.with(|mut view| {
+                let list_pat![_, _, tables, _] = view.needs();
+                tables.poll_instruction_octets(cx)
+            })
+        })
+        .await;
+        write_to(&mut stream, kind, octets).await?;
+    }
 }
 
 #[export_needs]
@@ -283,6 +378,7 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, Connection<Y>> for Acce
         Mut<Quic<Y>>,
         Ref<LocalSide>,
         Mut<Closing>,
+        Mut<QpackTables>,
         Requests<NodeRequest<Connection<Y>, Connection<Y>>>
     ];
     type Plan = Declared<Self>;
@@ -298,7 +394,8 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, Connection<Y>> for Acce
 /// has the identifier of the stream or a lower one: the request on it has
 /// not been and will not be processed, which the peer is told with
 /// H3_REQUEST_REJECTED, so that it may send the request again elsewhere
-/// ([RFC 9114 §5.2], [RFC 9114 §4.1.1]). Otherwise the connection adds a
+/// ([RFC 9114 §5.2], [RFC 9114 §4.1.1]), and its QPACK encoder is told that
+/// the stream is not read ([RFC 9204 §4.4.2]). Otherwise the connection adds a
 /// node to read the request. A client has no bidirectional stream to
 /// accept: a server that opens one is a failure of the connection
 /// ([RFC 9114 §6.1]).
@@ -306,6 +403,7 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, Connection<Y>> for Acce
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
 /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
+/// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 #[call]
 pub(crate) async fn accept_requests<
     Y: QuicLayer + 'static,
@@ -317,10 +415,12 @@ pub(crate) async fn accept_requests<
     loop {
         let accepted = poll_fn(|cx| {
             host.with(|mut view| {
-                let list_pat![quic, local, closing, requests] = view.needs();
+                let list_pat![quic, local, closing, tables, requests] = view.needs();
                 match quic.layer.poll_accept_bidirectional(cx) {
                     Poll::Ready(Ok(BidirectionalStream { receive, send })) => {
-                        accepted_bidirectional(quic.role, local, closing, *requests, receive, send);
+                        accepted_bidirectional(
+                            quic.role, local, closing, tables, *requests, receive, send,
+                        );
                         Poll::Ready(true)
                     }
                     Poll::Ready(Err(_)) => Poll::Ready(false),
@@ -341,6 +441,7 @@ fn accepted_bidirectional<Y: QuicLayer + 'static>(
     role: Role,
     local: &LocalSide,
     closing: &mut Closing,
+    tables: &mut QpackTables,
     requests: RequestBox<'_, NodeRequest<Connection<Y>, Connection<Y>>>,
     mut receive: Y::ReceiveStream,
     mut send: Y::SendStream,
@@ -352,6 +453,7 @@ fn accepted_bidirectional<Y: QuicLayer + 'static>(
             if local.rejects(id) {
                 receive.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
                 send.reset(ErrorCode::H3_REQUEST_REJECTED);
+                tables.cancel_stream(closing, id);
             } else {
                 requests.push(NodeRequest::new(
                     KeyAddress::here(),

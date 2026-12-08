@@ -122,7 +122,9 @@ impl PeerSide {
 
 /// What this endpoint is asked to send on its control stream after its
 /// SETTINGS: the GOAWAY frame asked for last, which is the only one that is
-/// sent, since an identifier only ever lowers.
+/// sent, since an identifier only ever lowers. It also orders the opening of
+/// this endpoint's unidirectional streams: the QPACK decoder stream is
+/// opened after the other two.
 #[derive(Debug, Default, Numbered)]
 pub struct LocalSide {
     /// The identifier asked for last.
@@ -130,6 +132,11 @@ pub struct LocalSide {
     /// Whether the frame for `requested` is yet to be sent.
     unsent: bool,
     waker: Option<Waker>,
+    /// Whether the control stream and the QPACK encoder stream are open,
+    /// which the call that opens the QPACK decoder stream waits for.
+    earlier_streams_open: bool,
+    /// The call that waits for `earlier_streams_open`.
+    decoder_stream_waker: Option<Waker>,
 }
 
 impl LocalSide {
@@ -189,6 +196,26 @@ impl LocalSide {
                 Poll::Pending
             }
         }
+    }
+}
+
+impl LocalSide {
+    /// Records that the control stream and the QPACK encoder stream are open:
+    /// the QPACK decoder stream may be opened.
+    pub(crate) fn open_earlier_streams(&mut self) {
+        self.earlier_streams_open = true;
+        if let Some(waker) = self.decoder_stream_waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// Waits for the control stream and the QPACK encoder stream to be open.
+    pub(crate) fn poll_earlier_streams_open(&mut self, cx: &Context<'_>) -> Poll<()> {
+        if self.earlier_streams_open {
+            return Poll::Ready(());
+        }
+        self.decoder_stream_waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 }
 
@@ -280,12 +307,17 @@ impl<Y: QuicLayer> Incoming<Y> {
     /// that were not processed: a GOAWAY frame with `id` says so ([RFC 9114
     /// §5.2]).
     ///
+    /// `stopped` is called with the stream of each request turned away, whose
+    /// stream is no longer read.
+    ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-    pub(crate) fn reject_from(&mut self, id: GoawayId) {
+    pub(crate) fn reject_from(&mut self, id: GoawayId, mut stopped: impl FnMut(StreamId)) {
         let queued = core::mem::take(&mut self.queue);
         for request in queued {
             if request.id.get().get() >= id.get().get() {
+                let stream = request.id;
                 request.reject();
+                stopped(stream);
             } else {
                 self.queue.push_back(request);
             }
