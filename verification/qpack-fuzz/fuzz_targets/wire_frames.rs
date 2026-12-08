@@ -40,7 +40,7 @@ use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{DecodeFrom as _, Encode as _, host::EncodeHostExt as _, payload::Chunks};
 use nitori_io::{Min, Read, ReadChunk, Skip, Value, Write, prelude::*};
-use sakuya_var_int::VarIntField;
+use sakuya_var_int::{VarIntField, VarIntWidth};
 
 type Parts = HList![
     hatate_wire::Part,
@@ -211,7 +211,19 @@ macro_rules! walk {
                             let Ok(rebuilt) = Frame::new(SettingsFrameType, payload) else {
                                 panic!("a SETTINGS frame that was read cannot be built");
                             };
-                            assert_eq!(rebuilt.widths(), FrameWidths::SHORTEST);
+                            // Both at their shortest: the Type of SETTINGS
+                            // in one byte, the Length in the fewest bytes that
+                            // hold it, which is more than one past 63.
+                            let shortest_length = match length {
+                                0..64 => VarIntWidth::One,
+                                64..16_384 => VarIntWidth::Two,
+                                16_384..1_073_741_824 => VarIntWidth::Four,
+                                _ => VarIntWidth::Eight,
+                            };
+                            assert_eq!(
+                                rebuilt.widths(),
+                                FrameWidths::new(VarIntWidth::One, shortest_length)
+                            );
                             assert_eq!(rebuilt.length().get().get(), length);
                             let head = 1 + rebuilt.length().encoded_len();
                             let mut again = Vec::<u8>::new();
