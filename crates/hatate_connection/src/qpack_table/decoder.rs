@@ -16,6 +16,7 @@ use bytes::{Buf, Bytes};
 use hatate_qpack::{
     encoder_instruction::{EncoderInstruction, NameReference},
     section::{DynamicEntry, DynamicTable},
+    string_literal::{LiteralBytes, StringLiteral},
 };
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
@@ -197,22 +198,23 @@ impl DecoderTable {
         self.entries.get(from_oldest)
     }
 
-    /// Applies an instruction the peer's encoder sent.
+    /// Applies an instruction the peer's encoder sent. The octets of its
+    /// literals become the storage of the entry, without another copy.
     ///
     /// # Errors
     ///
     /// [`EncoderInstructionError`] when the instruction does not fit.
-    pub(crate) fn apply<H: AsRef<[u8]>, M>(
+    pub(crate) fn apply<M>(
         &mut self,
-        instruction: &EncoderInstruction<EntryBytes, H, M>,
+        instruction: EncoderInstruction<EntryBytes, Vec<u8>, M>,
     ) -> Result<(), EncoderInstructionError> {
         match instruction {
             EncoderInstruction::SetDynamicTableCapacity(set) => {
                 self.set_capacity(set.capacity.value.value().get())
             }
             EncoderInstruction::InsertWithLiteralName(insertion) => self.insert(TableEntry::new(
-                Bytes::copy_from_slice(insertion.name.value.as_ref()),
-                Bytes::copy_from_slice(insertion.value.value.as_ref()),
+                literal_bytes(insertion.name.value),
+                literal_bytes(insertion.value.value),
             )),
             EncoderInstruction::InsertWithNameReference(insertion) => {
                 let name = match &insertion.name {
@@ -225,10 +227,7 @@ impl DecoderTable {
                         .name
                         .clone(),
                 };
-                self.insert(TableEntry::new(
-                    name,
-                    Bytes::copy_from_slice(insertion.value.value.as_ref()),
-                ))
+                self.insert(TableEntry::new(name, literal_bytes(insertion.value.value)))
             }
             EncoderInstruction::Duplicate(duplicate) => {
                 let entry = self
@@ -237,6 +236,16 @@ impl DecoderTable {
                     .clone();
                 self.insert(entry)
             }
+        }
+    }
+}
+
+/// The octets of a literal of an instruction, which the literal owned, as the
+/// storage of an entry.
+fn literal_bytes(literal: StringLiteral<EntryBytes, Vec<u8>>) -> Bytes {
+    match literal.into_bytes() {
+        LiteralBytes::Raw(EntryBytes(octets)) | LiteralBytes::Huffman(octets) => {
+            Bytes::from(octets)
         }
     }
 }

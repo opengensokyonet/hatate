@@ -36,8 +36,8 @@ use encoder::EncoderTable;
 use instructions::DecoderInstructions;
 
 use crate::{
-    error::ConnectionError,
-    head::{DecodeHeadError, Decoded},
+    error::{ConnectionError, FieldSectionDecompressionError},
+    head::{DecodeHeadError, Decoded, MalformedError},
     quic::StreamId,
     state::Closing,
 };
@@ -45,26 +45,32 @@ use crate::{
 /// Why a field section could not be decoded against the dynamic table.
 #[derive(Debug)]
 pub(crate) enum DecodeFailure {
-    /// The section is not valid, or it is a message that is not.
-    Head(DecodeHeadError),
-    /// The stream blocks on the table, and more streams do than the peer's
-    /// encoder may leave blocked ([RFC 9204 §2.1.2]).
+    /// The connection fails: QPACK could not decompress the section, so the
+    /// state that both sides keep for the connection cannot be trusted any
+    /// more ([RFC 9204 §2.2.3]); or the stream blocks on the table, and more
+    /// streams do than the peer's encoder may leave blocked ([RFC 9204
+    /// §2.1.2]).
     ///
     /// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
-    TooManyBlocked,
+    /// [RFC 9204 §2.2.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.3
+    Connection(ConnectionError),
+    /// The section was read, and it is a message that is not valid HTTP. The
+    /// decoder has acknowledged it, if it required insertions.
+    Malformed(MalformedError),
+    /// The section is larger than the reader allows.
+    TooLarge,
 }
 
-impl DecodeFailure {
-    /// The failure of the connection that this one is, if it is: QPACK
-    /// could not decompress the section, so the state that both sides keep
-    /// for the connection cannot be trusted any more ([RFC 9204 §2.2.3]).
-    ///
-    /// [RFC 9204 §2.2.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.3
-    pub(crate) fn connection_error(&self) -> Option<ConnectionError> {
-        match self {
-            Self::Head(error) if !error.fails_connection() => None,
-            Self::Head(_) | Self::TooManyBlocked => {
-                Some(ConnectionError::FieldSectionDecompression)
+impl From<DecodeHeadError> for DecodeFailure {
+    fn from(error: DecodeHeadError) -> Self {
+        match error {
+            DecodeHeadError::TooLarge => Self::TooLarge,
+            error @ (DecodeHeadError::Prefix { .. }
+            | DecodeHeadError::FieldLine { .. }
+            | DecodeHeadError::InvalidReference { .. }) => {
+                Self::Connection(ConnectionError::FieldSectionDecompression {
+                    source: FieldSectionDecompressionError::new(error),
+                })
             }
         }
     }
@@ -104,9 +110,9 @@ impl QpackTables {
     /// # Errors
     ///
     /// [`EncoderInstructionError`] when the instruction does not fit.
-    pub(crate) fn apply_encoder_instruction<H: AsRef<[u8]>, M>(
+    pub(crate) fn apply_encoder_instruction<M>(
         &mut self,
-        instruction: &EncoderInstruction<EntryBytes, H, M>,
+        instruction: EncoderInstruction<EntryBytes, Vec<u8>, M>,
     ) -> Result<(), EncoderInstructionError> {
         self.decoder.apply(instruction)?;
         self.blocked.wake_ready(self.decoder.total_inserts());
@@ -137,15 +143,20 @@ impl QpackTables {
                 value,
                 required_insert_count,
             }) => {
-                self.blocked.unblock(stream);
-                if required_insert_count != 0
-                    && let Err(error) = self.instructions.acknowledge(stream, required_insert_count)
-                {
-                    closing.fail(ConnectionError::QpackDecoderBacklog {
-                        limit: error.maximum,
-                    });
-                }
+                self.finish_read(closing, stream, required_insert_count);
                 Poll::Ready(Ok(value))
+            }
+            // QPACK read the section to its end, so it is acknowledged like
+            // any other ([RFC 9204 §2.2.2.1]); the stream is then stopped,
+            // and its cancellation follows.
+            //
+            // [RFC 9204 §2.2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.1
+            Ok(Decoded::Malformed {
+                source,
+                required_insert_count,
+            }) => {
+                self.finish_read(closing, stream, required_insert_count);
+                Poll::Ready(Err(DecodeFailure::Malformed(source)))
             }
             Ok(Decoded::Blocked {
                 required_insert_count,
@@ -154,14 +165,28 @@ impl QpackTables {
                 .block(stream, required_insert_count, cx.waker())
             {
                 Ok(()) => Poll::Pending,
-                Err(TooManyBlockedStreamsError { .. }) => {
-                    Poll::Ready(Err(DecodeFailure::TooManyBlocked))
-                }
+                Err(TooManyBlockedStreamsError { maximum }) => Poll::Ready(Err(
+                    DecodeFailure::Connection(ConnectionError::TooManyBlockedStreams { maximum }),
+                )),
             },
             Err(error) => {
                 self.blocked.unblock(stream);
-                Poll::Ready(Err(DecodeFailure::Head(error)))
+                Poll::Ready(Err(error.into()))
             }
+        }
+    }
+
+    /// The section of `stream` was read: it is not blocked, and it is
+    /// acknowledged if it required insertions. That the instruction queue is
+    /// full fails the connection, in `closing`.
+    fn finish_read(&mut self, closing: &mut Closing, stream: StreamId, required_insert_count: u64) {
+        self.blocked.unblock(stream);
+        if required_insert_count != 0
+            && let Err(error) = self.instructions.acknowledge(stream, required_insert_count)
+        {
+            closing.fail(ConnectionError::QpackDecoderBacklog {
+                limit: error.maximum,
+            });
         }
     }
 
@@ -183,10 +208,19 @@ impl QpackTables {
     }
 
     /// The octets of the decoder instructions to write to the decoder stream
-    /// next, waiting for some.
+    /// next, waiting for some. The write is held up until
+    /// [`finish_instruction_write`](Self::finish_instruction_write): the
+    /// instructions queued meanwhile are limited.
     pub(crate) fn poll_instruction_octets(&mut self, cx: &Context<'_>) -> Poll<Vec<u8>> {
         let inserted = self.decoder.total_inserts();
         self.instructions.poll_octets(cx, inserted)
+    }
+
+    /// The octets that [`poll_instruction_octets`](Self::poll_instruction_octets)
+    /// gave are written: the instructions queued since are taken at the next
+    /// turn of the call that writes.
+    pub(crate) fn finish_instruction_write(&mut self) {
+        self.instructions.finish_write();
     }
 
     /// Wakes the streams that wait for the table, for the connection ended.
@@ -204,7 +238,7 @@ mod tests {
     use sakuya_var_int::VarInt;
 
     use super::*;
-    use crate::state::CloseReason;
+    use crate::{head::MalformedError, state::CloseReason};
 
     fn stream(number: u32) -> StreamId {
         StreamId::new(VarInt::from_u32(number * 4))
@@ -248,6 +282,69 @@ mod tests {
         // stream 8.
         assert_eq!(tables.poll_instruction_octets(&cx), Poll::Ready(vec![0x88]));
         assert_eq!(closing.reason, None);
+    }
+
+    #[test]
+    fn a_section_that_is_malformed_is_acknowledged_when_it_required_insertions() {
+        let mut tables = QpackTables::new();
+        let mut closing = Closing::default();
+        let cx = Context::from_waker(Waker::noop());
+        let read = tables.poll_decode(&mut closing, &cx, stream(1), |_| {
+            Ok(Decoded::<()>::Malformed {
+                source: MalformedError::MissingStatus,
+                required_insert_count: 1,
+            })
+        });
+        assert!(matches!(
+            read,
+            Poll::Ready(Err(DecodeFailure::Malformed(MalformedError::MissingStatus)))
+        ));
+        assert_eq!(tables.poll_instruction_octets(&cx), Poll::Ready(vec![0x84]));
+        // One that required none is not.
+        let read = tables.poll_decode(&mut closing, &cx, stream(2), |_| {
+            Ok(Decoded::<()>::Malformed {
+                source: MalformedError::MissingStatus,
+                required_insert_count: 0,
+            })
+        });
+        assert!(matches!(
+            read,
+            Poll::Ready(Err(DecodeFailure::Malformed(_)))
+        ));
+        tables.finish_instruction_write();
+        assert_eq!(tables.poll_instruction_octets(&cx), Poll::Pending);
+    }
+
+    #[test]
+    fn a_section_that_qpack_cannot_read_fails_the_connection_and_one_over_the_size_does_not() {
+        let mut tables = QpackTables::new();
+        let mut closing = Closing::default();
+        let cx = Context::from_waker(Waker::noop());
+        let read = tables.poll_decode(
+            &mut closing,
+            &cx,
+            stream(1),
+            |_| -> Result<Decoded<()>, _> {
+                Err(DecodeHeadError::Prefix {
+                    source: hatate_qpack::section::PrefixError::MissingInsertCount,
+                })
+            },
+        );
+        let Poll::Ready(Err(DecodeFailure::Connection(error))) = read else {
+            panic!("the connection fails");
+        };
+        assert!(matches!(
+            error,
+            ConnectionError::FieldSectionDecompression { .. }
+        ));
+        assert_eq!(error.clone(), error);
+        let read = tables.poll_decode(
+            &mut closing,
+            &cx,
+            stream(2),
+            |_| -> Result<Decoded<()>, _> { Err(DecodeHeadError::TooLarge) },
+        );
+        assert!(matches!(read, Poll::Ready(Err(DecodeFailure::TooLarge))));
     }
 
     #[test]

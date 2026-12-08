@@ -1,5 +1,8 @@
 //! How a connection ends, and the failures that end it or that a request of
 //! the application meets.
+use alloc::sync::Arc;
+use core::fmt;
+
 use hatate_wire::{
     error_code::ErrorCode,
     frame::{GoawayId, PushId},
@@ -134,16 +137,26 @@ pub enum ConnectionError {
     RequestWithoutHeaders,
     /// The field section of a message, a head or trailers, does not decode
     /// with the QPACK state of this endpoint ([RFC 9204 §2.2.3],
-    /// [RFC 9204 §4.5.1], [RFC 9204 §4.5.2]), or it is blocked on the dynamic
-    /// table when as many streams are as this endpoint allows
-    /// ([RFC 9204 §2.1.2]).
+    /// [RFC 9204 §4.5.1], [RFC 9204 §4.5.2]).
     ///
-    /// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
     /// [RFC 9204 §2.2.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.3
     /// [RFC 9204 §4.5.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1
     /// [RFC 9204 §4.5.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.2
     #[snafu(display("a field section of the peer cannot be decompressed"))]
-    FieldSectionDecompression,
+    FieldSectionDecompression {
+        /// Why it cannot.
+        source: FieldSectionDecompressionError,
+    },
+    /// More streams are blocked on the dynamic table, each with a field
+    /// section that waits for entries the peer's encoder has not sent, than
+    /// SETTINGS_QPACK_BLOCKED_STREAMS allows ([RFC 9204 §2.1.2]).
+    ///
+    /// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
+    #[snafu(display("more than {maximum} streams are blocked on the QPACK dynamic table"))]
+    TooManyBlockedStreams {
+        /// The number of blocked streams the setting allows.
+        maximum: usize,
+    },
     /// A response stream of the peer does not carry a HEADERS frame where
     /// one is due: the first frame, or the one after an informational
     /// response, is another frame ([RFC 9114 §4.1]).
@@ -180,15 +193,16 @@ pub enum ConnectionError {
         source: EncoderInstructionError,
     },
     /// The instructions of this endpoint's decoder pile up unwritten on the
-    /// QPACK decoder stream ([RFC 9204 §4.4]): the peer lets no more of them
-    /// through while it goes on opening streams, which this endpoint takes
-    /// as too much load ([RFC 9114 §8.1]).
+    /// QPACK decoder stream ([RFC 9204 §4.4]): a write to it is held up, the
+    /// peer not giving the stream room, while the peer goes on opening
+    /// streams, which this endpoint takes as too much load
+    /// ([RFC 9114 §8.1]).
     ///
     /// [RFC 9114 §8.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1
     /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
     #[snafu(display("more than {limit} instructions of the QPACK decoder wait to be written"))]
     QpackDecoderBacklog {
-        /// The most instructions that may wait.
+        /// The most instructions that may wait while a write is held up.
         limit: usize,
     },
     /// The QPACK decoder stream of the peer failed.
@@ -222,7 +236,9 @@ impl ConnectionError {
             | Self::ResponseWithoutHeaders
             | Self::FrameAfterTrailers
             | Self::FrameInTunnel => ErrorCode::H3_FRAME_UNEXPECTED,
-            Self::FieldSectionDecompression => QpackErrorCode::DecompressionFailed.into(),
+            Self::FieldSectionDecompression { .. } | Self::TooManyBlockedStreams { .. } => {
+                QpackErrorCode::DecompressionFailed.into()
+            }
             Self::DuplicateStream { .. } => ErrorCode::H3_STREAM_CREATION_ERROR,
             Self::LocalStreamClosed { .. } => ErrorCode::H3_CLOSED_CRITICAL_STREAM,
             Self::PushNotAllowed
@@ -384,3 +400,54 @@ impl MalformedMessageError {
         Self { source }
     }
 }
+
+/// A field section that QPACK cannot read with the state of this endpoint: its
+/// prefix is not valid for the dynamic table, a field line is not valid, or a
+/// line refers to a dynamic table entry that it may not use ([RFC 9204
+/// §2.2.3], [RFC 9204 §4.5.1], [RFC 9204 §4.5.2]). The failure of QPACK is in
+/// the source chain, for the log.
+///
+/// An error is equal to itself and to its clones: the failures that QPACK
+/// reports are not compared with one another.
+///
+/// [RFC 9204 §2.2.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.3
+/// [RFC 9204 §4.5.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1
+/// [RFC 9204 §4.5.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.2
+#[derive(Clone, Debug)]
+pub struct FieldSectionDecompressionError {
+    /// The failure of the section: one that QPACK reports, never the size of
+    /// the section.
+    source: Arc<crate::head::DecodeHeadError>,
+}
+
+impl FieldSectionDecompressionError {
+    pub(crate) fn new(source: crate::head::DecodeHeadError) -> Self {
+        debug_assert!(
+            !matches!(source, crate::head::DecodeHeadError::TooLarge),
+            "a section over the size is not a failure of QPACK"
+        );
+        Self {
+            source: Arc::new(source),
+        }
+    }
+}
+
+impl fmt::Display for FieldSectionDecompressionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("QPACK cannot read the field section")
+    }
+}
+
+impl core::error::Error for FieldSectionDecompressionError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&*self.source)
+    }
+}
+
+impl PartialEq for FieldSectionDecompressionError {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source)
+    }
+}
+
+impl Eq for FieldSectionDecompressionError {}

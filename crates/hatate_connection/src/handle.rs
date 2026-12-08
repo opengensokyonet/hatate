@@ -279,7 +279,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// the identifier from one frame to the next. Only the frame asked for
     /// last is sent if several are asked for before the control stream takes
     /// them. The frame is written once the connection has opened its control
-    /// stream and both QPACK streams, which a peer that lets it open three
+    /// stream and its QPACK encoder stream, which a peer that lets it open two
     /// unidirectional streams allows ([RFC 9114 §6.2]); until then it waits.
     ///
     /// # Errors

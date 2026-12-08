@@ -15,6 +15,7 @@ use super::{ReadRequest, Refusal, refuse};
 use crate::{
     head,
     message::maximum_section_size,
+    qpack_table::DecodeFailure,
     quic::{QuicLayer, StreamId},
     state::RequestFrames,
     structure::{RequestStream, WakePriority},
@@ -26,7 +27,8 @@ use crate::{
 /// A section that needs entries the dynamic table has not received waits, as
 /// a blocked stream, for the insertions ([RFC 9204 §2.2.1]); the table wakes
 /// the call when they arrive. The head that is read is acknowledged to the
-/// peer's encoder ([RFC 9204 §4.4.1]).
+/// peer's encoder ([RFC 9204 §4.4.1]), and so is one that makes a malformed
+/// message ([RFC 9204 §2.2.2.1]), before the stream is turned away.
 ///
 /// A section QPACK cannot decompress, or one that leaves more streams blocked
 /// than the connection allows, fails the connection; a head that is no valid
@@ -36,6 +38,7 @@ use crate::{
 ///
 /// [RFC 8441 §4]: https://www.rfc-editor.org/rfc/rfc8441.html#section-4
 /// [RFC 9204 §2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.1
+/// [RFC 9204 §2.2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.1
 /// [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
 /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
 pub(super) async fn decode_head<Y, W>(
@@ -72,16 +75,16 @@ where
             Err(refuse::<Y>(frames, ErrorCode::H3_MESSAGE_ERROR))
         }
         Ok(head) => Ok((frames, head)),
-        Err(failure) => match failure.connection_error() {
-            Some(error) => {
-                frames.into_io().done();
-                Err(Refusal::Connection(error))
-            }
-            // A section over the limit is malformed, as a payload over the
-            // limit of the payloads is ([RFC 9114 §10.5.1]).
-            //
-            // [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
-            None => Err(refuse::<Y>(frames, ErrorCode::H3_MESSAGE_ERROR)),
-        },
+        Err(DecodeFailure::Connection(error)) => {
+            frames.into_io().done();
+            Err(Refusal::Connection(error))
+        }
+        // A section over the limit is malformed, as a payload over the limit
+        // of the payloads is ([RFC 9114 §10.5.1]).
+        //
+        // [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
+        Err(DecodeFailure::Malformed(_) | DecodeFailure::TooLarge) => {
+            Err(refuse::<Y>(frames, ErrorCode::H3_MESSAGE_ERROR))
+        }
     }
 }

@@ -800,11 +800,15 @@ mod tests {
         // largest capacity (4096, 128 entries) can have encoded.
         let _stream = played.request(&headers_frame(&[0xff, 0x02, 0x00, 0x80]));
         assert!(played.settle());
-        assert_eq!(
-            played.end,
-            Some(ConnectionEnd::Failed {
-                error: ConnectionError::FieldSectionDecompression
-            })
+        assert!(
+            matches!(
+                played.end,
+                Some(ConnectionEnd::Failed {
+                    error: ConnectionError::FieldSectionDecompression { .. }
+                })
+            ),
+            "{:?}",
+            played.end
         );
         assert_eq!(
             played.closed_with(),

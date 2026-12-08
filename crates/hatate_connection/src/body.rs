@@ -184,8 +184,10 @@ enum Stage {
 /// not, for the request is abandoned ([RFC 9114 §4.1.1]). The response body of
 /// a client stops the server with H3_REQUEST_CANCELLED, for the client does
 /// not want it any more ([RFC 9114 §4.1.1]). It also tells the peer's QPACK
-/// encoder that the stream is no longer read, as it does when the stream
-/// fails or the peer resets it ([RFC 9204 §4.4.2]).
+/// encoder that the stream is no longer read ([RFC 9204 §4.4.2]); a reader
+/// that stops reading by itself, because the stream failed or the peer
+/// reset it, or because the message is not valid, tells it then and not when
+/// it is dropped.
 ///
 /// # Cancellation
 ///
@@ -383,21 +385,19 @@ impl<S: SharedConnection> BodyReader<S> {
                 self.trailers = Some(trailers);
                 Ok(())
             }
+            Ok(Err(DecodeFailure::Connection(error))) => Err(self.fail_connection(error)),
+            // Trailers over the limit are malformed, as the payload over
+            // the limit is ([RFC 9114 §10.5.1]).
+            //
+            // [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
             Ok(Err(failure)) => {
-                if let Some(error) = failure.connection_error() {
-                    return Err(self.fail_connection(error));
-                }
-                // Trailers over the limit are malformed, as the payload over
-                // the limit is ([RFC 9114 §10.5.1]).
-                //
-                // [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
                 let failure = match failure {
-                    DecodeFailure::Head(head::DecodeHeadError::Malformed { source }) => {
-                        BodyReadError::MalformedTrailers {
-                            source: MalformedMessageError::new(source),
-                        }
+                    DecodeFailure::Malformed(source) => BodyReadError::MalformedTrailers {
+                        source: MalformedMessageError::new(source),
+                    },
+                    DecodeFailure::Connection(_) | DecodeFailure::TooLarge => {
+                        BodyReadError::TrailersTooLarge
                     }
-                    _ => BodyReadError::TrailersTooLarge,
                 };
                 Err(self.stop_stream(ErrorCode::H3_MESSAGE_ERROR, failure))
             }
@@ -425,6 +425,9 @@ impl<S: SharedConnection> BodyReader<S> {
         if let Some(frames) = self.frames.take() {
             frames.into_io().stop(code);
         }
+        // This endpoint reads the stream no more, whether the application
+        // drops the reader or not.
+        self.cancellation.cancel_now();
         failure
     }
 
@@ -434,6 +437,12 @@ impl<S: SharedConnection> BodyReader<S> {
         if let Some(frames) = self.frames.take() {
             frames.into_io().done();
         }
+        // The peer reset the stream, which its encoder is told of
+        // ([RFC 9204 §2.2.2.2]), whether the application drops the reader or
+        // not.
+        //
+        // [RFC 9204 §2.2.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2
+        self.cancellation.cancel_now();
         stream_read_failure(&self.shared)
     }
 

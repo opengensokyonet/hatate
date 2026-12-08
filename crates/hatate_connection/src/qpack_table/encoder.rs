@@ -54,7 +54,7 @@ impl EncoderTable {
         not(test),
         expect(
             dead_code,
-            reason = "read by the decoding of field sections, which comes later"
+            reason = "read by this endpoint's encoder once it refers to the dynamic table, which comes later"
         )
     )]
     pub(crate) const fn inserted(&self) -> u64 {
@@ -68,7 +68,7 @@ impl EncoderTable {
         not(test),
         expect(
             dead_code,
-            reason = "read by the decoding of field sections, which comes later"
+            reason = "read by this endpoint's encoder once it refers to the dynamic table, which comes later"
         )
     )]
     pub(crate) const fn known_received(&self) -> u64 {

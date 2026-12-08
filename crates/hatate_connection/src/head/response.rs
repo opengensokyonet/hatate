@@ -3,7 +3,7 @@
 use super::section::{Lines, MessageKind, PseudoHeaders, Section, read_section};
 use super::{
     DecodeHeadError, Decoded, InvalidContentLengthSnafu, InvalidStatusSnafu, MalformedError,
-    MalformedSnafu, MissingStatusSnafu,
+    MissingStatusSnafu,
 };
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::section::DynamicTable;
@@ -23,8 +23,9 @@ pub(crate) fn decode_response_head(
     maximum_size: usize,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<ResponseHead>, DecodeHeadError> {
-    read_section(payload, maximum_size, MessageKind::Response, table)?.and_then(
-        |Section { pseudo, fields }| response_head(pseudo, fields).context(MalformedSnafu),
+    Ok(
+        read_section(payload, maximum_size, MessageKind::Response, table)?
+            .try_map(|Section { pseudo, fields }| response_head(pseudo, fields)),
     )
 }
 

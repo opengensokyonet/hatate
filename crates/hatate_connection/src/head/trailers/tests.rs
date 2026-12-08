@@ -1,6 +1,6 @@
+use super::super::MalformedError;
 use super::super::test_support::decode_trailers;
-use super::super::test_support::{fields, section};
-use super::super::{DecodeHeadError, MalformedError};
+use super::super::test_support::{StaticError, fields, section};
 use super::encode_trailers;
 use bytes::{Bytes, BytesMut};
 use iku_semantics::field::FieldSection;
@@ -9,7 +9,7 @@ const LIMIT: usize = 16384;
 
 fn malformed(lines: &[(&str, &str)]) -> MalformedError {
     match decode_trailers(section(lines), LIMIT) {
-        Err(DecodeHeadError::Malformed { source }) => source,
+        Err(StaticError::Malformed(source)) => source,
         other => panic!("expected malformed trailers, got {other:?}"),
     }
 }

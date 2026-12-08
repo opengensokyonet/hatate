@@ -103,8 +103,11 @@ pub(super) struct Section {
 ///
 /// The whole section is read, also after a line breaks a rule of HTTP, so
 /// that a failure of QPACK further on is the failure that is reported: it is
-/// the more serious one. A section that needs entries the table has not
-/// received is [blocked](Decoded::Blocked), and no line of it is read.
+/// the more serious one. A section that QPACK read to its end and whose lines
+/// break a rule of HTTP is [malformed](Decoded::Malformed), with the
+/// Required Insert Count that the decoder acknowledges. A section that needs
+/// entries the table has not received is [blocked](Decoded::Blocked), and no
+/// line of it is read.
 pub(super) fn read_section(
     payload: Bytes,
     maximum_size: usize,
@@ -136,13 +139,16 @@ pub(super) fn read_section(
                 accept_line(line, field, kind, &mut seen_field, &mut pseudo, &mut fields).err();
         }
     }
-    match malformed {
-        Some(source) => Err(DecodeHeadError::Malformed { source }),
-        None => Ok(Decoded::Ready {
+    Ok(match malformed {
+        Some(source) => Decoded::Malformed {
+            source,
+            required_insert_count,
+        },
+        None => Decoded::Ready {
             value: Section { pseudo, fields },
             required_insert_count,
-        }),
-    }
+        },
+    })
 }
 
 /// The failure of reading one field line.
@@ -153,7 +159,7 @@ fn decode_error(error: ReadError) -> DecodeHeadError {
         // by the section limit first: each line has charged its 32 octets
         // before its literals are read, so the two limits never tie.
         ReadError::SectionTooLarge => DecodeHeadError::TooLarge,
-        ReadError::Reference { source } => DecodeHeadError::DynamicReference { source },
+        ReadError::Reference { source } => DecodeHeadError::InvalidReference { source },
     }
 }
 

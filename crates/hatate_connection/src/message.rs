@@ -308,12 +308,14 @@ pub(crate) async fn decode_section<S: SharedConnection, T>(
     poll_fn(|cx| shared.with(|driver| driver.poll_decode_section(cx, stream, &decode))).await
 }
 
-/// Tells the peer's QPACK encoder, when dropped, that this endpoint stopped
-/// reading a request stream, or that the peer reset it ([RFC 9204
-/// §2.2.2.2], [RFC 9204 §4.4.2]): the reader of the stream holds one until
-/// the stream ended, or the connection is failing, and drops it with the
-/// reader; whatever stops the reading of the stream, the writer of the
-/// instruction is told. It also removes the stream from the blocked ones.
+/// Tells the peer's QPACK encoder that this endpoint stopped reading a
+/// request stream, or that the peer reset it ([RFC 9204 §2.2.2.2], [RFC 9204
+/// §4.4.2]): the reader of the stream holds one until the stream ended, or the
+/// connection is failing. The reader tells it with [`cancel_now`] when it
+/// gives up reading; a reader that is dropped without that tells it when it
+/// drops this. It also removes the stream from the blocked ones.
+///
+/// [`cancel_now`]: Self::cancel_now
 ///
 /// [RFC 9204 §2.2.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2
 /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
@@ -344,13 +346,21 @@ impl<S: SharedConnection> CancelOnDrop<S> {
     pub(crate) const fn disarm(&mut self) {
         self.armed = false;
     }
+
+    /// The reading of the stream is given up now, though the reader is not
+    /// dropped yet: tells the encoder, and removes the stream from the
+    /// blocked ones. Dropping this tells nothing more.
+    pub(crate) fn cancel_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let stream = self.stream;
+            self.shared.with(|driver| driver.cancel_stream(stream));
+        }
+    }
 }
 
 impl<S: SharedConnection> Drop for CancelOnDrop<S> {
     fn drop(&mut self) {
-        if self.armed {
-            let stream = self.stream;
-            self.shared.with(|driver| driver.cancel_stream(stream));
-        }
+        self.cancel_now();
     }
 }

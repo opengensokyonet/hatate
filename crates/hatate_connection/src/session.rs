@@ -247,8 +247,9 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, Connection<Y>>
 /// instructions are the ones the readers of the request streams queue and the
 /// Insert Count Increment the insertions call for; they are written in the
 /// order they were queued. This call writes on its own, so that a peer that
-/// leaves the decoder stream without room holds up nothing else; what then
-/// piles up is limited ([`QpackDecoderBacklog`]).
+/// leaves the decoder stream without room holds up nothing else; what piles
+/// up while a write is held up, or the stream is yet to be opened, is limited
+/// ([`QpackDecoderBacklog`]).
 ///
 /// When the stream cannot be opened or written, the connection fails with
 /// H3_CLOSED_CRITICAL_STREAM, as for the other streams of this endpoint;
@@ -319,6 +320,10 @@ async fn run_send_decoder_instructions<
         })
         .await;
         write_to(&mut stream, kind, octets).await?;
+        host.with(|mut view| {
+            let list_pat![_, _, tables, _] = view.needs();
+            tables.finish_instruction_write();
+        });
     }
 }
 

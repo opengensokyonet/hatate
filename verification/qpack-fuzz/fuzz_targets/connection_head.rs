@@ -1,8 +1,8 @@
 //! Read arbitrary field sections as request heads, response heads and
 //! trailers, and check what comes of them: no panic; a head that was read
 //! writes back to a section that reads as the same head against the empty
-//! table; a head that was read has a section no larger than the limit, by an
-//! independent count of the decoded lines.
+//! table; a head that was read, or whose message is malformed, has a section
+//! no larger than the limit, by an independent count of the decoded lines.
 //!
 //! The input is `[kind, limit (2 octets), mode, ...]`. The kind is taken
 //! modulo 3: request, response, trailers. Mode 0 reads the rest as a section
@@ -87,11 +87,18 @@ fn independent_size<T: DynamicTable<Bytes = Bytes>>(payload: &[u8], table: &T) -
 
 fn check(kind: HeadKind, limit: usize, payload: &[u8], table: &(impl DynamicTable<Bytes = Bytes> + Sized)) {
     let outcome = decode_head(kind, Bytes::copy_from_slice(payload), limit, table);
-    let HeadOutcome::Ready { head, .. } = outcome else {
-        return;
+    let head = match outcome {
+        HeadOutcome::Ready { head, .. } => Some(head),
+        // A section whose message is malformed was read all the same: it
+        // decodes, and within the limit.
+        HeadOutcome::Malformed { .. } => None,
+        _ => return,
     };
     let size = independent_size(payload, table).expect("a head was read from a section that does not decode");
     assert!(size <= limit as u128, "size {size} over limit {limit}");
+    let Some(head) = head else {
+        return;
+    };
 
     let mut written = BytesMut::new();
     encode_head(&head, &mut written);

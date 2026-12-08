@@ -1,6 +1,6 @@
+use super::super::MalformedError;
 use super::super::test_support::decode_response_head;
-use super::super::test_support::{fields, section};
-use super::super::{DecodeHeadError, MalformedError};
+use super::super::test_support::{StaticError, fields, section};
 use super::encode_response_head;
 use bytes::{Bytes, BytesMut};
 use iku_semantics::head::ResponseHead;
@@ -10,7 +10,7 @@ const LIMIT: usize = 16384;
 
 fn malformed(lines: &[(&str, &str)]) -> MalformedError {
     match decode_response_head(section(lines), LIMIT) {
-        Err(DecodeHeadError::Malformed { source }) => source,
+        Err(StaticError::Malformed(source)) => source,
         other => panic!("expected a malformed response, got {other:?}"),
     }
 }

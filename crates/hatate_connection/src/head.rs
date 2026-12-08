@@ -5,10 +5,10 @@
 //! A section is read against the dynamic table of the decoder, which the
 //! caller gives, and written in the static mode of `hatate_qpack`: this
 //! endpoint's encoder refers to the static table only, so the prefix is zero
-//! and the lines are literals or static references. What is read is checked against the rules of RFC 9114 §4.1.2 that a single
-//! section can break; the rules that relate the message to its stream
-//! (the length of the content, the order of the frames) belong to the
-//! readers of the stream.
+//! and the lines are literals or static references. What is read is checked
+//! against the rules of RFC 9114 §4.1.2 that a single section can break; the
+//! rules that relate the message to its stream (the length of the content,
+//! the order of the frames) belong to the readers of the stream.
 //!
 //! - [`request`]: a request head, with the rules of RFC 9114 §4.3.1, §4.4 and
 //!   RFC 9220 §3.
@@ -50,7 +50,13 @@ pub(crate) use trailers::{decode_trailers, encode_trailers};
 /// A field section read against the dynamic table, as the head or the
 /// trailers of a message: its value if the table has the entries the section
 /// requires, or the number of insertions that it waits for.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// A section whose message is malformed was read all the same: QPACK has
+/// decompressed it, and the decoder acknowledges it as it does any other
+/// ([RFC 9204 §2.2.2.1]).
+///
+/// [RFC 9204 §2.2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.1
+#[derive(Debug)]
 pub(crate) enum Decoded<T> {
     /// The section was read.
     Ready {
@@ -62,6 +68,15 @@ pub(crate) enum Decoded<T> {
         ///
         /// [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
         /// [RFC 9204 §4.5.1.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1.1
+        required_insert_count: u64,
+    },
+    /// The section was read, and the message it makes is not valid HTTP
+    /// (RFC 9114 §4.1.2).
+    Malformed {
+        /// The rule it breaks.
+        source: MalformedError,
+        /// The Required Insert Count of the section, as for
+        /// [`Ready`](Self::Ready).
         required_insert_count: u64,
     },
     /// The table has fewer insertions than the section requires
@@ -76,17 +91,31 @@ pub(crate) enum Decoded<T> {
 
 impl<T> Decoded<T> {
     /// What the section is, made into something else by `make`, which can
-    /// fail: the failure is not blocking.
-    pub(crate) fn and_then<U, E>(
+    /// fail: the message is then malformed, and the section was read all the
+    /// same.
+    pub(crate) fn try_map<U>(
         self,
-        make: impl FnOnce(T) -> Result<U, E>,
-    ) -> Result<Decoded<U>, E> {
-        Ok(match self {
+        make: impl FnOnce(T) -> Result<U, MalformedError>,
+    ) -> Decoded<U> {
+        match self {
             Self::Ready {
                 value,
                 required_insert_count,
-            } => Decoded::Ready {
-                value: make(value)?,
+            } => match make(value) {
+                Ok(value) => Decoded::Ready {
+                    value,
+                    required_insert_count,
+                },
+                Err(source) => Decoded::Malformed {
+                    source,
+                    required_insert_count,
+                },
+            },
+            Self::Malformed {
+                source,
+                required_insert_count,
+            } => Decoded::Malformed {
+                source,
                 required_insert_count,
             },
             Self::Blocked {
@@ -94,7 +123,7 @@ impl<T> Decoded<T> {
             } => Decoded::Blocked {
                 required_insert_count,
             },
-        })
+        }
     }
 }
 
@@ -102,13 +131,13 @@ impl<T> Decoded<T> {
 /// message.
 ///
 /// A section that QPACK cannot read ([`Prefix`](Self::Prefix),
-/// [`FieldLine`](Self::FieldLine), [`DynamicReference`](Self::DynamicReference))
+/// [`FieldLine`](Self::FieldLine), [`InvalidReference`](Self::InvalidReference))
 /// is an error of the connection, QPACK_DECOMPRESSION_FAILED (RFC 9204
-/// §2.2.3, §4.5.1, §4.5.2); a [malformed](Self::Malformed) message is an error
-/// of its stream, H3_MESSAGE_ERROR (RFC 9114 §4.1.2). A section over the size
-/// that the reader allows is neither: the reader of the stream decides what
-/// it calls for, because it differs between a request and a response (RFC
-/// 9114 §4.2.2).
+/// §2.2.3, §4.5.1, §4.5.2). A section over the size that the reader allows is
+/// not: the reader of the stream decides what it calls for, because it
+/// differs between a request and a response (RFC 9114 §4.2.2). A section that
+/// QPACK reads and whose message is malformed is not a failure of this kind
+/// ([`Decoded::Malformed`]): it is read, and acknowledged.
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(self)))]
 pub(crate) enum DecodeHeadError {
@@ -127,9 +156,11 @@ pub(crate) enum DecodeHeadError {
         source: field_line::ReadError,
     },
     /// A field line refers to an entry of the dynamic table that the section
-    /// may not refer to (RFC 9204 §2.2.3, §3.2.5, §4.5.2).
-    #[snafu(display("a field line refers to the dynamic table"))]
-    DynamicReference {
+    /// may not use: one that is evicted, not yet received, or not below the
+    /// Required Insert Count, or an index that counts below zero (RFC 9204
+    /// §2.2.3, §3.2.5, §4.5.2).
+    #[snafu(display("a field line refers to a dynamic table entry it may not use"))]
+    InvalidReference {
         /// The rule that the reference breaks.
         source: ReferenceError,
     },
@@ -137,38 +168,18 @@ pub(crate) enum DecodeHeadError {
     /// each field line (RFC 9114 §4.2.2).
     #[snafu(display("the field section is larger than allowed"))]
     TooLarge,
-    /// The section is valid QPACK, and the message that it makes is not
-    /// valid HTTP (RFC 9114 §4.1.2).
-    #[snafu(display("the message is malformed"))]
-    Malformed {
-        /// The rule it breaks.
-        source: MalformedError,
-    },
-}
-
-impl DecodeHeadError {
-    /// Whether the failure ends the connection and not only the stream: QPACK
-    /// could not read the section, so the state that both sides keep for the
-    /// connection cannot be trusted any more (RFC 9204 §2.2.3).
-    pub(crate) fn fails_connection(&self) -> bool {
-        matches!(
-            self,
-            Self::Prefix { .. } | Self::FieldLine { .. } | Self::DynamicReference { .. }
-        )
-    }
 }
 
 /// The code of the failure: QPACK_DECOMPRESSION_FAILED for a section that QPACK
-/// cannot read, H3_MESSAGE_ERROR for a malformed message, and none for a
-/// section that is too large, which the reader of the stream answers.
+/// cannot read, and none for a section that is too large, which the reader of
+/// the stream answers.
 impl ErrorCodeOf<ErrorCode> for DecodeHeadError {
     fn error_code(&self) -> Option<ErrorCode> {
         match self {
-            Self::Prefix { .. } | Self::FieldLine { .. } | Self::DynamicReference { .. } => {
+            Self::Prefix { .. } | Self::FieldLine { .. } | Self::InvalidReference { .. } => {
                 Some(QpackErrorCode::DecompressionFailed.into())
             }
             Self::TooLarge => None,
-            Self::Malformed { .. } => Some(ErrorCode::H3_MESSAGE_ERROR),
         }
     }
 }

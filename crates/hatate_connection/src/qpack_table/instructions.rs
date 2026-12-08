@@ -6,6 +6,12 @@
 //! Increment is not queued: it is made when the instructions are taken, from
 //! the insertions the encoder has not been told of.
 //!
+//! The queue is limited only while the call that writes is held up: while it
+//! waits for the stream to open or for the peer to give the stream room to
+//! write ([`DecoderInstructions::finish_write`]). Otherwise the instructions
+//! queued since its last turn are taken at its next one, however many they
+//! are.
+//!
 //! [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
 use alloc::{collections::VecDeque, vec::Vec};
 use core::{
@@ -27,9 +33,9 @@ use snafu::Snafu;
 
 use crate::quic::StreamId;
 
-/// More instructions wait to be written than the connection puts up with:
-/// the peer does not let the decoder stream drain while it keeps opening
-/// streams.
+/// More instructions wait to be written than the connection puts up with,
+/// while the write of the earlier ones is held up: the peer does not let the
+/// decoder stream drain while it keeps opening streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(display("more than {maximum} decoder instructions wait to be written"))]
 pub(crate) struct DecoderBacklogError {
@@ -54,6 +60,18 @@ enum Queued {
     Cancellation { stream: StreamId },
 }
 
+/// Where the call that writes the instructions is.
+#[derive(Debug)]
+enum Writer {
+    /// It has not opened the stream, or it has taken the octets of the
+    /// instructions and has not finished writing them: the peer may be
+    /// holding it up.
+    Busy,
+    /// It waits for instructions, and takes the ones queued at its next
+    /// turn; the waker is there until it is woken.
+    Waiting(Option<Waker>),
+}
+
 /// The instructions of the decoder that wait to be written, and how many
 /// insertions the encoder has been told of.
 #[derive(Debug)]
@@ -66,23 +84,24 @@ pub(crate) struct DecoderInstructions {
     ///
     /// [RFC 9204 §2.1.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.4
     told: u64,
-    /// The call that writes the instructions, waiting for some.
-    waker: Option<Waker>,
+    /// The call that writes the instructions.
+    writer: Writer,
 }
 
 impl DecoderInstructions {
-    /// No instruction waits, and `maximum` may.
+    /// No instruction waits, and `maximum` may while the write is held up.
+    /// The call that writes starts busy, for it has the stream to open.
     pub(crate) const fn new(maximum: usize) -> Self {
         Self {
             maximum,
             queue: VecDeque::new(),
             told: 0,
-            waker: None,
+            writer: Writer::Busy,
         }
     }
 
     fn push(&mut self, instruction: Queued) -> Result<(), DecoderBacklogError> {
-        if self.queue.len() >= self.maximum {
+        if matches!(self.writer, Writer::Busy) && self.queue.len() >= self.maximum {
             return Err(DecoderBacklogError {
                 maximum: self.maximum,
             });
@@ -126,15 +145,28 @@ impl DecoderInstructions {
     /// Wakes the call that writes: there is something to write, or there may
     /// be, as the table received insertions.
     pub(crate) fn wake(&mut self) {
-        if let Some(waker) = self.waker.take() {
+        if let Writer::Waiting(waker) = &mut self.writer
+            && let Some(waker) = waker.take()
+        {
             waker.wake();
         }
+    }
+
+    /// The call that writes is done with the octets it took: it is not held
+    /// up any more, and the instructions queued since are taken at its next
+    /// turn.
+    pub(crate) fn finish_write(&mut self) {
+        self.writer = Writer::Waiting(None);
     }
 
     /// The octets of the instructions to write next, once there are any: the
     /// queued ones in order, and then an Insert Count Increment for the
     /// `inserted` insertions of the table that the encoder was not told of
     /// ([RFC 9204 §4.4.3]).
+    ///
+    /// The octets are taken for a write that is held up until
+    /// [`finish_write`](Self::finish_write); the instructions queued meanwhile
+    /// are limited.
     ///
     /// [RFC 9204 §4.4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.3
     pub(crate) fn poll_octets(&mut self, cx: &Context<'_>, inserted: u64) -> Poll<Vec<u8>> {
@@ -168,12 +200,13 @@ impl DecoderInstructions {
             ));
         }
         if instructions.is_empty() {
-            match &mut self.waker {
-                Some(waker) => waker.clone_from(cx.waker()),
-                None => self.waker = Some(cx.waker().clone()),
+            match &mut self.writer {
+                Writer::Waiting(Some(waker)) => waker.clone_from(cx.waker()),
+                writer => *writer = Writer::Waiting(Some(cx.waker().clone())),
             }
             return Poll::Pending;
         }
+        self.writer = Writer::Busy;
         let mut octets = Vec::new();
         octets
             .sync_write_instructions_unpin(instructions)
@@ -262,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn more_instructions_than_the_maximum_do_not_queue() {
+    fn more_instructions_than_the_maximum_do_not_queue_while_the_write_is_held_up() {
         let mut instructions = DecoderInstructions::new(2);
         instructions.cancel(stream(0)).unwrap();
         instructions.cancel(stream(4)).unwrap();
@@ -271,6 +304,44 @@ mod tests {
             Err(DecoderBacklogError { maximum: 2 })
         );
         assert_eq!(octets(&mut instructions, 0), Some(vec![0x40, 0x44]));
+        // The octets that were taken are not written yet: the two that
+        // queue meanwhile fill the queue.
         instructions.cancel(stream(8)).unwrap();
+        instructions.cancel(stream(12)).unwrap();
+        assert_eq!(
+            instructions.cancel(stream(16)),
+            Err(DecoderBacklogError { maximum: 2 })
+        );
+        instructions.finish_write();
+        assert_eq!(octets(&mut instructions, 0), Some(vec![0x48, 0x4c]));
+    }
+
+    #[test]
+    fn more_instructions_than_the_maximum_queue_while_nothing_is_held_up() {
+        let mut instructions = DecoderInstructions::new(2);
+        // The call that writes waits for instructions: it is not held up.
+        assert_eq!(octets(&mut instructions, 0), None);
+        for number in 0..5 {
+            instructions.cancel(stream(number * 4)).unwrap();
+        }
+        assert_eq!(
+            octets(&mut instructions, 0),
+            Some(vec![0x40, 0x44, 0x48, 0x4c, 0x50])
+        );
+        // It is held up again once it has taken the octets, until it has
+        // written them.
+        instructions.cancel(stream(24)).unwrap();
+        instructions.cancel(stream(28)).unwrap();
+        assert!(instructions.cancel(stream(32)).is_err());
+        instructions.finish_write();
+        assert_eq!(octets(&mut instructions, 0), Some(vec![0x58, 0x5c]));
+    }
+
+    #[test]
+    fn the_stream_that_is_yet_to_be_opened_holds_up_the_write() {
+        let mut instructions = DecoderInstructions::new(2);
+        instructions.cancel(stream(0)).unwrap();
+        instructions.cancel(stream(4)).unwrap();
+        assert!(instructions.cancel(stream(8)).is_err());
     }
 }

@@ -25,7 +25,7 @@ use crate::quic::StreamId;
 #[snafu(display("more than {maximum} streams are blocked"))]
 pub(crate) struct TooManyBlockedStreamsError {
     /// The number of streams the setting allows.
-    maximum: usize,
+    pub(crate) maximum: usize,
 }
 
 /// A stream whose section is blocked.

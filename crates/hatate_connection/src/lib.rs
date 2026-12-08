@@ -68,9 +68,11 @@ pub(crate) const MAXIMUM_BLOCKED_STREAMS: sakuya_var_int::VarInt =
     sakuya_var_int::VarInt::from_u32(16);
 
 /// The most instructions of this endpoint's decoder that wait to be written
-/// to the QPACK decoder stream. A peer that gives the stream no room to write
-/// while it keeps opening streams makes the instructions pile up, and the
-/// connection fails with H3_EXCESSIVE_LOAD when they pass this.
+/// to the QPACK decoder stream while a write is held up. A peer that gives
+/// the stream no room to write while it keeps opening streams makes the
+/// instructions pile up, and the connection fails with H3_EXCESSIVE_LOAD when
+/// they pass this; while nothing is held up, the call that writes takes
+/// whatever was queued at its next turn.
 pub(crate) const MAXIMUM_PENDING_DECODER_INSTRUCTIONS: usize = 1024;
 
 /// The largest field section this endpoint takes, which

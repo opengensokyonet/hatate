@@ -43,12 +43,11 @@ pub enum HeadFailure {
     Prefix,
     /// A field line cannot be read.
     FieldLine,
-    /// A field line refers to an entry that the section may not refer to.
-    DynamicReference,
+    /// A field line refers to a dynamic table entry that the section may not
+    /// use.
+    InvalidReference,
     /// The section is larger than the limit.
     TooLarge,
-    /// The message is malformed.
-    Malformed,
 }
 
 /// The result of reading a field section against a table.
@@ -70,6 +69,11 @@ pub enum HeadOutcome {
         /// The insertions the section requires.
         required_insert_count: u64,
     },
+    /// The section was read, and its lines are not a message of this kind.
+    Malformed {
+        /// The Required Insert Count of the section.
+        required_insert_count: u64,
+    },
     /// The section cannot be read as a head of this kind.
     Failed(HeadFailure),
 }
@@ -79,9 +83,8 @@ impl From<&DecodeHeadError> for HeadFailure {
         match error {
             DecodeHeadError::Prefix { .. } => Self::Prefix,
             DecodeHeadError::FieldLine { .. } => Self::FieldLine,
-            DecodeHeadError::DynamicReference { .. } => Self::DynamicReference,
+            DecodeHeadError::InvalidReference { .. } => Self::InvalidReference,
             DecodeHeadError::TooLarge => Self::TooLarge,
-            DecodeHeadError::Malformed { .. } => Self::Malformed,
         }
     }
 }
@@ -96,6 +99,12 @@ fn outcome<T>(
             required_insert_count,
         }) => HeadOutcome::Ready {
             head: wrap(value),
+            required_insert_count,
+        },
+        Ok(Decoded::Malformed {
+            required_insert_count,
+            ..
+        }) => HeadOutcome::Malformed {
             required_insert_count,
         },
         Ok(Decoded::Blocked {

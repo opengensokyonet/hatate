@@ -120,6 +120,25 @@ impl PeerSide {
     }
 }
 
+/// Whether the control stream and the QPACK encoder stream of this endpoint
+/// are open, which the call that opens the QPACK decoder stream waits for.
+#[derive(Debug)]
+enum EarlierStreams {
+    /// They are yet to be opened; the call that waits is woken when they are.
+    Opening {
+        /// The call that waits, if one does.
+        waker: Option<Waker>,
+    },
+    /// They are open.
+    Open,
+}
+
+impl Default for EarlierStreams {
+    fn default() -> Self {
+        Self::Opening { waker: None }
+    }
+}
+
 /// What this endpoint is asked to send on its control stream after its
 /// SETTINGS: the GOAWAY frame asked for last, which is the only one that is
 /// sent, since an identifier only ever lowers. It also orders the opening of
@@ -132,11 +151,9 @@ pub struct LocalSide {
     /// Whether the frame for `requested` is yet to be sent.
     unsent: bool,
     waker: Option<Waker>,
-    /// Whether the control stream and the QPACK encoder stream are open,
-    /// which the call that opens the QPACK decoder stream waits for.
-    earlier_streams_open: bool,
-    /// The call that waits for `earlier_streams_open`.
-    decoder_stream_waker: Option<Waker>,
+    /// The control stream and the QPACK encoder stream, which the call that
+    /// opens the QPACK decoder stream waits for.
+    earlier_streams: EarlierStreams,
 }
 
 impl LocalSide {
@@ -203,19 +220,23 @@ impl LocalSide {
     /// Records that the control stream and the QPACK encoder stream are open:
     /// the QPACK decoder stream may be opened.
     pub(crate) fn open_earlier_streams(&mut self) {
-        self.earlier_streams_open = true;
-        if let Some(waker) = self.decoder_stream_waker.take() {
+        if let EarlierStreams::Opening { waker } =
+            core::mem::replace(&mut self.earlier_streams, EarlierStreams::Open)
+            && let Some(waker) = waker
+        {
             waker.wake();
         }
     }
 
     /// Waits for the control stream and the QPACK encoder stream to be open.
     pub(crate) fn poll_earlier_streams_open(&mut self, cx: &Context<'_>) -> Poll<()> {
-        if self.earlier_streams_open {
-            return Poll::Ready(());
+        match &mut self.earlier_streams {
+            EarlierStreams::Open => Poll::Ready(()),
+            EarlierStreams::Opening { waker } => {
+                *waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
         }
-        self.decoder_stream_waker = Some(cx.waker().clone());
-        Poll::Pending
     }
 }
 

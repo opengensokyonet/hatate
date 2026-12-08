@@ -2,14 +2,14 @@
 //! share.
 
 use super::test_support::{
-    decode_request_head, decode_response_head, decode_trailers, fields, section,
+    StaticError, decode_request_head, decode_response_head, decode_trailers, fields, section,
 };
 use super::{
     DecodeHeadError, MalformedError, encode_request_head, encode_response_head, encode_trailers,
 };
 use alloc::vec;
 use bytes::{Bytes, BytesMut};
-use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
+use hatate_wire::error_code::ErrorCodeOf;
 use hatate_wire_qpack::QpackErrorCode;
 
 const LIMIT: usize = 16384;
@@ -22,7 +22,9 @@ const GET: &[(&str, &str)] = &[
 ];
 
 fn error(wire: &[u8]) -> DecodeHeadError {
-    decode_trailers(Bytes::copy_from_slice(wire), LIMIT).unwrap_err()
+    decode_trailers(Bytes::copy_from_slice(wire), LIMIT)
+        .unwrap_err()
+        .into_head()
 }
 
 fn decompression_failed(error: &DecodeHeadError) {
@@ -30,7 +32,6 @@ fn decompression_failed(error: &DecodeHeadError) {
         error.error_code(),
         Some(QpackErrorCode::DecompressionFailed.into())
     );
-    assert!(error.fails_connection());
 }
 
 #[test]
@@ -60,7 +61,7 @@ fn a_reference_to_the_dynamic_table_fails_decompression() {
         wire.extend_from_slice(line);
         let error = error(&wire);
         assert!(
-            matches!(error, DecodeHeadError::DynamicReference { .. }),
+            matches!(error, DecodeHeadError::InvalidReference { .. }),
             "{error:?}"
         );
         decompression_failed(&error);
@@ -110,7 +111,7 @@ fn a_qpack_failure_after_a_malformed_line_is_the_one_that_is_reported() {
     wire.push(0x80);
     let error = error(&wire);
     assert!(
-        matches!(error, DecodeHeadError::DynamicReference { .. }),
+        matches!(error, DecodeHeadError::InvalidReference { .. }),
         "{error:?}"
     );
 }
@@ -120,11 +121,10 @@ fn a_section_over_the_size_is_too_large_and_has_no_code() {
     // One line of a name and a value of one octet each: 32 + 2.
     let wire = section(&[("x", "y")]);
     assert!(decode_trailers(wire.clone(), 34).is_ok());
-    let error = decode_trailers(wire.clone(), 33).unwrap_err();
+    let error = decode_trailers(wire.clone(), 33).unwrap_err().into_head();
     assert!(matches!(error, DecodeHeadError::TooLarge), "{error:?}");
     assert_eq!(error.error_code(), None);
-    assert!(!error.fails_connection());
-    let error = decode_trailers(wire, 0).unwrap_err();
+    let error = decode_trailers(wire, 0).unwrap_err().into_head();
     assert!(matches!(error, DecodeHeadError::TooLarge), "{error:?}");
 }
 
@@ -133,7 +133,7 @@ fn the_size_counts_the_pseudo_header_fields_and_all_the_lines() {
     let wire = section(&[(":status", "200"), ("a", "b"), ("c", "d")]);
     // 32 + 10, 32 + 2, 32 + 2.
     assert!(decode_response_head(wire.clone(), 110).is_ok());
-    let error = decode_response_head(wire, 109).unwrap_err();
+    let error = decode_response_head(wire, 109).unwrap_err().into_head();
     assert!(matches!(error, DecodeHeadError::TooLarge), "{error:?}");
 }
 
@@ -141,21 +141,17 @@ fn the_size_counts_the_pseudo_header_fields_and_all_the_lines() {
 fn a_long_literal_is_too_large_and_not_a_failure_of_the_line() {
     let value = "v".repeat(100);
     let wire = section(&[("x", &value)]);
-    let error = decode_trailers(wire, 80).unwrap_err();
+    let error = decode_trailers(wire, 80).unwrap_err().into_head();
     assert!(matches!(error, DecodeHeadError::TooLarge), "{error:?}");
 }
 
 #[test]
-fn a_malformed_message_calls_for_a_message_error_and_keeps_the_connection() {
+fn a_malformed_message_is_not_a_failure_of_the_section() {
     let error = decode_response_head(section(&[("a", "b")]), LIMIT).unwrap_err();
-    assert!(matches!(
-        error,
-        DecodeHeadError::Malformed {
-            source: MalformedError::MissingStatus
-        }
-    ));
-    assert_eq!(error.error_code(), Some(ErrorCode::H3_MESSAGE_ERROR));
-    assert!(!error.fails_connection());
+    assert!(
+        matches!(error, StaticError::Malformed(MalformedError::MissingStatus)),
+        "{error:?}"
+    );
 }
 
 #[test]

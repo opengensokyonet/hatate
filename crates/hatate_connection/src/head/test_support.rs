@@ -8,7 +8,7 @@ use hatate_qpack::string_literal::StringLiteral;
 use iku_semantics::field::{FieldName, FieldSection, FieldValue};
 use iku_semantics::head::{RequestHead, ResponseHead};
 
-use super::{DecodeHeadError, Decoded};
+use super::{DecodeHeadError, Decoded, MalformedError};
 
 /// A field section whose lines are literals with a literal name, written as
 /// given: the names can be anything, as can the order of the lines.
@@ -45,14 +45,38 @@ pub(super) fn fields(lines: &[(&'static str, &'static str)]) -> FieldSection {
         .collect()
 }
 
+/// Why a section that was read against a table that has no entry is not a
+/// value.
+#[derive(Debug)]
+pub(crate) enum StaticError {
+    /// QPACK cannot read the section, or it is over the limit.
+    Head(DecodeHeadError),
+    /// The section was read, and its message is malformed.
+    Malformed(MalformedError),
+}
+
+impl StaticError {
+    /// The failure of the section itself; panics for a malformed message.
+    pub(crate) fn into_head(self) -> DecodeHeadError {
+        match self {
+            Self::Head(error) => error,
+            Self::Malformed(error) => panic!("expected a failure of the section, got {error:?}"),
+        }
+    }
+}
+
 /// The value of a section that was read against a table that has no entry,
 /// which is never blocked and requires no insertion.
-fn static_section<T>(decoded: Result<Decoded<T>, DecodeHeadError>) -> Result<T, DecodeHeadError> {
-    match decoded? {
+fn static_section<T>(decoded: Result<Decoded<T>, DecodeHeadError>) -> Result<T, StaticError> {
+    match decoded.map_err(StaticError::Head)? {
         Decoded::Ready {
             value,
             required_insert_count: 0,
         } => Ok(value),
+        Decoded::Malformed {
+            source,
+            required_insert_count: 0,
+        } => Err(StaticError::Malformed(source)),
         _ => panic!("a section against an empty table is blocked or requires insertions"),
     }
 }
@@ -61,7 +85,7 @@ fn static_section<T>(decoded: Result<Decoded<T>, DecodeHeadError>) -> Result<T, 
 pub(crate) fn decode_request_head(
     payload: Bytes,
     maximum_size: usize,
-) -> Result<RequestHead, DecodeHeadError> {
+) -> Result<RequestHead, StaticError> {
     static_section(super::decode_request_head(
         payload,
         maximum_size,
@@ -73,7 +97,7 @@ pub(crate) fn decode_request_head(
 pub(crate) fn decode_response_head(
     payload: Bytes,
     maximum_size: usize,
-) -> Result<ResponseHead, DecodeHeadError> {
+) -> Result<ResponseHead, StaticError> {
     static_section(super::decode_response_head(
         payload,
         maximum_size,
@@ -85,6 +109,6 @@ pub(crate) fn decode_response_head(
 pub(crate) fn decode_trailers(
     payload: Bytes,
     maximum_size: usize,
-) -> Result<FieldSection, DecodeHeadError> {
+) -> Result<FieldSection, StaticError> {
     static_section(super::decode_trailers(payload, maximum_size, &EmptyTable))
 }

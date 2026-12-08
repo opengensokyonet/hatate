@@ -1,6 +1,6 @@
+use super::super::MalformedError;
 use super::super::test_support::decode_request_head;
-use super::super::test_support::{fields, section};
-use super::super::{DecodeHeadError, MalformedError};
+use super::super::test_support::{StaticError, fields, section};
 use super::encode_request_head;
 use alloc::{vec, vec::Vec};
 use bytes::{Bytes, BytesMut};
@@ -24,13 +24,13 @@ fn with<'a>(lines: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     GET.iter().chain(lines).copied().collect()
 }
 
-fn decode(lines: &[(&str, &str)]) -> Result<RequestHead, DecodeHeadError> {
+fn decode(lines: &[(&str, &str)]) -> Result<RequestHead, StaticError> {
     decode_request_head(section(lines), LIMIT)
 }
 
 fn malformed(lines: &[(&str, &str)]) -> MalformedError {
     match decode(lines) {
-        Err(DecodeHeadError::Malformed { source }) => source,
+        Err(StaticError::Malformed(source)) => source,
         other => panic!("expected a malformed request, got {other:?}"),
     }
 }

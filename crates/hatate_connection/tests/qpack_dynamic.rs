@@ -149,6 +149,21 @@ fn step<F: Future + Unpin>(played: &mut Played, future: &mut F) -> Poll<F::Outpu
     Poll::Pending
 }
 
+/// The messages of the error that ended the connection and of its sources,
+/// outermost first.
+fn failure_chain(played: &Played) -> Vec<String> {
+    let Some(ConnectionEnd::Failed { error }) = &played.end else {
+        panic!("the connection failed, not {:?}", played.end);
+    };
+    let mut chain = vec![error.to_string()];
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        chain.push(error.to_string());
+        source = error.source();
+    }
+    chain
+}
+
 /// The request the connection gives, if it gives one.
 fn accept(played: &mut Played) -> Option<ReceivedRequest<Shared>> {
     let handle = played.driver.handle();
@@ -350,6 +365,108 @@ fn trailers_wait_for_the_entries_they_refer_to() {
     assert_eq!(played.closed_with(), None);
 }
 
+// A section that QPACK read is acknowledged, whatever its message is
+// (RFC 9204 §2.2.2.1): the stream is stopped afterwards, and the
+// cancellation follows.
+
+#[test]
+fn the_head_of_a_malformed_request_is_acknowledged_before_the_stream_is_cancelled() {
+    let mut played = played(Role::Server);
+    let peer = Peer::open(&played);
+    let decoder = decoder_stream(&mut played);
+    peer.send(&trailer_entry());
+    played.settle();
+    assert_eq!(decoder.read_available(), [0x03, 0x01]);
+    let raw = played.peer.open_bidirectional();
+    // `:method` GET and `x-t: v` of the entry 0: no `:scheme`, no `:path`.
+    raw.send.write(&headers_frame(&[0x02, 0x00, 0xd1, 0x80]));
+    assert!(accept(&mut played).is_none(), "the request is turned away");
+    assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+    // The Section Acknowledgment of stream 0, then its Stream Cancellation.
+    assert_eq!(decoder.read_available(), [0x80, 0x40]);
+    assert_eq!(played.closed_with(), None);
+}
+
+#[test]
+fn the_head_of_a_malformed_response_is_acknowledged_before_the_stream_is_cancelled() {
+    let mut played = played(Role::Client);
+    let peer = Peer::open(&played);
+    let decoder = decoder_stream(&mut played);
+    peer.send(&trailer_entry());
+    played.settle();
+    assert_eq!(decoder.read_available(), [0x03, 0x01]);
+    let (sent, raw) = sent_request(&mut played);
+    // `x-t: v` of the entry 0, and no `:status`.
+    raw.send.write(&with_trailer_entry(&[]));
+    let mut receiving = Box::pin(sent.response.receive());
+    let Poll::Ready(Err(error)) = step(&mut played, &mut receiving) else {
+        panic!("the response is malformed");
+    };
+    assert!(
+        matches!(error, ReceiveResponseError::MalformedResponse { .. }),
+        "{error:?}"
+    );
+    played.settle();
+    assert_eq!(decoder.read_available(), [0x80, 0x40]);
+    assert_eq!(played.closed_with(), None);
+}
+
+#[test]
+fn malformed_trailers_are_acknowledged_before_the_stream_is_cancelled() {
+    let mut played = played(Role::Server);
+    let peer = Peer::open(&played);
+    let decoder = decoder_stream(&mut played);
+    peer.send(&trailer_entry());
+    played.settle();
+    assert_eq!(decoder.read_available(), [0x03, 0x01]);
+    let raw = played.peer.open_bidirectional();
+    raw.send.write(&static_get());
+    // `:status` 200, a pseudo-header field in trailers, and `x-t: v`.
+    raw.send.write(&with_trailer_entry(&[0xd9]));
+    raw.send.end();
+    let request = accept(&mut played).expect("the head needs no entry");
+    let mut body = request.body;
+    let size = NonZeroUsize::new(8).unwrap();
+    let mut reading = Box::pin(async move {
+        let read = body.read_chunk(size).await.map(|_| ());
+        (read, body)
+    });
+    let Poll::Ready((Err(error), _body)) = step(&mut played, &mut reading) else {
+        panic!("the trailers are malformed");
+    };
+    assert!(
+        matches!(error, BodyReadError::MalformedTrailers { .. }),
+        "{error:?}"
+    );
+    played.settle();
+    // The reader is held still: the acknowledgment and the cancellation are
+    // written when it gives up the stream, not when it is dropped.
+    assert_eq!(decoder.read_available(), [0x80, 0x40]);
+    assert_eq!(played.closed_with(), None);
+}
+
+#[test]
+fn a_request_body_whose_stream_fails_is_cancelled_while_the_reader_is_held() {
+    let mut played = played(Role::Server);
+    let _peer = Peer::open(&played);
+    let decoder = decoder_stream(&mut played);
+    let raw = played.peer.open_bidirectional();
+    raw.send.write(&static_get());
+    let request = accept(&mut played).expect("the head needs no entry");
+    raw.send.fail_transport(ErrorCode::H3_REQUEST_CANCELLED);
+    let mut body = request.body;
+    let size = NonZeroUsize::new(8).unwrap();
+    let mut reading = Box::pin(async move {
+        let read = body.read_chunk(size).await.map(|_| ());
+        (read, body)
+    });
+    let Poll::Ready((Err(_), _body)) = step(&mut played, &mut reading) else {
+        panic!("the stream failed");
+    };
+    played.settle();
+    assert_eq!(decoder.read_available(), [0x03, 0x40]);
+}
+
 // The streams that may be blocked.
 
 /// A head of a request that waits for the entry 0, which does not come.
@@ -377,7 +494,7 @@ fn the_seventeenth_blocked_stream_fails_the_connection() {
     assert_eq!(
         played.end,
         Some(ConnectionEnd::Failed {
-            error: ConnectionError::FieldSectionDecompression
+            error: ConnectionError::TooManyBlockedStreams { maximum: 16 }
         })
     );
     drop(streams);
@@ -423,7 +540,10 @@ fn a_response_that_waits_is_a_blocked_stream_of_the_client() {
     let Poll::Ready(Err(ReceiveResponseError::Connection { source })) = poll_once(receiving) else {
         panic!("the seventeenth fails the connection");
     };
-    assert_eq!(source, ConnectionError::FieldSectionDecompression);
+    assert_eq!(
+        source,
+        ConnectionError::TooManyBlockedStreams { maximum: 16 }
+    );
     played.settle();
     assert_eq!(played.closed_with(), Some(DECOMPRESSION_FAILED));
 }
@@ -638,6 +758,16 @@ fn a_reference_to_an_entry_that_was_evicted_fails_the_connection() {
         .write(&headers_frame(&[0x04, 0x00, 0xd1, 0xd7, 0xc1, 0x82]));
     assert!(played.settle());
     assert_eq!(played.closed_with(), Some(DECOMPRESSION_FAILED));
+    // The source chain says which rule: a reference to an entry that may not
+    // be used, and which one.
+    let chain = failure_chain(&played);
+    assert_eq!(chain.len(), 4, "{chain:?}");
+    assert_eq!(chain[1], "QPACK cannot read the field section");
+    assert_eq!(
+        chain[2],
+        "a field line refers to a dynamic table entry it may not use"
+    );
+    assert_eq!(chain[3], "dynamic table entry 0 has been evicted");
 }
 
 #[test]
@@ -664,6 +794,10 @@ fn an_encoded_insert_count_the_table_cannot_have_fails_the_connection() {
         .write(&headers_frame(&[0xff, 0x02, 0x00, 0xd1, 0xd7, 0xc1]));
     assert!(played.settle());
     assert_eq!(played.closed_with(), Some(DECOMPRESSION_FAILED));
+    let chain = failure_chain(&played);
+    assert_eq!(chain.len(), 4, "{chain:?}");
+    assert_eq!(chain[2], "the field section prefix is not valid");
+    assert!(chain[3].contains("encoded insert count 257"), "{chain:?}");
 }
 
 #[test]

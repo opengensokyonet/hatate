@@ -17,8 +17,10 @@ pub(crate) fn decode_trailers(
     maximum_size: usize,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<FieldSection>, DecodeHeadError> {
-    read_section(payload, maximum_size, MessageKind::Trailers, table)?
-        .and_then(|Section { fields, .. }| Ok::<_, DecodeHeadError>(fields))
+    Ok(
+        read_section(payload, maximum_size, MessageKind::Trailers, table)?
+            .try_map(|Section { fields, .. }| Ok(fields)),
+    )
 }
 
 /// Writes trailers as the payload of a HEADERS frame: the fields as they

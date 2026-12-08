@@ -314,20 +314,18 @@ async fn response_head<S: SharedConnection>(
     .await;
     match decoded {
         Ok(Ok(head)) => Ok((head, frames)),
-        Ok(Err(failure)) => Err(match failure.connection_error() {
-            Some(error) => fail(shared, Some(frames), error),
-            None => {
-                stop::<S::Layer>(frames, ErrorCode::H3_MESSAGE_ERROR);
-                match failure {
-                    DecodeFailure::Head(head::DecodeHeadError::Malformed { source }) => {
-                        ReceiveResponseError::MalformedResponse {
-                            source: MalformedMessageError::new(source),
-                        }
-                    }
-                    _ => ReceiveResponseError::HeadTooLarge,
+        Ok(Err(DecodeFailure::Connection(error))) => Err(fail(shared, Some(frames), error)),
+        Ok(Err(failure)) => {
+            stop::<S::Layer>(frames, ErrorCode::H3_MESSAGE_ERROR);
+            Err(match failure {
+                DecodeFailure::Malformed(source) => ReceiveResponseError::MalformedResponse {
+                    source: MalformedMessageError::new(source),
+                },
+                DecodeFailure::Connection(_) | DecodeFailure::TooLarge => {
+                    ReceiveResponseError::HeadTooLarge
                 }
-            }
-        }),
+            })
+        }
         // The connection ended while the head waited for the table: the
         // stream failed because of that.
         Err(_) => Err(read_failed(shared, Some(frames), None)),
