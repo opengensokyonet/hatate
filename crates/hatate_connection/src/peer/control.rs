@@ -17,6 +17,7 @@ use sakuya_var_int::VarIntField;
 
 use super::{Parts, PeerStream, code_or_closed};
 use crate::{
+    codeless::CodelessReceiveStream,
     error::ConnectionError,
     quic::QuicLayer,
     state::PeerSettingList,
@@ -33,7 +34,7 @@ use crate::{
 pub(super) async fn read<Y, W>(
     role: Role,
     host: &mut impl LentAccess<Family = W>,
-    mut stream: ControlStream<Parts, Y::ReceiveStream, ()>,
+    mut stream: ControlStream<Parts, CodelessReceiveStream<Y::ReceiveStream>, ()>,
 ) -> Result<(), ConnectionError>
 where
     Y: QuicLayer + 'static,
@@ -119,6 +120,15 @@ where
                 }
             })?;
         } else if frame_type == Http3FrameType::CancelPush.value() {
+            // The payload is read first: a frame that is not a Push ID is
+            // the framing's failure, and with a valid one there is still no
+            // push to cancel.
+            payload
+                .decode_to_end::<Value<VarIntField<PushId>, ()>, OnReceiver>()
+                .await
+                .map_err(|error| ConnectionError::ControlStream {
+                    code: code_or_closed(&error),
+                })?;
             return Err(ConnectionError::PushNotAllowed);
         }
     }

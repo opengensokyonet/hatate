@@ -2,7 +2,11 @@
 mod common;
 
 use common::{CONTROL_WITH_SETTINGS, played, settle};
-use hatate_connection::{ConnectionDriver, test_support::memory_layers};
+use hatate_connection::{
+    ConnectionDriver,
+    error::{ConnectionEnd, ConnectionError, SendGoawayError},
+    test_support::memory_layers,
+};
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 use sakuya_var_int::VarInt;
 
@@ -16,7 +20,7 @@ fn the_settings_of_two_connections_arrive_at_each_other() {
     let (client_observer, server_observer) = (client_layer.clone(), server_layer.clone());
     let mut client = ConnectionDriver::new(client_layer, Role::Client);
     let mut server = ConnectionDriver::new(server_layer, Role::Server);
-    assert_eq!(settle(&mut [&mut client, &mut server]), [false, false]);
+    assert_eq!(settle(&mut [&mut client, &mut server]), [None, None]);
     for driver in [&mut client, &mut server] {
         assert!(driver.peer_settings_received());
         // SETTINGS_QPACK_MAX_TABLE_CAPACITY and SETTINGS_QPACK_BLOCKED_STREAMS
@@ -61,11 +65,11 @@ fn a_goaway_frame_is_sent_and_kept() {
     let mut client = ConnectionDriver::new(client_layer, Role::Client);
     let mut server = ConnectionDriver::new(server_layer, Role::Server);
     settle(&mut [&mut client, &mut server]);
-    server.send_goaway(id(8));
+    server.send_goaway(id(8)).unwrap();
     settle(&mut [&mut client, &mut server]);
     assert_eq!(client.peer_goaway(), Some(id(8)));
     // A later frame may lower the identifier.
-    server.send_goaway(id(4));
+    server.send_goaway(id(4)).unwrap();
     settle(&mut [&mut client, &mut server]);
     assert_eq!(client.peer_goaway(), Some(id(4)));
     assert_eq!(server.peer_goaway(), None);
@@ -117,4 +121,158 @@ fn a_cancel_push_frame_is_h3_id_error_as_nothing_is_pushed() {
     let _control = played.peer_stream(&wire);
     assert!(played.settle());
     assert_eq!(played.closed_with(), Some(ErrorCode::H3_ID_ERROR));
+}
+
+#[test]
+fn only_the_goaway_frame_asked_for_last_is_sent() {
+    let mut played = played(Role::Server);
+    // Asked for before the control stream is open to take either.
+    played.driver.send_goaway(id(12)).unwrap();
+    played.driver.send_goaway(id(8)).unwrap();
+    played.settle();
+    let control = played
+        .peer
+        .accept_unidirectional()
+        .expect("the control stream");
+    assert_eq!(
+        control.read_available(),
+        [0x00, 0x04, 0x04, 0x01, 0x00, 0x07, 0x00, 0x07, 0x01, 0x08]
+    );
+}
+
+#[test]
+fn a_goaway_frame_asked_for_may_not_raise_the_identifier() {
+    let mut played = played(Role::Server);
+    played.driver.send_goaway(id(8)).unwrap();
+    assert_eq!(
+        played.driver.send_goaway(id(12)),
+        Err(SendGoawayError::Increased {
+            previous: id(8),
+            requested: id(12)
+        })
+    );
+    // The same identifier, and a lower one, are no rise.
+    played.driver.send_goaway(id(8)).unwrap();
+    played.driver.send_goaway(id(4)).unwrap();
+    played.settle();
+    let control = played
+        .peer
+        .accept_unidirectional()
+        .expect("the control stream");
+    assert_eq!(control.read_available().last(), Some(&0x04));
+}
+
+#[test]
+fn a_server_names_a_request_stream_in_a_goaway_frame_and_a_client_a_push_id() {
+    let mut server = played(Role::Server);
+    assert_eq!(
+        server.driver.send_goaway(id(6)),
+        Err(SendGoawayError::NotRequestStream { id: id(6) })
+    );
+    let mut client = played(Role::Client);
+    client.driver.send_goaway(id(6)).unwrap();
+}
+
+#[test]
+fn a_goaway_frame_is_refused_once_the_connection_ended() {
+    let mut played = played(Role::Server);
+    played.settle();
+    let control = played
+        .peer
+        .accept_unidirectional()
+        .expect("the control stream");
+    let written = control.read_available();
+    // The first frame of the peer's control stream is not SETTINGS.
+    let _peer_control = played.peer_stream(&[0x00, 0x07, 0x01, 0x08]);
+    assert!(played.settle());
+    assert_eq!(
+        played.driver.send_goaway(id(4)),
+        Err(SendGoawayError::ConnectionEnded)
+    );
+    played.settle();
+    assert_eq!(
+        control.read_available(),
+        [] as [u8; 0],
+        "nothing more after {written:?}"
+    );
+}
+
+#[test]
+fn a_client_goaway_frame_names_a_push_id_and_is_kept_by_a_server() {
+    let mut played = played(Role::Server);
+    let mut wire = CONTROL_WITH_SETTINGS.to_vec();
+    // GOAWAY with the Push ID 3, which is no request stream.
+    wire.extend([0x07, 0x01, 0x03]);
+    let _control = played.peer_stream(&wire);
+    assert!(!played.settle());
+    assert_eq!(played.driver.peer_goaway(), Some(id(3)));
+    assert_eq!(played.closed_with(), None);
+}
+
+/// A client whose peer's control stream carries SETTINGS and then `frame`.
+fn client_after_settings(frame: &[u8]) -> common::Played {
+    let mut played = played(Role::Client);
+    let mut wire = CONTROL_WITH_SETTINGS.to_vec();
+    wire.extend(frame);
+    // Letting the stream go does not end it.
+    let _control = played.peer_stream(&wire);
+    played.settle();
+    played
+}
+
+#[test]
+fn a_max_push_id_frame_to_a_client_is_h3_frame_unexpected() {
+    let played = client_after_settings(&[0x0d, 0x01, 0x04]);
+    assert_eq!(played.closed_with(), Some(ErrorCode::H3_FRAME_UNEXPECTED));
+}
+
+#[test]
+fn a_second_settings_frame_is_h3_frame_unexpected() {
+    let played = client_after_settings(&[0x04, 0x00]);
+    assert_eq!(played.closed_with(), Some(ErrorCode::H3_FRAME_UNEXPECTED));
+}
+
+#[test]
+fn a_settings_identifier_that_repeats_is_h3_settings_error() {
+    let mut played = played(Role::Client);
+    // SETTINGS of length 4: SETTINGS_QPACK_MAX_TABLE_CAPACITY twice.
+    let _control = played.peer_stream(&[0x00, 0x04, 0x04, 0x01, 0x00, 0x01, 0x00]);
+    assert!(played.settle());
+    assert_eq!(played.closed_with(), Some(ErrorCode::H3_SETTINGS_ERROR));
+}
+
+#[test]
+fn a_data_frame_or_an_http2_frame_on_the_control_stream_is_h3_frame_unexpected() {
+    // DATA (0x00), and the HTTP/2 PRIORITY (0x02), PING (0x06),
+    // WINDOW_UPDATE (0x08) and CONTINUATION (0x09), with empty payloads.
+    for frame_type in [0x00, 0x02, 0x06, 0x08, 0x09] {
+        let played = client_after_settings(&[frame_type, 0x00]);
+        assert_eq!(
+            played.closed_with(),
+            Some(ErrorCode::H3_FRAME_UNEXPECTED),
+            "frame type {frame_type:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_cancel_push_frame_whose_payload_is_not_a_push_id_is_h3_frame_error() {
+    // CANCEL_PUSH with an empty payload.
+    let played = client_after_settings(&[0x03, 0x00]);
+    assert_eq!(played.closed_with(), Some(ErrorCode::H3_FRAME_ERROR));
+}
+
+#[test]
+fn the_failure_that_ended_the_connection_is_what_it_completes_with() {
+    let mut played = played(Role::Client);
+    let _control = played.peer_stream(&[0x00, 0x07, 0x01, 0x08]);
+    assert!(played.settle());
+    assert_eq!(
+        played.end,
+        Some(ConnectionEnd::Failed {
+            error: ConnectionError::ControlStream {
+                code: ErrorCode::H3_MISSING_SETTINGS
+            }
+        })
+    );
 }

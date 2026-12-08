@@ -8,5 +8,6 @@
 mod memory;
 
 pub use memory::{
-    MemoryLayer, MemoryLayerError, MemoryReceiveStream, MemorySendStream, memory_layers,
+    MemoryLayer, MemoryLayerError, MemoryReadError, MemoryReceiveStream, MemorySendStream,
+    MemoryWriteError, memory_layers,
 };

@@ -3,6 +3,7 @@
 mod common;
 
 use common::{CONTROL_WITH_SETTINGS, played};
+use hatate_connection::test_support::MemorySendStream;
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_qpack::QpackErrorCode;
 
@@ -10,18 +11,33 @@ const ENCODER_STREAM_ERROR: ErrorCode = ErrorCode::new(sakuya_var_int::VarInt::f
 const DECODER_STREAM_ERROR: ErrorCode = ErrorCode::new(sakuya_var_int::VarInt::from_u32(0x0202));
 
 /// A connection with the peer's control stream, and the peer's QPACK
-/// stream of `stream_type` that has sent `instructions`.
-fn with_instructions(stream_type: u8, instructions: &[u8]) -> common::Played {
+/// stream of `stream_type` that has sent `instructions`; the streams of the
+/// peer are kept in it, as letting one go does not end it but its end would
+/// be an error of its own.
+struct Instructed {
+    played: common::Played,
+    _streams: [MemorySendStream; 2],
+}
+
+impl std::ops::Deref for Instructed {
+    type Target = common::Played;
+
+    fn deref(&self) -> &common::Played {
+        &self.played
+    }
+}
+
+fn with_instructions(stream_type: u8, instructions: &[u8]) -> Instructed {
     let mut played = played(Role::Server);
-    let _control = played.peer_stream(&CONTROL_WITH_SETTINGS);
+    let control = played.peer_stream(&CONTROL_WITH_SETTINGS);
     let mut wire = vec![stream_type];
     wire.extend(instructions);
     let stream = played.peer_stream(&wire);
-    // Keep the streams open, for their end would be an error of its own.
-    std::mem::forget(stream);
-    std::mem::forget(_control);
     played.settle();
-    played
+    Instructed {
+        played,
+        _streams: [control, stream],
+    }
 }
 
 #[test]

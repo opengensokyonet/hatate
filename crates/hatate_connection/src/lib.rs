@@ -14,10 +14,11 @@ extern crate alloc;
 extern crate std;
 
 mod clock;
+mod codeless;
 mod composition;
 pub mod error;
 mod peer;
-pub mod qpack_table;
+mod qpack_table;
 pub mod quic;
 mod session;
 mod state;
@@ -29,7 +30,9 @@ pub use composition::ConnectionDriver;
 
 /// The largest capacity this endpoint lets the peer's encoder give the
 /// dynamic table, which SETTINGS_QPACK_MAX_TABLE_CAPACITY tells the peer
-/// ([RFC 9204 §5]): 0 for now, so the table stays empty.
+/// ([RFC 9204 §5]): 0 for now, so the table stays empty. The table of the
+/// decoder holds it, and what sends it and what limits the peer's encoder
+/// stream read it from there.
 ///
 /// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
-pub const MAXIMUM_TABLE_CAPACITY: u64 = 0;
+pub(crate) const MAXIMUM_TABLE_CAPACITY: sakuya_var_int::VarInt = sakuya_var_int::VarInt::ZERO;

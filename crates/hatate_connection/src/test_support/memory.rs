@@ -8,7 +8,7 @@ use core::{
 use std::sync::{Mutex, MutexGuard};
 
 use bytes::{BufMut, Bytes};
-use hatate_wire::error_code::ErrorCode;
+use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use nitori_call::family_receiver;
 use nitori_io::{ChunkSegment, Read, ReadChunk, ReadSegment, Skip, Write, WriteSegment};
 use sakuya_var_int::VarInt;
@@ -28,6 +28,24 @@ struct Pipe {
     stopped: Option<ErrorCode>,
     /// The code the writing end reset the stream with.
     reset: Option<ErrorCode>,
+    /// The code the transport failed the reading end with.
+    transport_failure: Option<ErrorCode>,
+}
+
+impl Pipe {
+    /// What a read of the stream meets, if it cannot go on.
+    fn read_failure(&self) -> Option<MemoryReadError> {
+        if let Some(code) = self.transport_failure {
+            return Some(MemoryReadError::TransportFailed { code });
+        }
+        self.reset.map(|code| MemoryReadError::Reset { code })
+    }
+
+    fn wake_reader(&mut self) {
+        if let Some(waker) = self.reader.take() {
+            waker.wake();
+        }
+    }
 }
 
 type SharedPipe = Arc<Mutex<Pipe>>;
@@ -53,6 +71,9 @@ struct World {
     rejected: [bool; ENDS],
     /// The waker of the call waiting for the end of each end's layer.
     ending: [Option<Waker>; ENDS],
+    /// From which stream on each end opened, counting from 0, the peer
+    /// stops the streams that end opens, and with which code.
+    stopping: [Option<(u64, ErrorCode)>; ENDS],
 }
 
 impl World {
@@ -68,6 +89,43 @@ impl World {
 /// Why a [`MemoryLayer`] accepts or opens no more streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryLayerError;
+
+/// Why a [`MemoryReceiveStream`] reads no more.
+///
+/// A reset by the peer is not a failure of the transport, so it has no code
+/// of the kind [`ErrorCodeOf`] gives; the peer's own code is in the variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryReadError {
+    /// The peer reset the stream (RESET_STREAM) with its application code.
+    Reset {
+        /// The code of the peer.
+        code: ErrorCode,
+    },
+    /// The transport failed the stream with the code it names.
+    TransportFailed {
+        /// The code of the failure.
+        code: ErrorCode,
+    },
+}
+
+impl ErrorCodeOf<ErrorCode> for MemoryReadError {
+    fn error_code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Reset { .. } => None,
+            Self::TransportFailed { code } => Some(*code),
+        }
+    }
+}
+
+/// Why a [`MemorySendStream`] writes no more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryWriteError {
+    /// The peer stopped the stream (STOP_SENDING) with its application code.
+    Stopped {
+        /// The code of the peer.
+        code: ErrorCode,
+    },
+}
 
 /// One end of an in-memory QUIC connection. A clone is the same end, which
 /// a test keeps to look at the connection after a driver took the layer.
@@ -106,6 +164,13 @@ impl MemoryLayer {
         world.wake_all();
     }
 
+    /// Has the peer stop, with `code`, the unidirectional streams this end
+    /// opens from the one that is number `first` on, counting from 0: a
+    /// write to such a stream fails.
+    pub fn stop_streams_opened_from(&self, first: u64, code: ErrorCode) {
+        lock(&self.world).stopping[self.end] = Some((first, code));
+    }
+
     /// Opens a unidirectional stream for the peer to accept, without
     /// waiting, as the peer plays it in a test.
     pub fn open_unidirectional(&self) -> MemorySendStream {
@@ -118,6 +183,11 @@ impl MemoryLayer {
             VarInt::new(count * 4 + 2 + self.end as u64).expect("a test opens few streams"),
         );
         let pipe = SharedPipe::default();
+        if let Some((from, code)) = world.stopping[self.end]
+            && count >= from
+        {
+            lock(&pipe).stopped = Some(code);
+        }
         world.opened[self.end].push_back(MemoryReceiveStream {
             id,
             pipe: pipe.clone(),
@@ -158,8 +228,11 @@ impl QuicLayer for MemoryLayer {
         &mut self,
         _: &mut Context<'_>,
     ) -> Poll<Result<MemorySendStream, MemoryLayerError>> {
-        if lock(&self.world).closed.is_some() {
-            return Poll::Ready(Err(MemoryLayerError));
+        {
+            let world = lock(&self.world);
+            if world.closed.is_some() || world.rejected[self.end] {
+                return Poll::Ready(Err(MemoryLayerError));
+            }
         }
         Poll::Ready(Ok(self.open_unidirectional()))
     }
@@ -202,19 +275,22 @@ impl core::fmt::Debug for MemoryReceiveStream {
 family_receiver!(impl [] for MemoryReceiveStream);
 
 impl Read for MemoryReceiveStream {
-    type Error = !;
+    type Error = MemoryReadError;
     type Metadata = ();
 
     fn poll_read<'visit, B: BufMut + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
         destination: &mut B,
-    ) -> Poll<Result<Option<ReadSegment<()>>, !>>
+    ) -> Poll<Result<Option<ReadSegment<()>>, MemoryReadError>>
     where
         Self: 'visit,
     {
         let this = host.get_pin_mut().get_mut();
         let mut pipe = lock(&this.pipe);
+        if let Some(error) = pipe.read_failure() {
+            return Poll::Ready(Err(error));
+        }
         if pipe.data.is_empty() && destination.has_remaining_mut() {
             if pipe.finished {
                 return Poll::Ready(Ok(None));
@@ -240,12 +316,15 @@ impl ReadChunk for MemoryReceiveStream {
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
         maximum: NonZeroUsize,
-    ) -> Poll<Result<Option<ChunkSegment<Bytes, ()>>, !>>
+    ) -> Poll<Result<Option<ChunkSegment<Bytes, ()>>, MemoryReadError>>
     where
         Self: 'visit,
     {
         let this = host.get_pin_mut().get_mut();
         let mut pipe = lock(&this.pipe);
+        if let Some(error) = pipe.read_failure() {
+            return Poll::Ready(Err(error));
+        }
         if pipe.data.is_empty() {
             if pipe.finished {
                 return Poll::Ready(Ok(None));
@@ -269,12 +348,15 @@ impl Skip for MemoryReceiveStream {
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
         maximum: M,
-    ) -> Poll<Result<Option<usize>, !>>
+    ) -> Poll<Result<Option<usize>, MemoryReadError>>
     where
         Self: 'visit,
     {
         let this = host.get_pin_mut().get_mut();
         let mut pipe = lock(&this.pipe);
+        if let Some(error) = pipe.read_failure() {
+            return Poll::Ready(Err(error));
+        }
         let allowed = nitori_io::Min::min(maximum, usize::MAX);
         if allowed != 0 && pipe.data.is_empty() {
             if pipe.finished {
@@ -328,7 +410,7 @@ impl core::fmt::Debug for MemorySendStream {
 family_receiver!(impl [] for MemorySendStream);
 
 impl Write<()> for MemorySendStream {
-    type Error = !;
+    type Error = MemoryWriteError;
     type Report = ();
 
     fn poll_write<'visit, B: bytes::Buf + ?Sized>(
@@ -336,7 +418,7 @@ impl Write<()> for MemorySendStream {
         _: &mut Context<'_>,
         input: &mut B,
         _: &(),
-    ) -> Poll<Result<Option<WriteSegment<()>>, !>>
+    ) -> Poll<Result<Option<WriteSegment<()>>, MemoryWriteError>>
     where
         Self: 'visit,
     {
@@ -346,6 +428,9 @@ impl Write<()> for MemorySendStream {
             return Poll::Ready(Ok(None));
         };
         let mut pipe = lock(&this.pipe);
+        if let Some(code) = pipe.stopped {
+            return Poll::Ready(Err(MemoryWriteError::Stopped { code }));
+        }
         while input.has_remaining() {
             let chunk = input.chunk();
             pipe.data.extend(chunk);
@@ -365,7 +450,9 @@ impl SendStream for MemorySendStream {
     }
 
     fn reset(&mut self, code: ErrorCode) {
-        lock(&self.pipe).reset = Some(code);
+        let mut pipe = lock(&self.pipe);
+        pipe.reset = Some(code);
+        pipe.wake_reader();
     }
 }
 
@@ -378,6 +465,14 @@ impl MemorySendStream {
         if let Some(waker) = pipe.reader.take() {
             waker.wake();
         }
+    }
+
+    /// Has the transport fail the reading end of the stream with `code`:
+    /// a read fails with [`MemoryReadError::TransportFailed`].
+    pub fn fail_transport(&self, code: ErrorCode) {
+        let mut pipe = lock(&self.pipe);
+        pipe.transport_failure = Some(code);
+        pipe.wake_reader();
     }
 
     /// Finishes the stream: the reading end reads to its end.

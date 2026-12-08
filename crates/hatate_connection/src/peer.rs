@@ -1,6 +1,9 @@
 //! The node of a unidirectional stream the peer opened: what its first
 //! bytes say it is, and then reading it as that.
-use frunk_core::{HList, coproduct::Coproduct};
+use frunk_core::{
+    HList,
+    coproduct::{CNil, Coproduct},
+};
 use hatate_wire::{
     Part, Role,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -8,7 +11,7 @@ use hatate_wire::{
         ReceivedStream,
         class::{ClientInitiatedUnidirectional, ServerInitiatedUnidirectional},
         codec::{ReadUnidirectionalStreamError, ReceivedUnidirectionalStream},
-        http3::Http3UnidirectionalStream,
+        http3::{Http3UnidirectionalStream, Http3UnidirectionalStreamError},
     },
 };
 use nitori_call::{LentAccess, OnReceiver, call};
@@ -23,9 +26,10 @@ use nitori_driver::{
 };
 
 use crate::{
+    codeless::CodelessReceiveStream,
     error::{ConnectionError, SingleStreamKind},
     qpack_table::QpackTables,
-    quic::{QuicLayer, ReceiveStream},
+    quic::QuicLayer,
     state::{Closing, PeerSide},
     structure::{Connection, PeerAsk, PeerStart, PeerUnidirectional, WakePriority},
 };
@@ -36,14 +40,38 @@ mod qpack_streams;
 /// The list of parts a connection's streams are read with.
 pub(crate) type Parts = HList![Part];
 
-/// The code of a failure of a critical stream: the one it has, or the one
-/// of a critical stream that failed ([RFC 9114 §6.2.1]).
+/// The code of a failure of a critical stream: the one the wire gives it, or
+/// H3_CLOSED_CRITICAL_STREAM when the stream itself failed or ended
+/// ([RFC 9114 §6.2.1]). The streams are read through
+/// [`CodelessReceiveStream`], so the code of a failure of the layer's stream
+/// is never what the wire gives.
 ///
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 pub(crate) fn code_or_closed<E: ErrorCodeOf<ErrorCode>>(error: &E) -> ErrorCode {
     error
         .error_code()
         .unwrap_or(ErrorCode::H3_CLOSED_CRITICAL_STREAM)
+}
+
+/// The failure of a stream that its type claimed, before the stream was
+/// handed over: a push stream, which a client never allows
+/// ([RFC 9114 §4.6]), or the first frame of the control stream.
+///
+/// [RFC 9114 §4.6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.6
+fn claimed_stream_failure<E: ErrorCodeOf<ErrorCode>>(
+    failure: Coproduct<Http3UnidirectionalStreamError<E>, CNil>,
+) -> ConnectionError {
+    match failure {
+        Coproduct::Inl(
+            Http3UnidirectionalStreamError::Push { .. }
+            | Http3UnidirectionalStreamError::PushId { .. }
+            | Http3UnidirectionalStreamError::PushEnded,
+        ) => ConnectionError::PushNotAllowed,
+        Coproduct::Inl(failure) => ConnectionError::ControlStream {
+            code: code_or_closed(&failure),
+        },
+        Coproduct::Inr(none) => match none {},
+    }
 }
 
 #[export_needs]
@@ -147,21 +175,28 @@ macro_rules! read_class {
                     Q: Composition<Priority = WakePriority>,
                 >,
         {
+            type Stream<Y> = CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>;
             let start =
-                <ReceivedUnidirectionalStream<Parts, $class, Y::ReceiveStream, ()> as DecodeFrom<
-                    Y::ReceiveStream,
+                <ReceivedUnidirectionalStream<Parts, $class, Stream<Y>, ()> as DecodeFrom<
+                    Stream<Y>,
                     OnReceiver,
-                >>::decode_from(stream)
+                >>::decode_from(CodelessReceiveStream::new(stream))
                 .await;
             let start = match start {
                 Ok(start) => start,
                 // A stream that ends before its type is no failure ([RFC 9114 §6.2]);
-                // nor is one the peer abandons before then.
-                Err(ReadUnidirectionalStreamError::EndedBeforeType) => return Ok(()),
-                Err(error) => {
-                    return error
+                // nor is one the stream fails, or the peer abandons, before then.
+                Err(
+                    ReadUnidirectionalStreamError::EndedBeforeType
+                    | ReadUnidirectionalStreamError::Type { .. },
+                ) => return Ok(()),
+                Err(ReadUnidirectionalStreamError::Rejected { source, .. }) => {
+                    return source
                         .error_code()
                         .map_or(Ok(()), |code| Err(ConnectionError::StreamStart { code }));
+                }
+                Err(ReadUnidirectionalStreamError::Part { source }) => {
+                    return Err(claimed_stream_failure(source.into_inner()));
                 }
             };
             match start.transpose() {

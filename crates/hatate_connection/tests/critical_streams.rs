@@ -3,6 +3,7 @@
 mod common;
 
 use common::{CONTROL_WITH_SETTINGS, played};
+use hatate_connection::quic::SendStream;
 use hatate_wire::{Role, error_code::ErrorCode};
 
 #[test]
@@ -71,4 +72,76 @@ fn the_streams_of_one_each_do_not_close_the_connection() {
     let _decoder = played.peer_stream(&[0x03]);
     assert!(!played.settle());
     assert_eq!(played.closed_with(), None);
+}
+
+/// The peer's control stream, and its QPACK encoder and decoder streams,
+/// each with the bytes that start it; one of them is `index`.
+fn critical_streams(
+    played: &common::Played,
+) -> [hatate_connection::test_support::MemorySendStream; 3] {
+    [
+        played.peer_stream(&CONTROL_WITH_SETTINGS),
+        played.peer_stream(&[0x02]),
+        played.peer_stream(&[0x03]),
+    ]
+}
+
+#[test]
+fn a_critical_stream_the_peer_resets_is_h3_closed_critical_stream() {
+    for index in 0..3 {
+        let mut played = played(Role::Client);
+        let mut streams = critical_streams(&played);
+        played.settle();
+        assert_eq!(played.closed_with(), None);
+        // The code of the peer's reset is not the one the connection closes
+        // with, whatever it is.
+        streams[index].reset(ErrorCode::H3_NO_ERROR);
+        assert!(played.settle());
+        assert_eq!(
+            played.closed_with(),
+            Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM),
+            "stream {index}"
+        );
+    }
+}
+
+#[test]
+fn a_critical_stream_the_transport_fails_is_h3_closed_critical_stream_whatever_its_code() {
+    for index in 0..3 {
+        let mut played = played(Role::Server);
+        let streams = critical_streams(&played);
+        played.settle();
+        streams[index].fail_transport(ErrorCode::H3_INTERNAL_ERROR);
+        assert!(played.settle());
+        assert_eq!(
+            played.closed_with(),
+            Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM),
+            "stream {index}"
+        );
+    }
+}
+
+#[test]
+fn a_control_stream_that_fails_before_its_first_frame_is_h3_closed_critical_stream() {
+    // The type, and nothing of the first frame yet.
+    let mut played = played(Role::Client);
+    let mut control = played.peer_stream(&[0x00]);
+    played.settle();
+    assert_eq!(played.closed_with(), None);
+    control.reset(ErrorCode::H3_NO_ERROR);
+    assert!(played.settle());
+    assert_eq!(
+        played.closed_with(),
+        Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM)
+    );
+
+    let mut played = common::played(Role::Client);
+    let control = played.peer_stream(&[0x00]);
+    played.settle();
+    control.fail_transport(ErrorCode::H3_INTERNAL_ERROR);
+    assert!(played.settle());
+    assert_eq!(
+        played.closed_with(),
+        Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM)
+    );
 }

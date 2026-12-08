@@ -1,4 +1,5 @@
-//! The failures that end a connection.
+//! How a connection ends, and the failures that end it or that a request of
+//! the application meets.
 use hatate_wire::{
     error_code::ErrorCode,
     frame::{GoawayId, PushId},
@@ -6,10 +7,11 @@ use hatate_wire::{
 use hatate_wire_qpack::QpackErrorCode;
 use snafu::Snafu;
 
-use crate::qpack_table::{DecoderInstructionError, EncoderInstructionError};
+pub use crate::qpack_table::{DecoderInstructionError, EncoderInstructionError};
+use crate::quic::LayerEnd;
 
-/// A stream of which the peer opens at most one ([RFC 9114 §6.2.1],
-/// [RFC 9204 §4.2]).
+/// A critical stream, of which each endpoint opens one and the peer opens at
+/// most one ([RFC 9114 §6.2.1], [RFC 9204 §4.2]).
 ///
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 /// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
@@ -57,6 +59,17 @@ pub enum ConnectionError {
     /// [RFC 9114 §7.2.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.3
     #[snafu(display("the peer used a push, and no push is allowed"))]
     PushNotAllowed,
+    /// A critical stream this endpoint opened could not be opened or
+    /// written: the peer stopped it, or the transport failed it
+    /// ([RFC 9114 §6.2.1], [RFC 9204 §4.2]).
+    ///
+    /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
+    /// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
+    #[snafu(display("the {kind:?} stream of this endpoint is closed"))]
+    LocalStreamClosed {
+        /// The kind of stream.
+        kind: SingleStreamKind,
+    },
     /// The control stream of the peer failed, or a frame on it is not
     /// valid.
     #[snafu(display("the control stream of the peer failed ({code})"))]
@@ -136,6 +149,7 @@ impl ConnectionError {
             | Self::QpackEncoderStream { code }
             | Self::QpackDecoderStream { code } => *code,
             Self::DuplicateStream { .. } => ErrorCode::H3_STREAM_CREATION_ERROR,
+            Self::LocalStreamClosed { .. } => ErrorCode::H3_CLOSED_CRITICAL_STREAM,
             Self::PushNotAllowed
             | Self::GoawayNotRequestStream { .. }
             | Self::GoawayIncreased { .. }
@@ -144,4 +158,59 @@ impl ConnectionError {
             Self::QpackDecoderInstruction { .. } => QpackErrorCode::DecoderStreamError.into(),
         }
     }
+}
+
+/// How a connection ended, which is what a [`ConnectionDriver`] completes
+/// with ([RFC 9114 §8]).
+///
+/// [`ConnectionDriver`]: crate::ConnectionDriver
+/// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionEnd {
+    /// The layer ended before this endpoint closed it, and the connection
+    /// with it: the application tells a rejection of 0-RTT data, after which
+    /// the connection goes on with a new layer, from a close.
+    LayerEnded {
+        /// How the layer ended.
+        end: LayerEnd,
+    },
+    /// The connection failed, and this endpoint closed the layer with the
+    /// code of the failure.
+    Failed {
+        /// Why it failed.
+        error: ConnectionError,
+    },
+}
+
+/// Why a GOAWAY frame cannot be sent ([RFC 9114 §5.2]).
+///
+/// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum SendGoawayError {
+    /// The connection has ended: there is no control stream to send on.
+    #[snafu(display("the connection has ended"))]
+    ConnectionEnded,
+    /// The identifier is larger than that of the GOAWAY frame asked for
+    /// before: an endpoint may only lower it ([RFC 9114 §5.2]).
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    #[snafu(display("a GOAWAY frame may not raise the identifier"))]
+    Increased {
+        /// The identifier asked for before.
+        previous: GoawayId,
+        /// The identifier asked for now.
+        requested: GoawayId,
+    },
+    /// A server names a stream that no client opens a request on: only a
+    /// client-initiated bidirectional stream is one ([RFC 9114 §5.2]).
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    #[snafu(display(
+        "a GOAWAY frame of a server names a stream that no client opens a request on"
+    ))]
+    NotRequestStream {
+        /// The identifier asked for.
+        id: GoawayId,
+    },
 }

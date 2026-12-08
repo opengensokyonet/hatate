@@ -9,6 +9,7 @@ use std::{
 
 use hatate_connection::{
     ConnectionDriver,
+    error::ConnectionEnd,
     test_support::{MemoryLayer, MemorySendStream, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode};
@@ -19,13 +20,16 @@ pub fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
 }
 
-/// Polls the connections in turn until nothing changes any more.
-pub fn settle(drivers: &mut [&mut ConnectionDriver<MemoryLayer>]) -> Vec<bool> {
-    let mut ended = vec![false; drivers.len()];
+/// Polls the connections in turn until nothing changes any more, and says
+/// how each of them ended, if it did.
+pub fn settle(drivers: &mut [&mut ConnectionDriver<MemoryLayer>]) -> Vec<Option<ConnectionEnd>> {
+    let mut ended = vec![None; drivers.len()];
     for _ in 0..30 {
         for (driver, ended) in drivers.iter_mut().zip(&mut ended) {
-            if !*ended {
-                *ended = poll_once(*driver).is_ready();
+            if ended.is_none()
+                && let Poll::Ready(end) = poll_once(*driver)
+            {
+                *ended = Some(end);
             }
         }
     }
@@ -36,6 +40,8 @@ pub fn settle(drivers: &mut [&mut ConnectionDriver<MemoryLayer>]) -> Vec<bool> {
 /// test through the other layer, and a handle on its own layer.
 pub struct Played {
     pub driver: ConnectionDriver<MemoryLayer>,
+    /// How the connection ended, once it did.
+    pub end: Option<ConnectionEnd>,
     /// The layer of the connection, to see how the connection closed.
     pub observer: MemoryLayer,
     /// The layer of the peer.
@@ -50,14 +56,20 @@ pub fn played(role: Role) -> Played {
     };
     Played {
         driver: ConnectionDriver::new(own.clone(), role),
+        end: None,
         observer: own,
         peer,
     }
 }
 
 impl Played {
+    /// Polls the connection until nothing changes any more: whether it
+    /// ended. A connection that ended is not polled again.
     pub fn settle(&mut self) -> bool {
-        settle(&mut [&mut self.driver])[0]
+        if self.end.is_none() {
+            self.end = settle(&mut [&mut self.driver]).remove(0);
+        }
+        self.end.is_some()
     }
 
     /// The code the connection closed its layer with, if it did.

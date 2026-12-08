@@ -3,15 +3,20 @@
 //! [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 use alloc::vec::Vec;
 
-use hatate_wire_qpack::stream::{QpackDecoderStream, QpackEncoderStream};
+use hatate_wire_qpack::{
+    QpackMaxTableCapacity,
+    stream::{QpackDecoderStream, QpackEncoderStream},
+};
 use nitori_call::{LentAccess, OnReceiver};
 use nitori_driver::{
     call::{CallFamily, Composition, LoanNeeds},
     nitori_hetero::list_pat,
 };
+use sakuya_var_int::VarIntField;
 
 use super::{PeerStream, code_or_closed};
 use crate::{
+    codeless::CodelessReceiveStream,
     error::ConnectionError,
     qpack_table::EntryBytes,
     quic::QuicLayer,
@@ -19,12 +24,13 @@ use crate::{
 };
 
 /// Reads the instructions of the peer's encoder, which build this
-/// endpoint's decoder's dynamic table ([RFC 9204 §4.3]).
+/// endpoint's decoder's dynamic table ([RFC 9204 §4.3]), within the capacity
+/// the table allows, the one SETTINGS told the peer.
 ///
 /// [RFC 9204 §4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.3
 pub(super) async fn read_encoder<Y, W>(
     host: &mut impl LentAccess<Family = W>,
-    mut stream: QpackEncoderStream<Y::ReceiveStream>,
+    mut stream: QpackEncoderStream<CodelessReceiveStream<Y::ReceiveStream>>,
 ) -> Result<(), ConnectionError>
 where
     Y: QuicLayer + 'static,
@@ -34,6 +40,11 @@ where
             Q: Composition<Priority = WakePriority>,
         >,
 {
+    let maximum = host.with(|mut view| {
+        let list_pat![_, _, tables, _, _] = view.needs();
+        tables.decoder.maximum_capacity()
+    });
+    stream.set_max_table_capacity(QpackMaxTableCapacity::new(VarIntField::shortest(maximum)));
     loop {
         let instruction = stream
             .next_instruction::<EntryBytes, Vec<u8>, (), OnReceiver>()
@@ -55,7 +66,7 @@ where
 /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
 pub(super) async fn read_decoder<Y, W>(
     host: &mut impl LentAccess<Family = W>,
-    mut stream: QpackDecoderStream<Y::ReceiveStream>,
+    mut stream: QpackDecoderStream<CodelessReceiveStream<Y::ReceiveStream>>,
 ) -> Result<(), ConnectionError>
 where
     Y: QuicLayer + 'static,

@@ -1,11 +1,8 @@
 //! The components of the connection node: what is shared among its calls
 //! and the nodes below it.
-use alloc::vec::Vec;
-use core::{
-    marker::PhantomData,
-    task::{Context, Poll, Waker},
-};
+use core::task::{Context, Poll, Waker};
 
+use frunk_core::HList;
 use hatate_wire::{
     Part, Role,
     frame::{GoawayId, PushId},
@@ -13,12 +10,10 @@ use hatate_wire::{
 };
 use nitori_driver::id::Numbered;
 
-use crate::error::ConnectionError;
+use crate::error::{ConnectionEnd, ConnectionError, SendGoawayError};
 
 /// The setting types of this connection's list of parts.
 pub type PeerSettingList = <HList![Part] as SettingsOf>::Settings;
-
-use frunk_core::HList;
 
 #[derive(Numbered)]
 pub struct QuicTag;
@@ -27,7 +22,6 @@ pub struct QuicTag;
 pub struct Quic<Y> {
     pub(crate) layer: Y,
     pub(crate) role: Role,
-    marker: PhantomData<fn() -> Y>,
 }
 
 impl<Y> Numbered for Quic<Y> {
@@ -36,18 +30,17 @@ impl<Y> Numbered for Quic<Y> {
 
 impl<Y> Quic<Y> {
     pub(crate) const fn new(layer: Y, role: Role) -> Self {
-        Self {
-            layer,
-            role,
-            marker: PhantomData,
-        }
+        Self { layer, role }
     }
 }
 
-/// What ends the connection: the first failure, and the call waiting for it.
+/// What ends the connection: the first failure, and the call waiting for it,
+/// and how the connection ended once the closing call has settled it.
 #[derive(Debug, Default, Numbered)]
 pub struct Closing {
     pub(crate) failure: Option<ConnectionError>,
+    /// How the connection ended, which the driver takes to complete with.
+    pub(crate) end: Option<ConnectionEnd>,
     waker: Option<Waker>,
 }
 
@@ -63,10 +56,10 @@ impl Closing {
         }
     }
 
-    /// Waits for a failure: `Ready` once there is one.
-    pub(crate) fn poll_failure(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.failure.is_some() {
-            return Poll::Ready(());
+    /// Waits for a failure: `Ready` with it once there is one.
+    pub(crate) fn poll_failure(&mut self, cx: &mut Context<'_>) -> Poll<ConnectionError> {
+        if let Some(error) = &self.failure {
+            return Poll::Ready(error.clone());
         }
         self.waker = Some(cx.waker().clone());
         Poll::Pending
@@ -98,30 +91,65 @@ impl PeerSide {
 }
 
 /// What this endpoint is asked to send on its control stream after its
-/// SETTINGS.
+/// SETTINGS: the GOAWAY frame asked for last, which is the only one that is
+/// sent, since an identifier only ever lowers.
 #[derive(Debug, Default, Numbered)]
 pub struct LocalSide {
-    goaways: Vec<GoawayId>,
+    /// The identifier asked for last.
+    requested: Option<GoawayId>,
+    /// Whether the frame for `requested` is yet to be sent.
+    unsent: bool,
     waker: Option<Waker>,
 }
 
 impl LocalSide {
-    /// Asks for a GOAWAY frame with `id` ([RFC 9114 §5.2]).
+    /// Asks for a GOAWAY frame with `id` ([RFC 9114 §5.2]), by an endpoint
+    /// in `role`. A frame asked for before the previous one was sent
+    /// replaces it.
+    ///
+    /// # Errors
+    ///
+    /// [`SendGoawayError::NotRequestStream`] for a server naming a stream
+    /// that is not a client-initiated bidirectional one,
+    /// [`SendGoawayError::Increased`] for an identifier above the one asked
+    /// for before.
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-    pub(crate) fn request_goaway(&mut self, id: GoawayId) {
-        self.goaways.push(id);
+    pub(crate) fn request_goaway(
+        &mut self,
+        id: GoawayId,
+        role: Role,
+    ) -> Result<(), SendGoawayError> {
+        if role == Role::Server && id.get().get() % 4 != 0 {
+            return Err(SendGoawayError::NotRequestStream { id });
+        }
+        if let Some(previous) = self.requested
+            && id.get().get() > previous.get().get()
+        {
+            return Err(SendGoawayError::Increased {
+                previous,
+                requested: id,
+            });
+        }
+        self.requested = Some(id);
+        self.unsent = true;
         if let Some(waker) = self.waker.take() {
             waker.wake();
         }
+        Ok(())
     }
 
-    /// The next GOAWAY frame to send, waiting for one.
+    /// The GOAWAY frame to send next, waiting for one.
     pub(crate) fn poll_goaway(&mut self, cx: &mut Context<'_>) -> Poll<GoawayId> {
-        if self.goaways.is_empty() {
-            self.waker = Some(cx.waker().clone());
-            return Poll::Pending;
+        match self.requested {
+            Some(id) if self.unsent => {
+                self.unsent = false;
+                Poll::Ready(id)
+            }
+            _ => {
+                self.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
         }
-        Poll::Ready(self.goaways.remove(0))
     }
 }

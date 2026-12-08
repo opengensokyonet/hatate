@@ -23,9 +23,10 @@ use nitori_driver::{
 
 use crate::{
     clock::StoppedClock,
+    error::{ConnectionEnd, SendGoawayError},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     qpack_table::{DecoderTable, EncoderTable, QpackTables},
-    quic::QuicLayer,
+    quic::{QuicLayer, StreamId},
     session::{
         __nitori_CallKind_Accept, __nitori_CallKind_Closer, __nitori_CallKind_LocalStreams, Accept,
         Closer, LocalStreams,
@@ -139,17 +140,21 @@ composition! {
     parts [Core<Y>, Qpack<Y>];
     views {
         ConnectionView for Connection<Y>;
-        PeerStreamView for PeerUnidirectional<Y> under Connection<Y> key u64;
+        PeerStreamView for PeerUnidirectional<Y> under Connection<Y> key StreamId;
     }
     handlers [Connection<Y>: ConnectionHandler<Y>, PeerUnidirectional<Y>: PeerHandler<Y>];
     locators {}
     scoped {}
 }
 /// A connection: the driver of an HTTP/3 connection on the layer `Y` of
-/// QUIC, which is a future that completes when the connection ends.
+/// QUIC, which is a future that completes with how the connection ended.
 ///
-/// The connection ends when its layer ends, or with an error: the layer is
-/// closed with the code of the error ([RFC 9114 §8]).
+/// The connection ends when its layer ends, which is
+/// [`ConnectionEnd::LayerEnded`], or with an error: the layer is closed with
+/// the code of the error ([RFC 9114 §8]), which is
+/// [`ConnectionEnd::Failed`]. Once it completed, the observations of the
+/// connection give nothing, and `send_goaway` fails; the future is not
+/// polled again.
 ///
 /// With the `std` feature the driver is `Send` when the streams and the
 /// layer are.
@@ -157,6 +162,8 @@ composition! {
 /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
 pub struct ConnectionDriver<Y: QuicLayer + 'static> {
     driver: Driver<Http3<Y>>,
+    /// Whether the future completed.
+    ended: bool,
 }
 
 impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
@@ -170,11 +177,15 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
                 list![(), ()],
                 WakePriority::Ordinary,
             ),
+            ended: false,
         }
     }
 
     /// Reads a field of the peer's state, or `None` once the connection ended.
     fn peer<T>(&mut self, read: impl FnOnce(&PeerSide) -> T) -> Option<T> {
+        if self.ended {
+            return None;
+        }
         self.driver
             .operate(&KeyAddress::here(), |view| {
                 read(ViewField::<PeerSide>::field(&view))
@@ -184,7 +195,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     }
 
     /// The identifier of the last GOAWAY frame the peer sent ([RFC 9114
-    /// §5.2]).
+    /// §5.2]), or `None` if it sent none or the connection ended.
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     pub fn peer_goaway(&mut self) -> Option<GoawayId> {
@@ -192,20 +203,21 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     }
 
     /// The highest Push ID the peer allowed with MAX_PUSH_ID ([RFC 9114
-    /// §7.2.7]).
+    /// §7.2.7]), or `None` if it sent none or the connection ended.
     ///
     /// [RFC 9114 §7.2.7]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.7
     pub fn peer_max_push_id(&mut self) -> Option<hatate_wire::frame::PushId> {
         self.peer(|peer| peer.max_push_id).flatten()
     }
 
-    /// Whether the peer's SETTINGS frame arrived.
+    /// Whether the peer's SETTINGS frame arrived: `false` once the
+    /// connection ended.
     pub fn peer_settings_received(&mut self) -> bool {
         self.peer(|peer| peer.settings.is_some()).unwrap_or(false)
     }
 
     /// The peer's SETTINGS_MAX_FIELD_SECTION_SIZE, if its SETTINGS frame
-    /// arrived and had one.
+    /// arrived and had one, and the connection has not ended.
     pub fn peer_max_field_section_size(
         &mut self,
     ) -> Option<hatate_wire::settings::MaxFieldSectionSize> {
@@ -219,7 +231,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     }
 
     /// The peer's SETTINGS_QPACK_MAX_TABLE_CAPACITY, if its SETTINGS frame
-    /// arrived and had one.
+    /// arrived and had one, and the connection has not ended.
     pub fn peer_qpack_max_table_capacity(
         &mut self,
     ) -> Option<hatate_wire_qpack::QpackMaxTableCapacity> {
@@ -233,7 +245,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     }
 
     /// The peer's SETTINGS_QPACK_BLOCKED_STREAMS, if its SETTINGS frame
-    /// arrived and had one.
+    /// arrived and had one, and the connection has not ended.
     pub fn peer_qpack_blocked_streams(&mut self) -> Option<hatate_wire_qpack::QpackBlockedStreams> {
         self.peer(|peer| {
             peer.settings
@@ -247,20 +259,68 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     /// Has the connection send a GOAWAY frame with `id` on its control
     /// stream ([RFC 9114 §5.2]).
     ///
+    /// A server names a client-initiated bidirectional stream, a client a
+    /// Push ID; either may only lower the identifier from one frame to the
+    /// next. Only the frame asked for last is sent if several are asked for
+    /// before the control stream takes them. The frame is written once the
+    /// connection has opened its control stream and both QPACK streams,
+    /// which a peer that lets it open three unidirectional streams allows
+    /// ([RFC 9114 §6.2]); until then it waits.
+    ///
+    /// # Errors
+    ///
+    /// [`SendGoawayError`]: for the identifier, or the connection having
+    /// ended.
+    ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-    pub fn send_goaway(&mut self, id: GoawayId) {
-        // The connection having ended, there is nobody to tell.
-        let _ = self.driver.operate(&KeyAddress::here(), |view| {
-            ViewField::<LocalSide>::into_field(view).request_goaway(id);
-        });
+    /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
+    pub fn send_goaway(&mut self, id: GoawayId) -> Result<(), SendGoawayError> {
+        if self.ended {
+            return Err(SendGoawayError::ConnectionEnded);
+        }
+        self.driver
+            .operate(&KeyAddress::here(), |view| {
+                let role = ViewField::<Quic<Y>>::field(&view).role;
+                ViewField::<LocalSide>::into_field(view).request_goaway(id, role)
+            })
+            .map_err(|_| SendGoawayError::ConnectionEnded)?
+            .ok_or(SendGoawayError::ConnectionEnded)?
+    }
+
+    /// How the connection ended, once its closing call has settled it.
+    fn take_end(&mut self) -> Option<ConnectionEnd> {
+        self.driver
+            .operate(&KeyAddress::here(), |view| {
+                ViewField::<Closing>::into_field(view).end.take()
+            })
+            .ok()
+            .flatten()
+            .flatten()
     }
 }
 
 impl<Y: QuicLayer + 'static> Future for ConnectionDriver<Y> {
-    type Output = ();
+    type Output = ConnectionEnd;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        Pin::new(&mut self.driver).poll(cx)
+    /// Drives the connection, and completes once it ended.
+    ///
+    /// # Panics
+    ///
+    /// When polled again after it completed.
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
+        assert!(!self.ended, "a connection is not polled after it ended");
+        // invariant: nothing ends the root of the tree, so the driver is
+        // pending until an earlier poll panicked, which unwinds the caller.
+        let Poll::Pending = Pin::new(&mut self.driver).poll(cx) else {
+            unreachable!("the root of a connection does not end")
+        };
+        match self.take_end() {
+            Some(end) => {
+                self.ended = true;
+                Poll::Ready(end)
+            }
+            None => Poll::Pending,
+        }
     }
 }
 
@@ -291,11 +351,10 @@ mod tests {
 
     /// Whether the node of the peer's stream `stream` is in the tree.
     fn live(driver: &mut ConnectionDriver<Layer>, stream: &MemorySendStream) -> bool {
-        let key = stream.stream_id().get().get();
         let at = KeyAddress::<Connection<Layer>, Connection<Layer>>::child::<
             PeerUnidirectional<Layer>,
             _,
-        >(key);
+        >(stream.stream_id());
         driver.driver.operate(&at, |_| ()).unwrap().is_some()
     }
 

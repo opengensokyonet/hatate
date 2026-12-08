@@ -8,12 +8,16 @@ use nitori_driver::{
     driver::{Edit, HandlerFor},
     export_needs,
     id::Numbered,
-    nitori_hetero::{List, list::List0},
+    need::Ref,
+    nitori_hetero::{List, list::List0, list_pat},
     request::{HandleRequest, NodeRequest, UndeliveredReason},
     structure::{NodeKind, SlotVec},
 };
 
-use crate::quic::{QuicLayer, StreamId};
+use crate::{
+    quic::{QuicLayer, StreamId},
+    state::Quic,
+};
 
 /// The priorities calls are woken at, the highest first: what the streams
 /// that keep the connection going need comes before the rest.
@@ -54,23 +58,17 @@ impl<Y> ConnectionStart<Y> {
     }
 }
 
-/// What the connection is asked to change in its own tree.
-pub enum ConnectionAsk<S> {
-    /// A unidirectional stream the peer opened, to be read.
-    Incoming {
-        /// Its identifier.
-        id: StreamId,
-        /// Its receiving end.
-        stream: S,
-        /// The role of this endpoint, which tells who opened it.
-        role: Role,
-    },
-    /// The connection ends: its layer ended, or it failed.
-    End,
+/// What the connection is asked to change in its own tree: to add a node for
+/// a unidirectional stream the peer opened, to be read.
+pub struct ConnectionAsk<S> {
+    /// The identifier of the stream.
+    pub(crate) id: StreamId,
+    /// Its receiving end.
+    pub(crate) stream: S,
 }
 
 impl<Y: QuicLayer + 'static> NodeKind for Connection<Y> {
-    type Children = List![SlotVec<u64, PeerUnidirectional<Y>>];
+    type Children = List![SlotVec<StreamId, PeerUnidirectional<Y>>];
     type Start = ConnectionStart<Y>;
     type Request = ConnectionAsk<Y::ReceiveStream>;
     type Handler = ConnectionHandler<Y>;
@@ -129,33 +127,30 @@ impl<Y: QuicLayer + 'static> HandleRequest<PeerUnidirectional<Y>, WakePriority> 
 }
 
 /// Handles what the connection is asked: it adds a node for each stream
-/// the peer opened, and ends.
+/// the peer opened.
 pub struct ConnectionHandler<Y>(PhantomData<fn() -> Y>);
 
 #[export_needs]
 impl<Y: QuicLayer + 'static> HandleRequest<Connection<Y>, WakePriority> for ConnectionHandler<Y> {
-    type Needs = List![];
+    type Needs = List![Ref<Quic<Y>>];
 
     fn handle<P: HandlerFor<Connection<Y>, Self, WakePriority>>(
         mut edit: Edit<'_, Connection<Y>, P>,
         ask: ConnectionAsk<Y::ReceiveStream>,
     ) {
-        match ask {
-            ConnectionAsk::Incoming { id, stream, role } => {
-                // The identifier of a stream is its own, so the key is free
-                // unless the layer gives one stream twice.
-                let added = edit.add_at::<PeerUnidirectional<Y>, _>(
-                    id.get().get(),
-                    PeerStart {
-                        stream: Some(stream),
-                        role,
-                    },
-                    WakePriority::Critical,
-                );
-                debug_assert!(added.is_ok(), "a layer gives a stream once");
-            }
-            ConnectionAsk::End => edit.end_self(()),
-        }
+        let ConnectionAsk { id, stream } = ask;
+        let role = edit.lend(|list_pat![quic]| quic.role);
+        // The identifier of a stream is its own, so the key is free unless
+        // the layer gives one stream twice.
+        let added = edit.add_at::<PeerUnidirectional<Y>, _>(
+            id,
+            PeerStart {
+                stream: Some(stream),
+                role,
+            },
+            WakePriority::Critical,
+        );
+        debug_assert!(added.is_ok(), "a layer gives a stream once");
     }
 
     fn undelivered<R: NodeKind>(_: NodeRequest<R, Connection<Y>>, _: UndeliveredReason) {}

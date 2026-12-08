@@ -16,6 +16,7 @@ use hatate_qpack::{
     encoder_instruction::{EncoderInstruction, NameReference},
 };
 use nitori_driver::id::Numbered;
+use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
 /// The size of an entry that is not its name and value ([RFC 9204 §3.2.1]).
@@ -27,7 +28,7 @@ const ENTRY_OVERHEAD: u64 = 32;
 /// it was read in: owned by the one who keeps them, whatever the stream's
 /// chunks are.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EntryBytes(Vec<u8>);
+pub(crate) struct EntryBytes(Vec<u8>);
 
 impl<C: Buf> Extend<C> for EntryBytes {
     fn extend<I: IntoIterator<Item = C>>(&mut self, chunks: I) {
@@ -49,7 +50,7 @@ impl AsRef<[u8]> for EntryBytes {
 
 /// An entry of the dynamic table, in storage of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableEntry {
+pub(crate) struct TableEntry {
     name: Box<[u8]>,
     value: Box<[u8]>,
 }
@@ -63,17 +64,12 @@ impl TableEntry {
     }
 
     /// The name.
-    pub fn name(&self) -> &[u8] {
+    pub(crate) fn name(&self) -> &[u8] {
         &self.name
     }
 
-    /// The value.
-    pub fn value(&self) -> &[u8] {
-        &self.value
-    }
-
     /// The size of the entry for the capacity of the table.
-    pub fn size(&self) -> u64 {
+    pub(crate) fn size(&self) -> u64 {
         (self.name.len() + self.value.len()) as u64 + ENTRY_OVERHEAD
     }
 }
@@ -111,8 +107,8 @@ pub enum EncoderInstructionError {
 /// The dynamic table of this endpoint's decoder, which the peer's encoder
 /// fills through its instructions.
 #[derive(Debug)]
-pub struct DecoderTable {
-    maximum_capacity: u64,
+pub(crate) struct DecoderTable {
+    maximum_capacity: VarInt,
     capacity: u64,
     size: u64,
     entries: VecDeque<TableEntry>,
@@ -123,7 +119,7 @@ impl DecoderTable {
     /// A table whose capacity is 0 and may not be set above
     /// `maximum_capacity`, which is what SETTINGS_QPACK_MAX_TABLE_CAPACITY
     /// told the peer.
-    pub const fn new(maximum_capacity: u64) -> Self {
+    pub(crate) const fn new(maximum_capacity: VarInt) -> Self {
         Self {
             maximum_capacity,
             capacity: 0,
@@ -135,12 +131,19 @@ impl DecoderTable {
 
     /// The largest capacity the peer's encoder may set: what this endpoint's
     /// SETTINGS_QPACK_MAX_TABLE_CAPACITY says.
-    pub const fn maximum_capacity(&self) -> u64 {
+    pub(crate) const fn maximum_capacity(&self) -> VarInt {
         self.maximum_capacity
     }
 
     /// The entries, the oldest first.
-    pub fn entries(&self) -> impl ExactSizeIterator<Item = &TableEntry> {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the decoding of field sections, which comes later"
+        )
+    )]
+    pub(crate) fn entries(&self) -> impl ExactSizeIterator<Item = &TableEntry> {
         self.entries.iter()
     }
 
@@ -148,12 +151,26 @@ impl DecoderTable {
     /// ([RFC 9204 §3.2.4]) counts.
     ///
     /// [RFC 9204 §3.2.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.4
-    pub const fn inserted(&self) -> u64 {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the decoding of field sections, which comes later"
+        )
+    )]
+    pub(crate) const fn inserted(&self) -> u64 {
         self.inserted
     }
 
     /// The capacity the table has now.
-    pub const fn capacity(&self) -> u64 {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the decoding of field sections, which comes later"
+        )
+    )]
+    pub(crate) const fn capacity(&self) -> u64 {
         self.capacity
     }
 
@@ -167,11 +184,11 @@ impl DecoderTable {
     ///
     /// [RFC 9204 §3.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.2
     /// [RFC 9204 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.3.1
-    pub fn set_capacity(&mut self, capacity: u64) -> Result<(), EncoderInstructionError> {
-        if capacity > self.maximum_capacity {
+    pub(crate) fn set_capacity(&mut self, capacity: u64) -> Result<(), EncoderInstructionError> {
+        if capacity > self.maximum_capacity.get() {
             return Err(EncoderInstructionError::CapacityAboveMaximum {
                 capacity,
-                maximum: self.maximum_capacity,
+                maximum: self.maximum_capacity.get(),
             });
         }
         self.capacity = capacity;
@@ -187,7 +204,7 @@ impl DecoderTable {
     /// [`EncoderInstructionError::EntryAboveCapacity`].
     ///
     /// [RFC 9204 §3.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.2
-    pub fn insert(&mut self, entry: TableEntry) -> Result<(), EncoderInstructionError> {
+    pub(crate) fn insert(&mut self, entry: TableEntry) -> Result<(), EncoderInstructionError> {
         let size = entry.size();
         if size > self.capacity {
             return Err(EncoderInstructionError::EntryAboveCapacity {
@@ -225,7 +242,7 @@ impl DecoderTable {
     /// # Errors
     ///
     /// [`EncoderInstructionError`] when the instruction does not fit.
-    pub fn apply<H: AsRef<[u8]>, M>(
+    pub(crate) fn apply<H: AsRef<[u8]>, M>(
         &mut self,
         instruction: &EncoderInstruction<EntryBytes, H, M>,
     ) -> Result<(), EncoderInstructionError> {
@@ -294,14 +311,14 @@ pub enum DecoderInstructionError {
 /// refer to: how many entries it inserted, and how many of them the peer's
 /// decoder has acknowledged to hold.
 #[derive(Debug, Default)]
-pub struct EncoderTable {
+pub(crate) struct EncoderTable {
     inserted: u64,
     known_received: u64,
 }
 
 impl EncoderTable {
     /// A table to which this endpoint has inserted nothing.
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             inserted: 0,
             known_received: 0,
@@ -309,14 +326,28 @@ impl EncoderTable {
     }
 
     /// The number of entries this endpoint inserted.
-    pub const fn inserted(&self) -> u64 {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the decoding of field sections, which comes later"
+        )
+    )]
+    pub(crate) const fn inserted(&self) -> u64 {
         self.inserted
     }
 
     /// The Known Received Count ([RFC 9204 §2.1.4]).
     ///
     /// [RFC 9204 §2.1.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.4
-    pub const fn known_received(&self) -> u64 {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the decoding of field sections, which comes later"
+        )
+    )]
+    pub(crate) const fn known_received(&self) -> u64 {
         self.known_received
     }
 
@@ -332,7 +363,7 @@ impl EncoderTable {
     /// was sent.
     ///
     /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
-    pub fn apply<M>(
+    pub(crate) fn apply<M>(
         &mut self,
         instruction: &DecoderInstruction<M>,
     ) -> Result<(), DecoderInstructionError> {
@@ -359,11 +390,11 @@ impl EncoderTable {
 /// The state QPACK keeps for a connection: the dynamic table of this
 /// endpoint's decoder and what its encoder has sent.
 #[derive(Debug, Numbered)]
-pub struct QpackTables {
+pub(crate) struct QpackTables {
     /// The decoder's dynamic table.
-    pub decoder: DecoderTable,
+    pub(crate) decoder: DecoderTable,
     /// The encoder's record of what it sent.
-    pub encoder: EncoderTable,
+    pub(crate) encoder: EncoderTable,
 }
 
 #[cfg(test)]
@@ -381,7 +412,7 @@ mod tests {
 
     #[test]
     fn a_table_of_no_capacity_takes_no_entry() {
-        let mut table = DecoderTable::new(0);
+        let mut table = DecoderTable::new(VarInt::ZERO);
         assert_eq!(
             table.insert(entry("", "")),
             Err(EncoderInstructionError::EntryAboveCapacity {
@@ -402,7 +433,7 @@ mod tests {
 
     #[test]
     fn the_oldest_entries_are_evicted_to_make_room() {
-        let mut table = DecoderTable::new(100);
+        let mut table = DecoderTable::new(VarInt::from_u32(100));
         table.set_capacity(80).unwrap();
         table.insert(entry("a", "b")).unwrap();
         table.insert(entry("c", "d")).unwrap();
@@ -420,7 +451,7 @@ mod tests {
 
     #[test]
     fn an_entry_larger_than_the_capacity_is_refused() {
-        let mut table = DecoderTable::new(100);
+        let mut table = DecoderTable::new(VarInt::from_u32(100));
         table.set_capacity(40).unwrap();
         assert_eq!(
             table.insert(entry("abcdef", "ghi")),

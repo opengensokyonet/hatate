@@ -72,12 +72,15 @@ pub trait QuicLayer {
     /// Accepts a unidirectional stream the peer opened ([RFC 9114 §6.2]).
     ///
     /// `Pending` registers the waker of `cx`. A stream is given once it is
-    /// opened, which is no sooner than its first frame arrives.
+    /// opened: no sooner than the first QUIC STREAM frame of it arrives
+    /// ([RFC 9000 §3.2]), which may carry no byte yet, so the stream may
+    /// have nothing to read, or only its end.
     ///
     /// # Errors
     ///
     /// `Self::Error` once the layer has ended.
     ///
+    /// [RFC 9000 §3.2]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2
     /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
     fn poll_accept_unidirectional(
         &mut self,
@@ -112,9 +115,25 @@ pub trait QuicLayer {
 /// The receiving end of a unidirectional stream.
 ///
 /// The bytes of the stream are read through [`Read`], [`ReadChunk`] and
-/// [`Skip`] on the family of its receiver. A failure of the stream is one
-/// the connection can attach a code to; the end of the stream is the end of
-/// what it reads.
+/// [`Skip`] on the family of its receiver; the end of the stream is the end
+/// of what it reads.
+///
+/// # Read failures
+///
+/// The `error_code` of a read error is the code of a failure of the
+/// transport itself, if the implementation can name one, and `None`
+/// otherwise. A reset of the stream by the peer is not a failure of the
+/// transport: the implementation does not turn it into a code of its own,
+/// and the application code of the peer's RESET_STREAM is not what
+/// `error_code` returns. The connection reads no code from a read error of
+/// the streams it reads itself: a read error, like the end, of the peer's
+/// control stream or of either of its QPACK streams closes the connection
+/// with H3_CLOSED_CRITICAL_STREAM ([RFC 9114 §6.2.1], [RFC 9204 §4.2]),
+/// and one of a stream whose type it has not read yet is no failure of the
+/// connection.
+///
+/// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
+/// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 pub trait ReceiveStream:
     Receiver<
         Family: Read<Metadata = (), Error: ErrorCodeOf<ErrorCode> + fmt::Debug>
@@ -144,6 +163,15 @@ pub trait ReceiveStream:
 /// The bytes are written through [`Write`] on the family of its receiver.
 /// Dropping the stream does not finish it: a stream of a connection that
 /// stays open for as long as the connection does.
+///
+/// A write fails when the stream cannot be written any more: the peer
+/// stopped it (STOP_SENDING), or the layer ended. The connection treats the
+/// failure of a write to one of its critical streams as a failure of the
+/// connection ([RFC 9114 §6.2.1], [RFC 9204 §4.2]), unless the layer has
+/// ended.
+///
+/// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
+/// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 pub trait SendStream:
     Receiver<Family: Write<(), Report: Combine, Error: fmt::Debug>> + Unpin
 {
