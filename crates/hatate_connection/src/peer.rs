@@ -1,0 +1,190 @@
+//! The node of a unidirectional stream the peer opened: what its first
+//! bytes say it is, and then reading it as that.
+use frunk_core::{HList, coproduct::Coproduct};
+use hatate_wire::{
+    Part, Role,
+    error_code::{ErrorCode, ErrorCodeOf},
+    stream::{
+        ReceivedStream,
+        class::{ClientInitiatedUnidirectional, ServerInitiatedUnidirectional},
+        codec::{ReadUnidirectionalStreamError, ReceivedUnidirectionalStream},
+        http3::Http3UnidirectionalStream,
+    },
+};
+use nitori_call::{LentAccess, OnReceiver, call};
+use nitori_codec::{DecodeFrom, staged::MapIo};
+use nitori_driver::{
+    call::{CallFamily, CallKind, Composition, Declared, LoanHost, LoanNeeds},
+    export_needs,
+    need::Mut,
+    nitori_hetero::{List, list_pat},
+};
+
+use crate::{
+    error::{ConnectionError, SingleStreamKind},
+    qpack_table::QpackTables,
+    quic::{QuicLayer, ReceiveStream},
+    state::{Closing, PeerSide},
+    structure::{PeerStart, PeerUnidirectional, WakePriority},
+};
+
+mod control;
+mod qpack_streams;
+
+/// The list of parts a connection's streams are read with.
+pub(crate) type Parts = HList![Part];
+
+/// The code of a failure of a critical stream: the one it has, or the one
+/// of a critical stream that failed ([RFC 9114 §6.2.1]).
+///
+/// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
+pub(crate) fn code_or_closed<E: ErrorCodeOf<ErrorCode>>(error: &E) -> ErrorCode {
+    error
+        .error_code()
+        .unwrap_or(ErrorCode::H3_CLOSED_CRITICAL_STREAM)
+}
+
+#[export_needs]
+impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, PeerUnidirectional<Y>> for PeerStream<Y> {
+    type Needs = List![Mut<PeerSide>, Mut<Closing>, Mut<QpackTables>];
+    type Plan = Declared<Self>;
+    type Op = Self;
+    fn start(start: &mut PeerStart<Y>) -> Self {
+        // invariant: the node is started once, with its stream.
+        let stream = start.stream.take().expect("the stream is taken once");
+        PeerStream::new(stream, start.role)
+    }
+}
+
+/// Reads a unidirectional stream the peer opened, as what its type says it
+/// is, and ends the connection if the peer breaks a rule of it.
+#[call]
+pub(crate) async fn peer_stream<
+    Y: QuicLayer + 'static,
+    W: CallFamily<
+            C = PeerStream<Y>,
+            K = PeerUnidirectional<Y>,
+            Q: Composition<Priority = WakePriority>,
+        >,
+>(
+    host: &mut impl LentAccess<Family = W>,
+    stream: Y::ReceiveStream,
+    role: Role,
+) {
+    host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
+    // The class of the stream is the peer's: the peer is the client if this
+    // endpoint is the server.
+    let result = match role {
+        Role::Server => read_from_client::<Y, W>(host, stream).await,
+        Role::Client => read_from_server::<Y, W>(host, stream).await,
+    };
+    if let Err(error) = result {
+        host.with(|mut view| {
+            let list_pat![_, closing, _] = view.needs();
+            closing.fail(error);
+        });
+    }
+}
+
+/// Marks a stream of a kind the peer opens once as opened, or says it was.
+fn claim<Y: QuicLayer + 'static, W>(
+    host: &mut impl LentAccess<Family = W>,
+    kind: SingleStreamKind,
+) -> Result<(), ConnectionError>
+where
+    W: CallFamily<
+            C = PeerStream<Y>,
+            K = PeerUnidirectional<Y>,
+            Q: Composition<Priority = WakePriority>,
+        >,
+{
+    host.with(|mut view| {
+        let list_pat![peer, _, _] = view.needs();
+        let opened = match kind {
+            SingleStreamKind::Control => &mut peer.control,
+            SingleStreamKind::QpackEncoder => &mut peer.qpack_encoder,
+            SingleStreamKind::QpackDecoder => &mut peer.qpack_decoder,
+        };
+        if core::mem::replace(opened, true) {
+            return Err(ConnectionError::DuplicateStream { kind });
+        }
+        Ok(())
+    })
+}
+
+/// Reads the start of a stream of the class and then the stream, as a function
+/// of its own for each class, so that the parts' types are known.
+macro_rules! read_class {
+    ($name:ident, $class:ty, $role:expr) => {
+        async fn $name<Y, W>(
+            host: &mut impl LentAccess<Family = W>,
+            stream: Y::ReceiveStream,
+        ) -> Result<(), ConnectionError>
+        where
+            Y: QuicLayer + 'static,
+            W: CallFamily<
+                    C = PeerStream<Y>,
+                    K = PeerUnidirectional<Y>,
+                    Q: Composition<Priority = WakePriority>,
+                >,
+        {
+            let start =
+                <ReceivedUnidirectionalStream<Parts, $class, Y::ReceiveStream, ()> as DecodeFrom<
+                    Y::ReceiveStream,
+                    OnReceiver,
+                >>::decode_from(stream)
+                .await;
+            let start = match start {
+                Ok(start) => start,
+                // A stream that ends before its type is no failure ([RFC 9114 §6.2]);
+                // nor is one the peer abandons before then.
+                Err(ReadUnidirectionalStreamError::EndedBeforeType) => return Ok(()),
+                Err(error) => {
+                    return error
+                        .error_code()
+                        .map_or(Ok(()), |code| Err(ConnectionError::StreamStart { code }));
+                }
+            };
+            match start.transpose() {
+                ReceivedStream::Unknown(unknown) => {
+                    // RFC 9114 §6.2.3: abort reading, with H3_STREAM_CREATION_ERROR.
+                    // The access is given to `map_io`, which stops it and
+                    // gives nothing back.
+                    drop(unknown.into_stream().map_io(|mut stream| {
+                        stream.stop_sending(ErrorCode::H3_STREAM_CREATION_ERROR)
+                    }));
+                    Ok(())
+                }
+                ReceivedStream::Known(known) => match known.transpose() {
+                    Coproduct::Inl(http3) => match http3.transpose() {
+                        Http3UnidirectionalStream::Control(stream) => {
+                            claim::<Y, W>(host, SingleStreamKind::Control)?;
+                            control::read($role, host, stream.into_stream()).await
+                        }
+                        Http3UnidirectionalStream::Push(_) => Err(ConnectionError::PushNotAllowed),
+                        Http3UnidirectionalStream::QpackEncoder(stream) => {
+                            claim::<Y, W>(host, SingleStreamKind::QpackEncoder)?;
+                            qpack_streams::read_encoder(host, stream.into_stream()).await
+                        }
+                        Http3UnidirectionalStream::QpackDecoder(stream) => {
+                            claim::<Y, W>(host, SingleStreamKind::QpackDecoder)?;
+                            qpack_streams::read_decoder(host, stream.into_stream()).await
+                        }
+                    },
+                    Coproduct::Inr(none) => match none.into_stream() {},
+                },
+            }
+        }
+    };
+}
+
+read_class!(
+    read_from_client,
+    ClientInitiatedUnidirectional,
+    Role::Server
+);
+read_class!(
+    read_from_server,
+    ServerInitiatedUnidirectional,
+    Role::Client
+);

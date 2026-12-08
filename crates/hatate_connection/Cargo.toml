@@ -1,0 +1,33 @@
+[package]
+name = "hatate_connection"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "An HTTP/3 connection as a nitori driver: the control and QPACK streams over an interface to QUIC"
+
+[features]
+default = []
+# Driver futures that are `Send` when what they hold is.
+std = ["nitori_driver/std"]
+# In-memory pair of QUIC layers for testing a connection.
+test-support = ["std"]
+
+[dependencies]
+bytes.workspace = true
+frunk_core.workspace = true
+hatate_qpack.workspace = true
+hatate_wire.workspace = true
+hatate_wire_qpack.workspace = true
+nitori_call.workspace = true
+nitori_clock.workspace = true
+nitori_codec.workspace = true
+nitori_driver.workspace = true
+nitori_io.workspace = true
+sakuya_var_int.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+hatate_connection = { path = ".", features = ["test-support"] }
+nitori_call = { workspace = true, features = ["std"] }
+nitori_io = { workspace = true, features = ["std"] }

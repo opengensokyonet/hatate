@@ -38,6 +38,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatate_connection"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "frunk_core",
+ "hatate_connection",
+ "hatate_qpack",
+ "hatate_wire",
+ "hatate_wire_qpack",
+ "nitori_call",
+ "nitori_clock",
+ "nitori_codec",
+ "nitori_driver",
+ "nitori_io",
+ "sakuya_var_int",
+ "snafu",
+]
+
+[[package]]
 name = "hatate_qpack"
 version = "0.0.0"
 dependencies = [
@@ -136,6 +155,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "nitori_clock"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=d33b72af6adc3d0e55616aa09ef3b7d5d35aac71#d33b72af6adc3d0e55616aa09ef3b7d5d35aac71"
+
+[[package]]
 name = "nitori_codec"
 version = "0.0.0"
 source = "git+https://github.com/opengensokyonet/nitori?rev=d33b72af6adc3d0e55616aa09ef3b7d5d35aac71#d33b72af6adc3d0e55616aa09ef3b7d5d35aac71"
@@ -147,6 +171,33 @@ dependencies = [
  "pin-project-lite",
  "snafu",
 ]
+
+[[package]]
+name = "nitori_driver"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=d33b72af6adc3d0e55616aa09ef3b7d5d35aac71#d33b72af6adc3d0e55616aa09ef3b7d5d35aac71"
+dependencies = [
+ "nitori_call",
+ "nitori_clock",
+ "nitori_driver_macros",
+ "nitori_hetero",
+ "snafu",
+]
+
+[[package]]
+name = "nitori_driver_macros"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=d33b72af6adc3d0e55616aa09ef3b7d5d35aac71#d33b72af6adc3d0e55616aa09ef3b7d5d35aac71"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "nitori_hetero"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=d33b72af6adc3d0e55616aa09ef3b7d5d35aac71#d33b72af6adc3d0e55616aa09ef3b7d5d35aac71"
 
 [[package]]
 name = "nitori_io"

@@ -1,0 +1,12 @@
+//! In-memory test doubles for a connection: a pair of QUIC layers whose
+//! unidirectional streams are in-memory pipes.
+//!
+//! The two ends of a [`memory_layers`] pair are the endpoints of one QUIC
+//! connection: what one opens, the other accepts. A test either runs a
+//! driver on each end, or runs one on one end and plays the peer on the
+//! other through the methods of [`MemoryLayer`] and its streams.
+mod memory;
+
+pub use memory::{
+    MemoryLayer, MemoryLayerError, MemoryReceiveStream, MemorySendStream, memory_layers,
+};
