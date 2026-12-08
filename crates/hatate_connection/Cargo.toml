@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "An HTTP/3 connection as a nitori driver: the control and QPACK streams over an interface to QUIC"
+description = "An HTTP/3 connection as a nitori driver: the control and QPACK streams and the heads of requests over an interface to QUIC"
 
 [features]
 default = []
@@ -19,6 +19,7 @@ frunk_core.workspace = true
 hatate_qpack.workspace = true
 hatate_wire.workspace = true
 hatate_wire_qpack.workspace = true
+iku_semantics.workspace = true
 nitori_call.workspace = true
 nitori_clock.workspace = true
 nitori_codec.workspace = true

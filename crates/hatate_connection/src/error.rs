@@ -108,6 +108,36 @@ pub enum ConnectionError {
         /// The identifier of the later one.
         received: PushId,
     },
+    /// The peer, a server, opened a bidirectional stream, which HTTP/3 does
+    /// not use ([RFC 9114 §6.1]).
+    ///
+    /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
+    #[snafu(display("the peer, a server, opened a bidirectional stream"))]
+    ServerBidirectionalStream,
+    /// The start of a request stream of the peer is not valid: a frame that
+    /// is not allowed there, or one cut short ([RFC 9114 §7.1]).
+    ///
+    /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
+    #[snafu(display("a request stream of the peer does not start validly ({code})"))]
+    RequestStream {
+        /// The code of the failure.
+        code: ErrorCode,
+    },
+    /// The first frame of a request stream is not HEADERS ([RFC 9114
+    /// §4.1]).
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    #[snafu(display("a request stream of the peer does not start with a HEADERS frame"))]
+    RequestWithoutHeaders,
+    /// The field section of a request does not decode with the QPACK
+    /// state of this endpoint ([RFC 9204 §2.2.3], [RFC 9204 §4.5.1],
+    /// [RFC 9204 §4.5.2]).
+    ///
+    /// [RFC 9204 §2.2.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.3
+    /// [RFC 9204 §4.5.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1
+    /// [RFC 9204 §4.5.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.2
+    #[snafu(display("the field section of a request cannot be decompressed"))]
+    FieldSectionDecompression,
     /// The QPACK encoder stream of the peer failed.
     #[snafu(display("the QPACK encoder stream of the peer failed ({code})"))]
     QpackEncoderStream {
@@ -147,7 +177,11 @@ impl ConnectionError {
             Self::StreamStart { code }
             | Self::ControlStream { code }
             | Self::QpackEncoderStream { code }
-            | Self::QpackDecoderStream { code } => *code,
+            | Self::QpackDecoderStream { code }
+            | Self::RequestStream { code } => *code,
+            Self::ServerBidirectionalStream => ErrorCode::H3_STREAM_CREATION_ERROR,
+            Self::RequestWithoutHeaders => ErrorCode::H3_FRAME_UNEXPECTED,
+            Self::FieldSectionDecompression => QpackErrorCode::DecompressionFailed.into(),
             Self::DuplicateStream { .. } => ErrorCode::H3_STREAM_CREATION_ERROR,
             Self::LocalStreamClosed { .. } => ErrorCode::H3_CLOSED_CRITICAL_STREAM,
             Self::PushNotAllowed

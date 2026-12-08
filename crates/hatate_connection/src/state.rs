@@ -1,5 +1,6 @@
 //! The components of the connection node: what is shared among its calls
 //! and the nodes below it.
+use alloc::collections::VecDeque;
 use core::task::{Context, Poll, Waker};
 
 use frunk_core::HList;
@@ -7,10 +8,16 @@ use hatate_wire::{
     Part, Role,
     frame::{GoawayId, PushId},
     settings::set::{Settings, SettingsOf},
+    stream::{FrameStream, kind::RequestStreamKind},
 };
+use iku_semantics::head::RequestHead;
 use nitori_driver::id::Numbered;
 
-use crate::error::{ConnectionEnd, ConnectionError, SendGoawayError};
+use crate::{
+    codeless::CodelessReceiveStream,
+    error::{ConnectionEnd, ConnectionError, SendGoawayError},
+    quic::{QuicLayer, StreamId},
+};
 
 /// The setting types of this connection's list of parts.
 pub type PeerSettingList = <HList![Part] as SettingsOf>::Settings;
@@ -147,6 +154,88 @@ impl LocalSide {
                 Poll::Ready(id)
             }
             _ => {
+                self.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl LocalSide {
+    /// Whether a request on the stream `id` is to be turned away: the GOAWAY
+    /// frame asked for last, if any, says the requests on its stream and
+    /// those above were not and will not be processed ([RFC 9114 §5.2]).
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    pub(crate) fn rejects(&self, id: StreamId) -> bool {
+        self.requested
+            .is_some_and(|goaway| id.get().get() >= goaway.get().get())
+    }
+}
+
+/// The frames of a request stream whose first frame, HEADERS, was read whole.
+pub(crate) type RequestFrames<Y> = FrameStream<
+    HList![Part],
+    RequestStreamKind,
+    CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>,
+    (),
+>;
+
+/// A request whose head was read: what the application takes over.
+#[allow(
+    dead_code,
+    reason = "the application handle that takes requests over reads them"
+)]
+pub(crate) struct ReceivedRequestParts<Y: QuicLayer> {
+    /// The identifier of the stream.
+    pub(crate) id: StreamId,
+    /// The head of the request.
+    pub(crate) head: RequestHead,
+    /// The frames of the stream, at the HEADERS frame the head came from,
+    /// whose payload is read.
+    pub(crate) frames: RequestFrames<Y>,
+    /// The sending end of the stream.
+    pub(crate) send: Y::SendStream,
+}
+
+#[derive(Numbered)]
+pub struct IncomingTag;
+
+/// The requests whose head was read and that the application has not taken
+/// over, and the waker of the call waiting for one. A request is queued once
+/// its head is read, so the number queued is limited by the streams the peer
+/// may open.
+pub struct Incoming<Y: QuicLayer> {
+    queue: VecDeque<ReceivedRequestParts<Y>>,
+    waker: Option<Waker>,
+}
+
+impl<Y: QuicLayer> Numbered for Incoming<Y> {
+    type Number = <IncomingTag as Numbered>::Number;
+}
+
+impl<Y: QuicLayer> Incoming<Y> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            waker: None,
+        }
+    }
+
+    /// Queues a request, and wakes the call waiting for one.
+    pub(crate) fn push(&mut self, request: ReceivedRequestParts<Y>) {
+        self.queue.push_back(request);
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// The request that was queued first, waiting for one.
+    #[allow(dead_code, reason = "taken over by the application handle")]
+    pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<ReceivedRequestParts<Y>> {
+        match self.queue.pop_front() {
+            Some(request) => Poll::Ready(request),
+            None => {
                 self.waker = Some(cx.waker().clone());
                 Poll::Pending
             }

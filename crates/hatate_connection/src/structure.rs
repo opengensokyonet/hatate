@@ -1,6 +1,7 @@
 //! The shape of a connection's tree: the connection at the root and, below
 //! it, one node for each unidirectional stream the peer opened that is
-//! still being read.
+//! still being read, and one for each request stream whose head is still
+//! being read.
 use core::marker::PhantomData;
 
 use hatate_wire::Role;
@@ -59,18 +60,34 @@ impl<Y> ConnectionStart<Y> {
 }
 
 /// What the connection is asked to change in its own tree: to add a node for
-/// a unidirectional stream the peer opened, to be read.
-pub struct ConnectionAsk<S> {
-    /// The identifier of the stream.
-    pub(crate) id: StreamId,
-    /// Its receiving end.
-    pub(crate) stream: S,
+/// a stream the peer opened, to be read. `R` is the type of the receiving
+/// end of a stream and `W` that of the sending end.
+pub enum ConnectionAsk<R, W> {
+    /// A unidirectional stream.
+    PeerUnidirectional {
+        /// The identifier of the stream.
+        id: StreamId,
+        /// Its receiving end.
+        stream: R,
+    },
+    /// A bidirectional stream, which a server reads a request from.
+    Request {
+        /// The identifier of the stream.
+        id: StreamId,
+        /// Its receiving end.
+        receive: R,
+        /// Its sending end.
+        send: W,
+    },
 }
 
 impl<Y: QuicLayer + 'static> NodeKind for Connection<Y> {
-    type Children = List![SlotVec<StreamId, PeerUnidirectional<Y>>];
+    type Children = List![
+        SlotVec<StreamId, PeerUnidirectional<Y>>,
+        SlotVec<StreamId, RequestStream<Y>>
+    ];
     type Start = ConnectionStart<Y>;
-    type Request = ConnectionAsk<Y::ReceiveStream>;
+    type Request = ConnectionAsk<Y::ReceiveStream, Y::SendStream>;
     type Handler = ConnectionHandler<Y>;
 }
 
@@ -126,6 +143,58 @@ impl<Y: QuicLayer + 'static> HandleRequest<PeerUnidirectional<Y>, WakePriority> 
     fn undelivered<R: NodeKind>(_: NodeRequest<R, PeerUnidirectional<Y>>, _: UndeliveredReason) {}
 }
 
+#[derive(Numbered)]
+pub struct RequestStreamTag;
+
+/// A bidirectional stream a client opened on the layer `Y`, from its first
+/// byte on: it reads the head of the request, and is done when it has handed
+/// the request over or refused it.
+pub struct RequestStream<Y>(PhantomData<fn() -> Y>);
+
+impl<Y> Numbered for RequestStream<Y> {
+    type Number = <RequestStreamTag as Numbered>::Number;
+}
+
+/// What a node of a request stream starts from: the ends of the stream.
+pub struct RequestStart<Y: QuicLayer> {
+    pub(crate) receive: Option<Y::ReceiveStream>,
+    pub(crate) send: Option<Y::SendStream>,
+}
+
+impl<Y: QuicLayer + 'static> NodeKind for RequestStream<Y> {
+    type Children = List0;
+    type Start = RequestStart<Y>;
+    type Request = RequestAsk;
+    type Handler = RequestHandler<Y>;
+}
+
+/// What a node of a request stream is asked to change in itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestAsk {
+    /// The head of the request was handed over or the request was refused:
+    /// the node ends.
+    End,
+}
+
+/// Handles what a node of a request stream is asked: it ends.
+pub struct RequestHandler<Y>(PhantomData<fn() -> Y>);
+
+#[export_needs]
+impl<Y: QuicLayer + 'static> HandleRequest<RequestStream<Y>, WakePriority> for RequestHandler<Y> {
+    type Needs = List![];
+
+    fn handle<P: HandlerFor<RequestStream<Y>, Self, WakePriority>>(
+        edit: Edit<'_, RequestStream<Y>, P>,
+        ask: RequestAsk,
+    ) {
+        match ask {
+            RequestAsk::End => edit.end_self(()),
+        }
+    }
+
+    fn undelivered<R: NodeKind>(_: NodeRequest<R, RequestStream<Y>>, _: UndeliveredReason) {}
+}
+
 /// Handles what the connection is asked: it adds a node for each stream
 /// the peer opened.
 pub struct ConnectionHandler<Y>(PhantomData<fn() -> Y>);
@@ -136,21 +205,35 @@ impl<Y: QuicLayer + 'static> HandleRequest<Connection<Y>, WakePriority> for Conn
 
     fn handle<P: HandlerFor<Connection<Y>, Self, WakePriority>>(
         mut edit: Edit<'_, Connection<Y>, P>,
-        ask: ConnectionAsk<Y::ReceiveStream>,
+        ask: ConnectionAsk<Y::ReceiveStream, Y::SendStream>,
     ) {
-        let ConnectionAsk { id, stream } = ask;
-        let role = edit.lend(|list_pat![quic]| quic.role);
         // The identifier of a stream is its own, so the key is free unless
         // the layer gives one stream twice.
-        let added = edit.add_at::<PeerUnidirectional<Y>, _>(
-            id,
-            PeerStart {
-                stream: Some(stream),
-                role,
-            },
-            WakePriority::Critical,
-        );
-        debug_assert!(added.is_ok(), "a layer gives a stream once");
+        match ask {
+            ConnectionAsk::PeerUnidirectional { id, stream } => {
+                let role = edit.lend(|list_pat![quic]| quic.role);
+                let added = edit.add_at::<PeerUnidirectional<Y>, _>(
+                    id,
+                    PeerStart {
+                        stream: Some(stream),
+                        role,
+                    },
+                    WakePriority::Critical,
+                );
+                debug_assert!(added.is_ok(), "a layer gives a stream once");
+            }
+            ConnectionAsk::Request { id, receive, send } => {
+                let added = edit.add_at::<RequestStream<Y>, _>(
+                    id,
+                    RequestStart {
+                        receive: Some(receive),
+                        send: Some(send),
+                    },
+                    WakePriority::Ordinary,
+                );
+                debug_assert!(added.is_ok(), "a layer gives a stream once");
+            }
+        }
     }
 
     fn undelivered<R: NodeKind>(_: NodeRequest<R, Connection<Y>>, _: UndeliveredReason) {}

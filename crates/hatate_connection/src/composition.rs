@@ -27,14 +27,16 @@ use crate::{
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     qpack_table::{DecoderTable, EncoderTable, QpackTables},
     quic::{QuicLayer, StreamId},
+    request::{__nitori_CallKind_ReadRequest, ReadRequest},
     session::{
-        __nitori_CallKind_Accept, __nitori_CallKind_Closer, __nitori_CallKind_LocalStreams, Accept,
-        Closer, LocalStreams,
+        __nitori_CallKind_Accept, __nitori_CallKind_AcceptRequests, __nitori_CallKind_Closer,
+        __nitori_CallKind_LocalStreams, Accept, AcceptRequests, Closer, LocalStreams,
     },
-    state::{Closing, LocalSide, PeerSide, Quic},
+    state::{Closing, Incoming, LocalSide, PeerSide, Quic},
     structure::{
-        __nitori_HandleRequest_ConnectionHandler, __nitori_HandleRequest_PeerHandler, Connection,
-        ConnectionHandler, ConnectionStart, PeerHandler, PeerUnidirectional, WakePriority,
+        __nitori_HandleRequest_ConnectionHandler, __nitori_HandleRequest_PeerHandler,
+        __nitori_HandleRequest_RequestHandler, Connection, ConnectionHandler, ConnectionStart,
+        PeerHandler, PeerUnidirectional, RequestHandler, RequestStream, WakePriority,
     },
 };
 
@@ -63,10 +65,11 @@ impl<Y> Numbered for Qpack<Y> {
 part! {
     impl<Y: QuicLayer + 'static, L> Part<L> for Core<Y> {
         type Args = ();
-        components [Connection<Y>: [Quic<Y>, Closing, PeerSide, LocalSide]];
+        components [Connection<Y>: [Quic<Y>, Closing, PeerSide, LocalSide, Incoming<Y>]];
         calls [
-            Connection<Y>: [LocalStreams<Y>, Accept<Y>, Closer<Y>],
-            PeerUnidirectional<Y>: [PeerStream<Y>]
+            Connection<Y>: [LocalStreams<Y>, Accept<Y>, AcceptRequests<Y>, Closer<Y>],
+            PeerUnidirectional<Y>: [PeerStream<Y>],
+            RequestStream<Y>: [ReadRequest<Y>]
         ];
     }
 }
@@ -123,6 +126,7 @@ macro_rules! empty_component {
 empty_component!(Core, Closing, Closing::default());
 empty_component!(Core, PeerSide, PeerSide::new());
 empty_component!(Core, LocalSide, LocalSide::default());
+empty_component!(Core, Incoming<Y>, Incoming::new());
 empty_component!(
     Qpack,
     QpackTables,
@@ -141,8 +145,13 @@ composition! {
     views {
         ConnectionView for Connection<Y>;
         PeerStreamView for PeerUnidirectional<Y> under Connection<Y> key StreamId;
+        RequestStreamView for RequestStream<Y> under Connection<Y> key StreamId;
     }
-    handlers [Connection<Y>: ConnectionHandler<Y>, PeerUnidirectional<Y>: PeerHandler<Y>];
+    handlers [
+        Connection<Y>: ConnectionHandler<Y>,
+        PeerUnidirectional<Y>: PeerHandler<Y>,
+        RequestStream<Y>: RequestHandler<Y>
+    ];
     locators {}
     scoped {}
 }
@@ -296,6 +305,31 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             .ok()
             .flatten()
             .flatten()
+    }
+}
+
+#[cfg(test)]
+impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
+    /// The request queued first, without waiting, as the application takes
+    /// it over.
+    pub(crate) fn take_request(&mut self) -> Option<crate::state::ReceivedRequestParts<Y>> {
+        self.driver
+            .operate(&KeyAddress::here(), |view| {
+                let incoming = ViewField::<Incoming<Y>>::into_field(view);
+                match incoming.poll_next(&mut Context::from_waker(core::task::Waker::noop())) {
+                    Poll::Ready(request) => Some(request),
+                    Poll::Pending => None,
+                }
+            })
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    /// Whether the node of the request stream `id` is in the tree.
+    pub(crate) fn request_node_live(&mut self, id: StreamId) -> bool {
+        let at = KeyAddress::<Connection<Y>, Connection<Y>>::child::<RequestStream<Y>, _>(id);
+        self.driver.operate(&at, |_| ()).unwrap().is_some()
     }
 }
 

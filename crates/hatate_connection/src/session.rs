@@ -6,9 +6,11 @@ use core::{future::poll_fn, task::Poll};
 use bytes::Bytes;
 use frunk_core::coproduct::CoprodInjector;
 use hatate_wire::{
+    Role,
+    error_code::ErrorCode,
     frame::{Frame, GoawayFrameType, GoawayId, SettingsFrameType},
     settings::{
-        Keyed, KeyedSetting, Setting,
+        Keyed, KeyedSetting, MaxFieldSectionSize, Setting,
         codec::{SettingsFrame, SettingsPayload},
         set::SettingList,
     },
@@ -20,7 +22,7 @@ use nitori_codec::prelude::*;
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanHost, LoanNeeds},
     export_needs,
-    need::{Mut, Ref, Requests},
+    need::{Mut, Ref, RequestBox, Requests},
     nitori_hetero::{List, list_pat},
     request::NodeRequest,
     structure::KeyAddress,
@@ -32,7 +34,7 @@ use sakuya_var_int::{VarInt, VarIntField};
 use crate::{
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
     qpack_table::QpackTables,
-    quic::{QuicLayer, SendStream},
+    quic::{BidirectionalStream, QuicLayer, ReceiveStream, SendStream},
     state::{Closing, LocalSide, Quic},
     structure::{Connection, ConnectionAsk, ConnectionStart, WakePriority},
 };
@@ -74,13 +76,19 @@ fn stream_type_bytes(ty: VarInt) -> Vec<u8> {
 
 /// The bytes that start the control stream: its type and this endpoint's
 /// SETTINGS frame ([RFC 9114 §6.2.1], [RFC 9114 §7.2.4]), which tells the
-/// peer there is no dynamic table.
+/// peer there is no dynamic table and how large a field section may be
+/// ([RFC 9114 §4.2.2]).
+///
+/// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
 ///
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
 fn control_stream_start(maximum_table_capacity: QpackMaxTableCapacity) -> Vec<u8> {
     let payload = SettingsPayload::<Settings>::new(alloc::vec![
         setting(maximum_table_capacity),
+        setting(MaxFieldSectionSize::new(VarIntField::shortest(
+            VarInt::from_u32(crate::MAXIMUM_FIELD_SECTION_SIZE)
+        ))),
         setting(QpackBlockedStreams::new(VarIntField::shortest(
             VarInt::ZERO
         ))),
@@ -253,7 +261,7 @@ pub(crate) async fn accept<
                         let id = crate::quic::ReceiveStream::stream_id(&stream);
                         requests.push(NodeRequest::new(
                             KeyAddress::here(),
-                            ConnectionAsk { id, stream },
+                            ConnectionAsk::PeerUnidirectional { id, stream },
                         ));
                         Poll::Ready(true)
                     }
@@ -265,6 +273,91 @@ pub(crate) async fn accept<
         .await;
         if !accepted {
             return;
+        }
+    }
+}
+
+#[export_needs]
+impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, Connection<Y>> for AcceptRequests<Y> {
+    type Needs = List![
+        Mut<Quic<Y>>,
+        Ref<LocalSide>,
+        Mut<Closing>,
+        Requests<NodeRequest<Connection<Y>, Connection<Y>>>
+    ];
+    type Plan = Declared<Self>;
+    type Op = Self;
+    fn start(_: &mut ConnectionStart<Y>) -> Self {
+        AcceptRequests::new()
+    }
+}
+
+/// Accepts the bidirectional streams the peer opens ([RFC 9114 §6.1]).
+///
+/// A server turns a stream away if its own GOAWAY frame, sent or asked for,
+/// has the identifier of the stream or a lower one: the request on it has
+/// not been and will not be processed, which the peer is told with
+/// H3_REQUEST_REJECTED, so that it may send the request again elsewhere
+/// ([RFC 9114 §5.2], [RFC 9114 §4.1.1]). Otherwise the connection adds a
+/// node to read the request. A client has no bidirectional stream to
+/// accept: a server that opens one is a failure of the connection
+/// ([RFC 9114 §6.1]).
+///
+/// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
+/// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+/// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
+#[call]
+pub(crate) async fn accept_requests<
+    Y: QuicLayer + 'static,
+    W: CallFamily<C = AcceptRequests<Y>, K = Connection<Y>, Q: Composition<Priority = WakePriority>>,
+>(
+    host: &mut impl LentAccess<Family = W>,
+) {
+    host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
+    loop {
+        let accepted = poll_fn(|cx| {
+            host.with(|mut view| {
+                let list_pat![quic, local, closing, requests] = view.needs();
+                match quic.layer.poll_accept_bidirectional(cx) {
+                    Poll::Ready(Ok(BidirectionalStream { receive, send })) => {
+                        accepted_bidirectional(quic.role, local, closing, *requests, receive, send);
+                        Poll::Ready(true)
+                    }
+                    Poll::Ready(Err(_)) => Poll::Ready(false),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+        })
+        .await;
+        if !accepted {
+            return;
+        }
+    }
+}
+
+/// Deals with a bidirectional stream the peer opened, as an endpoint in
+/// `role`.
+fn accepted_bidirectional<Y: QuicLayer + 'static>(
+    role: Role,
+    local: &LocalSide,
+    closing: &mut Closing,
+    requests: RequestBox<'_, NodeRequest<Connection<Y>, Connection<Y>>>,
+    mut receive: Y::ReceiveStream,
+    mut send: Y::SendStream,
+) {
+    match role {
+        Role::Client => closing.fail(ConnectionError::ServerBidirectionalStream),
+        Role::Server => {
+            let id = receive.stream_id();
+            if local.rejects(id) {
+                receive.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
+                send.reset(ErrorCode::H3_REQUEST_REJECTED);
+            } else {
+                requests.push(NodeRequest::new(
+                    KeyAddress::here(),
+                    ConnectionAsk::Request { id, receive, send },
+                ));
+            }
         }
     }
 }

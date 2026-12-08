@@ -17,9 +17,11 @@ mod clock;
 mod codeless;
 mod composition;
 pub mod error;
+mod head;
 mod peer;
 mod qpack_table;
 pub mod quic;
+mod request;
 mod session;
 mod state;
 mod structure;
@@ -36,3 +38,14 @@ pub use composition::ConnectionDriver;
 ///
 /// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
 pub(crate) const MAXIMUM_TABLE_CAPACITY: sakuya_var_int::VarInt = sakuya_var_int::VarInt::ZERO;
+
+/// The largest field section this endpoint takes, which
+/// SETTINGS_MAX_FIELD_SECTION_SIZE tells the peer ([RFC 9114 §4.2.2]). The
+/// size of a field section is the sum of the sizes of its fields, each the
+/// length of its name and of its value, and 32 ([RFC 9114 §4.2.2]); the
+/// encoding of a field never takes more bytes than that, so a HEADERS frame
+/// whose payload is longer than this holds a field section over the limit
+/// whatever it holds, and is turned away without being read.
+///
+/// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
+pub(crate) const MAXIMUM_FIELD_SECTION_SIZE: u32 = 16_384;

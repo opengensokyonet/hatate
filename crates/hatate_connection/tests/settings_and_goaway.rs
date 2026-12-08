@@ -10,6 +10,12 @@ use hatate_connection::{
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 use sakuya_var_int::VarInt;
 
+/// The type of the control stream and the SETTINGS frame a connection
+/// starts it with.
+const CONTROL_START: [u8; 12] = [
+    0x00, 0x04, 0x09, 0x01, 0x00, 0x06, 0x80, 0x00, 0x40, 0x00, 0x07, 0x00,
+];
+
 fn id(value: u32) -> GoawayId {
     GoawayId::new(VarInt::from_u32(value))
 }
@@ -24,12 +30,14 @@ fn the_settings_of_two_connections_arrive_at_each_other() {
     for driver in [&mut client, &mut server] {
         assert!(driver.peer_settings_received());
         // SETTINGS_QPACK_MAX_TABLE_CAPACITY and SETTINGS_QPACK_BLOCKED_STREAMS
-        // are sent as 0, the table having no capacity.
+        // are sent as 0, the table having no capacity, and
+        // SETTINGS_MAX_FIELD_SECTION_SIZE as 16384.
         let capacity = driver.peer_qpack_max_table_capacity().expect("sent");
         assert_eq!(capacity.value().get().get(), 0);
         let blocked = driver.peer_qpack_blocked_streams().expect("sent");
         assert_eq!(blocked.value().get().get(), 0);
-        assert!(driver.peer_max_field_section_size().is_none());
+        let maximum = driver.peer_max_field_section_size().expect("sent");
+        assert_eq!(maximum.value().get().get(), 16384);
         assert_eq!(driver.peer_goaway(), None);
     }
     assert_eq!(client_observer.closed(), None);
@@ -42,12 +50,10 @@ fn a_connection_opens_its_control_and_qpack_streams_with_their_types() {
     played.settle();
     let peer = &played.peer;
     let control = peer.accept_unidirectional().expect("the control stream");
-    // The type 0x00, then SETTINGS of length 4: QPACK_MAX_TABLE_CAPACITY 0
+    // The type 0x00, then SETTINGS of length 9: QPACK_MAX_TABLE_CAPACITY 0,
+    // SETTINGS_MAX_FIELD_SECTION_SIZE 16384 (in four bytes, the shortest)
     // and QPACK_BLOCKED_STREAMS 0.
-    assert_eq!(
-        control.read_available(),
-        [0x00, 0x04, 0x04, 0x01, 0x00, 0x07, 0x00]
-    );
+    assert_eq!(control.read_available(), CONTROL_START);
     let encoder = peer
         .accept_unidirectional()
         .expect("the QPACK encoder stream");
@@ -136,7 +142,7 @@ fn only_the_goaway_frame_asked_for_last_is_sent() {
         .expect("the control stream");
     assert_eq!(
         control.read_available(),
-        [0x00, 0x04, 0x04, 0x01, 0x00, 0x07, 0x00, 0x07, 0x01, 0x08]
+        [CONTROL_START.as_slice(), &[0x07, 0x01, 0x08]].concat()
     );
 }
 
