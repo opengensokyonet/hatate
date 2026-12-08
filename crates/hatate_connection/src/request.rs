@@ -29,7 +29,7 @@ use nitori_io::{
 use crate::{
     codeless::CodelessReceiveStream,
     error::ConnectionError,
-    head::{self, DecodeHeadError},
+    head,
     peer::Parts,
     quic::{QuicLayer, ReceiveStream, SendStream},
     state::{Closing, Incoming, ReceivedRequestParts, RequestFrames},
@@ -161,13 +161,26 @@ async fn read_head<Y: QuicLayer>(
         usize::try_from(maximum).unwrap_or(usize::MAX),
     );
     match decoded {
+        // This endpoint does not send SETTINGS_ENABLE_CONNECT_PROTOCOL, so a
+        // request with `:protocol` is malformed ([RFC 8441 §4], [RFC 9220
+        // §3]).
+        //
+        // [RFC 8441 §4]: https://www.rfc-editor.org/rfc/rfc8441.html#section-4
+        // [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+        Ok(head) if head.protocol().is_some() => {
+            frames.into_io().stop_sending(ErrorCode::H3_MESSAGE_ERROR);
+            Err(Refusal::Stream(ErrorCode::H3_MESSAGE_ERROR))
+        }
         Ok(head) => Ok((frames, head)),
-        Err(DecodeHeadError::Qpack) => Err(Refusal::Connection(
+        Err(error) if error.fails_connection() => Err(Refusal::Connection(
             ConnectionError::FieldSectionDecompression,
         )),
         Err(error) => {
-            frames.into_io().stop_sending(error.code());
-            Err(Refusal::Stream(error.code()))
+            // A section over the limit is excessive load, as a payload over
+            // it is.
+            let code = error.error_code().unwrap_or(ErrorCode::H3_EXCESSIVE_LOAD);
+            frames.into_io().stop_sending(code);
+            Err(Refusal::Stream(code))
         }
     }
 }
@@ -340,7 +353,11 @@ mod tests {
     }
 
     fn headers_frame(payload: &[u8]) -> Vec<u8> {
-        let mut bytes = headers(u8::try_from(payload.len()).unwrap());
+        // The length in two bytes: the high bits 01, and the number.
+        let length = u16::try_from(payload.len()).unwrap();
+        assert!(length < 0x4000);
+        let mut bytes = vec![0x01, 0x40 | u8::try_from(length >> 8).unwrap()];
+        bytes.push(u8::try_from(length & 0xff).unwrap());
         bytes.extend(payload);
         bytes
     }
@@ -565,7 +582,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the head codec"]
     fn a_request_is_queued_with_its_head_and_the_frames_after_it() {
         let mut played = played(Role::Server);
         let mut bytes = headers_frame(&get_payload());
@@ -599,24 +615,23 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the head codec"]
     fn requests_are_queued_in_the_order_their_heads_were_read() {
         let mut played = played(Role::Server);
-        let first = played.request(&headers(10));
-        let second = played.request(&headers_frame(&get_payload()));
-        let third = played.request(&headers_frame(&get_payload()));
+        let payload = get_payload();
+        let first = played.request(&headers(u8::try_from(payload.len()).unwrap()));
+        let second = played.request(&headers_frame(&payload));
+        let third = played.request(&headers_frame(&payload));
         assert!(!played.settle());
         // The first is held up for its payload; the others are read.
-        first.send.write(&[0x00; 10]);
+        first.send.write(&payload);
         assert!(!played.settle());
         let ids: Vec<_> = core::iter::from_fn(|| played.driver.take_request())
             .map(|request| request.id)
             .collect();
-        assert_eq!(ids, [id_of(&second), id_of(&third)]);
+        assert_eq!(ids, [id_of(&second), id_of(&third), id_of(&first)]);
     }
 
     #[test]
-    #[ignore = "needs the head codec"]
     fn a_field_section_qpack_cannot_decompress_fails_the_connection() {
         let mut played = played(Role::Server);
         // A prefix that needs one entry of a dynamic table, which has none.
@@ -635,7 +650,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the head codec"]
     fn a_head_that_is_no_valid_message_is_a_message_error_of_the_stream() {
         let mut played = played(Role::Server);
         // `:scheme` and `:path`, and no `:method`.
@@ -651,7 +665,27 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the head codec"]
+    fn an_extended_connect_is_malformed_without_the_setting_that_allows_it() {
+        let mut played = played(Role::Server);
+        let payload = crate::head::test_support::section(&[
+            (":method", "CONNECT"),
+            (":protocol", "websocket"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/chat"),
+        ]);
+        let stream = played.request(&headers_frame(&payload));
+        assert!(!played.settle());
+        assert_eq!(stream.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+        assert_eq!(
+            stream.receive.reset_code(),
+            Some(ErrorCode::H3_MESSAGE_ERROR)
+        );
+        assert!(played.driver.take_request().is_none());
+        assert_eq!(played.closed_with(), None);
+    }
+
+    #[test]
     fn a_field_section_that_decodes_to_more_than_the_limit_is_excessive_load() {
         let mut played = played(Role::Server);
         // The payload is within the limit, and the fields it holds are not: a

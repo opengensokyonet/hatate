@@ -1,0 +1,277 @@
+//! What the head of a request, the head of a response and a trailer section
+//! share: the field lines of a static field section, with the pseudo-header
+//! fields kept apart from the fields.
+
+use super::{
+    ConnectionSpecificFieldSnafu, DecodeHeadError, DuplicatePseudoHeaderSnafu,
+    InvalidFieldNameSnafu, InvalidFieldValueSnafu, MalformedError, PrefixSnafu,
+    PseudoHeaderAfterFieldSnafu, PseudoHeaderInTrailersSnafu, RequestPseudoHeaderInResponseSnafu,
+    ResponsePseudoHeaderInRequestSnafu, UnknownPseudoHeaderSnafu, UppercaseFieldNameSnafu,
+};
+use alloc::vec::Vec;
+use bytes::{Bytes, BytesMut};
+use hatate_qpack::field_line::{FieldLine, TableIndex};
+use hatate_qpack::integer::PrefixedField;
+use hatate_qpack::static_section::{
+    Field, FieldBytes, ReadError, SectionPrefix, read_static_section, write_static_section,
+};
+use hatate_qpack::static_table::{ENTRIES, Index};
+use hatate_qpack::string_literal::StringLiteral;
+use iku_semantics::connection::is_connection_specific;
+use iku_semantics::field::{FieldName, FieldSection, FieldValue};
+use snafu::ResultExt;
+
+/// What a field section is the head or the trailers of, which decides the
+/// pseudo-header fields and the fields that it can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MessageKind {
+    /// A request head: the pseudo-header fields of a request, and TE with
+    /// `trailers`.
+    Request,
+    /// A response head: `:status`.
+    Response,
+    /// Trailers: no pseudo-header field.
+    Trailers,
+}
+
+/// The pseudo-header fields that HTTP/3 defines (RFC 9114 §4.3, RFC 9220
+/// §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pseudo {
+    Method,
+    Scheme,
+    Authority,
+    Path,
+    Protocol,
+    Status,
+}
+
+impl Pseudo {
+    fn of(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b":method" => Self::Method,
+            b":scheme" => Self::Scheme,
+            b":authority" => Self::Authority,
+            b":path" => Self::Path,
+            b":protocol" => Self::Protocol,
+            b":status" => Self::Status,
+            _ => return None,
+        })
+    }
+
+    fn is_for_request(self) -> bool {
+        self != Self::Status
+    }
+}
+
+/// The values of the pseudo-header fields of a section, as the octets of the
+/// lines, not yet checked as the values that they are.
+#[derive(Debug, Default)]
+pub(super) struct PseudoHeaders {
+    pub(super) method: Option<Bytes>,
+    pub(super) scheme: Option<Bytes>,
+    pub(super) authority: Option<Bytes>,
+    pub(super) path: Option<Bytes>,
+    pub(super) protocol: Option<Bytes>,
+    pub(super) status: Option<Bytes>,
+}
+
+impl PseudoHeaders {
+    fn slot(&mut self, pseudo: Pseudo) -> &mut Option<Bytes> {
+        match pseudo {
+            Pseudo::Method => &mut self.method,
+            Pseudo::Scheme => &mut self.scheme,
+            Pseudo::Authority => &mut self.authority,
+            Pseudo::Path => &mut self.path,
+            Pseudo::Protocol => &mut self.protocol,
+            Pseudo::Status => &mut self.status,
+        }
+    }
+}
+
+/// A field section read: the pseudo-header fields and the other fields, each
+/// in its order.
+#[derive(Debug)]
+pub(super) struct Section {
+    pub(super) pseudo: PseudoHeaders,
+    pub(super) fields: FieldSection,
+}
+
+/// Reads the field section `payload`, which is a whole HEADERS frame
+/// payload, and sorts its lines.
+///
+/// The whole section is read, also after a line breaks a rule of HTTP, so
+/// that a failure of QPACK further on is the failure that is reported: it is
+/// the more serious one.
+pub(super) fn read_section(
+    payload: Bytes,
+    maximum_size: usize,
+    kind: MessageKind,
+) -> Result<Section, DecodeHeadError> {
+    let section = read_static_section::<Bytes, Vec<u8>>(payload, maximum_size, maximum_size)
+        .context(PrefixSnafu)?;
+    let mut pseudo = PseudoHeaders::default();
+    let mut fields = FieldSection::new();
+    let mut malformed = None;
+    let mut seen_field = false;
+    for (line, field) in section.fields.enumerate() {
+        let field = field.map_err(decode_error)?;
+        if malformed.is_none() {
+            malformed =
+                accept_line(line, field, kind, &mut seen_field, &mut pseudo, &mut fields).err();
+        }
+    }
+    match malformed {
+        Some(source) => Err(DecodeHeadError::Malformed { source }),
+        None => Ok(Section { pseudo, fields }),
+    }
+}
+
+/// The failure of reading one field line.
+fn decode_error(error: ReadError) -> DecodeHeadError {
+    match error {
+        ReadError::Line { source } => DecodeHeadError::FieldLine { source },
+        // A literal that is longer than the limit of the section is cut off
+        // by the section limit first: each line has charged its 32 octets
+        // before its literals are read, so the two limits never tie.
+        ReadError::SectionTooLarge => DecodeHeadError::TooLarge,
+        ReadError::DynamicReference { source } => DecodeHeadError::DynamicReference { source },
+    }
+}
+
+fn octets(bytes: FieldBytes<Bytes, Vec<u8>>) -> Bytes {
+    match bytes {
+        FieldBytes::Static(bytes) => Bytes::from_static(bytes),
+        FieldBytes::Input(bytes) => bytes,
+        FieldBytes::Huffman(bytes) => Bytes::from(bytes),
+    }
+}
+
+fn accept_line(
+    line: usize,
+    field: Field<Bytes, Vec<u8>>,
+    kind: MessageKind,
+    seen_field: &mut bool,
+    pseudo: &mut PseudoHeaders,
+    fields: &mut FieldSection,
+) -> Result<(), MalformedError> {
+    let Field { name, value, .. } = field;
+    let (name, value) = (octets(name), octets(value));
+    if name.first() == Some(&b':') {
+        if kind == MessageKind::Trailers {
+            return PseudoHeaderInTrailersSnafu { line }.fail();
+        }
+        if *seen_field {
+            return PseudoHeaderAfterFieldSnafu { line }.fail();
+        }
+        let Some(defined) = Pseudo::of(&name) else {
+            return UnknownPseudoHeaderSnafu { line }.fail();
+        };
+        match (kind, defined.is_for_request()) {
+            (MessageKind::Request, false) => {
+                return ResponsePseudoHeaderInRequestSnafu { line }.fail();
+            }
+            (MessageKind::Response, true) => {
+                return RequestPseudoHeaderInResponseSnafu { line }.fail();
+            }
+            _ => {}
+        }
+        let slot = pseudo.slot(defined);
+        if slot.is_some() {
+            return DuplicatePseudoHeaderSnafu { line }.fail();
+        }
+        *slot = Some(value);
+        return Ok(());
+    }
+    *seen_field = true;
+    if name.iter().any(u8::is_ascii_uppercase) {
+        return UppercaseFieldNameSnafu { line }.fail();
+    }
+    let name = FieldName::new(name).context(InvalidFieldNameSnafu { line })?;
+    let value = FieldValue::new(value).context(InvalidFieldValueSnafu { line })?;
+    // A request can have TE: whether its value is only `trailers` is a rule
+    // of the whole section, which the reader of the request checks.
+    let te_of_request = kind == MessageKind::Request && name == FieldName::TE;
+    if is_connection_specific(&name) && !te_of_request {
+        return ConnectionSpecificFieldSnafu { line }.fail();
+    }
+    fields.append(name, value);
+    Ok(())
+}
+
+/// The field lines of a section that is being written, borrowed from the
+/// head that it is written from.
+#[derive(Debug, Default)]
+pub(super) struct Lines<'a> {
+    lines: Vec<FieldLine<&'a [u8], &'a [u8]>>,
+}
+
+impl<'a> Lines<'a> {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a pseudo-header field.
+    pub(super) fn pseudo(&mut self, name: &'static [u8], value: &'a [u8]) {
+        self.lines.push(field_line(name, value));
+    }
+
+    /// Adds each field of `fields`, whose names are lowercase.
+    pub(super) fn fields(&mut self, fields: &'a FieldSection) {
+        self.lines.extend(
+            fields
+                .iter()
+                .map(|(name, value)| field_line(name.as_bytes(), value.as_bytes())),
+        );
+    }
+
+    /// Writes the section to `output`.
+    pub(super) fn write(self, output: &mut BytesMut) {
+        // The lines hold no padding and no dynamic reference, and a
+        // `BytesMut` has room for what is written to it.
+        write_static_section(output, &SectionPrefix::default(), self.lines)
+            .expect("a section of valid lines fits a BytesMut");
+    }
+}
+
+/// The shortest line that gives a field: its index in the static table if
+/// the table has the name and the value, else a literal value after the
+/// index of the name if the table has the name, else two literals. It is
+/// never indexed by the peer (N is 0) and it has no Huffman coding.
+fn field_line<'a>(name: &'a [u8], value: &'a [u8]) -> FieldLine<&'a [u8], &'a [u8]> {
+    let mut named = None;
+    for (position, (entry_name, entry_value)) in ENTRIES.iter().enumerate() {
+        if *entry_name != name {
+            continue;
+        }
+        if *entry_value == value {
+            return FieldLine::Indexed {
+                index: static_index(position),
+            };
+        }
+        named.get_or_insert(position);
+    }
+    match named {
+        Some(position) => FieldLine::LiteralWithNameReference {
+            never_index: false,
+            name: static_index(position),
+            value: literal(value),
+        },
+        None => FieldLine::LiteralWithLiteralName {
+            never_index: false,
+            name: literal(name),
+            value: literal(value),
+        },
+    }
+}
+
+fn static_index(position: usize) -> TableIndex {
+    let index = Index::try_from(position as u64).expect("the position is in the table");
+    TableIndex::Static {
+        index: PrefixedField::shortest(index),
+    }
+}
+
+fn literal(octets: &[u8]) -> StringLiteral<&[u8], &[u8]> {
+    StringLiteral::raw(octets).expect("the length of a slice is in the prefixed integer range")
+}

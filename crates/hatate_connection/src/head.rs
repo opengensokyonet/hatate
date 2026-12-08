@@ -1,99 +1,295 @@
-//! The head of a message as a field section: reading the heads of requests
-//! and responses and trailers from the payload of a HEADERS frame, and
-//! writing them.
+//! The head of an HTTP/3 message as the payload of a HEADERS frame: a QPACK
+//! field section ([RFC 9204 §4.5]) read into the values of `iku_semantics`
+//! and written back from them ([RFC 9114 §4]).
 //!
-//! This is a stand-in with the signatures of the real codec, whose bodies
-//! are not written: what calls them is tested where the test does not need
-//! them, and the others are ignored until the codec replaces this file.
-#![allow(
-    dead_code,
-    reason = "a stand-in: the encoders and the decoders of responses and trailers are for the application handle"
-)]
-use bytes::{BufMut, Bytes};
-use hatate_wire::error_code::ErrorCode;
+//! The connection has no dynamic table, so a section is always read and
+//! written in the static mode of `hatate_qpack`: the prefix is zero, and a
+//! reference to the dynamic table is a failure of decompression. What is
+//! read is checked against the rules of RFC 9114 §4.1.2 that a single
+//! section can break; the rules that relate the message to its stream
+//! (the length of the content, the order of the frames) belong to the
+//! readers of the stream.
+//!
+//! - [`request`]: a request head, with the rules of RFC 9114 §4.3.1, §4.4 and
+//!   RFC 9220 §3.
+//! - [`response`]: a response head (§4.3.2).
+//! - [`trailers`]: a trailer section, which has no pseudo-header fields.
+//! - [`section`]: reading and writing the field lines that the three share.
+//!
+//! [RFC 9114 §4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4
+//! [RFC 9204 §4.5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5
+
+mod request;
+mod response;
+mod section;
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+mod tests;
+mod trailers;
+
+use hatate_qpack::field_line;
+use hatate_qpack::static_section::{DynamicReferenceError, PrefixError};
+use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use hatate_wire_qpack::QpackErrorCode;
-use iku_semantics::{
-    field::FieldSection,
-    head::{RequestHead, ResponseHead},
-};
+use iku_semantics::content_length::ContentLengthError;
+use iku_semantics::field::{FieldNameError, FieldValueError};
+use iku_semantics::head::RequestHeadError;
+use iku_semantics::host::HostFieldError;
+use iku_semantics::method::MethodError;
+use iku_semantics::protocol::ProtocolError;
+use iku_semantics::status::ParseStatusCodeError;
+use iku_semantics::target::MissingAuthorityError;
+use iku_uri::{AuthorityError, PathAndQueryError, SchemeError};
 use snafu::Snafu;
 
-/// Why the payload of a HEADERS frame is not a head or trailers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-#[snafu(module)]
+pub(crate) use request::{decode_request_head, encode_request_head};
+pub(crate) use response::{decode_response_head, encode_response_head};
+pub(crate) use trailers::{decode_trailers, encode_trailers};
+
+/// A field section that could not be read as the head or the trailers of a
+/// message.
+///
+/// A section that QPACK cannot read ([`Prefix`](Self::Prefix),
+/// [`FieldLine`](Self::FieldLine), [`DynamicReference`](Self::DynamicReference))
+/// is an error of the connection, QPACK_DECOMPRESSION_FAILED (RFC 9204
+/// §2.2.3, §4.5.1, §4.5.2); a [malformed](Self::Malformed) message is an error
+/// of its stream, H3_MESSAGE_ERROR (RFC 9114 §4.1.2). A section over the size
+/// that the reader allows is neither: the reader of the stream decides what
+/// it calls for, because it differs between a request and a response (RFC
+/// 9114 §4.2.2).
+#[derive(Debug, Snafu)]
+#[snafu(visibility(pub(self)))]
 pub(crate) enum DecodeHeadError {
-    /// QPACK cannot decompress the field section: a connection error
-    /// ([RFC 9204 §2.2.3]).
-    ///
-    /// [RFC 9204 §2.2.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.3
-    #[snafu(display("the field section cannot be decompressed"))]
-    Qpack,
-    /// The field section is larger than the limit ([RFC 9114 §4.2.2]).
-    ///
-    /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
-    #[snafu(display("the field section is larger than the limit"))]
+    /// The prefix of the section is not valid for a connection without a
+    /// dynamic table (RFC 9204 §4.5.1).
+    #[snafu(display("the field section prefix is not valid"))]
+    Prefix {
+        /// The failure of the prefix.
+        source: PrefixError,
+    },
+    /// A field line is not valid: it is incomplete, or its index or its
+    /// literal cannot be read (RFC 9204 §4.5, §3.1, §4.1.2).
+    #[snafu(display("a field line is not valid"))]
+    FieldLine {
+        /// The failure of the line.
+        source: field_line::ReadError,
+    },
+    /// A field line refers to the dynamic table, which is empty (RFC 9204
+    /// §3.2.2, §4.5.2).
+    #[snafu(display("a field line refers to the dynamic table"))]
+    DynamicReference {
+        /// Which part of the line refers to it.
+        source: DynamicReferenceError,
+    },
+    /// The section is larger than the reader allows, counting 32 octets for
+    /// each field line (RFC 9114 §4.2.2).
+    #[snafu(display("the field section is larger than allowed"))]
     TooLarge,
-    /// The fields are no valid message ([RFC 9114 §4.1.2]).
-    ///
-    /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
-    #[snafu(display("the field section is no valid message"))]
-    Malformed,
+    /// The section is valid QPACK, and the message that it makes is not
+    /// valid HTTP (RFC 9114 §4.1.2).
+    #[snafu(display("the message is malformed"))]
+    Malformed {
+        /// The rule it breaks.
+        source: MalformedError,
+    },
 }
 
 impl DecodeHeadError {
-    /// The code of the error the failure is: of the connection for a failure
-    /// of QPACK, of the stream for the others.
-    pub(crate) fn code(&self) -> ErrorCode {
+    /// Whether the failure ends the connection and not only the stream: QPACK
+    /// could not read the section, so the state that both sides keep for the
+    /// connection cannot be trusted any more (RFC 9204 §2.2.3).
+    pub(crate) fn fails_connection(&self) -> bool {
+        matches!(
+            self,
+            Self::Prefix { .. } | Self::FieldLine { .. } | Self::DynamicReference { .. }
+        )
+    }
+}
+
+/// The code of the failure: QPACK_DECOMPRESSION_FAILED for a section that QPACK
+/// cannot read, H3_MESSAGE_ERROR for a malformed message, and none for a
+/// section that is too large, which the reader of the stream answers.
+impl ErrorCodeOf<ErrorCode> for DecodeHeadError {
+    fn error_code(&self) -> Option<ErrorCode> {
         match self {
-            Self::Qpack => QpackErrorCode::DecompressionFailed.into(),
-            Self::TooLarge => ErrorCode::H3_EXCESSIVE_LOAD,
-            Self::Malformed => ErrorCode::H3_MESSAGE_ERROR,
+            Self::Prefix { .. } | Self::FieldLine { .. } | Self::DynamicReference { .. } => {
+                Some(QpackErrorCode::DecompressionFailed.into())
+            }
+            Self::TooLarge => None,
+            Self::Malformed { .. } => Some(ErrorCode::H3_MESSAGE_ERROR),
         }
     }
 }
 
-/// Reads the head of a request from the payload of a HEADERS frame, whose
-/// field section may not be larger than `maximum_size`.
-pub(crate) fn decode_request_head(
-    payload: Bytes,
-    maximum_size: usize,
-) -> Result<RequestHead, DecodeHeadError> {
-    let _ = (payload, maximum_size);
-    todo!("the head codec")
-}
-
-/// Reads the head of a response from the payload of a HEADERS frame.
-pub(crate) fn decode_response_head(
-    payload: Bytes,
-    maximum_size: usize,
-) -> Result<ResponseHead, DecodeHeadError> {
-    let _ = (payload, maximum_size);
-    todo!("the head codec")
-}
-
-/// Reads trailers from the payload of a HEADERS frame.
-pub(crate) fn decode_trailers(
-    payload: Bytes,
-    maximum_size: usize,
-) -> Result<FieldSection, DecodeHeadError> {
-    let _ = (payload, maximum_size);
-    todo!("the head codec")
-}
-
-/// Writes the payload of the HEADERS frame of a request head.
-pub(crate) fn encode_request_head(head: &RequestHead, output: &mut impl BufMut) {
-    let _ = (head, output);
-    todo!("the head codec")
-}
-
-/// Writes the payload of the HEADERS frame of a response head.
-pub(crate) fn encode_response_head(head: &ResponseHead, output: &mut impl BufMut) {
-    let _ = (head, output);
-    todo!("the head codec")
-}
-
-/// Writes the payload of the HEADERS frame of trailers.
-pub(crate) fn encode_trailers(fields: &FieldSection, output: &mut impl BufMut) {
-    let _ = (fields, output);
-    todo!("the head codec")
+/// The rule of RFC 9114 that a message breaks, found in its field section.
+/// A section number is one of RFC 9114 unless another RFC is named.
+///
+/// A `line` is the position of a field line in the section, counting from 0
+/// and counting the pseudo-header fields.
+#[derive(Debug, Snafu)]
+#[snafu(visibility(pub(self)))]
+pub(crate) enum MalformedError {
+    /// A field name has an uppercase letter (§4.2).
+    #[snafu(display("the name of field line {line} has an uppercase letter"))]
+    UppercaseFieldName {
+        /// The line.
+        line: usize,
+    },
+    /// A field name is not a token (§4.1.2, RFC 9110 §5.1).
+    #[snafu(display("the name of field line {line} is not valid"))]
+    InvalidFieldName {
+        /// The line.
+        line: usize,
+        /// What is wrong with the name.
+        source: FieldNameError,
+    },
+    /// A field value holds a character that it cannot, or starts or ends with
+    /// whitespace (§4.1.2, RFC 9110 §5.5).
+    #[snafu(display("the value of field line {line} is not valid"))]
+    InvalidFieldValue {
+        /// The line.
+        line: usize,
+        /// What is wrong with the value.
+        source: FieldValueError,
+    },
+    /// A field is one of the connection-specific fields of HTTP/1.1, which
+    /// HTTP/3 does not have (§4.2); a TE field with only the value `trailers`
+    /// in a request is not one.
+    #[snafu(display("field line {line} is a connection-specific field"))]
+    ConnectionSpecificField {
+        /// The line.
+        line: usize,
+    },
+    /// A request has a TE field with a value other than `trailers` (§4.2).
+    #[snafu(display("a TE field has a value other than trailers"))]
+    TeOtherThanTrailers,
+    /// The Content-Length fields have no valid length (RFC 9110 §8.6).
+    #[snafu(display("the content length is not valid"))]
+    InvalidContentLength {
+        /// What is wrong with it.
+        source: ContentLengthError,
+    },
+    /// A pseudo-header field comes after a regular field (§4.3).
+    #[snafu(display("pseudo-header field line {line} comes after a regular field"))]
+    PseudoHeaderAfterField {
+        /// The line.
+        line: usize,
+    },
+    /// A trailer section has a pseudo-header field (§4.3).
+    #[snafu(display("trailer field line {line} is a pseudo-header field"))]
+    PseudoHeaderInTrailers {
+        /// The line.
+        line: usize,
+    },
+    /// A pseudo-header field is not one that HTTP/3 defines (§4.3).
+    #[snafu(display("pseudo-header field line {line} is not defined"))]
+    UnknownPseudoHeader {
+        /// The line.
+        line: usize,
+    },
+    /// A request has `:status` (§4.3).
+    #[snafu(display("request has the response pseudo-header field of line {line}"))]
+    ResponsePseudoHeaderInRequest {
+        /// The line.
+        line: usize,
+    },
+    /// A response has a pseudo-header field of a request (§4.3).
+    #[snafu(display("response has the request pseudo-header field of line {line}"))]
+    RequestPseudoHeaderInResponse {
+        /// The line.
+        line: usize,
+    },
+    /// A pseudo-header field appears twice (§4.3.1, §4.3.2).
+    #[snafu(display("pseudo-header field line {line} repeats an earlier one"))]
+    DuplicatePseudoHeader {
+        /// The line.
+        line: usize,
+    },
+    /// A request has no `:method` (§4.3.1).
+    #[snafu(display("the request has no :method"))]
+    MissingMethod,
+    /// `:method` is not a method (§4.3.1, RFC 9110 §9.1).
+    #[snafu(display(":method is not valid"))]
+    InvalidMethod {
+        /// What is wrong with it.
+        source: MethodError,
+    },
+    /// A request that is not a plain CONNECT has no `:scheme` (§4.3.1,
+    /// RFC 9220 §3, RFC 8441 §4).
+    #[snafu(display("the request has no :scheme"))]
+    MissingScheme,
+    /// `:scheme` is not a scheme (§4.3.1, RFC 3986 §3.1).
+    #[snafu(display(":scheme is not valid"))]
+    InvalidScheme {
+        /// What is wrong with it.
+        source: SchemeError,
+    },
+    /// A request that is not a plain CONNECT has no `:path` (§4.3.1, RFC 9220
+    /// §3, RFC 8441 §4).
+    #[snafu(display("the request has no :path"))]
+    MissingPath,
+    /// `:path` is empty (§4.3.1).
+    #[snafu(display(":path is empty"))]
+    EmptyPath,
+    /// `:path` is neither `*` nor an absolute path with a query (§4.3.1).
+    #[snafu(display(":path is not valid"))]
+    InvalidPath {
+        /// What is wrong with it.
+        source: PathAndQueryError,
+    },
+    /// `:authority` is not an authority, or has userinfo (§4.3.1).
+    #[snafu(display(":authority is not valid"))]
+    InvalidAuthority {
+        /// What is wrong with it.
+        source: AuthorityError,
+    },
+    /// The Host field is repeated or is not an authority (§4.3.1, RFC 9110
+    /// §7.2).
+    #[snafu(display("the Host field is not valid"))]
+    InvalidHost {
+        /// What is wrong with it.
+        source: HostFieldError,
+    },
+    /// `:authority` and the Host field differ (§4.3.1).
+    #[snafu(display(":authority and the Host field differ"))]
+    AuthorityHostMismatch,
+    /// `:protocol` is not a protocol (RFC 8441 §4, RFC 9220 §3).
+    #[snafu(display(":protocol is not valid"))]
+    InvalidProtocol {
+        /// What is wrong with it.
+        source: ProtocolError,
+    },
+    /// A CONNECT request without `:protocol` has no `:authority` (§4.4).
+    #[snafu(display("the CONNECT request has no :authority"))]
+    ConnectWithoutAuthority,
+    /// A CONNECT request without `:protocol` has `:scheme` (§4.4).
+    #[snafu(display("the CONNECT request has :scheme"))]
+    ConnectWithScheme,
+    /// A CONNECT request without `:protocol` has `:path` (§4.4).
+    #[snafu(display("the CONNECT request has :path"))]
+    ConnectWithPath,
+    /// The scheme requires an authority, and the request has neither
+    /// `:authority` nor a Host field with one (§4.3.1).
+    #[snafu(display("the request has no authority, and its scheme needs one"))]
+    SchemeWithoutAuthority {
+        /// The rule of the target.
+        source: MissingAuthorityError,
+    },
+    /// The method, the target and the protocol of a request do not agree
+    /// (§4.4, RFC 9110 §7.1, RFC 8441 §4).
+    #[snafu(display("the method, target and protocol of the request do not agree"))]
+    InconsistentRequest {
+        /// The rule that they break.
+        source: RequestHeadError,
+    },
+    /// A response has no `:status` (§4.3.2).
+    #[snafu(display("the response has no :status"))]
+    MissingStatus,
+    /// `:status` is not a three-digit status code (§4.3.2).
+    #[snafu(display(":status is not valid"))]
+    InvalidStatus {
+        /// What is wrong with it.
+        source: ParseStatusCodeError,
+    },
 }

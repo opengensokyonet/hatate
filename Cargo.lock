@@ -48,6 +48,7 @@ dependencies = [
  "hatate_wire",
  "hatate_wire_qpack",
  "iku_semantics",
+ "iku_uri",
  "nitori_call",
  "nitori_clock",
  "nitori_codec",

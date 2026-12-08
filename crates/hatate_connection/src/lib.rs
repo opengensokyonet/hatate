@@ -17,6 +17,14 @@ mod clock;
 mod codeless;
 mod composition;
 pub mod error;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        unused_imports,
+        reason = "the application handles of batch 8 write heads, and read responses and trailers"
+    )
+)]
 mod head;
 mod peer;
 mod qpack_table;
