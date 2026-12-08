@@ -379,7 +379,7 @@ mod tests {
             if index % 2 == 0 {
                 stream.write(&[0x2a, b'a']);
             } else {
-                stream.finish();
+                stream.end();
             }
         }
         settle(&mut driver);

@@ -7,10 +7,9 @@
 //! through the capabilities of `nitori_io` on the stream's receiver and
 //! sink, not through this interface.
 //!
-//! The capabilities here are the ones the control and QPACK streams need.
-//! Streams that carry requests, urgency, 0-RTT marks, the application
-//! protocol and datagrams come with the parts of the connection that use
-//! them.
+//! The capabilities here are the ones the control and QPACK streams and the
+//! request streams need. Urgency, 0-RTT marks, the application protocol and
+//! datagrams come with the parts of the connection that use them.
 //!
 //! [RFC 9114 §3.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3.2
 //! [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2
@@ -56,6 +55,18 @@ pub enum LayerEnd {
     ConnectionClosed,
 }
 
+/// A bidirectional stream ([RFC 9000 §2.1]): the ends of its two
+/// directions, which the connection reads and writes on their own.
+///
+/// [RFC 9000 §2.1]: https://www.rfc-editor.org/rfc/rfc9000.html#section-2.1
+#[derive(Debug)]
+pub struct BidirectionalStream<R, W> {
+    /// The end that reads what the peer sends.
+    pub receive: R,
+    /// The end that sends to the peer.
+    pub send: W,
+}
+
 /// An established layer of a QUIC connection, as an HTTP/3 connection uses it.
 ///
 /// Every capability that waits is in the `poll` form, like the capabilities
@@ -64,9 +75,11 @@ pub enum LayerEnd {
 pub trait QuicLayer {
     /// Why the layer can accept or open no more streams: it ended.
     type Error: fmt::Debug;
-    /// The receiving end of a unidirectional stream the peer opened.
+    /// The receiving end of a stream the peer opened, unidirectional or
+    /// bidirectional, and of a bidirectional stream this endpoint opened.
     type ReceiveStream: ReceiveStream;
-    /// The sending end of a unidirectional stream this endpoint opened.
+    /// The sending end of a stream this endpoint opened, unidirectional or
+    /// bidirectional, and of a bidirectional stream the peer opened.
     type SendStream: SendStream;
 
     /// Accepts a unidirectional stream the peer opened ([RFC 9114 §6.2]).
@@ -100,6 +113,45 @@ pub trait QuicLayer {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::SendStream, Self::Error>>;
 
+    /// Accepts a bidirectional stream the peer opened ([RFC 9114 §6.1]).
+    ///
+    /// `Pending` registers the waker of `cx`. As for
+    /// [`poll_accept_unidirectional`](Self::poll_accept_unidirectional), the
+    /// stream is given once it is opened, which is no sooner than the first
+    /// QUIC STREAM frame of it arrives, and may be before any byte of it.
+    ///
+    /// # Errors
+    ///
+    /// `Self::Error` once the layer has ended.
+    ///
+    /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
+    #[allow(
+        clippy::type_complexity,
+        reason = "the stream with its two ends, over the associated types of the layer"
+    )]
+    fn poll_accept_bidirectional(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<BidirectionalStream<Self::ReceiveStream, Self::SendStream>, Self::Error>>;
+
+    /// Opens a bidirectional stream ([RFC 9114 §6.1]), waiting while the
+    /// peer's stream limit allows no more ([RFC 9000 §4.6]).
+    ///
+    /// # Errors
+    ///
+    /// `Self::Error` once the layer has ended.
+    ///
+    /// [RFC 9000 §4.6]: https://www.rfc-editor.org/rfc/rfc9000.html#section-4.6
+    /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
+    #[allow(
+        clippy::type_complexity,
+        reason = "the stream with its two ends, over the associated types of the layer"
+    )]
+    fn poll_open_bidirectional(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<BidirectionalStream<Self::ReceiveStream, Self::SendStream>, Self::Error>>;
+
     /// Closes the connection with the application error `code`
     /// ([RFC 9114 §8]): a CONNECTION_CLOSE frame of the application kind.
     ///
@@ -112,7 +164,8 @@ pub trait QuicLayer {
     fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<LayerEnd>;
 }
 
-/// The receiving end of a unidirectional stream.
+/// The receiving end of a stream, of a unidirectional stream the peer opened
+/// or of either kind of bidirectional stream.
 ///
 /// The bytes of the stream are read through [`Read`], [`ReadChunk`] and
 /// [`Skip`] on the family of its receiver; the end of the stream is the end
@@ -151,25 +204,40 @@ pub trait ReceiveStream:
 
     /// Stops the peer from sending on the stream with the application error
     /// `code`: a STOP_SENDING frame ([RFC 9114 §8]). The receiver of a
-    /// stream whose type it does not know uses it ([RFC 9114 §6.2]).
+    /// stream whose type it does not know uses it ([RFC 9114 §6.2]), and a
+    /// server that turns a request away ([RFC 9114 §4.1.1]).
     ///
+    /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
     /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
     /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
     fn stop_sending(&mut self, code: ErrorCode);
 }
 
-/// The sending end of a unidirectional stream.
+/// The sending end of a stream, of a unidirectional stream this endpoint
+/// opened or of either kind of bidirectional stream.
 ///
-/// The bytes are written through [`Write`] on the family of its receiver.
-/// Dropping the stream does not finish it: a stream of a connection that
-/// stays open for as long as the connection does.
+/// The bytes are written through [`Write`] on the family of its receiver,
+/// and [`finish`](Self::finish) ends them.
 ///
-/// A write fails when the stream cannot be written any more: the peer
-/// stopped it (STOP_SENDING), or the layer ended. The connection treats the
-/// failure of a write to one of its critical streams as a failure of the
-/// connection ([RFC 9114 §6.2.1], [RFC 9204 §4.2]), unless the layer has
-/// ended.
+/// # Dropping
 ///
+/// What dropping a sending end that was neither finished nor reset does is
+/// the implementation's. The connection drops one so only with its driver
+/// once the layer has ended or the connection has failed, which closes the
+/// layer; every other end it holds, it finishes or resets.
+///
+/// # Write failures
+///
+/// A write, or `finish`, fails when the stream cannot be written any more:
+/// the peer stopped it (STOP_SENDING, [RFC 9000 §3.5]), or the layer ended.
+/// There is no other way to learn of a STOP_SENDING: the failure of the
+/// next write or `finish` is it. The connection treats the failure of a
+/// write to one of its critical streams as a failure of the connection
+/// ([RFC 9114 §6.2.1], [RFC 9204 §4.2]), unless the layer has ended.
+///
+/// Wakers are registered as for the capabilities of `nitori_io`.
+///
+/// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 /// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 pub trait SendStream:
@@ -179,6 +247,16 @@ pub trait SendStream:
     ///
     /// [RFC 9000 §2.1]: https://www.rfc-editor.org/rfc/rfc9000.html#section-2.1
     fn stream_id(&self) -> StreamId;
+
+    /// Ends what is written to the stream: the last STREAM frame carries the
+    /// FIN bit ([RFC 9000 §3.1]). Nothing is written after it.
+    ///
+    /// # Errors
+    ///
+    /// The failure of a write: the stream cannot be written any more.
+    ///
+    /// [RFC 9000 §3.1]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.1
+    fn finish(&mut self) -> Result<(), <Self::Family as Write<()>>::Error>;
 
     /// Abandons the sending end with the application error `code`: a
     /// RESET_STREAM frame ([RFC 9114 §8]).

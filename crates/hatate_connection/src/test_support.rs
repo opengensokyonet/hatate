@@ -1,5 +1,5 @@
 //! In-memory test doubles for a connection: a pair of QUIC layers whose
-//! unidirectional streams are in-memory pipes.
+//! streams, unidirectional and bidirectional, are in-memory pipes.
 //!
 //! The two ends of a [`memory_layers`] pair are the endpoints of one QUIC
 //! connection: what one opens, the other accepts. A test either runs a
@@ -8,6 +8,6 @@
 mod memory;
 
 pub use memory::{
-    MemoryLayer, MemoryLayerError, MemoryReadError, MemoryReceiveStream, MemorySendStream,
-    MemoryWriteError, memory_layers,
+    MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryReadError, MemoryReceiveStream,
+    MemorySendStream, MemoryWriteError, memory_layers,
 };

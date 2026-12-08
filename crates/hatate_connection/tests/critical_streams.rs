@@ -21,7 +21,7 @@ fn the_end_of_the_control_stream_is_h3_closed_critical_stream() {
     let control = played.peer_stream(&CONTROL_WITH_SETTINGS);
     played.settle();
     assert_eq!(played.closed_with(), None);
-    control.finish();
+    control.end();
     assert!(played.settle());
     assert_eq!(
         played.closed_with(),
@@ -37,7 +37,7 @@ fn the_end_of_a_qpack_stream_is_h3_closed_critical_stream() {
         let qpack = played.peer_stream(&[stream_type]);
         played.settle();
         assert_eq!(played.closed_with(), None);
-        qpack.finish();
+        qpack.end();
         assert!(played.settle());
         assert_eq!(
             played.closed_with(),

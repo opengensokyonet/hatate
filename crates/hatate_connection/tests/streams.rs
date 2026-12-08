@@ -31,7 +31,7 @@ fn a_stream_of_a_type_no_part_knows_is_stopped_with_h3_stream_creation_error() {
 fn a_stream_that_ends_before_its_type_is_no_error() {
     let mut played = played(Role::Server);
     let stream = played.peer_stream(&[]);
-    stream.finish();
+    stream.end();
     assert!(!played.settle());
     assert_eq!(played.closed_with(), None);
 }
@@ -87,7 +87,7 @@ fn a_push_stream_is_h3_id_error_as_no_max_push_id_was_sent() {
 fn a_push_stream_that_ends_after_its_push_id_is_h3_id_error_too() {
     let mut played = played(Role::Client);
     let push = played.peer_stream(&[0x01, 0x00]);
-    push.finish();
+    push.end();
     assert!(played.settle());
     assert_eq!(played.closed_with(), Some(ErrorCode::H3_ID_ERROR));
 }
