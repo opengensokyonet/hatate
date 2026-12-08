@@ -8,16 +8,16 @@ use iku_semantics::{
     content_length::ContentLength,
     head::{RequestHead, ResponseHead},
     method::Method,
-    status::{StatusClass, StatusCode},
 };
 use snafu::Snafu;
 
 use crate::{
-    SharedConnection,
-    body::{BodyReader, BodyWriter},
-    error::ConnectionEnd,
+    FinalResponseHead, InterimResponseHead, SharedConnection,
+    body::{BodyReader, BodyWriter, Content},
+    codeless::Answered,
+    error::{AbandonedError, ConnectionEndedError, StreamWriteError},
     head,
-    message::{SendEnd, SendFailure, headers_frame, remove_what_http3_does_not_carry},
+    message::{SendEnd, headers_frame, remove_what_http3_does_not_carry},
     quic::StreamId,
     state::ReceivedRequestParts,
 };
@@ -33,10 +33,13 @@ pub struct ReceivedRequest<S: SharedConnection> {
     /// The head of the request: its method, target and fields.
     pub head: RequestHead,
     /// The content of the request, with its trailers. Dropped before it
-    /// ended, it tells the client with H3_NO_ERROR that the rest is not
-    /// needed ([RFC 9114 §4.1]).
+    /// ended, it tells the client that the rest is not needed with
+    /// H3_NO_ERROR if the final response was sent whole ([RFC 9114 §4.1]),
+    /// and that the request is abandoned with H3_REQUEST_CANCELLED if it was
+    /// not ([RFC 9114 §4.1.1]).
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
     pub body: BodyReader<S>,
     /// What answers the request.
     pub response: ResponseSender<S>,
@@ -50,70 +53,74 @@ impl<S: SharedConnection> ReceivedRequest<S> {
             head,
             frames,
             send,
+            answered,
         } = parts;
         // The content of a CONNECT is a tunnel, not a message with a length
         // (RFC 9114 §4.4).
-        let announced = if *head.method() == Method::CONNECT {
-            None
+        let content = if *head.method() == Method::CONNECT {
+            Content::Tunnel
         } else {
-            ContentLength::from_fields(head.fields())
-                .ok()
-                .flatten()
-                .map(ContentLength::get)
+            Content::Message {
+                announced: ContentLength::from_fields(head.fields())
+                    .ok()
+                    .flatten()
+                    .map(ContentLength::get),
+            }
         };
         Self {
             id,
             head,
-            body: BodyReader::new(shared.clone(), frames, announced),
+            body: BodyReader::new(shared.clone(), frames, content),
             response: ResponseSender {
                 shared,
                 send: SendEnd::new(send),
+                answered,
             },
         }
+    }
+
+    /// Turns the request away, as one that was not processed at all, so that
+    /// the client may send it again elsewhere: the stream is stopped and
+    /// reset with H3_REQUEST_REJECTED in both directions ([RFC 9114
+    /// §4.1.1]).
+    ///
+    /// Only a request that was not processed may be rejected: a server MUST
+    /// NOT use H3_REQUEST_REJECTED for one that was partially or fully
+    /// processed. That a request was read from, answered with an
+    /// informational response, or acted on in any way, is the caller's to
+    /// know, for the request does not. Abandon such a request by dropping
+    /// the [`ResponseSender`], which resets the stream with
+    /// H3_REQUEST_CANCELLED, as the RFC asks.
+    ///
+    /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
+    pub fn reject(self) {
+        self.body.reject();
+        self.response.send.reset(ErrorCode::H3_REQUEST_REJECTED);
     }
 }
 
 /// Why a response could not be sent.
 #[derive(Clone, Debug, PartialEq, Eq, Snafu)]
-#[snafu(module)]
 pub enum SendResponseError {
     /// The connection ended.
-    #[snafu(display("the connection ended"))]
+    #[snafu(transparent)]
     ConnectionEnded {
-        /// How it ended.
-        end: ConnectionEnd,
+        /// That it ended, and how.
+        source: ConnectionEndedError,
     },
-    /// The response stream cannot be written any more: the peer stopped it
-    /// ([RFC 9000 §3.5]), or the transport failed it, and the connection has
-    /// not ended.
-    ///
-    /// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
-    #[snafu(display("the stream cannot be written any more"))]
-    Stream,
+    /// The response stream cannot be written any more, and the connection
+    /// has not ended.
+    #[snafu(transparent)]
+    Stream {
+        /// What failed.
+        source: StreamWriteError,
+    },
     /// An earlier write was dropped before it completed, and the sender is
     /// abandoned: it may have written part of a frame.
-    #[snafu(display("an earlier write was dropped before it completed"))]
-    Abandoned,
-    /// An informational response has a status that is not 1xx
-    /// ([RFC 9114 §4.1]).
-    ///
-    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-    #[snafu(display("the status {status} of an informational response is not 1xx"))]
-    NotInformational {
-        /// The status.
-        status: StatusCode,
-    },
-    /// An informational response has the status 101, which HTTP/3 does not
-    /// have ([RFC 9114 §4.5]).
-    ///
-    /// [RFC 9114 §4.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5
-    #[snafu(display("HTTP/3 has no 101 response"))]
-    SwitchingProtocols,
-    /// The final response has a 1xx status.
-    #[snafu(display("the status {status} of the final response is informational"))]
-    Informational {
-        /// The status.
-        status: StatusCode,
+    #[snafu(transparent)]
+    Abandoned {
+        /// What happened.
+        source: AbandonedError,
     },
 }
 
@@ -133,24 +140,21 @@ pub enum SendResponseError {
 /// abandoned, and its later writes fail with
 /// [`SendResponseError::Abandoned`].
 ///
+/// # Rejecting
+///
+/// A request that was not processed at all is turned away with
+/// [`ReceivedRequest::reject`], which takes the request whole.
+///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 pub struct ResponseSender<S: SharedConnection> {
     shared: S,
     send: SendEnd<S::Layer>,
+    /// Marked when the final response was sent whole.
+    answered: Answered,
 }
 
 impl<S: SharedConnection> ResponseSender<S> {
-    fn failed(&self, failure: SendFailure) -> SendResponseError {
-        match failure {
-            SendFailure::Abandoned => SendResponseError::Abandoned,
-            SendFailure::Stream => match self.shared.with(|driver| driver.end().cloned()) {
-                Some(end) => SendResponseError::ConnectionEnded { end },
-                None => SendResponseError::Stream,
-            },
-        }
-    }
-
     /// Writes the head of a response as a HEADERS frame.
     async fn write_head(&mut self, mut head: ResponseHead) -> Result<(), SendResponseError> {
         remove_what_http3_does_not_carry(head.fields_mut(), false);
@@ -159,69 +163,59 @@ impl<S: SharedConnection> ResponseSender<S> {
         self.send
             .write(headers_frame(section))
             .await
-            .map_err(|failure| self.failed(failure))
+            .map_err(|failure| failure.into_error(&self.shared))
     }
 
-    /// Sends an informational response, a 1xx other than 101 ([RFC 9114
-    /// §4.1], [RFC 9114 §4.5]), before the final one.
+    /// Sends an informational response ([RFC 9114 §4.1], [RFC 9114 §4.5])
+    /// before the final one.
     ///
     /// The connection-specific fields of the head are not written ([RFC 9114
     /// §4.2]).
     ///
     /// # Errors
     ///
-    /// [`SendResponseError`]: the status is not 1xx, or is 101; or the
-    /// stream cannot be written.
+    /// [`SendResponseError`]: the stream cannot be written.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
     /// [RFC 9114 §4.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5
-    pub async fn send_interim(&mut self, head: ResponseHead) -> Result<(), SendResponseError> {
-        let status = head.status();
-        if status.class() != StatusClass::Informational {
-            return Err(SendResponseError::NotInformational { status });
-        }
-        if status.get() == 101 {
-            return Err(SendResponseError::SwitchingProtocols);
-        }
-        self.write_head(head).await
+    pub async fn send_interim(
+        &mut self,
+        head: InterimResponseHead,
+    ) -> Result<(), SendResponseError> {
+        self.write_head(head.into_head()).await
     }
 
-    /// Sends the final response, with a status from 200 to 599 ([RFC 9114
-    /// §4.1]), and gives the writer of its content.
+    /// Sends the final response ([RFC 9114 §4.1]), and gives the writer of
+    /// its content.
     ///
     /// The connection-specific fields of the head are not written ([RFC 9114
     /// §4.2]). The head is not checked against the size the client allows
     /// with SETTINGS_MAX_FIELD_SECTION_SIZE, which an endpoint SHOULD NOT
     /// exceed ([RFC 9114 §4.2.2]).
     ///
+    /// The final response is sent whole once the writer is
+    /// [finished](BodyWriter::finish): the request body, if it is dropped
+    /// from then on, tells the client with H3_NO_ERROR that the rest of the
+    /// request is not needed.
+    ///
     /// # Errors
     ///
-    /// [`SendResponseError`]: the status is 1xx, or the stream cannot be
-    /// written.
+    /// [`SendResponseError`]: the stream cannot be written.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
     /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
-    pub async fn send(mut self, head: ResponseHead) -> Result<BodyWriter<S>, SendResponseError> {
-        let status = head.status();
-        if status.class() == StatusClass::Informational {
-            return Err(SendResponseError::Informational { status });
-        }
-        self.write_head(head).await?;
-        let Self { shared, send } = self;
-        Ok(BodyWriter::new(shared, send))
-    }
-
-    /// Turns the request away, as one that was not processed at all, so that
-    /// the client may send it again elsewhere: the response stream is reset
-    /// with H3_REQUEST_REJECTED ([RFC 9114 §4.1.1]).
-    ///
-    /// The request body is not told: it stops the client with H3_NO_ERROR
-    /// when it is dropped.
-    ///
-    /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
-    pub fn reject(self) {
-        self.send.reset(ErrorCode::H3_REQUEST_REJECTED);
+    pub async fn send(
+        mut self,
+        head: FinalResponseHead,
+    ) -> Result<BodyWriter<S>, SendResponseError> {
+        self.write_head(head.into_head()).await?;
+        let Self {
+            shared,
+            send,
+            answered,
+        } = self;
+        Ok(BodyWriter::new(shared, send, Some(answered)))
     }
 }

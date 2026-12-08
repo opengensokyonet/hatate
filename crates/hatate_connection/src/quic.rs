@@ -123,6 +123,9 @@ pub trait QuicLayer {
     /// stream is given once it is opened, which is no sooner than the first
     /// QUIC STREAM frame of it arrives, and may be before any byte of it.
     ///
+    /// Only the waker of the latest `Pending` poll needs to be woken: the
+    /// connection polls from one place, and takes a stream when it wakes.
+    ///
     /// # Errors
     ///
     /// `Self::Error` once the layer has ended.
@@ -139,6 +142,11 @@ pub trait QuicLayer {
 
     /// Opens a bidirectional stream ([RFC 9114 §6.1]), waiting while the
     /// peer's stream limit allows no more ([RFC 9000 §4.6]).
+    ///
+    /// Only the waker of the latest `Pending` poll needs to be woken, even
+    /// when several tasks of the application wait to open a stream: the
+    /// connection wakes the others itself, when the one that was woken
+    /// opened a stream or gave up waiting.
     ///
     /// # Errors
     ///

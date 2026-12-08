@@ -26,6 +26,7 @@ mod peer;
 mod qpack_table;
 pub mod quic;
 mod request;
+mod response_head;
 mod server;
 mod session;
 mod shared;
@@ -38,6 +39,10 @@ pub use body::{BodyReadError, BodyReader, BodyWriteError, BodyWriter};
 pub use client::{ReceiveResponseError, ReceivedResponse, ResponseReceiver, SentRequest};
 pub use composition::ConnectionDriver;
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, SendRequestError};
+pub use response_head::{
+    FinalResponseHead, FinalResponseHeadError, FinalStatus, InformationalStatus,
+    InterimResponseHead, InterimResponseHeadError,
+};
 pub use server::{ReceivedRequest, ResponseSender, SendResponseError};
 pub use shared::{SharedConnection, SharedConnectionDriver};
 
@@ -53,10 +58,20 @@ pub(crate) const MAXIMUM_TABLE_CAPACITY: sakuya_var_int::VarInt = sakuya_var_int
 /// The largest field section this endpoint takes, which
 /// SETTINGS_MAX_FIELD_SECTION_SIZE tells the peer ([RFC 9114 §4.2.2]). The
 /// size of a field section is the sum of the sizes of its fields, each the
-/// length of its name and of its value, and 32 ([RFC 9114 §4.2.2]); the
-/// encoding of a field never takes more bytes than that, so a HEADERS frame
-/// whose payload is longer than this holds a field section over the limit
-/// whatever it holds, and is turned away without being read.
+/// length of its name and of its value, and 32 ([RFC 9114 §4.2.2]), counted
+/// on the uncompressed fields: the decoders of the sections count it, and
+/// one over the limit is malformed ([RFC 9114 §10.5.1]).
 ///
 /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
+/// [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
 pub(crate) const MAXIMUM_FIELD_SECTION_SIZE: u32 = 16_384;
+
+/// The longest payload of a HEADERS frame this endpoint reads: 4 times
+/// [`MAXIMUM_FIELD_SECTION_SIZE`]. It only bounds what is buffered; whether
+/// the section is over the limit is for the decoder to tell, on the
+/// uncompressed fields, since the size of the encoding is not the size of the
+/// section: a Huffman-coded byte takes up to 30 bits, which is less than 4
+/// bytes, and the 32 octets counted for each field line cover the rest of its
+/// encoding. A payload longer than this holds a section over the limit
+/// whatever it holds, and is turned away without being read.
+pub(crate) const MAXIMUM_FIELD_SECTION_PAYLOAD: u32 = 4 * MAXIMUM_FIELD_SECTION_SIZE;

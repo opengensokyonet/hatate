@@ -10,6 +10,8 @@ use hatate_wire::{
 use iku_semantics::{
     connection::remove_connection_specific,
     field::{FieldName, FieldSection, FieldValue},
+    head::RequestHead,
+    target::RequestTarget,
     te::has_member_other_than_trailers,
 };
 use nitori_call::{OnReceiver, ReceiverAccess};
@@ -21,6 +23,8 @@ use nitori_io::{
 use sakuya_var_int::{VarInt, VarIntField};
 
 use crate::{
+    SharedConnection,
+    error::{AbandonedError, ConnectionEndedError, StreamReadError, StreamWriteError},
     quic::{QuicLayer, SendStream},
     state::RequestFrames,
 };
@@ -72,6 +76,22 @@ pub(crate) fn remove_what_http3_does_not_carry(fields: &mut FieldSection, keep_t
     }
 }
 
+/// Removes the Host field of a request that has an authority, which
+/// `:authority` is written for: a client SHOULD use `:authority` and not
+/// Host, and a request whose two differ is malformed ([RFC 9114 §4.3.1]).
+///
+/// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+pub(crate) fn remove_host_for_authority(head: &mut RequestHead) {
+    let has_authority = match head.target() {
+        RequestTarget::Authority(_) => true,
+        RequestTarget::Uri(uri) => uri.authority().is_some(),
+        RequestTarget::Asterisk(asterisk) => asterisk.authority().is_some(),
+    };
+    if has_authority {
+        head.fields_mut().remove_all(&FieldName::HOST);
+    }
+}
+
 /// Why writing to a sending end failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SendFailure {
@@ -96,6 +116,37 @@ pub(crate) struct SendEnd<Y: QuicLayer> {
     stream: Option<Y::SendStream>,
     /// A write was begun and has not completed.
     busy: bool,
+}
+
+/// The error of an operation that read a stream that failed, which says the
+/// connection ended if it did: the stream failed because of that.
+pub(crate) fn stream_read_failure<S, E>(shared: &S) -> E
+where
+    S: SharedConnection,
+    E: From<ConnectionEndedError> + From<StreamReadError>,
+{
+    match shared.with(|driver| driver.end().cloned()) {
+        Some(end) => ConnectionEndedError { end }.into(),
+        None => StreamReadError.into(),
+    }
+}
+
+impl SendFailure {
+    /// The error of an operation that wrote, which says the connection ended
+    /// if it did: the stream could not be written because of that.
+    pub(crate) fn into_error<S, E>(self, shared: &S) -> E
+    where
+        S: SharedConnection,
+        E: From<ConnectionEndedError> + From<StreamWriteError> + From<AbandonedError>,
+    {
+        match self {
+            Self::Abandoned => AbandonedError.into(),
+            Self::Stream => match shared.with(|driver| driver.end().cloned()) {
+                Some(end) => ConnectionEndedError { end }.into(),
+                None => StreamWriteError.into(),
+            },
+        }
+    }
 }
 
 impl<Y: QuicLayer> SendEnd<Y> {
@@ -186,12 +237,14 @@ where
 
 /// What reading the field section of the HEADERS frame a stream is at gave.
 pub(crate) enum SectionRead {
-    /// The payload is longer than the field sections this endpoint takes
-    /// ([RFC 9114 §4.2.2]): it was not read.
+    /// The payload is longer than the payloads this endpoint reads, which is
+    /// more than a field section it takes can have ([RFC 9114 §4.2.2]): it
+    /// was not read.
     ///
     /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
     TooLarge,
-    /// The field section.
+    /// The payload, which is the field section, whose size is not checked
+    /// yet.
     Section(Bytes),
     /// The stream failed, or ended inside the frame; the code of that
     /// failure, if it has one, which fails the connection.
@@ -202,7 +255,7 @@ pub(crate) enum SectionRead {
 /// is at.
 pub(crate) async fn read_section<Y: QuicLayer>(frames: &mut RequestFrames<Y>) -> SectionRead {
     let mut payload = frames.frame().into_payload();
-    if payload.remaining() > u64::from(crate::MAXIMUM_FIELD_SECTION_SIZE) {
+    if payload.remaining() > maximum_payload_length() {
         drop(payload);
         return SectionRead::TooLarge;
     }
@@ -218,4 +271,10 @@ pub(crate) async fn read_section<Y: QuicLayer>(frames: &mut RequestFrames<Y>) ->
 /// The largest field section this endpoint takes, as the decoders count it.
 pub(crate) fn maximum_section_size() -> usize {
     usize::try_from(crate::MAXIMUM_FIELD_SECTION_SIZE).unwrap_or(usize::MAX)
+}
+
+/// The longest payload of a HEADERS frame this endpoint reads, as the
+/// payloads of frames count it.
+fn maximum_payload_length() -> u64 {
+    u64::from(crate::MAXIMUM_FIELD_SECTION_PAYLOAD)
 }

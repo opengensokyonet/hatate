@@ -3,7 +3,7 @@ mod common;
 
 use common::{CONTROL_WITH_SETTINGS, Connection, played, settle};
 use hatate_connection::{
-    error::{ConnectionEnd, ConnectionError, SendGoawayError},
+    error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     test_support::memory_layers,
 };
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
@@ -192,13 +192,14 @@ fn a_goaway_frame_is_refused_once_the_connection_ended() {
     assert!(played.settle());
     assert_eq!(
         played.driver.send_goaway(id(4)),
-        Err(SendGoawayError::ConnectionEnded {
+        Err(ConnectionEndedError {
             end: ConnectionEnd::Failed {
                 error: ConnectionError::ControlStream {
                     code: ErrorCode::H3_MISSING_SETTINGS
                 }
             }
-        })
+        }
+        .into())
     );
     played.settle();
     assert_eq!(

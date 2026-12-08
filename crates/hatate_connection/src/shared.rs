@@ -51,11 +51,14 @@ where
 /// the connection ended ([RFC 9114 §8]), as a [`ConnectionDriver`] does, and
 /// is not polled again after that.
 ///
-/// Dropping it before the connection ended stops the connection: nothing
-/// drives it any more, and the tasks of the application that wait for it
-/// wait for ever, unless the host closes the connection first
-/// ([`ConnectionHandle::close`]) and polls this future until it completes.
+/// Dropping it before the connection ended ends the connection: nothing
+/// drives it any more, so it closes the layer with H3_INTERNAL_ERROR, and the
+/// connection ends with [`ConnectionEnd::DriverDropped`], which the tasks of
+/// the application that wait for it are woken to find. A host that wants
+/// another end closes the connection first ([`ConnectionHandle::close`]) and
+/// polls this future until it completes.
 ///
+/// [`ConnectionEnd::DriverDropped`]: crate::error::ConnectionEnd::DriverDropped
 /// [`ConnectionHandle::close`]: crate::ConnectionHandle::close
 /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
 pub struct SharedConnectionDriver<S: SharedConnection> {
@@ -66,6 +69,12 @@ impl<S: SharedConnection> SharedConnectionDriver<S> {
     /// The future that drives `connection`.
     pub const fn new(connection: S) -> Self {
         Self { connection }
+    }
+}
+
+impl<S: SharedConnection> Drop for SharedConnectionDriver<S> {
+    fn drop(&mut self) {
+        self.connection.with(ConnectionDriver::abandon);
     }
 }
 

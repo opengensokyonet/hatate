@@ -15,9 +15,9 @@ use iku_semantics::head::RequestHead;
 use nitori_driver::id::Numbered;
 
 use crate::{
-    codeless::StoppedOnDrop,
+    codeless::{Answered, StoppedOnDrop},
     error::{ConnectionEnd, ConnectionError, SendGoawayError},
-    quic::{QuicLayer, StreamId},
+    quic::{QuicLayer, SendStream as _, StreamId},
 };
 
 /// The setting types of this connection's list of parts.
@@ -142,13 +142,16 @@ impl LocalSide {
     /// [`SendGoawayError::NotRequestStream`] for a server naming a stream
     /// that is not a client-initiated bidirectional one,
     /// [`SendGoawayError::Increased`] for an identifier above the one asked
-    /// for before.
+    /// for before, [`SendGoawayError::Accepted`] for one that does not lie
+    /// above the stream of a request the application has taken, `accepted`
+    /// being the highest such stream.
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     pub(crate) fn request_goaway(
         &mut self,
         id: GoawayId,
         role: Role,
+        accepted: Option<StreamId>,
     ) -> Result<(), SendGoawayError> {
         if role == Role::Server && id.get().get() % 4 != 0 {
             return Err(SendGoawayError::NotRequestStream { id });
@@ -160,6 +163,11 @@ impl LocalSide {
                 previous,
                 requested: id,
             });
+        }
+        if let Some(accepted) = accepted
+            && id.get().get() <= accepted.get().get()
+        {
+            return Err(SendGoawayError::Accepted { id, accepted });
         }
         self.requested = Some(id);
         self.unsent = true;
@@ -205,7 +213,8 @@ pub(crate) type RequestFrames<Y> = FrameStream<
     (),
 >;
 
-/// A request whose head was read: what the application takes over.
+/// A request whose head was read: what the application takes over, or what
+/// is turned away.
 pub(crate) struct ReceivedRequestParts<Y: QuicLayer> {
     /// The identifier of the stream.
     pub(crate) id: StreamId,
@@ -216,6 +225,21 @@ pub(crate) struct ReceivedRequestParts<Y: QuicLayer> {
     pub(crate) frames: RequestFrames<Y>,
     /// The sending end of the stream.
     pub(crate) send: Y::SendStream,
+    /// Whether the final response was sent whole, which the receiving end in
+    /// `frames` reads when it is dropped.
+    pub(crate) answered: Answered,
+}
+
+impl<Y: QuicLayer> ReceivedRequestParts<Y> {
+    /// Turns the request away as one that was not processed, so that the
+    /// client may send it again elsewhere: the stream is stopped and reset
+    /// with H3_REQUEST_REJECTED ([RFC 9114 §4.1.1]).
+    ///
+    /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
+    pub(crate) fn reject(mut self) {
+        self.frames.into_io().stop(ErrorCode::H3_REQUEST_REJECTED);
+        self.send.reset(ErrorCode::H3_REQUEST_REJECTED);
+    }
 }
 
 #[derive(Numbered)]
@@ -227,7 +251,11 @@ pub struct IncomingTag;
 /// by the streams the peer may open.
 pub struct Incoming<Y: QuicLayer> {
     queue: VecDeque<ReceivedRequestParts<Y>>,
+    /// The wakers of the tasks waiting for a request: one for each task, and
+    /// so no more than there are tasks.
     wakers: Vec<Waker>,
+    /// The highest stream of a request the application took, if it took one.
+    accepted: Option<StreamId>,
 }
 
 impl<Y: QuicLayer> Numbered for Incoming<Y> {
@@ -239,6 +267,28 @@ impl<Y: QuicLayer> Incoming<Y> {
         Self {
             queue: VecDeque::new(),
             wakers: Vec::new(),
+            accepted: None,
+        }
+    }
+
+    /// The highest stream of a request the application took, if it took one.
+    pub(crate) const fn accepted(&self) -> Option<StreamId> {
+        self.accepted
+    }
+
+    /// Turns the queued requests on the streams `id` and above away, as ones
+    /// that were not processed: a GOAWAY frame with `id` says so ([RFC 9114
+    /// §5.2]).
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    pub(crate) fn reject_from(&mut self, id: GoawayId) {
+        let queued = core::mem::take(&mut self.queue);
+        for request in queued {
+            if request.id.get().get() >= id.get().get() {
+                request.reject();
+            } else {
+                self.queue.push_back(request);
+            }
         }
     }
 
@@ -249,7 +299,10 @@ impl<Y: QuicLayer> Incoming<Y> {
         self.wake_all();
     }
 
-    /// Wakes the tasks waiting for a request, for the connection ended.
+    /// Wakes the tasks waiting for a request, to look again or for the
+    /// connection ended. Each wake costs as much as there are tasks waiting,
+    /// which no more than the tasks of the application are; a task that
+    /// dropped its wait leaves its waker until the next wake.
     pub(crate) fn wake_all(&mut self) {
         for waker in self.wakers.drain(..) {
             waker.wake();
@@ -260,7 +313,10 @@ impl<Y: QuicLayer> Incoming<Y> {
     /// tasks may wait: each is woken when a request is queued.
     pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<ReceivedRequestParts<Y>> {
         match self.queue.pop_front() {
-            Some(request) => Poll::Ready(request),
+            Some(request) => {
+                self.accepted = self.accepted.max(Some(request.id));
+                Poll::Ready(request)
+            }
             None => {
                 if !self.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
                     self.wakers.push(cx.waker().clone());

@@ -10,9 +10,10 @@ use core::num::NonZeroUsize;
 
 use bytes::Buf;
 use bytes::Bytes;
+use frunk_core::coproduct::Coproduct;
 use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
-    frame::Http3FrameType,
+    frame::{FrameType, Http3FrameType, RequestFrameType},
 };
 use iku_semantics::field::FieldSection;
 use nitori_call::OnReceiver;
@@ -21,11 +22,15 @@ use snafu::Snafu;
 
 use crate::{
     SharedConnection,
-    error::{ConnectionEnd, ConnectionError, MalformedMessageError},
+    codeless::Answered,
+    error::{
+        AbandonedError, ConnectionEndedError, ConnectionError, MalformedMessageError,
+        StreamReadError, StreamWriteError,
+    },
     head,
     message::{
-        SectionRead, SendEnd, SendFailure, frame_head, headers_frame, maximum_section_size,
-        read_section, remove_what_http3_does_not_carry,
+        SectionRead, SendEnd, frame_head, headers_frame, maximum_section_size, read_section,
+        remove_what_http3_does_not_carry, stream_read_failure,
     },
     quic::{Chunk, QuicLayer},
     state::RequestFrames,
@@ -36,15 +41,15 @@ use crate::{
 /// What is wrong with the message or with the connection is that of the
 /// peer; the operation that found it has told the peer: the connection
 /// failed with a code, or the receiving end of the stream was stopped with
-/// one (H3_MESSAGE_ERROR, H3_EXCESSIVE_LOAD), and the reader reads no more.
+/// one (H3_MESSAGE_ERROR), and the reader reads no more.
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum BodyReadError {
     /// The connection ended.
-    #[snafu(display("the connection ended"))]
+    #[snafu(transparent)]
     ConnectionEnded {
-        /// How it ended.
-        end: ConnectionEnd,
+        /// That it ended, and how.
+        source: ConnectionEndedError,
     },
     /// The peer broke a rule of HTTP/3 that ends the connection, and the
     /// connection fails with it ([RFC 9114 §8]).
@@ -55,13 +60,13 @@ pub enum BodyReadError {
         /// The failure of the connection.
         source: ConnectionError,
     },
-    /// The receiving end of the stream failed: the peer reset the stream
-    /// ([RFC 9000 §3.2]), or the transport failed it, and the connection
-    /// has not ended.
-    ///
-    /// [RFC 9000 §3.2]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2
-    #[snafu(display("the stream was reset or failed"))]
-    Stream,
+    /// The receiving end of the stream failed, and the connection has not
+    /// ended.
+    #[snafu(transparent)]
+    Stream {
+        /// What failed.
+        source: StreamReadError,
+    },
     /// The DATA frames carry another number of octets than the
     /// Content-Length field of the message says ([RFC 9114 §4.1.2]): the
     /// stream is stopped with H3_MESSAGE_ERROR.
@@ -85,18 +90,44 @@ pub enum BodyReadError {
         source: MalformedMessageError,
     },
     /// The trailers are larger than the field sections this endpoint takes
-    /// ([RFC 9114 §4.2.2]): the stream is stopped with H3_EXCESSIVE_LOAD.
+    /// ([RFC 9114 §4.2.2]), which makes them malformed ([RFC 9114
+    /// §10.5.1]): the stream is stopped with H3_MESSAGE_ERROR.
     ///
     /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
+    /// [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
     #[snafu(display("the trailers are larger than allowed"))]
     TrailersTooLarge,
     /// An earlier read was dropped before it completed, and the reader is
     /// abandoned: it may have read part of a frame.
-    #[snafu(display("an earlier read was dropped before it completed"))]
-    Abandoned,
+    #[snafu(transparent)]
+    Abandoned {
+        /// What happened.
+        source: AbandonedError,
+    },
     /// An earlier read failed, and the reader reads no more.
     #[snafu(display("an earlier read failed"))]
     Failed,
+}
+
+/// What the content of the stream a [`BodyReader`] reads is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Content {
+    /// The content of a message: DATA frames, with the trailers after them.
+    /// The octets of the DATA frames are counted against `announced`, the
+    /// length the head announces, if there is one and the message is defined
+    /// to have content ([RFC 9114 §4.1.2]).
+    ///
+    /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
+    Message {
+        /// The length the head announces, if the octets are to be counted.
+        announced: Option<u64>,
+    },
+    /// The tunnel of a CONNECT request, once the method has completed: only
+    /// DATA frames are permitted, and any other known frame fails the
+    /// connection ([RFC 9114 §4.4]).
+    ///
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+    Tunnel,
 }
 
 /// Where a reader is in the frames of the message.
@@ -131,17 +162,20 @@ enum Stage {
 /// content ([RFC 9114 §4.1.2]); a response to HEAD, a 204 or 304 response and
 /// a tunnel are not. A HEADERS frame after the content is the trailer
 /// section; a DATA or HEADERS frame after the trailers fails the connection
-/// with H3_FRAME_UNEXPECTED ([RFC 9114 §4.1]). The trailers, which
+/// with H3_FRAME_UNEXPECTED ([RFC 9114 §4.1]), as does a HEADERS frame in
+/// a tunnel, which carries DATA frames only ([RFC 9114 §4.4]). The trailers, which
 /// [`trailers`](Self::trailers) gives, are read before the first read that
 /// returns `None`, and that read waits for the end of the stream after them.
 ///
 /// # Dropping
 ///
 /// Dropped before the stream ended, the reader stops the peer from sending
-/// the rest: with H3_NO_ERROR for the request body of a server, which
-/// answers without reading all of it ([RFC 9114 §4.1]), with
-/// H3_REQUEST_CANCELLED for the response body of a client, which does not
-/// want it any more ([RFC 9114 §4.1.1]).
+/// the rest. The request body of a server stops the client with H3_NO_ERROR
+/// if the final response was sent whole, for it answered without reading all
+/// of the request ([RFC 9114 §4.1]), and with H3_REQUEST_CANCELLED if it was
+/// not, for the request is abandoned ([RFC 9114 §4.1.1]). The response body of
+/// a client stops the server with H3_REQUEST_CANCELLED, for the client does
+/// not want it any more ([RFC 9114 §4.1.1]).
 ///
 /// # Cancellation
 ///
@@ -153,6 +187,7 @@ enum Stage {
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
+/// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
 /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 pub struct BodyReader<S: SharedConnection> {
     shared: S,
@@ -161,8 +196,7 @@ pub struct BodyReader<S: SharedConnection> {
     stage: Stage,
     /// A read was begun and has not completed.
     busy: bool,
-    /// The length the head announces, if the octets are to be counted.
-    announced: Option<u64>,
+    content: Content,
     /// The octets of the DATA frames so far.
     received: u64,
     /// The trailers, once read.
@@ -171,18 +205,14 @@ pub struct BodyReader<S: SharedConnection> {
 
 impl<S: SharedConnection> BodyReader<S> {
     /// The content of the message whose head is the HEADERS frame `frames`
-    /// is at, `announced` being the length its head gives, if to be counted.
-    pub(crate) const fn new(
-        shared: S,
-        frames: RequestFrames<S::Layer>,
-        announced: Option<u64>,
-    ) -> Self {
+    /// is at.
+    pub(crate) const fn new(shared: S, frames: RequestFrames<S::Layer>, content: Content) -> Self {
         Self {
             shared,
             frames: Some(frames),
             stage: Stage::Head,
             busy: false,
-            announced,
+            content,
             received: 0,
             trailers: None,
         }
@@ -213,7 +243,7 @@ impl<S: SharedConnection> BodyReader<S> {
             _ => {}
         }
         if self.busy {
-            return Err(BodyReadError::Abandoned);
+            return Err(AbandonedError.into());
         }
         self.busy = true;
         let result = self.advance(maximum).await;
@@ -246,7 +276,9 @@ impl<S: SharedConnection> BodyReader<S> {
                         return Err(self.fail_connection(ConnectionError::FrameAfterTrailers));
                     }
                     let received = self.received.saturating_add(length);
-                    if let Some(announced) = self.announced
+                    if let Content::Message {
+                        announced: Some(announced),
+                    } = self.content
                         && received > announced
                     {
                         return Err(self.stop_stream(
@@ -260,6 +292,9 @@ impl<S: SharedConnection> BodyReader<S> {
                     self.stage = Stage::Data;
                 }
                 Next::Headers(read) => {
+                    if self.content == Content::Tunnel {
+                        return Err(self.fail_connection(ConnectionError::FrameInTunnel));
+                    }
                     if self.stage == Stage::Trailers {
                         return Err(self.fail_connection(ConnectionError::FrameAfterTrailers));
                     }
@@ -290,8 +325,10 @@ impl<S: SharedConnection> BodyReader<S> {
             frames.into_io().done();
         }
         self.stage = Stage::Ended;
-        match self.announced {
-            Some(announced) if announced != self.received => {
+        match self.content {
+            Content::Message {
+                announced: Some(announced),
+            } if announced != self.received => {
                 self.stage = Stage::Failed;
                 Err(BodyReadError::ContentLengthMismatch {
                     announced,
@@ -306,10 +343,9 @@ impl<S: SharedConnection> BodyReader<S> {
     fn take_trailers(&mut self, read: SectionRead) -> Result<(), BodyReadError> {
         let bytes = match read {
             SectionRead::TooLarge => {
-                return Err(self.stop_stream(
-                    ErrorCode::H3_EXCESSIVE_LOAD,
-                    BodyReadError::TrailersTooLarge,
-                ));
+                return Err(
+                    self.stop_stream(ErrorCode::H3_MESSAGE_ERROR, BodyReadError::TrailersTooLarge)
+                );
             }
             SectionRead::Failed(code) => return Err(self.read_failed(code)),
             SectionRead::Section(bytes) => bytes,
@@ -323,7 +359,11 @@ impl<S: SharedConnection> BodyReader<S> {
                 Err(self.fail_connection(ConnectionError::FieldSectionDecompression))
             }
             Err(error) => {
-                let code = error.error_code().unwrap_or(ErrorCode::H3_EXCESSIVE_LOAD);
+                // Trailers over the limit are malformed, as the payload over
+                // the limit is ([RFC 9114 §10.5.1]).
+                //
+                // [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
+                let code = error.error_code().unwrap_or(ErrorCode::H3_MESSAGE_ERROR);
                 let failure = match error {
                     head::DecodeHeadError::Malformed { source } => {
                         BodyReadError::MalformedTrailers {
@@ -363,9 +403,16 @@ impl<S: SharedConnection> BodyReader<S> {
         if let Some(frames) = self.frames.take() {
             frames.into_io().done();
         }
-        match self.shared.with(|driver| driver.end().cloned()) {
-            Some(end) => BodyReadError::ConnectionEnded { end },
-            None => BodyReadError::Stream,
+        stream_read_failure(&self.shared)
+    }
+
+    /// Turns the request away as one that was not processed: stops the
+    /// client with H3_REQUEST_REJECTED ([RFC 9114 §4.1.1]).
+    ///
+    /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
+    pub(crate) fn reject(mut self) {
+        if let Some(frames) = self.frames.take() {
+            frames.into_io().stop(ErrorCode::H3_REQUEST_REJECTED);
         }
     }
 }
@@ -414,51 +461,63 @@ pub(crate) enum Next {
 
 /// Reads the next frame of a type this endpoint knows, and what it needs at
 /// once of it: the length of a DATA frame, the section of a HEADERS frame.
-/// With `current`, the frame the stream is at is the one, which is of a type
+/// With `current`, the frame the stream is at is the one if it is of a type
 /// this endpoint knows.
 pub(crate) async fn next_frame<Y: QuicLayer>(frames: &mut RequestFrames<Y>, current: bool) -> Next {
-    let (frame_type, length) = if current {
+    let current = if current {
         let frame = frames.frame();
-        (frame.frame_type().value(), frame.length().get().get())
+        match frame.frame_type() {
+            FrameType::Known(frame_type) => Some((frame_type, frame.length().get().get())),
+            FrameType::Reserved(_) | FrameType::Unknown(_) => None,
+        }
     } else {
-        match frames.next_known_frame::<OnReceiver, _>().await {
-            Ok(Some(frame)) => (frame.frame_type().value(), frame.length().get().get()),
+        None
+    };
+    let (frame_type, length) = match current {
+        Some(current) => current,
+        None => match frames.next_known_frame::<OnReceiver, _>().await {
+            Ok(Some(frame)) => match frame.frame_type() {
+                FrameType::Known(frame_type) => (frame_type, frame.length().get().get()),
+                // invariant: the frame is one of a type the parts know.
+                FrameType::Reserved(_) | FrameType::Unknown(_) => {
+                    unreachable!("a known frame has a known type")
+                }
+            },
             Ok(None) => return Next::End,
             Err(error) => return Next::Failed(error.error_code()),
-        }
+        },
     };
-    if frame_type == Http3FrameType::Data.value() {
-        Next::Data { length }
-    } else if frame_type == Http3FrameType::Headers.value() {
-        Next::Headers(read_section::<Y>(frames).await)
-    } else {
-        // The frames this endpoint knows on a request stream are these two
-        // and PUSH_PROMISE.
-        Next::PushPromise
+    match frame_type {
+        Coproduct::Inl(RequestFrameType::Data) => Next::Data { length },
+        Coproduct::Inl(RequestFrameType::Headers) => Next::Headers(read_section::<Y>(frames).await),
+        Coproduct::Inl(RequestFrameType::PushPromise) => Next::PushPromise,
+        Coproduct::Inr(none) => match none {},
     }
 }
 
 /// Why the content of a message could not be written.
 #[derive(Clone, Debug, PartialEq, Eq, Snafu)]
-#[snafu(module)]
 pub enum BodyWriteError {
     /// The connection ended.
-    #[snafu(display("the connection ended"))]
+    #[snafu(transparent)]
     ConnectionEnded {
-        /// How it ended.
-        end: ConnectionEnd,
+        /// That it ended, and how.
+        source: ConnectionEndedError,
     },
-    /// The sending end of the stream cannot be written any more: the peer
-    /// stopped it ([RFC 9000 §3.5]), or the transport failed it, and the
+    /// The sending end of the stream cannot be written any more, and the
     /// connection has not ended.
-    ///
-    /// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
-    #[snafu(display("the stream cannot be written any more"))]
-    Stream,
+    #[snafu(transparent)]
+    Stream {
+        /// What failed.
+        source: StreamWriteError,
+    },
     /// An earlier write was dropped before it completed, and the writer is
     /// abandoned: it may have written part of a frame.
-    #[snafu(display("an earlier write was dropped before it completed"))]
-    Abandoned,
+    #[snafu(transparent)]
+    Abandoned {
+        /// What happened.
+        source: AbandonedError,
+    },
 }
 
 /// The content of the message on a request stream, written to its sending
@@ -491,11 +550,23 @@ pub enum BodyWriteError {
 pub struct BodyWriter<S: SharedConnection> {
     shared: S,
     send: SendEnd<S::Layer>,
+    /// Marked when the message that is the final response of a server is
+    /// complete: the request stream of that server then stops its peer with
+    /// another code when it is dropped.
+    answered: Option<Answered>,
 }
 
 impl<S: SharedConnection> BodyWriter<S> {
-    pub(crate) const fn new(shared: S, send: SendEnd<S::Layer>) -> Self {
-        Self { shared, send }
+    pub(crate) const fn new(
+        shared: S,
+        send: SendEnd<S::Layer>,
+        answered: Option<Answered>,
+    ) -> Self {
+        Self {
+            shared,
+            send,
+            answered,
+        }
     }
 
     /// Writes the HEADERS frame of the head of the message.
@@ -506,17 +577,7 @@ impl<S: SharedConnection> BodyWriter<S> {
         self.send
             .write(headers_frame(section))
             .await
-            .map_err(|failure| self.failed(failure))
-    }
-
-    fn failed(&self, failure: SendFailure) -> BodyWriteError {
-        match failure {
-            SendFailure::Abandoned => BodyWriteError::Abandoned,
-            SendFailure::Stream => match self.shared.with(|driver| driver.end().cloned()) {
-                Some(end) => BodyWriteError::ConnectionEnded { end },
-                None => BodyWriteError::Stream,
-            },
-        }
+            .map_err(|failure| failure.into_error(&self.shared))
     }
 
     /// Writes `data` as one DATA frame. Empty `data` writes no frame.
@@ -533,7 +594,7 @@ impl<S: SharedConnection> BodyWriter<S> {
         self.send
             .write(head.chain(data))
             .await
-            .map_err(|failure| self.failed(failure))
+            .map_err(|failure| failure.into_error(&self.shared))
     }
 
     /// Ends the message: writes the trailers, if there are any, as a HEADERS
@@ -557,15 +618,18 @@ impl<S: SharedConnection> BodyWriter<S> {
             self.send
                 .write(headers_frame(section))
                 .await
-                .map_err(|failure| self.failed(failure))?;
+                .map_err(|failure| failure.into_error::<_, BodyWriteError>(&self.shared))?;
         }
-        let Self { shared, send } = self;
-        send.finish().map_err(|failure| match failure {
-            SendFailure::Abandoned => BodyWriteError::Abandoned,
-            SendFailure::Stream => match shared.with(|driver| driver.end().cloned()) {
-                Some(end) => BodyWriteError::ConnectionEnded { end },
-                None => BodyWriteError::Stream,
-            },
-        })
+        let Self {
+            shared,
+            send,
+            answered,
+        } = self;
+        send.finish()
+            .map_err(|failure| failure.into_error::<_, BodyWriteError>(&shared))?;
+        if let Some(answered) = answered {
+            answered.mark();
+        }
+        Ok(())
     }
 }

@@ -13,11 +13,11 @@ use crate::{
     SharedConnection,
     body::{BodyWriteError, BodyWriter},
     client::{ResponseReceiver, SentRequest},
-    codeless::{CodelessReceiveStream, StoppedOnDrop},
+    codeless::{CodelessReceiveStream, StopOnDrop, StoppedOnDrop},
     composition::OpenRequestError,
-    error::{ConnectionEnd, SendGoawayError},
+    error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, StreamWriteError},
     head,
-    message::{SendEnd, remove_what_http3_does_not_carry},
+    message::{SendEnd, remove_host_for_authority, remove_what_http3_does_not_carry},
     quic::{BidirectionalStream, SendStream},
     server::ReceivedRequest,
 };
@@ -27,10 +27,10 @@ use crate::{
 #[snafu(module)]
 pub enum AcceptRequestError {
     /// The connection ended.
-    #[snafu(display("the connection ended"))]
+    #[snafu(transparent)]
     ConnectionEnded {
-        /// How it ended.
-        end: ConnectionEnd,
+        /// That it ended, and how.
+        source: ConnectionEndedError,
     },
     /// This endpoint is a client: only a server accepts requests ([RFC 9114
     /// §3]).
@@ -45,10 +45,10 @@ pub enum AcceptRequestError {
 #[snafu(module)]
 pub enum SendRequestError {
     /// The connection ended.
-    #[snafu(display("the connection ended"))]
+    #[snafu(transparent)]
     ConnectionEnded {
-        /// How it ended.
-        end: ConnectionEnd,
+        /// That it ended, and how.
+        source: ConnectionEndedError,
     },
     /// This endpoint is a server: only a client sends requests ([RFC 9114
     /// §3]).
@@ -65,24 +65,32 @@ pub enum SendRequestError {
         /// The identifier of the last GOAWAY frame.
         goaway: GoawayId,
     },
-    /// The head could not be written to the stream: the peer stopped it
-    /// ([RFC 9000 §3.5]), or the transport failed it, and the connection has
-    /// not ended.
+    /// The request is an extended CONNECT, which has `:protocol`: this
+    /// endpoint does not know whether the server allows it, since it does
+    /// not read SETTINGS_ENABLE_CONNECT_PROTOCOL, and a server that does not
+    /// takes the request for malformed ([RFC 8441 §3], [RFC 9220 §3]).
     ///
-    /// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
-    #[snafu(display("the stream cannot be written"))]
-    Stream,
+    /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
+    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+    #[snafu(display("an extended CONNECT request is not sent: the server's setting is not known"))]
+    ExtendedConnect,
+    /// The head could not be written to the stream, and the connection has
+    /// not ended.
+    #[snafu(transparent)]
+    Stream {
+        /// What failed.
+        source: StreamWriteError,
+    },
 }
 
 /// Why the connection could not be closed.
 #[derive(Clone, Debug, PartialEq, Eq, Snafu)]
-#[snafu(module)]
 pub enum CloseError {
     /// The connection had ended.
-    #[snafu(display("the connection ended"))]
+    #[snafu(transparent)]
     ConnectionEnded {
-        /// How it ended.
-        end: ConnectionEnd,
+        /// That it ended, and how.
+        source: ConnectionEndedError,
     },
 }
 
@@ -111,7 +119,17 @@ impl<S: SharedConnection> Drop for OpenWaiter<S> {
 ///
 /// Each operation borrows the connection for as long as it runs, not while
 /// it waits. What waits is woken by the connection, so the handle needs the
-/// future that drives it to be polled.
+/// future that drives it to be polled. Each wake of a task that waits to
+/// accept a request, or to open a stream, wakes every such task, for each to
+/// look again: it costs as much as there are tasks that wait, which the
+/// application bounds.
+///
+/// # Panics
+///
+/// Every operation of a handle, and the observation of the connection, panics
+/// (with "the connection panicked earlier") once an entry of the connection
+/// panicked, in the future that drives it or in an operation: the connection
+/// is not used after that, and nothing waits quietly on it.
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 pub struct ConnectionHandle<S: SharedConnection> {
@@ -139,6 +157,11 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// come in the order their heads were read, which is not the order of
     /// their streams.
     ///
+    /// A request stream that starts with a frame of a type no part of the
+    /// connection has is turned away with H3_REQUEST_REJECTED, and is not
+    /// given: [RFC 9114 §4.1] and [RFC 9114 §9] have an endpoint ignore such
+    /// frames, so this deviates from them.
+    ///
     /// # Errors
     ///
     /// [`AcceptRequestError`]: this endpoint is a client, or the connection
@@ -150,13 +173,14 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// call.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
     pub async fn accept_request(&self) -> Result<ReceivedRequest<S>, AcceptRequestError> {
         if self.shared.with(|driver| driver.role()) != Role::Server {
             return Err(AcceptRequestError::NotServer);
         }
         let parts = poll_fn(|cx| self.shared.with(|driver| driver.poll_request(cx)))
             .await
-            .map_err(|end| AcceptRequestError::ConnectionEnded { end })?;
+            .map_err(|end| ConnectionEndedError { end })?;
         Ok(ReceivedRequest::new(self.shared.clone(), parts))
     }
 
@@ -164,16 +188,18 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// while the server allows no more streams, and writes the head.
     ///
     /// The connection-specific fields of the head are not written ([RFC 9114
-    /// §4.2]); `TE` is kept when it holds nothing but `trailers`. The head
+    /// §4.2]); `TE` is kept when it holds nothing but `trailers`. The Host
+    /// field is not written either when the request has an authority, which
+    /// goes in `:authority` ([RFC 9114 §4.3.1]). The head
     /// is not checked against the size the server allows with
     /// SETTINGS_MAX_FIELD_SECTION_SIZE, which an endpoint SHOULD NOT exceed
     /// ([RFC 9114 §4.2.2]).
     ///
     /// # Errors
     ///
-    /// [`SendRequestError`]: this endpoint is a server, the server sent a
-    /// GOAWAY frame ([RFC 9114 §5.2]), the connection ended, or the head
-    /// could not be written.
+    /// [`SendRequestError`]: this endpoint is a server, the head has a
+    /// `:protocol` ([RFC 8441 §3]), the server sent a GOAWAY frame ([RFC 9114
+    /// §5.2]), the connection ended, or the head could not be written.
     ///
     /// # Cancellation
     ///
@@ -183,7 +209,9 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
+    /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
     /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
+    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     pub async fn send_request(
         &self,
@@ -192,11 +220,14 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         if self.shared.with(|driver| driver.role()) != Role::Client {
             return Err(SendRequestError::NotClient);
         }
+        if head.protocol().is_some() {
+            return Err(SendRequestError::ExtendedConnect);
+        }
         let mut waiter = OpenWaiter(Some(self.shared.clone()));
         let opened = poll_fn(|cx| self.shared.with(|driver| driver.poll_open_request(cx)))
             .await
             .map_err(|error| match error {
-                OpenRequestError::Ended { end } => SendRequestError::ConnectionEnded { end },
+                OpenRequestError::Ended { end } => ConnectionEndedError { end }.into(),
                 OpenRequestError::Goaway { goaway } => SendRequestError::Goaway { goaway },
             })?;
         // Opening woke the other tasks that wait to open a stream.
@@ -204,14 +235,15 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         let BidirectionalStream { receive, send } = opened;
         let id = send.stream_id();
         remove_what_http3_does_not_carry(head.fields_mut(), true);
+        remove_host_for_authority(&mut head);
         let mut section = BytesMut::new();
         head::encode_request_head(&head, &mut section);
-        let mut body = BodyWriter::new(self.shared.clone(), SendEnd::new(send));
+        let mut body = BodyWriter::new(self.shared.clone(), SendEnd::new(send), None);
         let response = ResponseReceiver {
             shared: self.shared.clone(),
             receive: StoppedOnDrop::new(
                 CodelessReceiveStream::new(receive),
-                ErrorCode::H3_REQUEST_CANCELLED,
+                StopOnDrop::With(ErrorCode::H3_REQUEST_CANCELLED),
             ),
             method: head.method().clone(),
         };
@@ -219,14 +251,16 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         // the stream and stops the server.
         body.send_head(section)
             .await
-            .map_err(|failure| match failure {
-                BodyWriteError::ConnectionEnded { end } => {
-                    SendRequestError::ConnectionEnded { end }
+            .map_err(|failure| -> SendRequestError {
+                match failure {
+                    BodyWriteError::ConnectionEnded { source } => source.into(),
+                    BodyWriteError::Stream { source } => source.into(),
+                    // invariant: the writer was made a moment ago, and nothing
+                    // wrote to it before.
+                    BodyWriteError::Abandoned { .. } => {
+                        unreachable!("a new writer is not abandoned")
+                    }
                 }
-                BodyWriteError::Stream => SendRequestError::Stream,
-                // invariant: the writer was made a moment ago, and nothing
-                // wrote to it before.
-                BodyWriteError::Abandoned => unreachable!("a new writer is not abandoned"),
             })?;
         Ok(SentRequest { id, body, response })
     }
@@ -236,8 +270,11 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// A server names a client-initiated bidirectional stream: the requests
     /// on it and on the streams above it are not and will not be processed,
-    /// and a request on such a stream that arrives later is turned away with
-    /// H3_REQUEST_REJECTED. A client names a Push ID. Either may only lower
+    /// and a request on such a stream that arrives later, or whose head was
+    /// read already and waits for [`accept_request`](Self::accept_request),
+    /// is turned away with H3_REQUEST_REJECTED. A request the application has
+    /// taken is not: the frame may not name its stream or one below it, which
+    /// [`SendGoawayError::Accepted`] says. A client names a Push ID. Either may only lower
     /// the identifier from one frame to the next. Only the frame asked for
     /// last is sent if several are asked for before the control stream takes
     /// them. The frame is written once the connection has opened its control
@@ -246,8 +283,8 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// # Errors
     ///
-    /// [`SendGoawayError`]: for the identifier, or the connection having
-    /// ended.
+    /// [`SendGoawayError`]: for the identifier, the requests the application
+    /// has taken, or the connection having ended.
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
@@ -269,7 +306,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     pub fn close(&self, code: ErrorCode) -> Result<(), CloseError> {
         self.shared
             .with(|driver| driver.close(code))
-            .map_err(|end| CloseError::ConnectionEnded { end })
+            .map_err(|end| ConnectionEndedError { end }.into())
     }
 
     /// How the connection ended, once it did.

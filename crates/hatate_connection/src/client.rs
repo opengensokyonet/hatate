@@ -4,7 +4,7 @@
 //! [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 use hatate_wire::{
     Role,
-    error_code::ErrorCode,
+    error_code::{ErrorCode, ErrorCodeOf as _},
     stream::{FrameStream, kind::RequestStreamKind},
 };
 use iku_semantics::{
@@ -15,11 +15,11 @@ use snafu::Snafu;
 
 use crate::{
     SharedConnection,
-    body::{BodyReader, BodyWriter, Next, next_frame},
+    body::{BodyReader, BodyWriter, Content, Next, next_frame},
     codeless::StoppedOnDrop,
-    error::{ConnectionEnd, ConnectionError, MalformedMessageError},
+    error::{ConnectionEndedError, ConnectionError, MalformedMessageError, StreamReadError},
     head,
-    message::{SectionRead, maximum_section_size},
+    message::{SectionRead, maximum_section_size, stream_read_failure},
     peer::Parts,
     quic::{QuicLayer, StreamId},
     state::RequestFrames,
@@ -48,10 +48,10 @@ pub struct SentRequest<S: SharedConnection> {
 #[snafu(module)]
 pub enum ReceiveResponseError {
     /// The connection ended.
-    #[snafu(display("the connection ended"))]
+    #[snafu(transparent)]
     ConnectionEnded {
-        /// How it ended.
-        end: ConnectionEnd,
+        /// That it ended, and how.
+        source: ConnectionEndedError,
     },
     /// The peer broke a rule of HTTP/3 that ends the connection, and the
     /// connection fails with it ([RFC 9114 §8]).
@@ -62,13 +62,13 @@ pub enum ReceiveResponseError {
         /// The failure of the connection.
         source: ConnectionError,
     },
-    /// The receiving end of the stream failed: the peer reset the stream
-    /// ([RFC 9000 §3.2]), or the transport failed it, and the connection has
-    /// not ended.
-    ///
-    /// [RFC 9000 §3.2]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2
-    #[snafu(display("the stream was reset or failed"))]
-    Stream,
+    /// The receiving end of the stream failed, and the connection has not
+    /// ended.
+    #[snafu(transparent)]
+    Stream {
+        /// What failed.
+        source: StreamReadError,
+    },
     /// The stream ended before the final response ([RFC 9114 §4.1]).
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
@@ -85,10 +85,11 @@ pub enum ReceiveResponseError {
         source: MalformedMessageError,
     },
     /// The head of the response is larger than the field sections this
-    /// endpoint takes ([RFC 9114 §4.2.2]): the stream is stopped with
-    /// H3_EXCESSIVE_LOAD.
+    /// endpoint takes ([RFC 9114 §4.2.2]), which makes it malformed ([RFC
+    /// 9114 §10.5.1]): the stream is stopped with H3_MESSAGE_ERROR.
     ///
     /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
+    /// [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
     #[snafu(display("the response head is larger than allowed"))]
     HeadTooLarge,
     /// The server sent a 101 response, which HTTP/3 does not have
@@ -168,17 +169,11 @@ impl<S: SharedConnection> ResponseReceiver<S> {
         let mut frames = match first {
             Ok(Some(frames)) => frames,
             Ok(None) => return Err(ReceiveResponseError::Incomplete),
-            Err(error) => {
-                use hatate_wire::error_code::ErrorCodeOf as _;
-                return Err(read_failed(&shared, None, error.error_code()));
-            }
+            Err(error) => return Err(read_failed(&shared, None, error.error_code())),
         };
         // The first frame may be one of a type this endpoint does not know,
         // which is skipped.
-        let mut current = matches!(
-            frames.frame().frame_type(),
-            hatate_wire::frame::FrameType::Known(_)
-        );
+        let mut current = true;
         loop {
             let next = next_frame::<S::Layer>(&mut frames, current).await;
             current = false;
@@ -193,8 +188,8 @@ impl<S: SharedConnection> ResponseReceiver<S> {
                         }
                         continue;
                     }
-                    let announced = announced_length(&method, &head);
-                    let body = BodyReader::new(shared, frames, announced);
+                    let content = response_content(&method, &head);
+                    let body = BodyReader::new(shared, frames, content);
                     return Ok(ReceivedResponse { head, body });
                 }
                 Next::Data { .. } => {
@@ -214,25 +209,28 @@ impl<S: SharedConnection> ResponseReceiver<S> {
     }
 }
 
-/// The length that the content of the response has to have: the one its head
-/// announces, unless the response is defined to have no content, or is the
-/// tunnel of a CONNECT ([RFC 9114 §4.1.2], [RFC 9114 §4.4]).
+/// What the content of the response is: the tunnel of a CONNECT if it was
+/// accepted, else a message, with the length its head announces, unless the
+/// response is defined to have no content ([RFC 9114 §4.1.2], [RFC 9114
+/// §4.4]).
 ///
 /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
-fn announced_length(method: &Method, head: &ResponseHead) -> Option<u64> {
+fn response_content(method: &Method, head: &ResponseHead) -> Content {
     let status = head.status();
-    let without_content = *method == Method::HEAD
-        || (*method == Method::CONNECT && status.class() == StatusClass::Successful)
-        || status.get() == 204
-        || status.get() == 304;
-    if without_content {
-        return None;
+    if *method == Method::CONNECT && status.class() == StatusClass::Successful {
+        return Content::Tunnel;
     }
-    ContentLength::from_fields(head.fields())
-        .ok()
-        .flatten()
-        .map(ContentLength::get)
+    let without_content = *method == Method::HEAD || status.get() == 204 || status.get() == 304;
+    if without_content {
+        return Content::Message { announced: None };
+    }
+    Content::Message {
+        announced: ContentLength::from_fields(head.fields())
+            .ok()
+            .flatten()
+            .map(ContentLength::get),
+    }
 }
 
 /// Stops the server from sending with `code`.
@@ -266,10 +264,7 @@ fn read_failed<S: SharedConnection>(
             if let Some(frames) = frames {
                 frames.into_io().done();
             }
-            match shared.with(|driver| driver.end().cloned()) {
-                Some(end) => ReceiveResponseError::ConnectionEnded { end },
-                None => ReceiveResponseError::Stream,
-            }
+            stream_read_failure(shared)
         }
     }
 }
@@ -284,7 +279,7 @@ fn response_head<S: SharedConnection>(
     let bytes = match read {
         SectionRead::Section(bytes) => bytes,
         SectionRead::TooLarge => {
-            stop::<S::Layer>(frames, ErrorCode::H3_EXCESSIVE_LOAD);
+            stop::<S::Layer>(frames, ErrorCode::H3_MESSAGE_ERROR);
             return Err(ReceiveResponseError::HeadTooLarge);
         }
         SectionRead::Failed(code) => return Err(read_failed(shared, Some(frames), code)),
@@ -303,7 +298,7 @@ fn response_head<S: SharedConnection>(
             })
         }
         Err(_) => {
-            stop::<S::Layer>(frames, ErrorCode::H3_EXCESSIVE_LOAD);
+            stop::<S::Layer>(frames, ErrorCode::H3_MESSAGE_ERROR);
             Err(ReceiveResponseError::HeadTooLarge)
         }
     }

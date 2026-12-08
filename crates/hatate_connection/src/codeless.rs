@@ -11,10 +11,12 @@
 //!
 //! [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 //! [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
+use alloc::sync::Arc;
 use core::{
     marker::PhantomData,
     num::NonZeroUsize,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
 };
 
@@ -124,42 +126,86 @@ impl<F: Skip> Skip for Codeless<F> {
     }
 }
 
+/// Whether the final response of a request was sent whole: the receiving end
+/// of the request stream of a server stops the peer with a different code
+/// once it was ([RFC 9114 §4.1]). The request body and the response body
+/// share one.
+///
+/// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Answered(Arc<AtomicBool>);
+
+impl Answered {
+    /// The final response was sent whole.
+    pub(crate) fn mark(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn is_marked(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// What a [`StoppedOnDrop`] stops the peer with when it is dropped.
+pub(crate) enum StopOnDrop {
+    /// This code.
+    With(ErrorCode),
+    /// The request of a server: H3_NO_ERROR if the final response was sent
+    /// whole, since the rest of the request is not needed to answer it
+    /// ([RFC 9114 §4.1]); otherwise H3_REQUEST_CANCELLED, since the request
+    /// is abandoned ([RFC 9114 §4.1.1]).
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
+    UnlessAnswered(Answered),
+}
+
+impl StopOnDrop {
+    fn code(&self) -> ErrorCode {
+        match self {
+            Self::With(code) => *code,
+            Self::UnlessAnswered(answered) if answered.is_marked() => ErrorCode::H3_NO_ERROR,
+            Self::UnlessAnswered(_) => ErrorCode::H3_REQUEST_CANCELLED,
+        }
+    }
+}
+
 /// The receiving end of a request stream, read without codes
 /// ([`CodelessReceiveStream`]), that stops the peer from sending when it is
 /// dropped: the one who holds it has not read the stream to its end, and the
-/// peer is told with `code` that it need not send the rest.
+/// peer is told with a code ([`StopOnDrop`]) that it need not send the rest.
 ///
 /// It is given up with [`stop`](Self::stop) for another code, or
 /// [`done`](Self::done) when nothing is left to stop.
 pub(crate) struct StoppedOnDrop<S: ReceiveStream> {
     stream: CodelessReceiveStream<S>,
-    code: Option<ErrorCode>,
+    on_drop: Option<StopOnDrop>,
 }
 
 impl<S: ReceiveStream> StoppedOnDrop<S> {
-    pub(crate) const fn new(stream: CodelessReceiveStream<S>, code: ErrorCode) -> Self {
+    pub(crate) const fn new(stream: CodelessReceiveStream<S>, on_drop: StopOnDrop) -> Self {
         Self {
             stream,
-            code: Some(code),
+            on_drop: Some(on_drop),
         }
     }
 
     /// Stops the peer from sending with `code` now, and not when dropped.
     pub(crate) fn stop(mut self, code: ErrorCode) {
-        self.code = Some(code);
+        self.on_drop = Some(StopOnDrop::With(code));
     }
 
     /// Gives the stream up without stopping the peer: it sent all it had, or
     /// the connection is closing.
     pub(crate) fn done(mut self) {
-        self.code = None;
+        self.on_drop = None;
     }
 }
 
 impl<S: ReceiveStream> Drop for StoppedOnDrop<S> {
     fn drop(&mut self) {
-        if let Some(code) = self.code {
-            self.stream.stop_sending(code);
+        if let Some(on_drop) = &self.on_drop {
+            self.stream.stop_sending(on_drop.code());
         }
     }
 }

@@ -8,7 +8,7 @@ use hatate_wire_qpack::QpackErrorCode;
 use snafu::Snafu;
 
 pub use crate::qpack_table::{DecoderInstructionError, EncoderInstructionError};
-use crate::quic::LayerEnd;
+use crate::quic::{LayerEnd, StreamId};
 
 /// A critical stream, of which each endpoint opens one and the peer opens at
 /// most one ([RFC 9114 §6.2.1], [RFC 9204 §4.2]).
@@ -154,6 +154,13 @@ pub enum ConnectionError {
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     #[snafu(display("a DATA or HEADERS frame follows the trailers of a message"))]
     FrameAfterTrailers,
+    /// A HEADERS frame comes on a stream that carries a CONNECT tunnel, after
+    /// the head: once the method has completed, only DATA frames are
+    /// permitted ([RFC 9114 §4.4]).
+    ///
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+    #[snafu(display("a HEADERS frame comes in a CONNECT tunnel"))]
+    FrameInTunnel,
     /// The QPACK encoder stream of the peer failed.
     #[snafu(display("the QPACK encoder stream of the peer failed ({code})"))]
     QpackEncoderStream {
@@ -198,7 +205,8 @@ impl ConnectionError {
             Self::ServerBidirectionalStream => ErrorCode::H3_STREAM_CREATION_ERROR,
             Self::RequestWithoutHeaders
             | Self::ResponseWithoutHeaders
-            | Self::FrameAfterTrailers => ErrorCode::H3_FRAME_UNEXPECTED,
+            | Self::FrameAfterTrailers
+            | Self::FrameInTunnel => ErrorCode::H3_FRAME_UNEXPECTED,
             Self::FieldSectionDecompression => QpackErrorCode::DecompressionFailed.into(),
             Self::DuplicateStream { .. } => ErrorCode::H3_STREAM_CREATION_ERROR,
             Self::LocalStreamClosed { .. } => ErrorCode::H3_CLOSED_CRITICAL_STREAM,
@@ -243,7 +251,54 @@ pub enum ConnectionEnd {
         /// The code the application closed it with.
         code: ErrorCode,
     },
+    /// The [`SharedConnectionDriver`] was dropped before the connection
+    /// ended: nothing drives the connection any more, so it closed the layer
+    /// with H3_INTERNAL_ERROR ([RFC 9114 §8]) and what waits for it fails
+    /// with this.
+    ///
+    /// [`SharedConnectionDriver`]: crate::SharedConnectionDriver
+    /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
+    DriverDropped,
 }
+
+/// The connection has ended: what an operation of the application asked of
+/// it cannot be done. It is the one definition of this failure; the errors of
+/// the operations wrap it as their source.
+#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("the connection ended"))]
+pub struct ConnectionEndedError {
+    /// How it ended.
+    pub end: ConnectionEnd,
+}
+
+/// The sending end of a stream cannot be written any more: the peer stopped
+/// it ([RFC 9000 §3.5]), or the transport failed it, and the connection has
+/// not ended. It is the one definition of this failure; the errors of the
+/// operations that write wrap it as their source.
+///
+/// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Snafu)]
+#[snafu(display("the stream cannot be written any more"))]
+pub struct StreamWriteError;
+
+/// The receiving end of a stream failed: the peer reset the stream
+/// ([RFC 9000 §3.2]), or the transport failed it, and the connection has not
+/// ended. It is the one definition of this failure; the errors of the
+/// operations that read wrap it as their source.
+///
+/// [RFC 9000 §3.2]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Snafu)]
+#[snafu(display("the stream was reset or failed"))]
+pub struct StreamReadError;
+
+/// An earlier read or write of the reader or writer was dropped before it
+/// completed, so it may have read or written part of a frame: the reader or
+/// writer is abandoned, and does nothing more. It is the one definition of
+/// this failure; the errors of the operations on a reader or writer wrap it
+/// as their source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Snafu)]
+#[snafu(display("an earlier read or write was dropped before it completed"))]
+pub struct AbandonedError;
 
 /// Why a GOAWAY frame cannot be sent ([RFC 9114 §5.2]).
 ///
@@ -252,10 +307,10 @@ pub enum ConnectionEnd {
 #[snafu(module)]
 pub enum SendGoawayError {
     /// The connection has ended: there is no control stream to send on.
-    #[snafu(display("the connection has ended"))]
+    #[snafu(transparent)]
     ConnectionEnded {
-        /// How it ended.
-        end: ConnectionEnd,
+        /// That it ended, and how.
+        source: ConnectionEndedError,
     },
     /// The identifier is larger than that of the GOAWAY frame asked for
     /// before: an endpoint may only lower it ([RFC 9114 §5.2]).
@@ -278,6 +333,19 @@ pub enum SendGoawayError {
     NotRequestStream {
         /// The identifier asked for.
         id: GoawayId,
+    },
+    /// The application of a server has taken a request on a stream the
+    /// identifier does not lie above: the frame would say that the request
+    /// is not and will not be processed ([RFC 9114 §5.2]).
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    #[snafu(display("the application has taken a request that the GOAWAY frame would turn away"))]
+    Accepted {
+        /// The identifier asked for.
+        id: GoawayId,
+        /// The stream of the request with the highest identifier that the
+        /// application has taken.
+        accepted: StreamId,
     },
 }
 

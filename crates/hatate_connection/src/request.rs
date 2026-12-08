@@ -1,82 +1,36 @@
 //! The node of a request stream a client opened: reading the head of the
 //! request, and then handing the request over or refusing it.
-use bytes::BytesMut;
 use frunk_core::coproduct::Coproduct;
 use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{FrameType, RequestFrameType},
     stream::{
-        FrameStream, ReceivedStream,
+        ReceivedStream,
         class::ClientInitiatedBidirectional,
         codec::{ReadBidirectionalStreamError, ReceivedBidirectionalStream},
-        kind::RequestStreamKind,
     },
 };
-use nitori_call::{LentAccess, OnReceiver, ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, DecodeOn, staged::MapIo};
+use nitori_call::{LentAccess, OnReceiver, call};
+use nitori_codec::{DecodeFrom, staged::MapIo};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds},
     export_needs,
-    need::{Mut, OwnAddress, Requests},
+    need::{Mut, OwnAddress, Ref, Requests},
     nitori_hetero::{List, list_pat},
     request::NodeRequest,
     structure::KeyAddress,
 };
-use nitori_io::{
-    Read,
-    calls::{ReadToEndError, ReadToEndExt as _},
-};
 
 use crate::{
-    codeless::{CodelessReceiveStream, StoppedOnDrop},
+    codeless::{Answered, CodelessReceiveStream, StopOnDrop, StoppedOnDrop},
     error::ConnectionError,
     head,
+    message::{SectionRead, maximum_section_size, read_section},
     peer::Parts,
     quic::{QuicLayer, ReceiveStream, SendStream},
-    state::{Closing, Incoming, ReceivedRequestParts},
+    state::{Closing, Incoming, LocalSide, ReceivedRequestParts, RequestFrames},
     structure::{Connection, RequestAsk, RequestStart, RequestStream, WakePriority},
 };
-
-/// The bytes of a field section: what is left of the payload of a HEADERS
-/// frame.
-struct FieldSectionBytes(BytesMut);
-
-/// Why the bytes of a field section could not be read.
-#[derive(Debug)]
-struct FieldSectionBytesError<E>(ReadToEndError<E>);
-
-/// The code of the failure of the payload, which is the failure of the
-/// connection when the stream ended inside the frame ([RFC 9114 §7.1]).
-///
-/// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
-impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for FieldSectionBytesError<E> {
-    fn error_code(&self) -> Option<ErrorCode> {
-        self.0.host_error().and_then(ErrorCodeOf::error_code)
-    }
-}
-
-impl<S> DecodeOn<S> for FieldSectionBytes
-where
-    S: ReceiverAccess<Family: Read<Metadata = ()>>,
-{
-    type Error = FieldSectionBytesError<<S::Family as Read>::Error>;
-
-    async fn decode_on(io: &mut S) -> Result<Self, Self::Error> {
-        let mut bytes = BytesMut::new();
-        io.read_to_end(&mut bytes)
-            .await
-            .map_err(FieldSectionBytesError)?;
-        Ok(Self(bytes))
-    }
-}
-
-/// The frames of a request stream as its head is read.
-type ReadFrames<Y> = FrameStream<
-    Parts,
-    RequestStreamKind,
-    CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>,
-    (),
->;
 
 /// How reading a request stream ended without a request.
 #[derive(Debug, PartialEq, Eq)]
@@ -106,15 +60,17 @@ impl Refusal {
 /// Reads the start of the request stream `receive` and the HEADERS frame
 /// that is its first frame, to the head of the request ([RFC 9114 §4.1]).
 ///
-/// The stream ends up at the end of that frame. When the request is refused
-/// with an error of the stream, the receiving end has been stopped with the
-/// code, as the code of the refusal, unless the stream failed or ended, for
-/// the peer sends no more then.
+/// The stream ends up at the end of that frame, with its receiving end
+/// stopping the peer with `on_drop` when it is dropped. When the request is
+/// refused with an error of the stream, the receiving end has been stopped
+/// with the code, as the code of the refusal, unless the stream failed or
+/// ended, for the peer sends no more then.
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 async fn read_head<Y: QuicLayer>(
     receive: Y::ReceiveStream,
-) -> Result<(ReadFrames<Y>, iku_semantics::head::RequestHead), Refusal> {
+    on_drop: StopOnDrop,
+) -> Result<(RequestFrames<Y>, iku_semantics::head::RequestHead), Refusal> {
     type Stream<Y> = CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>;
     let start =
         <ReceivedBidirectionalStream<Parts, ClientInitiatedBidirectional, Stream<Y>, ()> as DecodeFrom<
@@ -133,7 +89,17 @@ async fn read_head<Y: QuicLayer>(
     let mut frames = match start {
         // The first frame is one that no part has, which wire.md gives
         // up as a request stream: the request is turned away unprocessed
-        // ([RFC 9114 §4.1.1]).
+        // ([RFC 9114 §4.1.1]). This is not what RFC 9114 asks: a frame of
+        // an unknown type MAY come on a request stream before, after or
+        // between the frames of the message, and an endpoint MUST ignore
+        // it ([RFC 9114 §4.1], [RFC 9114 §9]). A client that sends one
+        // before HEADERS is turned away for it, and a retry brings the same
+        // frame; reading on to the first known frame needs what wire.md
+        // gives up ("this stream is no request stream") undone.
+        //
+        // [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+        // [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
+        // [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
         ReceivedStream::Unknown(unknown) => {
             drop(unknown.map_io(|mut stream| {
                 stream.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
@@ -141,35 +107,28 @@ async fn read_head<Y: QuicLayer>(
             return Err(Refusal::Stream(ErrorCode::H3_REQUEST_REJECTED));
         }
         ReceivedStream::Known(known) => match known.into_stream() {
-            Coproduct::Inl(frames) => frames,
+            Coproduct::Inl(frames) => frames.map_io(|stream| StoppedOnDrop::new(stream, on_drop)),
             Coproduct::Inr(none) => match none {},
         },
     };
-    let frame = frames.frame();
-    if frame.frame_type() != FrameType::Known(Coproduct::Inl(RequestFrameType::Headers)) {
+    if frames.frame().frame_type() != FrameType::Known(Coproduct::Inl(RequestFrameType::Headers)) {
         // The first frame of a request is HEADERS (RFC 9114 §4.1); DATA is
-        // the one frame of a request stream the others do not rule out.
+        // the one frame of a request stream the others do not rule out. The
+        // connection closes, and with it the stream.
+        frames.into_io().done();
         return Err(Refusal::Connection(ConnectionError::RequestWithoutHeaders));
     }
-    let mut payload = frame.into_payload();
-    let maximum = u64::from(crate::MAXIMUM_FIELD_SECTION_SIZE);
-    if payload.remaining() > maximum {
-        drop(payload);
-        frames.into_io().stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);
-        return Err(Refusal::Stream(ErrorCode::H3_EXCESSIVE_LOAD));
-    }
-    let bytes = match payload
-        .decode_to_end::<FieldSectionBytes, OnReceiver>()
-        .await
-    {
-        Ok(FieldSectionBytes(bytes)) => bytes,
-        Err(error) => return Err(Refusal::of_read_failure(error.error_code())),
+    let bytes = match read_section::<Y>(&mut frames).await {
+        SectionRead::Section(bytes) => bytes,
+        SectionRead::TooLarge => {
+            return Err(refuse::<Y>(frames, ErrorCode::H3_MESSAGE_ERROR));
+        }
+        SectionRead::Failed(code) => {
+            frames.into_io().done();
+            return Err(Refusal::of_read_failure(code));
+        }
     };
-    let decoded = head::decode_request_head(
-        bytes.freeze(),
-        usize::try_from(maximum).unwrap_or(usize::MAX),
-    );
-    match decoded {
+    match head::decode_request_head(bytes, maximum_section_size()) {
         // This endpoint does not send SETTINGS_ENABLE_CONNECT_PROTOCOL, so a
         // request with `:protocol` is malformed ([RFC 8441 §4], [RFC 9220
         // §3]).
@@ -177,27 +136,35 @@ async fn read_head<Y: QuicLayer>(
         // [RFC 8441 §4]: https://www.rfc-editor.org/rfc/rfc8441.html#section-4
         // [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
         Ok(head) if head.protocol().is_some() => {
-            frames.into_io().stop_sending(ErrorCode::H3_MESSAGE_ERROR);
-            Err(Refusal::Stream(ErrorCode::H3_MESSAGE_ERROR))
+            Err(refuse::<Y>(frames, ErrorCode::H3_MESSAGE_ERROR))
         }
         Ok(head) => Ok((frames, head)),
-        Err(error) if error.fails_connection() => Err(Refusal::Connection(
-            ConnectionError::FieldSectionDecompression,
-        )),
-        Err(error) => {
-            // A section over the limit is excessive load, as a payload over
-            // it is.
-            let code = error.error_code().unwrap_or(ErrorCode::H3_EXCESSIVE_LOAD);
-            frames.into_io().stop_sending(code);
-            Err(Refusal::Stream(code))
+        Err(error) if error.fails_connection() => {
+            frames.into_io().done();
+            Err(Refusal::Connection(
+                ConnectionError::FieldSectionDecompression,
+            ))
         }
+        // A section over the limit is malformed, as a payload over the
+        // limit of the payloads is ([RFC 9114 §10.5.1]).
+        //
+        // [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
+        Err(_) => Err(refuse::<Y>(frames, ErrorCode::H3_MESSAGE_ERROR)),
     }
+}
+
+/// Stops the peer from sending on the stream with `code`, as the refusal of
+/// the request with it.
+fn refuse<Y: QuicLayer>(frames: RequestFrames<Y>, code: ErrorCode) -> Refusal {
+    frames.into_io().stop(code);
+    Refusal::Stream(code)
 }
 
 #[export_needs]
 impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, RequestStream<Y>> for ReadRequest<Y> {
     type Needs = List![
         Mut<Closing>,
+        Ref<LocalSide>,
         Mut<Incoming<Y>>,
         OwnAddress<KeyAddress<Connection<Y>, RequestStream<Y>>>,
         Requests<NodeRequest<Connection<Y>, RequestStream<Y>>>
@@ -223,16 +190,26 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, RequestStream<Y>> for R
 /// [RFC 9114 §4.1]); one that fails or that the peer resets is cancelled
 /// (H3_REQUEST_CANCELLED, [RFC 9114 §4.1.1]); a first frame that no part of
 /// the connection has is rejected as unprocessed (H3_REQUEST_REJECTED,
-/// [RFC 9114 §4.1.1]); a field section above the limit is excessive load
-/// (H3_EXCESSIVE_LOAD, [RFC 9114 §4.2.2]); a head that is no valid message
+/// [RFC 9114 §4.1.1]); a field section above the limit, or a payload above
+/// the limit of the payloads, is a message error as well
+/// ([RFC 9114 §4.2.2], [RFC 9114 §10.5.1]); a head that is no valid message
 /// is a message error (H3_MESSAGE_ERROR, [RFC 9114 §4.1.2]). A first frame
 /// that is not HEADERS or not allowed on the stream, a frame cut short, and
-/// a field section QPACK cannot decompress fail the connection.
+/// a field section QPACK cannot decompress fail the connection. A request
+/// whose head was read after a GOAWAY frame that names its stream was asked
+/// for is turned away as well ([RFC 9114 §5.2]).
+///
+/// A first frame that no part has is turned away although [RFC 9114 §4.1]
+/// and [RFC 9114 §9] have the endpoint ignore such frames: this deviates
+/// from them (see `read_head`).
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
+/// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+/// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
+/// [RFC 9114 §10.5.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.5.1
 #[call]
 pub(crate) async fn read_request<
     Y: QuicLayer + 'static,
@@ -243,19 +220,32 @@ pub(crate) async fn read_request<
     mut send: Y::SendStream,
 ) {
     let id = receive.stream_id();
-    let outcome = read_head::<Y>(receive).await;
+    // The application that takes the request does not need the rest of it
+    // if it answers without reading all of it, and has abandoned the
+    // request if it drops the body before it answered (RFC 9114 §4.1,
+    // §4.1.1).
+    let answered = Answered::default();
+    let outcome = read_head::<Y>(receive, StopOnDrop::UnlessAnswered(answered.clone())).await;
     host.with(|mut view| {
-        let list_pat![closing, incoming, own, requests] = view.needs();
+        let list_pat![closing, local, incoming, own, requests] = view.needs();
         match outcome {
-            Ok((frames, head)) => incoming.push(ReceivedRequestParts {
-                id,
-                head,
-                // The application that takes the request does not need the
-                // rest of it, if it drops the body before it ended
-                // (RFC 9114 §4.1.1).
-                frames: frames.map_io(|stream| StoppedOnDrop::new(stream, ErrorCode::H3_NO_ERROR)),
-                send,
-            }),
+            Ok((frames, head)) => {
+                let parts = ReceivedRequestParts {
+                    id,
+                    head,
+                    frames,
+                    send,
+                    answered,
+                };
+                // A GOAWAY frame may have been asked for since the stream
+                // was accepted: the request it names are not processed
+                // (RFC 9114 §5.2).
+                if local.rejects(id) {
+                    parts.reject();
+                } else {
+                    incoming.push(parts);
+                }
+            }
             Err(Refusal::Stream(code)) => send.reset(code),
             Err(Refusal::Connection(error)) => closing.fail(error),
         }
@@ -285,7 +275,7 @@ mod tests {
 
     use crate::{
         ConnectionDriver,
-        error::{ConnectionEnd, ConnectionError},
+        error::{ConnectionEnd, ConnectionError, SendGoawayError},
         quic::{BidirectionalStream, SendStream, StreamId},
         test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
     };
@@ -449,18 +439,81 @@ mod tests {
     }
 
     #[test]
-    fn a_headers_frame_longer_than_the_limit_is_turned_away_unread() {
+    fn a_headers_frame_longer_than_the_payload_limit_is_turned_away_unread() {
         let mut played = played(Role::Server);
-        // 16385 bytes, in a four-byte length; none of them is sent.
-        let stream = played.request(&[0x01, 0x80, 0x00, 0x40, 0x01]);
+        // 65537 bytes, which is more than 4 times the limit of the field
+        // sections, in a four-byte length; none of them is sent.
+        let stream = played.request(&[0x01, 0x80, 0x01, 0x00, 0x01]);
         assert!(!played.settle());
-        assert_eq!(stream.send.stopped(), Some(ErrorCode::H3_EXCESSIVE_LOAD));
+        assert_eq!(stream.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
         assert_eq!(
             stream.receive.reset_code(),
-            Some(ErrorCode::H3_EXCESSIVE_LOAD)
+            Some(ErrorCode::H3_MESSAGE_ERROR)
         );
         assert!(!played.driver.request_node_live(id_of(&stream)));
         assert_eq!(played.closed_with(), None);
+    }
+
+    #[test]
+    fn a_headers_frame_longer_than_the_field_section_limit_is_still_read() {
+        let mut played = played(Role::Server);
+        // 16385 bytes: a field section over the limit may take that much
+        // once it is compressed, so the payload is read to be decoded and
+        // measured; none of it is sent yet, and the stream waits.
+        let stream = played.request(&[0x01, 0x80, 0x00, 0x40, 0x01]);
+        assert!(!played.settle());
+        assert!(played.driver.request_node_live(id_of(&stream)));
+        assert_eq!(stream.send.stopped(), None);
+        assert_eq!(stream.receive.reset_code(), None);
+    }
+
+    #[test]
+    fn a_field_section_within_the_limit_whose_encoding_is_longer_is_accepted() {
+        use hatate_qpack::{
+            field_line::FieldLine,
+            static_section::{SectionPrefix, write_static_section},
+            string_literal::StringLiteral,
+        };
+        let mut played = played(Role::Server);
+        // A value of obs-text: each byte is 26 bits when Huffman-coded
+        // (RFC 7541 Appendix B), so the payload is longer than the limit of
+        // the field sections while the section, 6000 + 5 + 32 octets for the
+        // field, is far below it.
+        let value = vec![0xff_u8; 6000];
+        let line = |name: &'static [u8], value: &'static [u8]| -> FieldLine<&[u8], &[u8]> {
+            FieldLine::LiteralWithLiteralName {
+                never_index: false,
+                name: StringLiteral::raw(name).unwrap(),
+                value: StringLiteral::raw(value).unwrap(),
+            }
+        };
+        let mut lines = vec![
+            line(b":method", b"GET"),
+            line(b":scheme", b"https"),
+            line(b":path", b"/"),
+            line(b":authority", b"example.com"),
+        ];
+        lines.push(FieldLine::LiteralWithLiteralName {
+            never_index: false,
+            name: StringLiteral::raw(&b"x-obs"[..]).unwrap(),
+            value: StringLiteral::huffman(&value[..]).unwrap(),
+        });
+        let mut payload = bytes::BytesMut::new();
+        write_static_section(&mut payload, &SectionPrefix::default(), lines).unwrap();
+        let length = u32::try_from(payload.len()).unwrap();
+        assert!(
+            length > crate::MAXIMUM_FIELD_SECTION_SIZE
+                && length <= crate::MAXIMUM_FIELD_SECTION_PAYLOAD,
+            "the payload is {length} octets"
+        );
+        let mut bytes = vec![0x01];
+        bytes.extend((length | 0x8000_0000).to_be_bytes());
+        bytes.extend(&payload);
+        let stream = played.request(&bytes);
+        assert!(!played.settle());
+        let request = played.driver.take_request().expect("the request is queued");
+        assert_eq!(request.id, id_of(&stream));
+        assert_eq!(stream.send.stopped(), None);
     }
 
     #[test]
@@ -573,6 +626,98 @@ mod tests {
             assert_eq!(played.driver.request_node_live(id_of(stream)), !rejected);
         }
         assert_eq!(played.closed_with(), None);
+    }
+
+    #[test]
+    fn a_request_whose_first_frames_are_reserved_is_queued() {
+        let mut played = played(Role::Server);
+        // A reserved frame (RFC 9114 §7.2.8) before HEADERS.
+        let mut bytes = vec![0x21, 0x01, b'a'];
+        bytes.extend(headers_frame(&get_payload()));
+        let stream = played.request(&bytes);
+        assert!(!played.settle());
+        let request = played.driver.take_request().expect("the request is queued");
+        assert_eq!(request.id, id_of(&stream));
+        assert_eq!(*request.head.method(), Method::GET);
+        assert_eq!(stream.receive.reset_code(), None);
+    }
+
+    #[test]
+    fn a_goaway_frame_turns_away_the_queued_requests_it_names_and_above() {
+        let mut played = played(Role::Server);
+        let payload = get_payload();
+        // Streams 0, 4, 8 of the client, whose heads are read and wait.
+        let streams: Vec<MemoryBidirectionalStream> = (0..3)
+            .map(|_| played.request(&headers_frame(&payload)))
+            .collect();
+        assert!(!played.settle());
+        played
+            .driver
+            .send_goaway(GoawayId::new(VarInt::from_u32(4)))
+            .unwrap();
+        assert!(!played.settle());
+        for (stream, rejected) in streams.iter().zip([false, true, true]) {
+            assert_eq!(
+                stream.receive.reset_code(),
+                rejected.then_some(ErrorCode::H3_REQUEST_REJECTED)
+            );
+            assert_eq!(
+                stream.send.stopped(),
+                rejected.then_some(ErrorCode::H3_REQUEST_REJECTED)
+            );
+        }
+        let kept = played.driver.take_request().expect("stream 0 is kept");
+        assert_eq!(kept.id, id_of(&streams[0]));
+        assert!(played.driver.take_request().is_none());
+    }
+
+    #[test]
+    fn a_request_whose_head_is_read_after_the_goaway_frame_is_turned_away() {
+        let mut played = played(Role::Server);
+        let payload = get_payload();
+        let bytes = headers_frame(&payload);
+        let (first, rest) = bytes.split_at(5);
+        // The head of the request on stream 0 is half read when the GOAWAY
+        // frame is asked for.
+        let stream = played.request(first);
+        assert!(!played.settle());
+        played
+            .driver
+            .send_goaway(GoawayId::new(VarInt::from_u32(0)))
+            .unwrap();
+        stream.send.write(rest);
+        assert!(!played.settle());
+        assert_eq!(
+            stream.receive.reset_code(),
+            Some(ErrorCode::H3_REQUEST_REJECTED)
+        );
+        assert_eq!(stream.send.stopped(), Some(ErrorCode::H3_REQUEST_REJECTED));
+        assert!(played.driver.take_request().is_none());
+    }
+
+    #[test]
+    fn a_goaway_frame_may_not_name_a_stream_of_a_request_that_was_taken() {
+        let mut played = played(Role::Server);
+        let payload = get_payload();
+        let taken = played.request(&headers_frame(&payload));
+        assert!(!played.settle());
+        let request = played.driver.take_request().expect("the request is queued");
+        assert_eq!(request.id, id_of(&taken));
+        // Stream 0 was taken: a GOAWAY frame with 0 would say it was not
+        // processed.
+        let zero = GoawayId::new(VarInt::from_u32(0));
+        assert_eq!(
+            played.driver.send_goaway(zero),
+            Err(SendGoawayError::Accepted {
+                id: zero,
+                accepted: id_of(&taken),
+            })
+        );
+        // The next stream is not.
+        played
+            .driver
+            .send_goaway(GoawayId::new(VarInt::from_u32(4)))
+            .unwrap();
     }
 
     #[test]
@@ -698,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn a_field_section_that_decodes_to_more_than_the_limit_is_excessive_load() {
+    fn a_field_section_that_decodes_to_more_than_the_limit_is_malformed() {
         let mut played = played(Role::Server);
         // The payload is within the limit, and the fields it holds are not: a
         // field of the static table is a byte, and its size 41.
@@ -711,10 +856,10 @@ mod tests {
         bytes.extend(&payload);
         let stream = played.request(&bytes);
         assert!(!played.settle());
-        assert_eq!(stream.send.stopped(), Some(ErrorCode::H3_EXCESSIVE_LOAD));
+        assert_eq!(stream.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
         assert_eq!(
             stream.receive.reset_code(),
-            Some(ErrorCode::H3_EXCESSIVE_LOAD)
+            Some(ErrorCode::H3_MESSAGE_ERROR)
         );
         assert_eq!(played.closed_with(), None);
     }
