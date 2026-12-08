@@ -1,0 +1,123 @@
+//! Read arbitrary field sections as request heads, response heads and
+//! trailers, and check what comes of them: no panic; a head that was read
+//! writes back to a section that reads as the same head against the empty
+//! table; a head that was read has a section no larger than the limit, by an
+//! independent count of the decoded lines.
+//!
+//! The input is `[kind, limit (2 octets), mode, ...]`. The kind is taken
+//! modulo 3: request, response, trailers. Mode 0 reads the rest as a section
+//! of the empty table. Any other mode builds a dynamic table from the rest:
+//! a maximum capacity (2 octets), the number of evicted insertions (2
+//! octets, shifted by an amount that the mode gives), a count of entries and
+//! each entry's lengths and octets; the rest after that is the section.
+#![no_main]
+
+use bytes::{Bytes, BytesMut};
+use hatate_connection::test_support::{
+    HeadKind, HeadOutcome, decode_head, encode_head,
+};
+use hatate_qpack::section::{DynamicEntry, DynamicTable, EmptyTable, SectionStatus, read_section};
+use libfuzzer_sys::fuzz_target;
+
+/// A table from the input, with its entries in a plain vector.
+struct Table {
+    max_capacity: u64,
+    evicted: u64,
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl DynamicTable for Table {
+    type Bytes = Bytes;
+
+    fn max_capacity(&self) -> u64 {
+        self.max_capacity
+    }
+
+    fn total_inserts(&self) -> u64 {
+        self.evicted + self.entries.len() as u64
+    }
+
+    fn entry(&self, absolute_index: u64) -> Option<DynamicEntry<Bytes>> {
+        let position = usize::try_from(absolute_index.checked_sub(self.evicted)?).ok()?;
+        let (name, value) = self.entries.get(position)?;
+        Some(DynamicEntry {
+            name: Bytes::copy_from_slice(name),
+            value: Bytes::copy_from_slice(value),
+        })
+    }
+}
+
+fn table_from(mode: u8, data: &[u8]) -> Option<(Table, &[u8])> {
+    let [c1, c2, e1, e2, count, data @ ..] = data else {
+        return None;
+    };
+    let mut data = data;
+    let shift = u32::from(mode - 1) % 48;
+    let mut table = Table {
+        max_capacity: u64::from(u16::from_be_bytes([*c1, *c2])),
+        evicted: u64::from(u16::from_be_bytes([*e1, *e2])) << shift,
+        entries: Vec::new(),
+    };
+    for _ in 0..*count % 16 {
+        let [lengths, tail @ ..] = data else { break };
+        let (name, tail) = tail.split_at(usize::from(lengths & 0x0f).min(tail.len()));
+        let (value, tail) = tail.split_at(usize::from(lengths >> 4).min(tail.len()));
+        table.entries.push((name.to_vec(), value.to_vec()));
+        data = tail;
+    }
+    Some((table, data))
+}
+
+/// The size of the section `payload` as RFC 9114 §4.2.2 counts it, with each
+/// line counted as the section reader of QPACK decodes it, or `None` where
+/// a line does not decode or the section is blocked.
+fn independent_size<T: DynamicTable<Bytes = Bytes>>(payload: &[u8], table: &T) -> Option<u128> {
+    let SectionStatus::Ready(section) =
+        read_section::<_, Vec<u8>, _>(payload, table, usize::MAX, usize::MAX).ok()?
+    else {
+        return None;
+    };
+    let mut size = 0u128;
+    for field in section.fields {
+        let field = field.ok()?;
+        size += (field.name.as_ref().len() + field.value.as_ref().len() + 32) as u128;
+    }
+    Some(size)
+}
+
+fn check(kind: HeadKind, limit: usize, payload: &[u8], table: &(impl DynamicTable<Bytes = Bytes> + Sized)) {
+    let outcome = decode_head(kind, Bytes::copy_from_slice(payload), limit, table);
+    let HeadOutcome::Ready { head, .. } = outcome else {
+        return;
+    };
+    let size = independent_size(payload, table).expect("a head was read from a section that does not decode");
+    assert!(size <= limit as u128, "size {size} over limit {limit}");
+
+    let mut written = BytesMut::new();
+    encode_head(&head, &mut written);
+    let written = written.freeze();
+    match decode_head(kind, written.clone(), usize::MAX, &EmptyTable) {
+        HeadOutcome::Ready {
+            head: again,
+            required_insert_count: 0,
+        } => assert_eq!(again, head),
+        other => panic!("written head {head:?} reads as {other:?} from {written:?}"),
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    let [kind, high, low, mode, rest @ ..] = data else {
+        return;
+    };
+    let kind = match kind % 3 {
+        0 => HeadKind::Request,
+        1 => HeadKind::Response,
+        _ => HeadKind::Trailers,
+    };
+    let limit = usize::from(u16::from_be_bytes([*high, *low]));
+    if *mode == 0 {
+        check(kind, limit, rest, &EmptyTable);
+    } else if let Some((table, payload)) = table_from(*mode, rest) {
+        check(kind, limit, payload, &table);
+    }
+});

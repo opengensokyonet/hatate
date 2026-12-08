@@ -17,6 +17,7 @@ nitori_call = { version = "0.0.0", git = "https://github.com/opengensokyonet/nit
 nitori_codec = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "d33b72af6adc3d0e55616aa09ef3b7d5d35aac71", default-features = false }
 hatate_qpack = { path = "../../crates/hatate_qpack" }
 hatate_wire = { path = "../../crates/hatate_wire" }
+hatate_connection = { path = "../../crates/hatate_connection", features = ["test-support"] }
 hatate_wire_datagram = { path = "../../crates/hatate_wire_datagram" }
 hatate_wire_extended_connect = { path = "../../crates/hatate_wire_extended_connect" }
 frunk_core = { version = "=0.5.0", default-features = false }
@@ -83,6 +84,13 @@ bench = false
 [[bin]]
 name = "wire_received_frames"
 path = "fuzz_targets/wire_received_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connection_head"
+path = "fuzz_targets/connection_head.rs"
 test = false
 doc = false
 bench = false
