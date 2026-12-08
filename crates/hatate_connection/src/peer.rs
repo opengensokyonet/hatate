@@ -16,8 +16,10 @@ use nitori_codec::{DecodeFrom, staged::MapIo};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanHost, LoanNeeds},
     export_needs,
-    need::Mut,
+    need::{Mut, OwnAddress, Requests},
     nitori_hetero::{List, list_pat},
+    request::NodeRequest,
+    structure::KeyAddress,
 };
 
 use crate::{
@@ -25,7 +27,7 @@ use crate::{
     qpack_table::QpackTables,
     quic::{QuicLayer, ReceiveStream},
     state::{Closing, PeerSide},
-    structure::{PeerStart, PeerUnidirectional, WakePriority},
+    structure::{Connection, PeerAsk, PeerStart, PeerUnidirectional, WakePriority},
 };
 
 mod control;
@@ -46,7 +48,13 @@ pub(crate) fn code_or_closed<E: ErrorCodeOf<ErrorCode>>(error: &E) -> ErrorCode 
 
 #[export_needs]
 impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, PeerUnidirectional<Y>> for PeerStream<Y> {
-    type Needs = List![Mut<PeerSide>, Mut<Closing>, Mut<QpackTables>];
+    type Needs = List![
+        Mut<PeerSide>,
+        Mut<Closing>,
+        Mut<QpackTables>,
+        OwnAddress<KeyAddress<Connection<Y>, PeerUnidirectional<Y>>>,
+        Requests<NodeRequest<Connection<Y>, PeerUnidirectional<Y>>>
+    ];
     type Plan = Declared<Self>;
     type Op = Self;
     fn start(start: &mut PeerStart<Y>) -> Self {
@@ -58,6 +66,13 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, PeerUnidirectional<Y>> 
 
 /// Reads a unidirectional stream the peer opened, as what its type says it
 /// is, and ends the connection if the peer breaks a rule of it.
+///
+/// What the stream was for is done when this returns (an unknown stream is
+/// stopped, a critical one has failed or ended), so it asks its node to end:
+/// a peer that opens streams of unknown types leaves no node behind
+/// ([RFC 9114 §6.2]).
+///
+/// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
 #[call]
 pub(crate) async fn peer_stream<
     Y: QuicLayer + 'static,
@@ -80,10 +95,14 @@ pub(crate) async fn peer_stream<
     };
     if let Err(error) = result {
         host.with(|mut view| {
-            let list_pat![_, closing, _] = view.needs();
+            let list_pat![_, closing, _, _, _] = view.needs();
             closing.fail(error);
         });
     }
+    host.with(|mut view| {
+        let list_pat![_, _, _, own, requests] = view.needs();
+        requests.push(NodeRequest::new(own.clone(), PeerAsk::End));
+    });
 }
 
 /// Marks a stream of a kind the peer opens once as opened, or says it was.
@@ -99,7 +118,7 @@ where
         >,
 {
     host.with(|mut view| {
-        let list_pat![peer, _, _] = view.needs();
+        let list_pat![peer, _, _, _, _] = view.needs();
         let opened = match kind {
             SingleStreamKind::Control => &mut peer.control,
             SingleStreamKind::QpackEncoder => &mut peer.qpack_encoder,
@@ -147,7 +166,7 @@ macro_rules! read_class {
             };
             match start.transpose() {
                 ReceivedStream::Unknown(unknown) => {
-                    // RFC 9114 §6.2.3: abort reading, with H3_STREAM_CREATION_ERROR.
+                    // RFC 9114 §6.2: abort reading, with H3_STREAM_CREATION_ERROR.
                     // The access is given to `map_io`, which stops it and
                     // gives nothing back.
                     drop(unknown.into_stream().map_io(|mut stream| {

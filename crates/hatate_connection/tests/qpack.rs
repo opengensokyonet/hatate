@@ -83,3 +83,10 @@ fn an_insert_count_increment_is_a_qpack_decoder_stream_error() {
     let played = with_instructions(0x03, &[0x01]);
     assert_eq!(played.closed_with(), Some(DECODER_STREAM_ERROR));
 }
+
+#[test]
+fn an_insert_count_increment_of_zero_is_a_qpack_decoder_stream_error() {
+    // RFC 9204 §4.4.3: an Increment equal to zero.
+    let played = with_instructions(0x03, &[0x00]);
+    assert_eq!(played.closed_with(), Some(DECODER_STREAM_ERROR));
+}

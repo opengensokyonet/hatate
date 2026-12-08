@@ -61,7 +61,7 @@ where
         }
     }
     host.with(|mut view| {
-        let list_pat![peer, _, _] = view.needs();
+        let list_pat![peer, _, _, _, _] = view.needs();
         peer.settings = Some(settings);
     });
     loop {
@@ -81,7 +81,7 @@ where
                     code: code_or_closed(&error),
                 })?;
             host.with(|mut view| {
-                let list_pat![peer, _, _] = view.needs();
+                let list_pat![peer, _, _, _, _] = view.needs();
                 let received = id.value.get();
                 // A server names a stream a client opened a request on:
                 // client-initiated and bidirectional, the two low bits 0.
@@ -106,7 +106,7 @@ where
                     code: code_or_closed(&error),
                 })?;
             host.with(|mut view| {
-                let list_pat![peer, _, _] = view.needs();
+                let list_pat![peer, _, _, _, _] = view.needs();
                 let received = id.value.get();
                 match peer.max_push_id {
                     Some(previous) if received.get().get() < previous.get().get() => {

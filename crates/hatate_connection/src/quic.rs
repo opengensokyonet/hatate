@@ -132,10 +132,10 @@ pub trait ReceiveStream:
 
     /// Stops the peer from sending on the stream with the application error
     /// `code`: a STOP_SENDING frame ([RFC 9114 §8]). The receiver of a
-    /// stream whose type it does not know uses it ([RFC 9114 §6.2.3]).
+    /// stream whose type it does not know uses it ([RFC 9114 §6.2]).
     ///
     /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
-    /// [RFC 9114 §6.2.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.3
+    /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
     fn stop_sending(&mut self, code: ErrorCode);
 }
 

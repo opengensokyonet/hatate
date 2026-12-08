@@ -32,8 +32,8 @@ use crate::{
     },
     state::{Closing, LocalSide, PeerSide, Quic},
     structure::{
-        __nitori_HandleRequest_ConnectionHandler, Connection, ConnectionHandler, ConnectionStart,
-        PeerUnidirectional, WakePriority,
+        __nitori_HandleRequest_ConnectionHandler, __nitori_HandleRequest_PeerHandler, Connection,
+        ConnectionHandler, ConnectionStart, PeerHandler, PeerUnidirectional, WakePriority,
     },
 };
 
@@ -141,7 +141,7 @@ composition! {
         ConnectionView for Connection<Y>;
         PeerStreamView for PeerUnidirectional<Y> under Connection<Y> key u64;
     }
-    handlers [Connection<Y>: ConnectionHandler<Y>];
+    handlers [Connection<Y>: ConnectionHandler<Y>, PeerUnidirectional<Y>: PeerHandler<Y>];
     locators {}
     scoped {}
 }
@@ -261,5 +261,82 @@ impl<Y: QuicLayer + 'static> Future for ConnectionDriver<Y> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         Pin::new(&mut self.driver).poll(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+    use core::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use hatate_wire::error_code::ErrorCode;
+
+    use super::*;
+    use crate::{
+        quic::SendStream,
+        test_support::{MemoryLayer, MemorySendStream, memory_layers},
+    };
+
+    type Layer = MemoryLayer;
+
+    fn settle(driver: &mut ConnectionDriver<Layer>) {
+        for _ in 0..30 {
+            let polled = Pin::new(&mut *driver).poll(&mut Context::from_waker(Waker::noop()));
+            assert_eq!(polled, Poll::Pending, "the connection goes on");
+        }
+    }
+
+    /// Whether the node of the peer's stream `stream` is in the tree.
+    fn live(driver: &mut ConnectionDriver<Layer>, stream: &MemorySendStream) -> bool {
+        let key = stream.stream_id().get().get();
+        let at = KeyAddress::<Connection<Layer>, Connection<Layer>>::child::<
+            PeerUnidirectional<Layer>,
+            _,
+        >(key);
+        driver.driver.operate(&at, |_| ()).unwrap().is_some()
+    }
+
+    #[test]
+    fn the_nodes_of_streams_that_are_done_with_end() {
+        const STREAMS: usize = 64;
+        let (client, server) = memory_layers();
+        let mut driver = ConnectionDriver::new(server, Role::Server);
+        // The control stream of the peer is read as long as the connection
+        // lasts.
+        let control = client.open_unidirectional();
+        control.write(&[0x00, 0x04, 0x00]);
+        let streams: Vec<MemorySendStream> =
+            (0..STREAMS).map(|_| client.open_unidirectional()).collect();
+        settle(&mut driver);
+        // Nothing of a type has arrived: every stream keeps its node.
+        assert!(streams.iter().all(|stream| live(&mut driver, stream)));
+
+        // Unknown types are stopped, and a stream that ends before its type
+        // is no error: each of them is done with.
+        for (index, stream) in streams.iter().enumerate() {
+            if index % 2 == 0 {
+                stream.write(&[0x2a, b'a']);
+            } else {
+                stream.finish();
+            }
+        }
+        settle(&mut driver);
+        for (index, stream) in streams.iter().enumerate() {
+            assert!(
+                !live(&mut driver, stream),
+                "the node of stream {index} ended"
+            );
+            if index % 2 == 0 {
+                assert_eq!(stream.stopped(), Some(ErrorCode::H3_STREAM_CREATION_ERROR));
+            }
+        }
+        assert!(
+            live(&mut driver, &control),
+            "the control stream is still read"
+        );
+        assert!(driver.peer_settings_received());
     }
 }

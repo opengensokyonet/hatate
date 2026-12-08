@@ -162,9 +162,11 @@ impl DecoderTable {
     ///
     /// # Errors
     ///
-    /// [`EncoderInstructionError::CapacityAboveMaximum`].
+    /// [`EncoderInstructionError::CapacityAboveMaximum`], for a capacity above
+    /// the maximum ([RFC 9204 §4.3.1]).
     ///
     /// [RFC 9204 §3.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.2
+    /// [RFC 9204 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.3.1
     pub fn set_capacity(&mut self, capacity: u64) -> Result<(), EncoderInstructionError> {
         if capacity > self.maximum_capacity {
             return Err(EncoderInstructionError::CapacityAboveMaximum {

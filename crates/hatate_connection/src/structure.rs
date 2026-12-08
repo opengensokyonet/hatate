@@ -97,6 +97,35 @@ pub struct PeerStart<Y: QuicLayer> {
 impl<Y: QuicLayer + 'static> NodeKind for PeerUnidirectional<Y> {
     type Children = List0;
     type Start = PeerStart<Y>;
+    type Request = PeerAsk;
+    type Handler = PeerHandler<Y>;
+}
+
+/// What a node of a peer's unidirectional stream is asked to change in
+/// itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerAsk {
+    /// The stream is done with: the node ends.
+    End,
+}
+
+/// Handles what a node of a peer's unidirectional stream is asked: it ends.
+pub struct PeerHandler<Y>(PhantomData<fn() -> Y>);
+
+#[export_needs]
+impl<Y: QuicLayer + 'static> HandleRequest<PeerUnidirectional<Y>, WakePriority> for PeerHandler<Y> {
+    type Needs = List![];
+
+    fn handle<P: HandlerFor<PeerUnidirectional<Y>, Self, WakePriority>>(
+        edit: Edit<'_, PeerUnidirectional<Y>, P>,
+        ask: PeerAsk,
+    ) {
+        match ask {
+            PeerAsk::End => edit.end_self(()),
+        }
+    }
+
+    fn undelivered<R: NodeKind>(_: NodeRequest<R, PeerUnidirectional<Y>>, _: UndeliveredReason) {}
 }
 
 /// Handles what the connection is asked: it adds a node for each stream

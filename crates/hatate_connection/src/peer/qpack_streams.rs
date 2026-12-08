@@ -42,7 +42,7 @@ where
                 code: code_or_closed(&error),
             })?;
         host.with(|mut view| {
-            let list_pat![_, _, tables] = view.needs();
+            let list_pat![_, _, tables, _, _] = view.needs();
             tables.decoder.apply(&instruction)
         })
         .map_err(|source| ConnectionError::QpackEncoderInstruction { source })?;
@@ -73,7 +73,7 @@ where
                 code: code_or_closed(&error),
             })?;
         host.with(|mut view| {
-            let list_pat![_, _, tables] = view.needs();
+            let list_pat![_, _, tables, _, _] = view.needs();
             tables.encoder.apply(&instruction)
         })
         .map_err(|source| ConnectionError::QpackDecoderInstruction { source })?;
