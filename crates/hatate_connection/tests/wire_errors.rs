@@ -8,7 +8,9 @@ use common::{
     read_head, request_headers, run, settle, status_of,
 };
 use hatate_connection::{
-    ReadRequestStreamError, error::ConnectionError, test_support::MemoryBidirectionalStream,
+    AcceptRequestError, ReadRequestStreamError,
+    error::{ConnectionEnd, ConnectionEndedError, ConnectionError},
+    test_support::MemoryBidirectionalStream,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::{
@@ -390,20 +392,32 @@ fn trailers_that_are_malformed_or_too_large_are_a_message_error() {
 }
 
 #[test]
-fn a_request_that_starts_with_a_frame_the_application_judges_is_given_to_it() {
-    // The head of a request is read by the reader, after the stream is
-    // accepted: what a stream that starts with DATA does is the reader's.
-    let (mut played, mut reader, _writer, _raw) = server_sent(&[0x00, 0x01, b'a']);
-    let (seen, end) = read_through(&mut played, &mut reader);
-    assert!(seen.is_empty());
-    assert!(
-        matches!(
-            end,
-            Err(ReadRequestStreamError::UnexpectedFrame {
-                source: ConnectionError::RequestWithoutHeaders
-            })
-        ),
-        "{end:?}"
+fn a_request_that_starts_with_data_fails_the_connection_before_it_is_accepted() {
+    // The first frame of the stream is read when the stream is dispatched,
+    // and a DATA frame is no frame to start a request with (RFC 9114 §4.1).
+    let mut played = played(Role::Server);
+    let handle = played.driver.handle();
+    let raw = played.peer.open_bidirectional();
+    raw.send.write(&[0x00, 0x01, b'a']);
+    let mut accepted = None;
+    run(
+        &mut [&mut played.driver],
+        vec![Box::pin(async {
+            accepted = Some(handle.accept_request().await.map(|_| ()));
+        })],
+    );
+    let Some(Err(error)) = accepted else {
+        panic!("the request is not accepted");
+    };
+    assert_eq!(
+        error,
+        AcceptRequestError::ConnectionEnded {
+            source: ConnectionEndedError {
+                end: ConnectionEnd::Failed {
+                    error: ConnectionError::RequestWithoutHeaders
+                }
+            }
+        }
     );
     settle(&mut [&mut played.driver]);
     assert_eq!(played.closed_with(), Some(ErrorCode::H3_FRAME_UNEXPECTED));

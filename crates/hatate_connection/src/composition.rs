@@ -173,8 +173,9 @@ composition! {
 /// chooses, spawns a [`SharedConnectionDriver`] on a clone of the wrapper, and
 /// gives the application a [`ConnectionHandle`] on another clone.
 ///
-/// With the `std` feature the driver is `Send` when the streams and the
-/// layer are.
+/// With the `std` feature the driver is `Send` when the layer, its streams and
+/// the futures its methods return are: the driver holds those futures across
+/// its awaits.
 ///
 /// [`ConnectionHandle`]: crate::ConnectionHandle
 /// [`SharedConnectionDriver`]: crate::SharedConnectionDriver
@@ -308,13 +309,14 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     }
 
     /// Has the connection send a GOAWAY frame with `id` on its control
-    /// stream ([RFC 9114 §5.2]), and turns away the requests it names that
-    /// are queued for the application.
+    /// stream ([RFC 9114 §5.2]). A request on a stream the identifier names
+    /// or lies below that is dispatched later is turned away when it is
+    /// dispatched; one that was dispatched already may not be named.
     ///
     /// # Errors
     ///
-    /// [`SendGoawayError`]: for the identifier, or the connection having
-    /// ended.
+    /// [`SendGoawayError`]: for the identifier, the requests dispatched to the
+    /// application, or the connection having ended.
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     pub(crate) fn send_goaway(&mut self, id: GoawayId) -> Result<(), SendGoawayError> {
@@ -322,22 +324,16 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             return Err(ConnectionEndedError { end: end.clone() }.into());
         }
         self.enter(|view| {
-            let list_pat![quic, local, incoming, tables, closing] =
-                view.into_fields::<List![Quic<Y>, LocalSide, Incoming<Y>, QpackTables, Closing]>();
+            let list_pat![quic, local, incoming] =
+                view.into_fields::<List![Quic<Y>, LocalSide, Incoming<Y>]>();
             let role = quic.role;
             // A client names a Push ID, and has no requests to turn away.
-            let accepted = if role == Role::Server {
-                incoming.accepted()
+            let dispatched = if role == Role::Server {
+                incoming.dispatched()
             } else {
                 None
             };
-            local.request_goaway(id, role, accepted)?;
-            if role == Role::Server {
-                // The requests whose first frames were read, and wait for the
-                // application, are not processed either, and their streams
-                // are no longer read.
-                incoming.reject_from(id, |stream| tables.cancel_stream(closing, stream));
-            }
+            local.request_goaway(id, role, dispatched)?;
             Ok(())
         })
     }

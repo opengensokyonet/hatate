@@ -128,7 +128,7 @@ fn a_prefix_read_one_octet_at_a_time_is_the_prefix_read_from_memory() {
 
 #[test]
 fn a_prefix_that_ends_early_or_is_not_an_integer_fails_at_its_field() {
-    type Failure = DecodeSectionPrefixError<core::convert::Infallible>;
+    type Failure = DecodeSectionPrefixError<!>;
     let read = |wire: &[u8]| {
         let mut memory = wire;
         let (read, rest) = memory.sync_prefix_and_rest_unpin();

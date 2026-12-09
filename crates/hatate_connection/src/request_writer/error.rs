@@ -6,7 +6,8 @@ use snafu::Snafu;
 
 use crate::{
     WrongPseudoHeadersError,
-    error::{AbandonedError, ConnectionEndedError, StreamWriteError},
+    error::{ConnectionEndedError, StreamWriteError},
+    message::Interrupted,
 };
 
 /// A field that HTTP/3 does not carry: `connection`, `proxy-connection`,
@@ -177,8 +178,8 @@ pub enum WriteRequestStreamError<L = !, E = !> {
     },
 }
 
-impl<L, E> From<AbandonedError> for WriteRequestStreamError<L, E> {
-    fn from(_: AbandonedError) -> Self {
+impl<L, E> Interrupted for WriteRequestStreamError<L, E> {
+    fn interrupted() -> Self {
         Self::Interrupted
     }
 }
@@ -217,8 +218,8 @@ pub enum FinishRequestStreamError {
     Interrupted,
 }
 
-impl From<AbandonedError> for FinishRequestStreamError {
-    fn from(_: AbandonedError) -> Self {
+impl Interrupted for FinishRequestStreamError {
+    fn interrupted() -> Self {
         Self::Interrupted
     }
 }

@@ -105,7 +105,9 @@ pub(super) async fn read_section<S: SharedConnection, T>(
     // [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
     if payload.remaining() > maximum_payload_length() {
         return Err(SectionFault::Malformed(
-            MalformedMessageError::FieldSectionTooLarge,
+            MalformedMessageError::FieldSectionPayloadTooLong {
+                length: payload.remaining(),
+            },
         ));
     }
     let prefix = match payload.decode::<SectionPrefix, OnReceiver>().await {

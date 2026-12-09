@@ -88,6 +88,16 @@ impl<S, B: BorrowMut<PayloadLimit>> FramePayload<S, B> {
         self.limit.borrow().remaining()
     }
 
+    /// Whether a read found the stream ended inside the payload
+    /// ([`PayloadError::Truncated`]), which on a stream that ended cleanly is
+    /// a connection error of type H3_FRAME_ERROR ([RFC 9114 §7.1]). It stays
+    /// so after later reads fail with [`PayloadError::Failed`].
+    ///
+    /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
+    pub fn truncated(&self) -> bool {
+        self.limit.borrow().read.state == ReadState::Truncated
+    }
+
     /// The stream, at the frame boundary, if nothing of the payload is left
     /// and reading it has not failed; otherwise the payload itself.
     ///
@@ -96,7 +106,7 @@ impl<S, B: BorrowMut<PayloadLimit>> FramePayload<S, B> {
     /// The payload, when bytes of it are left or reading it failed.
     pub fn into_source(self) -> Result<S, Self> {
         let limit = self.limit.borrow();
-        if limit.remaining() == 0 && limit.read.state != ReadState::Failed {
+        if limit.remaining() == 0 && limit.read.state == ReadState::Open {
             Ok(self.io)
         } else {
             Err(self)
@@ -296,7 +306,7 @@ impl PayloadLimit {
         self.read.remaining
     }
 
-    pub(crate) fn access_plan<'a, S: ReceiverAccess>(
+    fn access_plan<'a, S: ReceiverAccess>(
         &'a mut self,
         io: &'a mut S,
     ) -> impl AccessPlan<'a, Family = PayloadSource<Lent<S::Family>>, Lentness = S::Lentness> {
@@ -338,7 +348,10 @@ struct PayloadRead {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadState {
     Open,
+    /// A read failed with the stream's own error.
     Failed,
+    /// A read found the stream ended inside the payload.
+    Truncated,
 }
 
 impl PayloadRead {
@@ -347,7 +360,7 @@ impl PayloadRead {
     fn check_read<E>(&self) -> Result<(), PayloadError<E>> {
         match self.state {
             ReadState::Open => self.check_values(),
-            ReadState::Failed => Err(PayloadError::Failed),
+            ReadState::Failed | ReadState::Truncated => Err(PayloadError::Failed),
         }
     }
 
@@ -387,7 +400,7 @@ impl PayloadRead {
         let result = ready!(F::poll_read(parent, cx, &mut destination.limit(allowed)));
         match result {
             Ok(None) if !empty => {
-                self.state = ReadState::Failed;
+                self.state = ReadState::Truncated;
                 Poll::Ready(Err(PayloadError::Truncated { missing }))
             }
             Ok(None) => Poll::Ready(Ok(None)),
@@ -605,7 +618,7 @@ impl<F: ReadChunk> ReadChunk for PayloadSource<F> {
                 Poll::Ready(Ok(Some(chunk)))
             }
             Ok(None) => {
-                state.state = ReadState::Failed;
+                state.state = ReadState::Truncated;
                 Poll::Ready(Err(PayloadError::Truncated { missing }))
             }
             Err(source) => {
@@ -676,7 +689,7 @@ where
                 Poll::Ready(Ok(Some(count)))
             }
             Ok(None) => {
-                state.state = ReadState::Failed;
+                state.state = ReadState::Truncated;
                 Poll::Ready(Err(PayloadError::Truncated { missing }))
             }
             Err(source) => {

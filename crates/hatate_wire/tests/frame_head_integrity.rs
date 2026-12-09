@@ -87,7 +87,7 @@ fn a_first_head_dropped_before_its_first_byte_leaves_the_source_as_it_was() {
     // read.
     let mut source = Poisonable::new(PacedSlice::dribbling(&[0x01, 0x00], 1));
     drop_after(open(&mut source), 1);
-    assert_eq!(source.get_mut().rest(), [0x01, 0x00]);
+    assert_eq!(source.io_mut().rest(), [0x01, 0x00]);
     let state = complete(open(&mut source)).unwrap().expect("a first frame");
     let stream = FrameStream::from_parts(FrameStreamParts { io: source, state });
     assert_eq!(stream.role(), Role::Server);
@@ -98,11 +98,11 @@ fn a_first_head_dropped_after_a_byte_is_refused_as_midway() {
     let mut source = Poisonable::new(PacedSlice::dribbling(&[0x01, 0x00], 1));
     // The Type of a HEADERS frame is read, and the Length is waited for.
     drop_after(open(&mut source), 2);
-    assert_eq!(source.get_mut().rest(), [0x00]);
+    assert_eq!(source.io_mut().rest(), [0x00]);
     let error = complete(open(&mut source)).expect_err("a refusal");
     assert_eq!(refusal(&error), PoisonError::Midway);
     // The byte that is left does not make the head whole again.
-    assert_eq!(source.get_mut().rest(), [0x00]);
+    assert_eq!(source.io_mut().rest(), [0x00]);
     let error = complete(open(&mut source)).expect_err("a refusal");
     assert_eq!(refusal(&error), PoisonError::Midway);
 }
@@ -274,7 +274,7 @@ fn a_head_whose_type_is_rejected_is_read_whole_and_abandons_the_stream() {
     // The poison state did not refuse: what is left is read by whoever takes the IO.
     let FrameStreamParts { mut io, .. } = frames.into_parts();
     assert!(io.check().is_ok());
-    assert_eq!(io.get_mut().rest(), [0x00, 0x00]);
+    assert_eq!(io.io_mut().rest(), [0x00, 0x00]);
 }
 
 fn assert_send<T: Send>(_: &T) {}

@@ -62,10 +62,11 @@ pub(crate) const MAXIMUM_TABLE_CAPACITY: sakuya_var_int::VarInt =
 
 /// The most streams the peer's encoder may leave blocked on the dynamic
 /// table at once, which SETTINGS_QPACK_BLOCKED_STREAMS tells the peer
-/// ([RFC 9204 §2.1.2], [RFC 9204 §5]). A blocked stream holds the payload of
-/// its field section, at most [`MAXIMUM_FIELD_SECTION_PAYLOAD`] long, in
-/// memory until the table has the entries it needs, so the field sections
-/// buffered this way are no more than this many payloads.
+/// ([RFC 9204 §2.1.2], [RFC 9204 §5]). A stream is counted as blocked once
+/// its reader has read the prefix of the field section and finds the table
+/// short of the entries it needs; only the prefix is read, and the rest of
+/// the payload stays on the stream, in the flow control window of the
+/// transport, until the table has them.
 ///
 /// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
 /// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5

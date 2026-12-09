@@ -32,6 +32,41 @@ fn the_first_frame_is_handed_out_and_the_frames_follow() {
 }
 
 #[test]
+fn the_authority_of_a_request_is_the_one_its_authority_pseudo_header_field_had() {
+    let host_only = headers_frame(&section(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", "example.com"),
+    ]));
+    for (bytes, authority, host) in [
+        (host_only, false, true),
+        (request_with(&[("host", "example.com")]), true, true),
+        (get(), true, false),
+    ] {
+        let mut rig = Rig::new();
+        let (mut reader, _peer) = rig.reader_on(Role::Server, &bytes);
+        let Seen::Headers(Headers {
+            pseudo:
+                PseudoHeaders::Request(RequestPseudoHeaders::Standard {
+                    authority: seen, ..
+                }),
+            fields,
+        }) = rig.run(read_frame(&mut reader)).unwrap()
+        else {
+            panic!("the head of a request");
+        };
+        // Only a request that had `:authority` has one: the Host field of the
+        // others stays a field (RFC 9114 §4.3.1).
+        assert_eq!(seen.is_some(), authority);
+        assert_eq!(
+            fields.contains(&FieldName::from_static("host").unwrap()),
+            host
+        );
+    }
+}
+
+#[test]
 fn reserved_and_unknown_frames_are_skipped_whether_first_or_between() {
     let mut rig = Rig::new();
     let bytes = [
@@ -125,21 +160,14 @@ fn a_stream_that_ends_inside_a_frame_fails_the_connection() {
     }
 }
 
-#[test]
-fn a_payload_the_application_read_to_its_truncation_leaves_a_stream_error_next() {
-    let mut rig = Rig::new();
-    let (mut reader, peer) = rig.reader_on(
-        Role::Server,
-        &[get(), vec![0x00, 0x05, b'h', b'e']].concat(),
-    );
-    peer.end();
-    rig.run(read_frame(&mut reader)).unwrap();
-    let error = rig.run(async {
+/// A reader whose application read the DATA payload of a stream that ended
+/// inside it to the failure, which the payload reports to it.
+fn read_to_truncation(rig: &mut Rig, reader: &mut Reader) {
+    rig.run(async {
         let Some(RequestStreamFrame::Data(Data(mut payload))) = reader.next_frame().await.unwrap()
         else {
             panic!("a DATA frame");
         };
-        // The payload reports the truncation to the application.
         let mut read: Vec<u8> = Vec::new();
         let failure = loop {
             match payload
@@ -151,20 +179,75 @@ fn a_payload_the_application_read_to_its_truncation_leaves_a_stream_error_next()
                 Err(failure) => break failure,
             }
         };
-        let _ = failure;
+        assert_eq!(failure.error_code(), Some(ErrorCode::H3_FRAME_ERROR));
         assert_eq!(read, b"he");
-        reader.next_frame().await
     });
-    // The failure was the application's to see: it is a failure of the
-    // stream, which the connection goes on after.
-    let error = error.expect_err("the stream failed");
+}
+
+#[test]
+fn a_payload_the_application_read_to_its_truncation_fails_the_connection_at_the_next_read() {
+    let mut rig = Rig::new();
+    let (mut reader, peer) = rig.reader_on(
+        Role::Server,
+        &[get(), vec![0x00, 0x05, b'h', b'e']].concat(),
+    );
+    peer.end();
+    rig.run(read_frame(&mut reader)).unwrap();
+    read_to_truncation(&mut rig, &mut reader);
+    // The frame was cut short, as the reader finds it when it skips the
+    // payload: the application need not fail the connection.
+    let error = rig
+        .run(reader.next_frame())
+        .expect_err("the connection failed");
     assert!(
-        matches!(error, ReadRequestStreamError::Stream { .. }),
+        matches!(error, ReadRequestStreamError::Frame { code } if code == ErrorCode::H3_FRAME_ERROR),
         "{error:?}"
     );
-    assert_eq!(error.error_code(), None);
     rig.settle();
+    assert_eq!(rig.closed_with(), Some(ErrorCode::H3_FRAME_ERROR));
+    assert!(matches!(
+        rig.end,
+        Some(ConnectionEnd::Failed {
+            error: ConnectionError::RequestStream { .. }
+        })
+    ));
+}
+
+#[test]
+fn a_reader_dropped_after_its_payload_was_read_to_its_truncation_fails_the_connection() {
+    let mut rig = Rig::new();
+    let (mut reader, peer) = rig.reader_on(
+        Role::Server,
+        &[get(), vec![0x00, 0x05, b'h', b'e']].concat(),
+    );
+    peer.end();
+    rig.run(read_frame(&mut reader)).unwrap();
+    read_to_truncation(&mut rig, &mut reader);
     assert_eq!(rig.closed_with(), None);
+    drop(reader);
+    rig.settle();
+    assert_eq!(rig.closed_with(), Some(ErrorCode::H3_FRAME_ERROR));
+    assert!(matches!(
+        rig.end,
+        Some(ConnectionEnd::Failed {
+            error: ConnectionError::RequestStream { .. }
+        })
+    ));
+}
+
+#[test]
+fn a_stream_given_up_after_its_payload_was_read_to_its_truncation_fails_the_connection() {
+    let mut rig = Rig::new();
+    let (mut reader, peer) = rig.reader_on(
+        Role::Server,
+        &[get(), vec![0x00, 0x05, b'h', b'e']].concat(),
+    );
+    peer.end();
+    rig.run(read_frame(&mut reader)).unwrap();
+    read_to_truncation(&mut rig, &mut reader);
+    assert!(reader.into_stream().is_none());
+    rig.settle();
+    assert_eq!(rig.closed_with(), Some(ErrorCode::H3_FRAME_ERROR));
 }
 
 #[test]

@@ -4,6 +4,7 @@ use frunk_core::coproduct::Coproduct;
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
+    frame::{FrameType, RequestFrameType},
     stream::{
         ReceivedStream,
         class::ClientInitiatedBidirectional,
@@ -64,9 +65,10 @@ impl Refusal {
 ///
 /// The stream ends up at that frame, whose payload is not read, with its
 /// receiving end stopping the peer with the code of the server's reader
-/// ([`stop_on_drop`]) when it is dropped. Whether the frame is the one a
-/// request starts with is for the reader of the stream to say, which is the
-/// first to look at it.
+/// ([`stop_on_drop`]) when it is dropped. A DATA frame is no frame to start
+/// a request with: the connection fails with H3_FRAME_UNEXPECTED, as for
+/// any invalid sequence of frames ([RFC 9114 §4.1]), and a HEADERS frame
+/// is left to the reader of the stream, which is the first to look at it.
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
@@ -109,7 +111,16 @@ async fn read_stream_start<Y: QuicLayer>(
         }
         ReceivedStream::Known(known) => match known.into_stream() {
             Coproduct::Inl(frames) => {
-                Ok(frames.map_io(|stream| StoppedOnDrop::new(stream, stop_on_drop(Role::Server))))
+                let mut frames =
+                    frames.map_io(|stream| StoppedOnDrop::new(stream, stop_on_drop(Role::Server)));
+                if frames.frame().frame_type()
+                    == FrameType::Known(Coproduct::Inl(RequestFrameType::Data))
+                {
+                    // The connection closes, and with it the stream.
+                    frames.into_io().done();
+                    return Err(Refusal::Connection(ConnectionError::RequestWithoutHeaders));
+                }
+                Ok(frames)
             }
             Coproduct::Inr(none) => match none {},
         },
@@ -150,7 +161,8 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, RequestStream<Y>> for R
 /// resets is cancelled (H3_REQUEST_CANCELLED, [RFC 9114 §4.1.1]); a first
 /// frame that no part of the connection has is refused with
 /// H3_STREAM_CREATION_ERROR. A first frame of a type that no request stream
-/// has, or whose head is cut short, fails the connection. A stream whose
+/// has, one that starts with a DATA frame, or one whose head is cut short,
+/// fails the connection. A stream whose
 /// first frame is read after a GOAWAY frame that names it was asked for is
 /// turned away as well, unprocessed ([RFC 9114 §5.2]).
 ///
@@ -399,20 +411,22 @@ mod tests {
     }
 
     #[test]
-    fn a_request_stream_that_starts_with_data_is_queued_for_its_reader_to_judge() {
+    fn a_request_stream_that_starts_with_data_fails_the_connection() {
         let mut played = played(Role::Server);
         // DATA is a frame of a request stream, though not the one a request
-        // starts with: the reader of the stream says so when it reads it.
+        // starts with: an invalid sequence of frames, which fails the
+        // connection (RFC 9114 §4.1).
         let stream = played.request(&[0x00, 0x01, b'a']);
-        assert!(!played.settle());
-        assert_eq!(played.closed_with(), None);
-        assert!(!played.driver.request_node_live(id_of(&stream)));
-        let mut request = played.driver.take_request().expect("the stream is queued");
-        assert_eq!(request.id, id_of(&stream));
+        assert!(played.settle());
         assert_eq!(
-            request.frames.frame().frame_type(),
-            FrameType::Known(Coproduct::Inl(RequestFrameType::Data))
+            played.end,
+            Some(ConnectionEnd::Failed {
+                error: ConnectionError::RequestWithoutHeaders
+            })
         );
+        assert_eq!(played.closed_with(), Some(ErrorCode::H3_FRAME_UNEXPECTED));
+        assert!(played.driver.take_request().is_none());
+        drop(stream);
     }
 
     #[test]
@@ -564,35 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn a_goaway_frame_turns_away_the_queued_requests_it_names_and_above() {
-        let mut played = played(Role::Server);
-        let payload = get_payload();
-        // Streams 0, 4, 8 of the client, whose first frames are read and wait.
-        let streams: Vec<MemoryBidirectionalStream> = (0..3)
-            .map(|_| played.request(&headers_frame(&payload)))
-            .collect();
-        assert!(!played.settle());
-        played
-            .driver
-            .send_goaway(GoawayId::new(VarInt::from_u32(4)))
-            .unwrap();
-        assert!(!played.settle());
-        for (stream, rejected) in streams.iter().zip([false, true, true]) {
-            assert_eq!(
-                stream.receive.reset_code(),
-                rejected.then_some(ErrorCode::H3_REQUEST_REJECTED)
-            );
-            assert_eq!(
-                stream.send.stopped(),
-                rejected.then_some(ErrorCode::H3_REQUEST_REJECTED)
-            );
-        }
-        let kept = played.driver.take_request().expect("stream 0 is kept");
-        assert_eq!(kept.id, id_of(&streams[0]));
-        assert!(played.driver.take_request().is_none());
-    }
-
-    #[test]
     fn a_request_whose_first_frame_is_read_after_the_goaway_frame_is_turned_away() {
         let mut played = played(Role::Server);
         let bytes = headers_frame(&get_payload());
@@ -637,6 +622,45 @@ mod tests {
         played
             .driver
             .send_goaway(GoawayId::new(VarInt::from_u32(4)))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_goaway_frame_may_not_name_a_request_that_waits_to_be_taken() {
+        let mut played = played(Role::Server);
+        let payload = get_payload();
+        // Streams 0, 4, 8 of the client, whose first frames are read and wait;
+        // the application has taken none.
+        let streams: Vec<MemoryBidirectionalStream> = (0..3)
+            .map(|_| played.request(&headers_frame(&payload)))
+            .collect();
+        assert!(!played.settle());
+        let four = GoawayId::new(VarInt::from_u32(4));
+        assert_eq!(
+            played.driver.send_goaway(four),
+            Err(SendGoawayError::Accepted {
+                id: four,
+                accepted: id_of(&streams[2]),
+            })
+        );
+        assert!(!played.settle());
+        // Nothing was turned away: the streams are still read, and are taken
+        // in the order they were queued.
+        for stream in &streams {
+            assert_eq!(stream.receive.reset_code(), None);
+            assert_eq!(stream.send.stopped(), None);
+        }
+        let queued: Vec<_> = core::iter::from_fn(|| played.driver.take_request())
+            .map(|request| request.id)
+            .collect();
+        assert_eq!(
+            queued,
+            [id_of(&streams[0]), id_of(&streams[1]), id_of(&streams[2])]
+        );
+        // The next stream may be named.
+        played
+            .driver
+            .send_goaway(GoawayId::new(VarInt::from_u32(12)))
             .unwrap();
     }
 

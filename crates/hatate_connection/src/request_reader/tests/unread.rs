@@ -238,13 +238,15 @@ fn a_stream_the_peer_reset_before_its_first_frame_is_a_failure_of_the_stream() {
         "{error:?}"
     );
     assert_eq!(rig.closed_with(), None);
+    // The peer reset the stream: it is not stopped (RFC 9000 §3.5).
+    assert_eq!(raw.stopped(), None);
 }
 
 #[test]
 fn a_first_frame_of_a_type_a_response_may_not_start_with_fails_the_connection() {
     // SETTINGS, which only the control stream has.
     let mut rig = Rig::new();
-    let (mut reader, _raw) = rig.unread_reader_on(Role::Client, &[0x04, 0x00]);
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[0x04, 0x00]);
     let error = rig.run(read_frame(&mut reader)).unwrap_err();
     assert!(
         matches!(error, ReadRequestStreamError::Frame { .. }),
@@ -252,6 +254,8 @@ fn a_first_frame_of_a_type_a_response_may_not_start_with_fails_the_connection() 
     );
     rig.settle();
     assert_eq!(rig.closed_with(), Some(ErrorCode::H3_FRAME_UNEXPECTED));
+    // The connection closes, and with it the stream: no STOP_SENDING first.
+    assert_eq!(raw.stopped(), None);
 }
 
 #[test]

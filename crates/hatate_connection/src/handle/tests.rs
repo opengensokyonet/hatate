@@ -15,9 +15,9 @@ use sakuya_var_int::VarInt;
 
 use crate::{
     AcceptRequestError, ConnectionDriver, ConnectionHandle, Headers, OpenRequestError,
-    PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, RequestStreamFrame,
-    ResponsePseudoHeaders, SharedConnectionDriver,
-    error::ConnectionError,
+    PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame, ResponsePseudoHeaders,
+    SharedConnectionDriver,
+    error::{ConnectionEnd, ConnectionEndedError, ConnectionError},
     test_support::{MemoryLayer, memory_layers},
 };
 
@@ -245,29 +245,26 @@ impl Future for YieldNow {
 }
 
 #[test]
-fn a_request_stream_that_starts_with_data_is_accepted_and_its_reader_fails_the_connection() {
+fn a_request_stream_that_starts_with_data_fails_the_connection_and_is_not_accepted() {
     let mut pair = pair();
     let server = pair.server.handle.clone();
     // The client is played by hand: DATA, which no request starts with.
     let stream = pair.layers.0.open_bidirectional();
     stream.send.write(&[0x00, 0x01, b'a']);
-    let mut error = None;
+    let mut accepted = None;
     pair.run(vec![Box::pin(async {
-        let accepted = server.accept_request().await.unwrap();
-        let mut reader = accepted.receive;
-        error = reader.next_frame().await.err();
+        accepted = Some(server.accept_request().await.map(|_| ()));
     })]);
-    assert!(
-        matches!(
-            error,
-            Some(ReadRequestStreamError::UnexpectedFrame {
-                source: ConnectionError::RequestWithoutHeaders
-            })
-        ),
-        "{error:?}"
+    assert_eq!(
+        accepted,
+        Some(Err(AcceptRequestError::ConnectionEnded {
+            source: ConnectionEndedError {
+                end: ConnectionEnd::Failed {
+                    error: ConnectionError::RequestWithoutHeaders
+                }
+            }
+        }))
     );
-    pair.client.poll();
-    pair.server.poll();
     assert_eq!(
         pair.layers.1.closed(),
         Some((true, ErrorCode::H3_FRAME_UNEXPECTED))

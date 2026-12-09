@@ -326,15 +326,6 @@ pub struct StreamWriteError;
 #[snafu(display("the stream was reset or failed"))]
 pub struct StreamReadError;
 
-/// An earlier read or write of the reader or writer was dropped before it
-/// completed, so it may have read or written part of a frame: the reader or
-/// writer is abandoned, and does nothing more. It is the one definition of
-/// this failure; the errors of the operations on a reader or writer wrap it
-/// as their source.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Snafu)]
-#[snafu(display("an earlier read or write was dropped before it completed"))]
-pub struct AbandonedError;
-
 /// Why a GOAWAY frame cannot be sent ([RFC 9114 §5.2]).
 ///
 /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
@@ -369,17 +360,19 @@ pub enum SendGoawayError {
         /// The identifier asked for.
         id: GoawayId,
     },
-    /// The application of a server has taken a request on a stream the
-    /// identifier does not lie above: the frame would say that the request
-    /// is not and will not be processed ([RFC 9114 §5.2]).
+    /// A request was dispatched to the application of a server on a stream the
+    /// identifier does not lie above, whether the application took it or it
+    /// waits for [`accept_request`](crate::ConnectionHandle::accept_request):
+    /// the frame would say that the request is not and will not be processed
+    /// ([RFC 9114 §5.2]).
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-    #[snafu(display("the application has taken a request that the GOAWAY frame would turn away"))]
+    #[snafu(display("a request was dispatched that the GOAWAY frame would turn away"))]
     Accepted {
         /// The identifier asked for.
         id: GoawayId,
-        /// The stream of the request with the highest identifier that the
-        /// application has taken.
+        /// The stream of the request with the highest identifier that was
+        /// dispatched to the application.
         accepted: StreamId,
     },
 }

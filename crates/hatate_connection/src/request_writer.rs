@@ -42,7 +42,7 @@ pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequ
 use crate::{
     Headers, PseudoHeaders, SharedConnection,
     headers::encode_headers,
-    message::{SendEnd, SendFailure, headers_frame},
+    message::{SendEnd, SendFailure},
     method_slot::MethodSlot,
     quic::{QuicLayer, SendStream, StreamId},
 };
@@ -213,10 +213,22 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         }
         let mut section = BytesMut::new();
         encode_headers(headers, &mut section);
-        self.send
-            .write(headers_frame(section))
-            .await
+        // invariant: HEADERS is a type of HTTP/3, and a field section in
+        // memory is far shorter than 2^62.
+        let frame = Frame::new(Http3FrameType::Headers, section.freeze())
+            .expect("a field section in memory makes a HEADERS frame");
+        let stream = self
+            .send
+            .begin()
             .map_err(|failure| failure.into_error::<_, WriteRequestStreamError>(&self.shared))?;
+        let written = stream.encode_unpin(frame).await;
+        // A section is written whole or not at all, as far as the writer is
+        // concerned: a write that fails leaves the stream unwritable, not
+        // the writer inside a frame.
+        self.send.complete();
+        written.map_err(|_| {
+            SendFailure::Stream.into_error::<_, WriteRequestStreamError>(&self.shared)
+        })?;
         self.stage = next;
         Ok(())
     }

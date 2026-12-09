@@ -57,7 +57,7 @@ impl<I> Poisonable<I> {
 
     /// The IO, to use without the poison state. A read through it is not refused
     /// while a value is midway.
-    pub const fn get_mut(&mut self) -> &mut I {
+    pub(crate) const fn get_mut(&mut self) -> &mut I {
         &mut self.io
     }
 

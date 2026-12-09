@@ -27,6 +27,14 @@ use nitori_call::{AccessMode, AccessOperation};
 use nitori_io::{AtEnd, ChunkSegment, ExactLen, Min, Read, ReadChunk, ReadSegment, Skip};
 use snafu::Snafu;
 
+impl<I> Poisonable<I> {
+    /// The IO, for a test to look at what is left of it without the poison
+    /// state: a read through it is not refused while a value is midway.
+    pub const fn io_mut(&mut self) -> &mut I {
+        self.get_mut()
+    }
+}
+
 /// Why a read of a [`PacedSlice`] failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 pub enum PacedSliceError {

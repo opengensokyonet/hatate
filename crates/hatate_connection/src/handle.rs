@@ -136,6 +136,10 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// not given: [RFC 9114 §4.1] and [RFC 9114 §9] have an endpoint ignore
     /// such frames, so this deviates from them.
     ///
+    /// A request stream that starts with a DATA frame fails the connection
+    /// with H3_FRAME_UNEXPECTED, and is not given: no request starts with
+    /// one ([RFC 9114 §4.1]).
+    ///
     /// # Errors
     ///
     /// [`AcceptRequestError`]: this endpoint is a client, or the connection
@@ -258,22 +262,22 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// A server names a client-initiated bidirectional stream: the requests
     /// on it and on the streams above it are not and will not be processed,
-    /// and a request on such a stream that arrives later, or whose first
-    /// frame was read already and waits for
-    /// [`accept_request`](Self::accept_request), is turned away with
-    /// H3_REQUEST_REJECTED. A request the application has taken is not: the
-    /// frame may not name its stream or one below it, which
-    /// [`SendGoawayError::Accepted`] says. A client names a Push ID. Either may only lower
-    /// the identifier from one frame to the next. Only the frame asked for
-    /// last is sent if several are asked for before the control stream takes
-    /// them. The frame is written once the connection has opened its control
-    /// stream and its QPACK encoder stream, which a peer that lets it open two
-    /// unidirectional streams allows ([RFC 9114 §6.2]); until then it waits.
+    /// and a request on such a stream that is dispatched later is turned away
+    /// with H3_REQUEST_REJECTED. A request that was dispatched already, which
+    /// waits for [`accept_request`](Self::accept_request) or which the
+    /// application took, is not: the frame may not name its stream or one
+    /// below it, which [`SendGoawayError::Accepted`] says. A client names a
+    /// Push ID. Either may only lower the identifier from one frame to the
+    /// next. Only the frame asked for last is sent if several are asked for
+    /// before the control stream takes them. The frame is written once the
+    /// connection has opened its control stream and its QPACK encoder stream,
+    /// which a peer that lets it open two unidirectional streams allows
+    /// ([RFC 9114 §6.2]); until then it waits.
     ///
     /// # Errors
     ///
-    /// [`SendGoawayError`]: for the identifier, the requests the application
-    /// has taken, or the connection having ended.
+    /// [`SendGoawayError`]: for the identifier, the requests dispatched to the
+    /// application, or the connection having ended.
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2

@@ -107,29 +107,6 @@ fn a_request_stream_that_fails_while_the_reader_is_held_is_cancelled() {
 }
 
 #[test]
-fn a_request_turned_away_by_a_goaway_frame_is_cancelled() {
-    let mut played = played(Role::Server);
-    let _peer = Peer::open(&played);
-    // Two requests whose first frames wait to be accepted, and then a GOAWAY
-    // frame that names the second one: its stream is no longer read.
-    let first = played.peer.open_bidirectional();
-    let second = played.peer.open_bidirectional();
-    first.send.write(&static_get());
-    second.send.write(&static_get());
-    played.settle();
-    played
-        .driver
-        .send_goaway(GoawayId::new(VarInt::from_u32(4)))
-        .unwrap();
-    played.settle();
-    assert_eq!(second.send.stopped(), Some(ErrorCode::H3_REQUEST_REJECTED));
-    let decoder = decoder_stream(&mut played);
-    // The cancellation of stream 4.
-    assert_eq!(decoder.read_available(), [0x03, 0x44]);
-    drop(first);
-}
-
-#[test]
 fn a_request_after_the_goaway_frame_is_cancelled() {
     let mut played = played(Role::Server);
     let _peer = Peer::open(&played);

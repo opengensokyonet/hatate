@@ -166,8 +166,8 @@ impl LocalSide {
     /// that is not a client-initiated bidirectional one,
     /// [`SendGoawayError::Increased`] for an identifier above the one asked
     /// for before, [`SendGoawayError::Accepted`] for one that does not lie
-    /// above the stream of a request the application has taken, `accepted`
-    /// being the highest such stream.
+    /// above the stream of a request that was dispatched to the application,
+    /// `accepted` being the highest such stream.
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     pub(crate) fn request_goaway(
@@ -294,15 +294,17 @@ pub struct IncomingTag;
 
 /// The request streams that were dispatched and that the application has not
 /// taken over, and the wakers of the tasks of the application waiting for
-/// one. A stream is queued once its first frame is read, so the number
-/// queued is limited by the streams the peer may open.
+/// one. A stream is queued once its first frame is read, which is when it is
+/// dispatched, so the number queued is limited by the streams the peer may
+/// open.
 pub struct Incoming<Y: QuicLayer> {
     queue: VecDeque<DispatchedRequest<Y>>,
     /// The wakers of the tasks waiting for a request: one for each task, and
     /// so no more than there are tasks.
     wakers: Vec<Waker>,
-    /// The highest stream of a request the application took, if it took one.
-    accepted: Option<StreamId>,
+    /// The highest stream of a request that was queued, if one was: the
+    /// application has taken it, or it waits to be taken.
+    dispatched: Option<StreamId>,
 }
 
 impl<Y: QuicLayer> Numbered for Incoming<Y> {
@@ -314,39 +316,20 @@ impl<Y: QuicLayer> Incoming<Y> {
         Self {
             queue: VecDeque::new(),
             wakers: Vec::new(),
-            accepted: None,
+            dispatched: None,
         }
     }
 
-    /// The highest stream of a request the application took, if it took one.
-    pub(crate) const fn accepted(&self) -> Option<StreamId> {
-        self.accepted
-    }
-
-    /// Turns the queued requests on the streams `id` and above away, as ones
-    /// that were not processed: a GOAWAY frame with `id` says so ([RFC 9114
-    /// §5.2]).
-    ///
-    /// `stopped` is called with the stream of each request turned away, whose
-    /// stream is no longer read.
-    ///
-    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-    pub(crate) fn reject_from(&mut self, id: GoawayId, mut stopped: impl FnMut(StreamId)) {
-        let queued = core::mem::take(&mut self.queue);
-        for request in queued {
-            if request.id.get().get() >= id.get().get() {
-                let stream = request.id;
-                request.reject();
-                stopped(stream);
-            } else {
-                self.queue.push_back(request);
-            }
-        }
+    /// The highest stream of a request that was dispatched, if one was: it
+    /// waits for the application to take it, or the application took it.
+    pub(crate) const fn dispatched(&self) -> Option<StreamId> {
+        self.dispatched
     }
 
     /// Queues a request stream, and wakes the tasks waiting for one: each looks
     /// again, and the first takes it.
     pub(crate) fn push(&mut self, request: DispatchedRequest<Y>) {
+        self.dispatched = self.dispatched.max(Some(request.id));
         self.queue.push_back(request);
         self.wake_all();
     }
@@ -365,10 +348,7 @@ impl<Y: QuicLayer> Incoming<Y> {
     /// tasks may wait: each is woken when a request is queued.
     pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<DispatchedRequest<Y>> {
         match self.queue.pop_front() {
-            Some(request) => {
-                self.accepted = self.accepted.max(Some(request.id));
-                Poll::Ready(request)
-            }
+            Some(request) => Poll::Ready(request),
             None => {
                 if !self.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
                     self.wakers.push(cx.waker().clone());

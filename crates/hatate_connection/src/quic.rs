@@ -85,6 +85,13 @@ pub struct BidirectionalStream<R, W> {
 /// woken and is dropped before it was polled does not leave another waiting
 /// future unwoken.
 ///
+/// # Threads
+///
+/// With the `std` feature the connection is `Send` when the layer, its
+/// streams and the futures of its methods are: an implementation for a host
+/// that runs the connection on several threads makes the futures `Send`, as
+/// well as the layer and the streams.
+///
 /// [RFC 9000 §4.6]: https://www.rfc-editor.org/rfc/rfc9000.html#section-4.6
 pub trait QuicLayer: Clone {
     /// Why the layer can accept or open no more streams: it ended.
@@ -248,8 +255,13 @@ pub trait ReceiveStream:
 ///
 /// What dropping a sending end that was neither finished nor reset does is
 /// the implementation's. The connection drops one so only with its driver
-/// once the layer has ended or the connection has failed, which closes the
-/// layer; every other end it holds, it finishes or resets.
+/// once the connection has ended, whether the layer ended, the connection
+/// failed or the application closed it: the layer is closed then. Every other
+/// end it holds, it finishes or resets, except that a driver dropped before
+/// the connection ended, which is a `ConnectionDriver` the host drops itself
+/// and not through a [`SharedConnectionDriver`](crate::SharedConnectionDriver),
+/// does not close the layer, and drops the sending ends of the requests that
+/// wait to be taken as they are.
 ///
 /// # Write failures
 ///

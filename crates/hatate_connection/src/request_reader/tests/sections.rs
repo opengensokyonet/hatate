@@ -76,7 +76,32 @@ fn a_field_section_that_decodes_to_more_than_the_limit_is_malformed() {
     let (mut reader, raw) = rig.reader_on(Role::Server, &headers_frame(&payload));
     let error = rig.run(read_frame(&mut reader)).unwrap_err();
     assert!(
-        matches!(error, ReadRequestStreamError::Malformed { .. }),
+        matches!(
+            error,
+            ReadRequestStreamError::Malformed {
+                source: MalformedMessageError::FieldSectionTooLarge
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(raw.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+    assert_eq!(rig.closed_with(), None);
+}
+
+#[test]
+fn a_headers_frame_longer_than_the_payload_limit_is_malformed_unread() {
+    let mut rig = Rig::new();
+    // 65537 octets, which is more than 4 times the limit of the field
+    // sections, in a four-octet Length; none of them is sent.
+    let (mut reader, raw) = rig.reader_on(Role::Server, &[0x01, 0x80, 0x01, 0x00, 0x01]);
+    let error = rig.run(read_frame(&mut reader)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ReadRequestStreamError::Malformed {
+                source: MalformedMessageError::FieldSectionPayloadTooLong { length: 65537 }
+            }
+        ),
         "{error:?}"
     );
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));

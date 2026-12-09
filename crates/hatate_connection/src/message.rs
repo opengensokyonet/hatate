@@ -2,12 +2,9 @@
 //! frames to the sending end, reading a field section out of a HEADERS frame,
 //! and what a head written to the peer may hold.
 use alloc::vec::Vec;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::BytesMut;
 use core::future::poll_fn;
-use hatate_wire::{
-    error_code::{ErrorCode, ErrorCodeOf},
-    frame::Http3FrameType,
-};
+use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use iku_semantics::{
     connection::remove_connection_specific,
     field::{FieldName, FieldSection, FieldValue},
@@ -16,49 +13,19 @@ use iku_semantics::{
     te::has_member_other_than_trailers,
 };
 use nitori_call::ReceiverAccess;
-use nitori_codec::{DecodeOn, prelude::*};
+use nitori_codec::DecodeOn;
 use nitori_io::{
     Read,
-    calls::{ReadToEndError, ReadToEndExt as _, WriteAllHostExt as _},
+    calls::{ReadToEndError, ReadToEndExt as _},
 };
-use sakuya_var_int::{VarInt, VarIntField};
 
 use crate::{
     SharedConnection,
-    error::{
-        AbandonedError, ConnectionEnd, ConnectionEndedError, StreamReadError, StreamWriteError,
-    },
+    error::{ConnectionEnd, ConnectionEndedError, StreamReadError, StreamWriteError},
     head::{DecodeHeadError, Decoded},
     qpack_table::{DecodeFailure, DecoderTable},
     quic::{QuicLayer, SendStream, StreamId},
 };
-
-/// The head of a frame of type `frame_type` whose payload is `length`
-/// bytes long ([RFC 9114 §7.1]).
-///
-/// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
-pub(crate) fn frame_head(frame_type: Http3FrameType, length: usize) -> Bytes {
-    // invariant: a payload that is in memory is far shorter than 2^62.
-    let length = u64::try_from(length)
-        .ok()
-        .and_then(|length| VarInt::new(length).ok())
-        .expect("a payload in memory is shorter than 2^62");
-    let mut bytes = Vec::with_capacity(9);
-    bytes
-        .sync_encode_unpin(VarIntField::shortest(frame_type.value()))
-        .expect("a vector takes every byte");
-    bytes
-        .sync_encode_unpin(VarIntField::shortest(length))
-        .expect("a vector takes every byte");
-    Bytes::from(bytes)
-}
-
-/// The bytes of a HEADERS frame whose payload is the field section
-/// `section`.
-pub(crate) fn headers_frame(section: BytesMut) -> impl Buf {
-    let section = section.freeze();
-    frame_head(Http3FrameType::Headers, section.len()).chain(section)
-}
 
 /// Removes from the fields of a message the ones HTTP/3 does not carry, the
 /// connection-specific fields ([RFC 9114 §4.2], [RFC 9110 §7.6.1]).
@@ -135,16 +102,23 @@ where
     }
 }
 
+/// An error of an operation on a writer that has the variant for a write that
+/// was dropped before it completed: the one definition of that failure.
+pub(crate) trait Interrupted {
+    /// The error of an operation on a writer abandoned by an earlier write.
+    fn interrupted() -> Self;
+}
+
 impl SendFailure {
     /// The error of an operation that wrote, which says the connection ended
     /// if it did: the stream could not be written because of that.
     pub(crate) fn into_error<S, E>(self, shared: &S) -> E
     where
         S: SharedConnection,
-        E: From<ConnectionEndedError> + From<StreamWriteError> + From<AbandonedError>,
+        E: From<ConnectionEndedError> + From<StreamWriteError> + Interrupted,
     {
         match self {
-            Self::Abandoned => AbandonedError.into(),
+            Self::Abandoned => E::interrupted(),
             Self::Stream => match shared.with(|driver| driver.end().cloned()) {
                 Some(end) => ConnectionEndedError { end }.into(),
                 None => StreamWriteError.into(),
@@ -161,23 +135,8 @@ impl<Y: QuicLayer> SendEnd<Y> {
         }
     }
 
-    /// Writes all of `bytes`.
-    pub(crate) async fn write(&mut self, bytes: impl Buf) -> Result<(), SendFailure> {
-        if self.busy {
-            return Err(SendFailure::Abandoned);
-        }
-        let Some(stream) = self.stream.as_mut() else {
-            return Err(SendFailure::Stream);
-        };
-        self.busy = true;
-        let written = stream.write_all_unpin(bytes, ()).await;
-        self.busy = false;
-        written.map(|_| ()).map_err(|_| SendFailure::Stream)
-    }
-
-    /// Begins a write that is not made with [`write`](Self::write): the end
-    /// is busy until [`complete`](Self::complete) says the write left no frame
-    /// half written. A write that is dropped, or that fails inside a frame,
+    /// Begins a write: the end is busy until [`complete`](Self::complete) says
+    /// the write left no frame half written. A write that is dropped, or that fails inside a frame,
     /// leaves it busy, which abandons the end.
     pub(crate) fn begin(&mut self) -> Result<&mut Y::SendStream, SendFailure> {
         if self.busy {

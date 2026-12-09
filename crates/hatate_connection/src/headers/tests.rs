@@ -69,7 +69,10 @@ fn standard(
 /// is the one they came from.
 fn round_trip(lines: &[(&str, &str)]) -> Headers {
     let head = request_head(lines);
-    let headers = request_headers(head.clone());
+    let headers = request_headers(ReceivedRequestHead {
+        head: head.clone(),
+        with_authority: true,
+    });
     assert_eq!(RequestHead::try_from(headers.clone()).unwrap(), head);
     headers
 }
@@ -139,7 +142,13 @@ fn an_extended_connect_request_has_the_protocol_and_is_a_connect() {
     let head = RequestHead::try_from(headers.clone()).unwrap();
     assert_eq!(*head.method(), Method::CONNECT);
     assert_eq!(head.protocol(), Some(&protocol));
-    assert_eq!(request_headers(head), headers);
+    assert_eq!(
+        request_headers(ReceivedRequestHead {
+            head,
+            with_authority: true
+        }),
+        headers
+    );
 }
 
 #[test]

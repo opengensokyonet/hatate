@@ -1,6 +1,7 @@
-//! The connection is `Send` when the layer and its streams are, and so are
-//! the handles on it when the host shares it with a mutex, and the two ends
-//! of a request stream they give.
+//! The connection is `Send` when the layer, its streams and the futures of its
+//! methods are, as those of the in-memory layer are, and so are the handles on
+//! it when the host shares it with a mutex, and the two ends of a request
+//! stream they give.
 mod common;
 
 use std::{

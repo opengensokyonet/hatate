@@ -41,7 +41,7 @@ pub(crate) fn decode_request_head(
     mut payload: Bytes,
     maximum_size: usize,
     table: &impl DynamicTable<Bytes = Bytes>,
-) -> Result<Decoded<RequestHead>, DecodeHeadError> {
+) -> Result<Decoded<ReceivedRequestHead>, DecodeHeadError> {
     let prefix = super::section::read_prefix(&mut payload)?;
     decode_request_head_after_prefix(prefix, payload, maximum_size, table)
 }
@@ -53,17 +53,32 @@ pub(crate) fn decode_request_head_after_prefix(
     lines: Bytes,
     maximum_size: usize,
     table: &impl DynamicTable<Bytes = Bytes>,
-) -> Result<Decoded<RequestHead>, DecodeHeadError> {
+) -> Result<Decoded<ReceivedRequestHead>, DecodeHeadError> {
     Ok(
         read_section_after_prefix(prefix, lines, maximum_size, MessageKind::Request, table)?
             .try_map(|Section { pseudo, fields }| request_head(pseudo, fields)),
     )
 }
 
+/// The head of a request that was read, and whether it had `:authority`.
+///
+/// The head has the authority of its target, which the Host field gives when
+/// there is no `:authority` ([RFC 9114 §4.3.1]); `with_authority` says which
+/// of the two it was.
+///
+/// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReceivedRequestHead {
+    /// The head.
+    pub(crate) head: RequestHead,
+    /// Whether the section had `:authority`.
+    pub(crate) with_authority: bool,
+}
+
 fn request_head(
     pseudo: PseudoFields,
     fields: FieldSection,
-) -> Result<RequestHead, MalformedMessageError> {
+) -> Result<ReceivedRequestHead, MalformedMessageError> {
     if te::has_member_other_than_trailers(&fields) {
         return TeOtherThanTrailersSnafu.fail();
     }
@@ -79,6 +94,7 @@ fn request_head(
         .as_deref()
         .map(|authority| Authority::new(authority).context(InvalidAuthoritySnafu))
         .transpose()?;
+    let with_authority = authority.is_some();
     let target = if method == Method::CONNECT && protocol.is_none() {
         // A CONNECT that is not extended has only the host and port of the
         // tunnel (§4.4).
@@ -110,7 +126,12 @@ fn request_head(
             )
         }
     };
-    RequestHead::new(method, target, protocol, fields).context(InconsistentRequestSnafu)
+    let head =
+        RequestHead::new(method, target, protocol, fields).context(InconsistentRequestSnafu)?;
+    Ok(ReceivedRequestHead {
+        head,
+        with_authority,
+    })
 }
 
 /// Checks the Host field against `:authority` (§4.3.1): if both are there they

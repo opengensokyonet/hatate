@@ -61,10 +61,13 @@ type Payload<'a, S> = FramePayload<
 /// skips what is left of the payload.
 ///
 /// A stream that ends inside the payload is a frame cut short
-/// ([RFC 9114 §7.1]); the error of the payload has the code of the failure of
-/// the connection, which the application tells the connection with
-/// [`ErrorCodeOf::error_code`](hatate_wire::error_code::ErrorCodeOf::error_code):
-/// the next read of the reader fails with it.
+/// ([RFC 9114 §7.1]): the error of the payload says so, and has the code of
+/// the failure of the connection, H3_FRAME_ERROR
+/// ([`ErrorCodeOf::error_code`](hatate_wire::error_code::ErrorCodeOf::error_code)).
+/// The reader fails the connection with it when the application reads on, or
+/// gives up the reader ([`RequestStreamReader`](crate::RequestStreamReader),
+/// dropped or [`into_stream`](crate::RequestStreamReader::into_stream)): the
+/// application need not.
 ///
 /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
 pub struct DataPayload<'a, S: SharedConnection> {

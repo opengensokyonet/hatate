@@ -27,7 +27,10 @@ use iku_semantics::{
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use snafu::Snafu;
 
-use crate::message::{remove_host_for_authority, remove_what_http3_does_not_carry};
+use crate::{
+    head::ReceivedRequestHead,
+    message::{remove_host_for_authority, remove_what_http3_does_not_carry},
+};
 
 /// The content of one HEADERS frame: its pseudo-header fields, and the fields
 /// after them ([RFC 9114 §4.1], [RFC 9114 §4.3]).
@@ -329,7 +332,10 @@ impl From<&RequestHead> for Headers {
         let mut head = head.clone();
         remove_what_http3_does_not_carry(head.fields_mut(), true);
         remove_host_for_authority(&mut head);
-        request_headers(head)
+        request_headers(ReceivedRequestHead {
+            head,
+            with_authority: true,
+        })
     }
 }
 
@@ -361,21 +367,31 @@ pub(crate) fn encode_headers(headers: &Headers, output: &mut BytesMut) {
 }
 
 /// The headers of a request head that was read: the checks of its rules are
-/// those that made the head.
-pub(crate) fn request_headers(head: RequestHead) -> Headers {
+/// those that made the head. The authority is the `:authority` the request
+/// had: none for a request that had only a Host field ([RFC 9114 §4.3.1]).
+///
+/// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+pub(crate) fn request_headers(received: ReceivedRequestHead) -> Headers {
+    let ReceivedRequestHead {
+        head,
+        with_authority,
+    } = received;
     let (method, target, protocol, fields) = head.into_parts();
     let request = match (target, protocol) {
         (RequestTarget::Authority(authority), _) => RequestPseudoHeaders::Connect { authority },
         (RequestTarget::Asterisk(target), _) => {
             let (scheme, authority) = target.into_parts();
-            RequestPseudoHeaders::Asterisk { scheme, authority }
+            RequestPseudoHeaders::Asterisk {
+                scheme,
+                authority: authority.filter(|_| with_authority),
+            }
         }
         (RequestTarget::Uri(target), Some(protocol)) => {
             let (scheme, authority, path) = target.into_parts();
             RequestPseudoHeaders::ExtendedConnect {
                 protocol,
                 scheme,
-                authority,
+                authority: authority.filter(|_| with_authority),
                 path,
             }
         }
@@ -384,7 +400,7 @@ pub(crate) fn request_headers(head: RequestHead) -> Headers {
             RequestPseudoHeaders::Standard {
                 method,
                 scheme,
-                authority,
+                authority: authority.filter(|_| with_authority),
                 path,
             }
         }

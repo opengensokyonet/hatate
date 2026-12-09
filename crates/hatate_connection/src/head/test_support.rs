@@ -91,6 +91,7 @@ pub(crate) fn decode_request_head(
         maximum_size,
         &EmptyTable,
     ))
+    .map(|received| received.head)
 }
 
 /// [`super::decode_response_head`] against the empty table.

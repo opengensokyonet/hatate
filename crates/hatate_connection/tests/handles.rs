@@ -460,7 +460,7 @@ fn a_task_that_gives_up_waiting_to_open_a_stream_leaves_the_stream_to_the_other(
 }
 
 #[test]
-fn a_goaway_frame_turns_away_a_request_that_waits_to_be_accepted() {
+fn a_goaway_frame_may_not_name_a_request_that_waits_to_be_accepted() {
     let mut played = played(Role::Server);
     let handle = played.driver.handle();
     let first = played.peer.open_bidirectional();
@@ -468,34 +468,35 @@ fn a_goaway_frame_turns_away_a_request_that_waits_to_be_accepted() {
     let second = played.peer.open_bidirectional();
     second.send.write(&get_request_bytes());
     played.settle();
-    // The first frames were read; none is taken. A GOAWAY frame names the
-    // second.
-    handle.send_goaway(goaway_id(4)).unwrap();
+    // The first frames were read; none is taken. A GOAWAY frame that names the
+    // second would say it is not processed.
+    let four = goaway_id(4);
+    assert_eq!(
+        handle.send_goaway(four),
+        Err(SendGoawayError::Accepted {
+            id: four,
+            accepted: SendStream::stream_id(&second.send)
+        })
+    );
     played.settle();
+    // Nothing was turned away.
+    assert_eq!(second.receive.reset_code(), None);
+    assert_eq!(second.send.stopped(), None);
     let mut accepted = Vec::new();
     run(
         &mut [&mut played.driver],
         vec![Box::pin(async {
             accepted.push(accept(&handle).await.0.id());
-            // Nothing else comes: the second request was turned away.
-            let mut again = pin!(handle.accept_request());
-            yield_now().await;
-            assert!(poll_ready(again.as_mut()).is_none());
+            accepted.push(accept(&handle).await.0.id());
         })],
     );
-    assert_eq!(accepted, [SendStream::stream_id(&first.send)]);
     assert_eq!(
-        second.receive.reset_code(),
-        Some(ErrorCode::H3_REQUEST_REJECTED)
+        accepted,
+        [
+            SendStream::stream_id(&first.send),
+            SendStream::stream_id(&second.send)
+        ]
     );
-    assert_eq!(second.send.stopped(), Some(ErrorCode::H3_REQUEST_REJECTED));
-}
-
-fn poll_ready<F: Future>(future: std::pin::Pin<&mut F>) -> Option<F::Output> {
-    match future.poll(&mut Context::from_waker(std::task::Waker::noop())) {
-        Poll::Ready(output) => Some(output),
-        Poll::Pending => None,
-    }
 }
 
 #[test]

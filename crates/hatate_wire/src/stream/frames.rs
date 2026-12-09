@@ -591,8 +591,8 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
     /// skipping resumes where it stopped, and so does a call dropped or
     /// failing before it read any byte of the next head. A head begun and not
     /// read whole leaves the poison state of `io` refusing every read ([`Whole`]);
-    /// one that was read whole and rejected interrupts the state
-    /// ([`NextFrameError::Rejected`]).
+    /// one that was read whole and rejected leaves the stream at a rejected
+    /// head, which every later call reports ([`NextFrameError::Rejected`]).
     ///
     /// # Errors
     ///

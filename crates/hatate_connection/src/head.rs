@@ -47,9 +47,11 @@ use snafu::Snafu;
 // ([`decode_request_head_after_prefix`] and the like), and the writers encode
 // the parts of a head ([`encode_request_headers`] and the like). What takes a
 // whole payload, or a whole head, is for the tests of this module.
+pub(crate) use request::{
+    ReceivedRequestHead, decode_request_head_after_prefix, encode_request_headers,
+};
 #[cfg(test)]
 pub(crate) use request::{decode_request_head, encode_request_head};
-pub(crate) use request::{decode_request_head_after_prefix, encode_request_headers};
 #[cfg(test)]
 pub(crate) use response::{decode_response_head, encode_response_head};
 pub(crate) use response::{decode_response_head_after_prefix, encode_response_headers};
@@ -303,6 +305,11 @@ pub enum MalformedMessageError {
     },
     /// A request that is not a plain CONNECT has no `:scheme` (§4.3.1,
     /// RFC 9220 §3, RFC 8441 §4).
+    ///
+    /// The rule of a plain request and that of an extended CONNECT (a request
+    /// with `:protocol`) are one variant: no endpoint of this crate enables
+    /// extended CONNECT yet ([`ProtocolNotEnabled`](Self::ProtocolNotEnabled)),
+    /// so the two are told apart when it is enabled.
     #[snafu(display("the request has no :scheme"))]
     MissingScheme,
     /// `:scheme` is not a scheme (§4.3.1, RFC 3986 §3.1).
@@ -313,6 +320,9 @@ pub enum MalformedMessageError {
     },
     /// A request that is not a plain CONNECT has no `:path` (§4.3.1, RFC 9220
     /// §3, RFC 8441 §4).
+    ///
+    /// One variant for both rules, as for
+    /// [`MissingScheme`](Self::MissingScheme).
     #[snafu(display("the request has no :path"))]
     MissingPath,
     /// `:path` is empty (§4.3.1).
@@ -387,10 +397,19 @@ pub enum MalformedMessageError {
     #[snafu(display("the request has :protocol, and extended CONNECT is not enabled"))]
     ProtocolNotEnabled,
     /// The field section is larger than this endpoint takes, counting 32
-    /// octets for each field line, or its payload is longer than the
-    /// payloads this endpoint reads (RFC 9114 §4.2.2, §10.5.1).
+    /// octets for each field line (RFC 9114 §4.2.2, §10.5.1).
     #[snafu(display("the field section is larger than allowed"))]
     FieldSectionTooLarge,
+    /// The payload of a HEADERS frame is longer than this endpoint reads: more
+    /// than 4 times the limit of a field section, 16384 octets as
+    /// SETTINGS_MAX_FIELD_SECTION_SIZE tells the peer, which a section within
+    /// the limit does not need however it is compressed (RFC 9114 §4.2.2,
+    /// §10.5.1). The payload is not read.
+    #[snafu(display("the payload of the HEADERS frame is {length} octets, which is too long"))]
+    FieldSectionPayloadTooLong {
+        /// The length of the payload, as the frame gave it.
+        length: u64,
+    },
     /// The DATA frames carry another number of octets than the Content-Length
     /// field of the message says (RFC 9114 §4.1.2). `received` counts, when
     /// the frames carry more than announced, the whole of the frame that went
