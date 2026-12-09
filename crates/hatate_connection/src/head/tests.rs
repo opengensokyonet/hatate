@@ -48,7 +48,10 @@ fn a_prefix_that_needs_a_dynamic_table_fails_decompression() {
 fn a_truncated_prefix_fails_decompression() {
     for wire in [&[][..], &[0x00]] {
         let error = error(wire);
-        assert!(matches!(error, DecodeHeadError::Prefix { .. }), "{error:?}");
+        assert!(
+            matches!(error, DecodeHeadError::PrefixRead { .. }),
+            "{error:?}"
+        );
         decompression_failed(&error);
     }
 }

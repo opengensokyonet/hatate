@@ -29,7 +29,7 @@ mod tests;
 mod trailers;
 
 use hatate_qpack::field_line;
-use hatate_qpack::section::{PrefixError, ReferenceError};
+use hatate_qpack::section::{DecodeSectionPrefixError, PrefixError, ReferenceError};
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use hatate_wire_qpack::QpackErrorCode;
 use iku_semantics::content_length::ContentLengthError;
@@ -130,8 +130,8 @@ impl<T> Decoded<T> {
 /// A field section that could not be read as the head or the trailers of a
 /// message.
 ///
-/// A section that QPACK cannot read ([`Prefix`](Self::Prefix),
-/// [`FieldLine`](Self::FieldLine), [`InvalidReference`](Self::InvalidReference))
+/// A section that QPACK cannot read ([`PrefixRead`](Self::PrefixRead),
+/// [`Prefix`](Self::Prefix), [`FieldLine`](Self::FieldLine), [`InvalidReference`](Self::InvalidReference))
 /// is an error of the connection, QPACK_DECOMPRESSION_FAILED (RFC 9204
 /// §2.2.3, §4.5.1, §4.5.2). A section over the size that the reader allows is
 /// not: the reader of the stream decides what it calls for, because it
@@ -141,6 +141,13 @@ impl<T> Decoded<T> {
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(self)))]
 pub(crate) enum DecodeHeadError {
+    /// The prefix of the section cannot be read: the section ends inside it,
+    /// or one of its integers is not valid (RFC 9204 §4.5.1).
+    #[snafu(display("the field section prefix cannot be read"))]
+    PrefixRead {
+        /// The failure of reading the prefix from the bytes of the section.
+        source: DecodeSectionPrefixError<!>,
+    },
     /// The prefix of the section is not valid for the dynamic table
     /// (RFC 9204 §4.5.1).
     #[snafu(display("the field section prefix is not valid"))]
@@ -176,9 +183,10 @@ pub(crate) enum DecodeHeadError {
 impl ErrorCodeOf<ErrorCode> for DecodeHeadError {
     fn error_code(&self) -> Option<ErrorCode> {
         match self {
-            Self::Prefix { .. } | Self::FieldLine { .. } | Self::InvalidReference { .. } => {
-                Some(QpackErrorCode::DecompressionFailed.into())
-            }
+            Self::PrefixRead { .. }
+            | Self::Prefix { .. }
+            | Self::FieldLine { .. }
+            | Self::InvalidReference { .. } => Some(QpackErrorCode::DecompressionFailed.into()),
             Self::TooLarge => None,
         }
     }

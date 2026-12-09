@@ -293,7 +293,7 @@ impl PayloadLimit {
         self.read.remaining
     }
 
-    fn access_plan<'a, S: ReceiverAccess>(
+    pub(crate) fn access_plan<'a, S: ReceiverAccess>(
         &'a mut self,
         io: &'a mut S,
     ) -> impl AccessPlan<'a, Family = PayloadSource<Lent<S::Family>>, Lentness = S::Lentness> {

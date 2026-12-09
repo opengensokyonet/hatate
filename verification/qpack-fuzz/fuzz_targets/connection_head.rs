@@ -16,8 +16,11 @@ use bytes::{Bytes, BytesMut};
 use hatate_connection::test_support::{
     HeadKind, HeadOutcome, decode_head, encode_head,
 };
-use hatate_qpack::section::{DynamicEntry, DynamicTable, EmptyTable, SectionStatus, read_section};
+use hatate_qpack::section::{
+    DynamicEntry, DynamicTable, EmptyTable, SectionPrefix, SectionStatus, read_section,
+};
 use libfuzzer_sys::fuzz_target;
+use nitori_codec::host::DecodeHostExt as _;
 
 /// A table from the input, with its entries in a plain vector.
 struct Table {
@@ -72,8 +75,10 @@ fn table_from(mode: u8, data: &[u8]) -> Option<(Table, &[u8])> {
 /// line counted as the section reader of QPACK decodes it, or `None` where
 /// a line does not decode or the section is blocked.
 fn independent_size<T: DynamicTable<Bytes = Bytes>>(payload: &[u8], table: &T) -> Option<u128> {
+    let mut rest = payload;
+    let prefix = rest.sync_decode_unpin::<SectionPrefix>().ok()?;
     let SectionStatus::Ready(section) =
-        read_section::<_, Vec<u8>, _>(payload, table, usize::MAX, usize::MAX).ok()?
+        read_section::<_, Vec<u8>, _>(prefix, rest, table, usize::MAX, usize::MAX).ok()?
     else {
         return None;
     };

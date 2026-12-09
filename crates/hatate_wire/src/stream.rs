@@ -18,7 +18,9 @@
 //! and its current frame: [`FrameStream::frame`] gives the frame, whose
 //! payload is the [`FramePayload`](crate::frame::payload::FramePayload) of
 //! the stream limited to what is left of it, and [`FrameStream::next_frame`]
-//! skips what is left and reads the next frame.
+//! skips what is left and reads the next frame. [`FrameStream::into_parts`]
+//! splits the stream into its IO and its [`FrameStreamState`], to read the
+//! frames through a wrapper of the IO.
 //!
 //! [RFC 9114 §6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6
 use frunk_core::coproduct::{CNil, Coproduct};
@@ -28,7 +30,10 @@ use nitori_io::{Infinite, Min, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, VarIntWidthError};
 
 mod frames;
-pub use frames::{FrameStream, NextFrame, NextFrameError, NextKnownFrame, ReadFrameStream};
+pub use frames::{
+    FrameStream, FrameStreamParts, FrameStreamState, NextFrame, NextFrameError, NextKnownFrame,
+    ReadFrameStream,
+};
 
 pub mod class;
 pub mod codec;

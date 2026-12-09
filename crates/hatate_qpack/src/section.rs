@@ -1,27 +1,36 @@
 //! Complete QPACK field sections (RFC 9204 §4.5), read against the decoder's
 //! dynamic table. HTTP field syntax is checked by the caller.
 //!
-//! Reading a section yields its prefix, the Required Insert Count and Base
-//! that the prefix stands for, and each line's representation along with the
-//! resolved name and value; writing the prefix and the lines back yields the
-//! octets that were read. The table is anything that implements
+//! The prefix of a section is read first, from the start of the section's
+//! bytes ([`SectionPrefix`] is [`DecodeOn`](nitori_codec::DecodeOn) a byte
+//! source, octet by octet); [`read_section`] takes it with the rest of the
+//! section. Reading a section yields its prefix, the Required Insert Count
+//! and Base that the prefix stands for, and each line's representation along
+//! with the resolved name and value; writing the prefix and the lines back
+//! yields the octets that were read. The table is anything that implements
 //! [`DynamicTable`]; [`EmptyTable`] is the table of a connection whose
 //! maximum capacity is zero, which has only static references.
 //!
 //! A section whose Required Insert Count is more than the table's insertions
 //! is blocked (RFC 9204 §2.1.2): [`read_section`] reports it without
-//! reading any line, and the caller reads the section again once the table
-//! has received enough insertions.
+//! reading any line, and the caller reads the section again, with the same
+//! prefix and the same bytes after it, once the table has received enough
+//! insertions.
 //!
 //! ```
 //! use bytes::BytesMut;
 //! use hatate_qpack::{
 //!     field_line::FieldLine,
-//!     section::{EmptyTable, SectionStatus, read_section, write_static_section},
+//!     section::{EmptyTable, SectionPrefix, SectionStatus, read_section, write_static_section},
 //! };
+//! use nitori_codec::host::DecodeHostExt as _;
 //!
 //! let payload = &[0, 0, 0xd1, 0xd7][..];
-//! let SectionStatus::Ready(section) = read_section::<_, BytesMut, _>(payload, &EmptyTable, 0, 86)?
+//! // The prefix is read from the start of the bytes, which are left after it.
+//! let mut rest = payload;
+//! let prefix = rest.sync_decode_unpin::<SectionPrefix>()?;
+//! let SectionStatus::Ready(section) =
+//!     read_section::<_, BytesMut, _>(prefix, rest, &EmptyTable, 0, 86)?
 //! else {
 //!     unreachable!("a section of an empty table is never blocked");
 //! };
@@ -52,7 +61,7 @@ use nitori_io::SplitTo;
 use reference::References;
 use snafu::{ResultExt, Snafu};
 
-pub use prefix::{PrefixError, SectionPrefix};
+pub use prefix::{DecodeSectionPrefixError, PrefixError, SectionPrefix};
 pub use reference::ReferenceError;
 pub use table::{DynamicEntry, DynamicTable, EmptyTable};
 pub use write::{WriteError, write_static_section};
@@ -136,23 +145,24 @@ pub enum ReadError {
     },
 }
 
-/// Read the prefix of an entire field section payload against `table`,
-/// then, unless the section is blocked, decode one field per iteration. A
-/// literal's decoded size is bounded by `max_literal_len`;
-/// `max_section_size` includes the resolved names, values and 32 bytes per
-/// field (RFC 9114 §4.2.2). When the two bounds tie, a literal overrun is
-/// reported as a literal error. Accept the section only after successful
-/// exhaustion: dropping the iterator skips validation of the unread suffix.
+/// Work out what the prefix of a field section, `prefix`, stands for against
+/// `table`, then, unless the section is blocked, decode one field per
+/// iteration of the lines that follow it in `src`. A literal's decoded size
+/// is bounded by `max_literal_len`; `max_section_size` includes the resolved
+/// names, values and 32 bytes per field (RFC 9114 §4.2.2). When the two
+/// bounds tie, a literal overrun is reported as a literal error. Accept the
+/// section only after successful exhaustion: dropping the iterator skips
+/// validation of the unread suffix.
 ///
 /// The Required Insert Count comes from the Encoded Insert Count and the
 /// table's maximum capacity and insertions (RFC 9204 §4.5.1.1). If it is
 /// more than the table's insertions, the result is
 /// [`SectionStatus::Blocked`] and no line has been read; call this again,
-/// with the payload from its start, when the table has the insertions. The
-/// numbers of the second reading come from the table at that time, and the
-/// section is read, and acknowledged, by what the second reading gives.
-/// An encoder that stays within its promises gives the same Required Insert
-/// Count both times.
+/// with the same prefix and the lines from their start, when the table has
+/// the insertions. The numbers of the second reading come from the table at
+/// that time, and the section is read, and acknowledged, by what the second
+/// reading gives. An encoder that stays within its promises gives the same
+/// Required Insert Count both times.
 ///
 /// Raw literals are split from `src`, Huffman literals decoded into `H`. A
 /// [`Field`] holds each literal both in its line and as its name or value,
@@ -160,12 +170,13 @@ pub enum ReadError {
 /// for a `Vec<u8>` or `BytesMut`. The bytes of a dynamic entry are cloned from
 /// the table.
 pub fn read_section<'t, S: Buf + SplitTo, H, T: DynamicTable>(
-    mut src: S,
+    prefix: SectionPrefix,
+    src: S,
     table: &'t T,
     max_literal_len: usize,
     max_section_size: usize,
 ) -> Result<SectionStatus<'t, S, H, T>, PrefixError> {
-    let resolved = prefix::read(&mut src, table)?;
+    let resolved = prefix::resolve(prefix, table)?;
     if resolved.required_insert_count > table.total_inserts() {
         return Ok(SectionStatus::Blocked {
             required_insert_count: resolved.required_insert_count,

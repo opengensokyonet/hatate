@@ -65,7 +65,8 @@ impl From<DecodeHeadError> for DecodeFailure {
     fn from(error: DecodeHeadError) -> Self {
         match error {
             DecodeHeadError::TooLarge => Self::TooLarge,
-            error @ (DecodeHeadError::Prefix { .. }
+            error @ (DecodeHeadError::PrefixRead { .. }
+            | DecodeHeadError::Prefix { .. }
             | DecodeHeadError::FieldLine { .. }
             | DecodeHeadError::InvalidReference { .. }) => {
                 Self::Connection(ConnectionError::FieldSectionDecompression {
@@ -326,7 +327,9 @@ mod tests {
             stream(1),
             |_| -> Result<Decoded<()>, _> {
                 Err(DecodeHeadError::Prefix {
-                    source: hatate_qpack::section::PrefixError::MissingInsertCount,
+                    source: hatate_qpack::section::PrefixError::ImpossibleInsertCount {
+                        encoded_insert_count: 1,
+                    },
                 })
             },
         );

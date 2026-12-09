@@ -4,13 +4,26 @@
 
 use super::DynamicTable;
 use crate::integer::{self, PaddingError, PrefixedField};
-use bytes::Buf;
-use snafu::{ResultExt, Snafu};
+use core::ops::ControlFlow;
+use nitori_call::ReceiverAccess;
+use nitori_codec::DecodeOn;
+use nitori_io::{Read, calls::ReadArrayError, prelude::*};
+use snafu::{IntoError, ResultExt, Snafu};
 
 /// A field section prefix with the details of its encoding: Encoded Insert
 /// Count, the sign bit and Delta Base, each integer with its padding.
 ///
 /// The default is the zero prefix `00 00`.
+///
+/// It is read from a byte source with [`DecodeOn`], one octet at a time, so
+/// that a section can be read from a stream that gives its payload in
+/// pieces; read it from a section in memory with `sync_decode` of
+/// `nitori_codec` on a slice or on `Bytes`. What the prefix stands for is
+/// worked out against the dynamic table by
+/// [`read_section`](super::read_section), which takes the prefix and the rest
+/// of the section. A decoding that is dropped before it completes has
+/// consumed the octets it read; on a source that records interrupted values,
+/// such as the payload of a frame, the source refuses later reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SectionPrefix {
     encoded_insert_count: PrefixedField,
@@ -56,28 +69,120 @@ impl SectionPrefix {
     }
 }
 
-/// A field section prefix that could not be read, or that does not stand for
-/// a Required Insert Count and a Base.
+impl<S> DecodeOn<S> for SectionPrefix
+where
+    S: ReceiverAccess<Family: Read<Metadata = ()>>,
+{
+    type Error = DecodeSectionPrefixError<<S::Family as Read>::Error>;
+
+    async fn decode_on(io: &mut S) -> Result<Self, Self::Error> {
+        use decode_section_prefix_error::*;
+        let first = octet(io).await.context(InsertCountOctetSnafu)?;
+        let encoded_insert_count = prefixed_integer::<8, _, _>(
+            io,
+            first,
+            |source| InsertCountOctetSnafu.into_error(source),
+            |source| InsertCountSnafu.into_error(source),
+        )
+        .await?;
+        let first = octet(io).await.context(DeltaBaseOctetSnafu)?;
+        let delta_base = prefixed_integer::<7, _, _>(
+            io,
+            first,
+            |source| DeltaBaseOctetSnafu.into_error(source),
+            |source| DeltaBaseSnafu.into_error(source),
+        )
+        .await?;
+        Ok(Self {
+            encoded_insert_count,
+            negative: first & 0x80 != 0,
+            delta_base,
+        })
+    }
+}
+
+async fn octet<F: Read<Metadata = ()>>(
+    io: &mut impl ReceiverAccess<Family = F>,
+) -> Result<u8, ReadArrayError<F::Error>> {
+    let [byte] = io.read_array::<1>().await?.value;
+    Ok(byte)
+}
+
+/// Reads the continuation octets of a prefixed integer of `N` prefix bits
+/// whose first octet `first` was read, keeping the padding of its encoding.
+async fn prefixed_integer<const N: u8, F: Read<Metadata = ()>, E>(
+    io: &mut impl ReceiverAccess<Family = F>,
+    first: u8,
+    octet_error: impl Fn(ReadArrayError<F::Error>) -> E,
+    integer_error: impl Fn(integer::ReadError) -> E,
+) -> Result<PrefixedField, E> {
+    let mut state = match integer::Continuation::start::<N>(first) {
+        ControlFlow::Break(value) => {
+            return Ok(PrefixedField::shortest(integer::PrefixedInt::from(value)));
+        }
+        ControlFlow::Continue(state) => state,
+    };
+    loop {
+        let byte = octet(io).await.map_err(&octet_error)?;
+        if let Some(value) = state.push(byte).map_err(&integer_error)? {
+            return Ok(state.field::<N>(value));
+        }
+    }
+}
+
+/// A field section prefix could not be read from a source whose failures are
+/// `E`.
 #[derive(Debug, Snafu)]
-pub enum PrefixError {
-    /// No Encoded Insert Count octet.
-    #[snafu(display("missing encoded insert count"))]
-    MissingInsertCount,
-    /// Invalid continuation of the Encoded Insert Count.
+#[snafu(module)]
+pub enum DecodeSectionPrefixError<E> {
+    /// An octet of the Encoded Insert Count could not be read: the source
+    /// failed, or it ended ([`ReadArrayError::Incomplete`]), before the
+    /// prefix or inside the integer.
+    #[snafu(display("could not read an octet of the encoded insert count"))]
+    InsertCountOctet {
+        /// The failure of reading the octet.
+        source: ReadArrayError<E>,
+    },
+    /// The Encoded Insert Count is an integer that cannot be read: its value
+    /// does not fit 64 bits, or its encoding has more than ten continuation
+    /// octets.
     #[snafu(display("invalid encoded insert count"))]
     InsertCount {
         /// The integer decoding failure.
         source: integer::ReadError,
     },
-    /// No Delta Base octet.
-    #[snafu(display("missing delta base"))]
-    MissingDeltaBase,
-    /// Invalid continuation of Delta Base.
+    /// An octet of the sign bit and Delta Base could not be read: the source
+    /// failed, or it ended, before the octet or inside the integer.
+    #[snafu(display("could not read an octet of the delta base"))]
+    DeltaBaseOctet {
+        /// The failure of reading the octet.
+        source: ReadArrayError<E>,
+    },
+    /// Delta Base is an integer that cannot be read, as for the Encoded
+    /// Insert Count.
     #[snafu(display("invalid delta base"))]
     DeltaBase {
         /// The integer decoding failure.
         source: integer::ReadError,
     },
+}
+
+impl<E> DecodeSectionPrefixError<E> {
+    /// The error of the source itself, if the failure came from the source.
+    pub fn host_error(&self) -> Option<&E> {
+        match self {
+            Self::InsertCountOctet { source } | Self::DeltaBaseOctet { source } => {
+                source.host_error()
+            }
+            Self::InsertCount { .. } | Self::DeltaBase { .. } => None,
+        }
+    }
+}
+
+/// A field section prefix that does not stand for a Required Insert Count
+/// and a Base against the dynamic table.
+#[derive(Debug, Snafu)]
+pub enum PrefixError {
     /// The Encoded Insert Count is a value that a conformant encoder could
     /// not have produced for the table: it is larger than twice the number
     /// of entries that the maximum capacity holds (so every nonzero value is
@@ -123,16 +228,17 @@ pub(super) struct Resolved {
     pub(super) base: u64,
 }
 
-pub(super) fn read(src: &mut impl Buf, table: &impl DynamicTable) -> Result<Resolved, PrefixError> {
-    let first = src
-        .try_get_u8()
-        .map_err(|_| PrefixError::MissingInsertCount)?;
-    let encoded_insert_count = integer::read::<8>(first, src).context(InsertCountSnafu)?;
-    let first = src
-        .try_get_u8()
-        .map_err(|_| PrefixError::MissingDeltaBase)?;
-    let delta_base = integer::read::<7>(first, src).context(DeltaBaseSnafu)?;
-    let negative = first & 0x80 != 0;
+/// The Required Insert Count and Base that `prefix` stands for against
+/// `table`.
+pub(super) fn resolve(
+    prefix: SectionPrefix,
+    table: &impl DynamicTable,
+) -> Result<Resolved, PrefixError> {
+    let SectionPrefix {
+        encoded_insert_count,
+        negative,
+        delta_base,
+    } = prefix;
     let encoded = encoded_insert_count.value().get();
     let required_insert_count =
         required_insert_count(encoded, table.max_capacity(), table.total_inserts()).ok_or(
@@ -159,11 +265,7 @@ pub(super) fn read(src: &mut impl Buf, table: &impl DynamicTable) -> Result<Reso
             })?
     };
     Ok(Resolved {
-        prefix: SectionPrefix {
-            encoded_insert_count,
-            negative,
-            delta_base,
-        },
+        prefix,
         required_insert_count,
         base,
     })
@@ -208,6 +310,24 @@ mod tests {
     use crate::section::{DynamicEntry, EmptyTable};
     use alloc::vec::Vec;
     use bytes::Bytes;
+    use nitori_codec::host::DecodeHostExt as _;
+    use nitori_io::calls::ReadArrayError;
+
+    /// How reading a prefix and working out what it stands for failed.
+    #[derive(Debug)]
+    enum Failure {
+        Decode(DecodeSectionPrefixError<!>),
+        Prefix(PrefixError),
+    }
+
+    /// Reads the prefix at the start of `src`, which loses its octets, and
+    /// resolves it against `table`.
+    fn read_prefix(src: &mut &[u8], table: &impl DynamicTable) -> Result<Resolved, Failure> {
+        let prefix = src
+            .sync_decode_unpin::<SectionPrefix>()
+            .map_err(Failure::Decode)?;
+        resolve(prefix, table).map_err(Failure::Prefix)
+    }
 
     /// A table with these counts and no entries.
     struct Counts {
@@ -248,7 +368,7 @@ mod tests {
             integer::write::<7, _>(&mut wire, 0, delta_field).unwrap();
             wire.push(0xd1);
             let mut rest = wire.as_slice();
-            let resolved = read(&mut rest, &EmptyTable).unwrap();
+            let resolved = read_prefix(&mut rest, &EmptyTable).unwrap();
             assert_eq!(resolved.prefix.delta_base(), delta_field);
             assert!(!resolved.prefix.is_negative());
             assert_eq!((resolved.required_insert_count, resolved.base), (0, delta));
@@ -256,7 +376,7 @@ mod tests {
         }
         // Delta Base 127 with a redundant zero continuation.
         let mut rest = &[0x00, 0x7f, 0x80, 0x00, 0xd1][..];
-        let resolved = read(&mut rest, &EmptyTable).unwrap();
+        let resolved = read_prefix(&mut rest, &EmptyTable).unwrap();
         assert_eq!(
             resolved.prefix.delta_base(),
             PrefixedField::new::<7>(PrefixedInt::from(127u8), 1).unwrap()
@@ -268,46 +388,75 @@ mod tests {
     fn an_empty_table_admits_only_the_zero_insert_count_and_a_nonnegative_base() {
         for (wire, expected) in [(&[1, 0][..], 1), (&[0xff, 0, 0][..], 255)] {
             assert!(matches!(
-                read(&mut &*wire, &EmptyTable),
-                Err(PrefixError::ImpossibleInsertCount { encoded_insert_count }) if encoded_insert_count == expected
+                read_prefix(&mut &*wire, &EmptyTable),
+                Err(Failure::Prefix(PrefixError::ImpossibleInsertCount { encoded_insert_count })) if encoded_insert_count == expected
             ));
         }
         for (wire, delta) in [(&[0, 0x80][..], 0), (&[0, 0xff, 0][..], 127)] {
             assert!(matches!(
-                read(&mut &*wire, &EmptyTable),
-                Err(PrefixError::NegativeBase { required_insert_count: 0, delta_base }) if delta_base == delta
+                read_prefix(&mut &*wire, &EmptyTable),
+                Err(Failure::Prefix(PrefixError::NegativeBase { required_insert_count: 0, delta_base })) if delta_base == delta
             ));
         }
     }
 
     #[test]
     fn identifies_truncation_and_integer_limits_at_the_correct_prefix_field() {
-        let read = |mut wire: &[u8]| read(&mut wire, &EmptyTable).map(|_| ());
-        assert!(matches!(read(&[]), Err(PrefixError::MissingInsertCount)));
+        let read = |mut wire: &[u8]| read_prefix(&mut wire, &EmptyTable).map(|_| ());
+        let ended =
+            |source: &ReadArrayError<!>| matches!(source, ReadArrayError::Incomplete { .. });
+        assert!(matches!(
+            read(&[]),
+            Err(Failure::Decode(DecodeSectionPrefixError::InsertCountOctet { source }))
+                if ended(&source)
+        ));
         assert!(matches!(
             read(&[0xff]),
-            Err(PrefixError::InsertCount {
-                source: integer::ReadError::Incomplete
-            })
+            Err(Failure::Decode(DecodeSectionPrefixError::InsertCountOctet { source }))
+                if ended(&source)
         ));
-        assert!(matches!(read(&[0]), Err(PrefixError::MissingDeltaBase)));
+        assert!(matches!(
+            read(&[0]),
+            Err(Failure::Decode(DecodeSectionPrefixError::DeltaBaseOctet { source }))
+                if ended(&source)
+        ));
         assert!(matches!(
             read(&[0, 0x7f]),
-            Err(PrefixError::DeltaBase {
-                source: integer::ReadError::Incomplete
-            })
+            Err(Failure::Decode(DecodeSectionPrefixError::DeltaBaseOctet { source }))
+                if ended(&source)
         ));
+        let mut wire = Vec::from([0xff]);
+        wire.extend_from_slice(&[0x80; 10]);
+        wire.push(0);
+        let mut rest = wire.as_slice();
+        assert!(matches!(
+            read_prefix(&mut rest, &EmptyTable),
+            Err(Failure::Decode(DecodeSectionPrefixError::InsertCount {
+                source: integer::ReadError::TooLong
+            }))
+        ));
+        assert_eq!(rest, [0]);
         let mut wire = Vec::from([0, 0x7f]);
         wire.extend_from_slice(&[0x80; 10]);
         wire.push(0);
         let mut rest = wire.as_slice();
         assert!(matches!(
-            super::read(&mut rest, &EmptyTable),
-            Err(PrefixError::DeltaBase {
+            read_prefix(&mut rest, &EmptyTable),
+            Err(Failure::Decode(DecodeSectionPrefixError::DeltaBase {
                 source: integer::ReadError::TooLong
-            })
+            }))
         ));
         assert_eq!(rest, [0]);
+        // A digit past 64 bits.
+        let mut wire = Vec::from([0xff]);
+        wire.extend_from_slice(&[0xff; 9]);
+        wire.push(0x7f);
+        assert!(matches!(
+            read(&wire),
+            Err(Failure::Decode(DecodeSectionPrefixError::InsertCount {
+                source: integer::ReadError::Overflow
+            }))
+        ));
     }
 
     #[test]
@@ -395,7 +544,7 @@ mod tests {
         };
         let resolve = |encoded, negative, delta| {
             let wire = wire(encoded, negative, delta);
-            read(&mut wire.as_slice(), &table)
+            read_prefix(&mut wire.as_slice(), &table)
                 .map(|resolved| (resolved.required_insert_count, resolved.base))
         };
         assert_eq!(resolve(3, false, 0).unwrap(), (2, 2));
@@ -404,24 +553,24 @@ mod tests {
         assert_eq!(resolve(3, true, 1).unwrap(), (2, 0));
         assert!(matches!(
             resolve(3, true, 2),
-            Err(PrefixError::NegativeBase {
+            Err(Failure::Prefix(PrefixError::NegativeBase {
                 required_insert_count: 2,
                 delta_base: 2
-            })
+            }))
         ));
         assert_eq!(resolve(3, false, u64::MAX - 2).unwrap(), (2, u64::MAX));
         assert!(matches!(
             resolve(3, false, u64::MAX - 1),
-            Err(PrefixError::BaseOverflow {
+            Err(Failure::Prefix(PrefixError::BaseOverflow {
                 required_insert_count: 2,
                 ..
-            })
+            }))
         ));
         assert!(matches!(
             resolve(5, false, 0),
-            Err(PrefixError::ImpossibleInsertCount {
+            Err(Failure::Prefix(PrefixError::ImpossibleInsertCount {
                 encoded_insert_count: 5
-            })
+            }))
         ));
     }
 }

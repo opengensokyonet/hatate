@@ -5,23 +5,31 @@ use hatate_qpack::{
     field_line::{FieldLine, TableIndex},
     integer::{PrefixedField, PrefixedInt},
     section::{
-        DynamicReferenceError, EmptyTable, Field, FieldBytes, Fields, PrefixError, ReadError,
-        ReferenceError, Section, SectionPrefix, SectionStatus, WriteError, read_section,
+        DecodeSectionPrefixError, DynamicReferenceError, EmptyTable, Field, FieldBytes, Fields,
+        PrefixError, ReadError, ReferenceError, Section, SectionPrefix, SectionStatus, WriteError,
         write_static_section,
     },
     static_table::Index,
 };
-use support::{huffman, raw};
+use nitori_call::{Operation, Receivers, RootOperation};
+use nitori_codec::host::{DecodeHostExt, DecodeOperation};
+use support::{huffman, raw, read_whole};
 
 type Static<'t, S, H> = Section<'t, S, H, EmptyTable>;
 
 /// A section against the empty table, which is never blocked.
-fn section<S: bytes::Buf + nitori_io::SplitTo, H>(
+fn section<S, H>(
     wire: S,
     max_literal_len: usize,
     max_section_size: usize,
-) -> Result<Static<'static, S, H>, PrefixError> {
-    read_section(wire, &EmptyTable, max_literal_len, max_section_size).map(|status| match status {
+) -> Result<Static<'static, S, H>, PrefixError>
+where
+    S: bytes::Buf + nitori_io::SplitTo + DecodeHostExt + Unpin,
+    S::Receivers: Receivers,
+    DecodeOperation<SectionPrefix>: RootOperation<S::Receivers>
+        + Operation<S::Receivers, Output = Result<SectionPrefix, DecodeSectionPrefixError<!>>>,
+{
+    read_whole(wire, &EmptyTable, max_literal_len, max_section_size).map(|status| match status {
         SectionStatus::Ready(section) => section,
         SectionStatus::Blocked { .. } => panic!("the empty table blocked a section"),
     })
@@ -89,10 +97,6 @@ fn appendix_b1_reads_and_writes_a_complete_section() {
 
 #[test]
 fn prefix_is_eager_and_section_errors_are_terminal() {
-    assert!(matches!(
-        read(&[][..], 0, 0),
-        Err(PrefixError::MissingInsertCount)
-    ));
     assert!(matches!(
         read(&[1, 0][..], 0, 0),
         Err(PrefixError::ImpossibleInsertCount { .. })

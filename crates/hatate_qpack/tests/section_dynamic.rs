@@ -10,11 +10,11 @@ use hatate_qpack::{
     integer::{self, PrefixedField, PrefixedInt},
     section::{
         DynamicEntry, DynamicTable, Field, FieldBytes, PrefixError, ReadError, ReferenceError,
-        Section, SectionStatus, read_section,
+        Section, SectionStatus,
     },
 };
 use std::collections::VecDeque;
-use support::raw;
+use support::{raw, read_whole};
 
 /// A dynamic table as the examples of RFC 9204 Appendix B keep it: an
 /// entry takes its name and value and 32 octets, and an insertion evicts
@@ -92,7 +92,7 @@ fn read(table: &ModelTable, wire: &[u8]) -> (u64, u64, Vec<Row>) {
         base,
         fields,
         ..
-    }) = read_section::<_, BytesMut, _>(wire, table, 64, 4096).unwrap()
+    }) = read_whole::<_, BytesMut, _>(wire, table, 64, 4096).unwrap()
     else {
         panic!("blocked")
     };
@@ -150,7 +150,7 @@ fn appendix_b2_reads_post_base_references() {
 fn fields_hold_the_bytes_of_the_entries() {
     let table = appendix_b2();
     let SectionStatus::Ready(section) =
-        read_section::<_, BytesMut, _>(&[0x03, 0x81, 0x10][..], &table, 64, 4096).unwrap()
+        read_whole::<_, BytesMut, _>(&[0x03, 0x81, 0x10][..], &table, 64, 4096).unwrap()
     else {
         panic!("blocked")
     };
@@ -233,7 +233,7 @@ fn appendix_b5_evicts_the_oldest_entry() {
 #[test]
 fn a_section_whose_entries_have_not_arrived_is_blocked() {
     let mut table = ModelTable::new(220);
-    let blocked = |table: &ModelTable| match read_section::<_, BytesMut, _>(
+    let blocked = |table: &ModelTable| match read_whole::<_, BytesMut, _>(
         &[0x03, 0x81, 0x10, 0x11][..],
         table,
         64,
@@ -257,7 +257,7 @@ fn a_section_whose_entries_have_not_arrived_is_blocked() {
 fn a_bad_prefix_is_an_error_also_in_a_blocked_section() {
     let table = ModelTable::new(220);
     // Required Insert Count 2 with Delta Base 2 and the sign bit set.
-    let error = read_section::<_, BytesMut, _>(&[0x03, 0x82][..], &table, 64, 4096).err();
+    let error = read_whole::<_, BytesMut, _>(&[0x03, 0x82][..], &table, 64, 4096).err();
     assert!(matches!(
         error,
         Some(PrefixError::NegativeBase {
@@ -266,7 +266,7 @@ fn a_bad_prefix_is_an_error_also_in_a_blocked_section() {
         })
     ));
     // The Encoded Insert Count 13 is beyond the full range of 12.
-    let error = read_section::<_, BytesMut, _>(&[0x0d, 0x00][..], &table, 64, 4096).err();
+    let error = read_whole::<_, BytesMut, _>(&[0x0d, 0x00][..], &table, 64, 4096).err();
     assert!(matches!(
         error,
         Some(PrefixError::ImpossibleInsertCount {
@@ -304,7 +304,7 @@ fn the_required_insert_count_wraps_around_the_encoded_range() {
         // six entries) to six above it, and is read as itself.
         for required in total.saturating_sub(5).max(1)..=total + 6 {
             let wire = prefix(required);
-            match read_section::<_, BytesMut, _>(wire.as_slice(), &table, 64, 4096).unwrap() {
+            match read_whole::<_, BytesMut, _>(wire.as_slice(), &table, 64, 4096).unwrap() {
                 SectionStatus::Ready(section) => {
                     assert!(required <= total, "{evicted} {required}");
                     assert_eq!(
@@ -411,7 +411,7 @@ fn a_post_base_index_can_pass_the_range_of_a_u64() {
     let mut wire = vec![0x08];
     let delta = PrefixedField::shortest(PrefixedInt::from(u64::MAX - 1002));
     integer::write::<7, _>(&mut wire, 0, delta).unwrap();
-    let error = read_section::<_, BytesMut, _>(wire.as_slice(), &table, 64, 4096).err();
+    let error = read_whole::<_, BytesMut, _>(wire.as_slice(), &table, 64, 4096).err();
     assert!(matches!(
         error,
         Some(PrefixError::BaseOverflow {
@@ -437,7 +437,7 @@ fn dynamic_names_take_a_literal_value_and_count_toward_the_size() {
     // Each line counts 32 octets, its dynamic name and its value.
     let size = (32 + 5 + 5) + (32 + 10 + 2);
     for (limit, complete) in [(size, true), (size - 1, false)] {
-        let section = read_section::<_, BytesMut, _>(&wire[..], &table, 64, limit).unwrap();
+        let section = read_whole::<_, BytesMut, _>(&wire[..], &table, 64, limit).unwrap();
         let SectionStatus::Ready(section) = section else {
             panic!()
         };
@@ -449,7 +449,7 @@ fn dynamic_names_take_a_literal_value_and_count_toward_the_size() {
     }
     // The line is kept as read, so that it writes back the same octets.
     let SectionStatus::Ready(section) =
-        read_section::<_, BytesMut, _>(&b"\x03\x80\x00\x05hello"[..], &table, 64, 4096).unwrap()
+        read_whole::<_, BytesMut, _>(&b"\x03\x80\x00\x05hello"[..], &table, 64, 4096).unwrap()
     else {
         panic!()
     };

@@ -19,13 +19,38 @@ use hatate_qpack::{
     field_line::{FieldLine, TableIndex, read_field_line},
     integer,
     section::{
-        DynamicEntry, DynamicTable, EmptyTable, Fields, PrefixError, Section, SectionPrefix,
-        SectionStatus, read_section, write_static_section,
+        DecodeSectionPrefixError, DynamicEntry, DynamicTable, EmptyTable, Fields, PrefixError,
+        Section, SectionPrefix, SectionStatus, read_section, write_static_section,
     },
 };
 use libfuzzer_sys::fuzz_target;
+use nitori_codec::host::DecodeHostExt as _;
 
 type Line<'a> = FieldLine<&'a [u8], BytesMut>;
+
+/// Why a section in memory could not be read.
+#[derive(Debug)]
+enum Failure {
+    /// The prefix could not be read from the octets.
+    Read,
+    /// The prefix does not stand for a count and a Base against the table.
+    Prefix(PrefixError),
+}
+
+/// A section in memory: its prefix read from the start of the octets, then
+/// the lines after it.
+fn read_whole<'t, 'a, T: DynamicTable>(
+    wire: &'a [u8],
+    table: &'t T,
+    literal: usize,
+    total: usize,
+) -> Result<SectionStatus<'t, &'a [u8], BytesMut, T>, Failure> {
+    let mut rest = wire;
+    let prefix = rest
+        .sync_decode_unpin::<SectionPrefix>()
+        .map_err(|_: DecodeSectionPrefixError<!>| Failure::Read)?;
+    read_section(prefix, rest, table, literal, total).map_err(Failure::Prefix)
+}
 
 /// A table from the input, with its entries in a plain vector.
 struct Table {
@@ -226,7 +251,7 @@ fn put_integer(wire: &mut Vec<u8>, flags: u8, prefix_bits: u32, value: u64) {
 /// Read `wire` as a section against `table`, and check what comes of it
 /// against an independent reading of the prefix and of each line.
 fn check(table: &Table, literal: usize, total: usize, wire: &[u8]) {
-    let result = read_section::<_, BytesMut, _>(wire, table, literal, total);
+    let result = read_whole(wire, table, literal, total);
     // The prefix as the integer codec reads it, which has its own target.
     let mut rest = wire;
     let mut parse = || {
@@ -242,14 +267,25 @@ fn check(table: &Table, literal: usize, total: usize, wire: &[u8]) {
             delta.value().get(),
         ))
     };
-    let Some((encoded, negative, delta)) = parse() else {
-        assert!(result.is_err());
+    let parsed = parse();
+    // The prefix read octet by octet agrees with the integer codec, and
+    // leaves the octets after it.
+    let mut after = wire;
+    let decoded = after.sync_decode_unpin::<SectionPrefix>();
+    let Some((encoded, negative, delta)) = parsed else {
+        assert!(decoded.is_err());
+        assert!(matches!(result, Err(Failure::Read)));
         return;
     };
+    let decoded = decoded.unwrap();
+    assert_eq!(decoded.encoded_insert_count().value().get(), encoded);
+    assert_eq!(decoded.is_negative(), negative);
+    assert_eq!(decoded.delta_base().value().get(), delta);
+    assert_eq!(after, rest);
     let Some(required) = expected_required(encoded, table) else {
         assert!(matches!(
             result,
-            Err(PrefixError::ImpossibleInsertCount { encoded_insert_count }) if encoded_insert_count == encoded
+            Err(Failure::Prefix(PrefixError::ImpossibleInsertCount { encoded_insert_count })) if encoded_insert_count == encoded
         ));
         return;
     };
@@ -259,7 +295,9 @@ fn check(table: &Table, literal: usize, total: usize, wire: &[u8]) {
         i128::from(required) + i128::from(delta)
     };
     let Ok(base) = u64::try_from(base) else {
-        let error = result.err().unwrap();
+        let Err(Failure::Prefix(error)) = result else {
+            panic!("a prefix that the table refuses was not refused");
+        };
         assert!(
             if negative {
                 matches!(error, PrefixError::NegativeBase { .. })
@@ -359,7 +397,7 @@ fn empty_mode(literal: usize, total: usize, body: &[u8]) {
     // section read completely writes back to its octets.
     if let Ok(SectionStatus::Ready(Section {
         prefix, mut fields, ..
-    })) = read_section::<_, BytesMut, _>(body, &EmptyTable, literal, total)
+    })) = read_whole(body, &EmptyTable, literal, total)
     {
         let mut lines = Vec::new();
         let mut complete = true;
@@ -389,7 +427,7 @@ fn empty_mode(literal: usize, total: usize, body: &[u8]) {
         required_insert_count,
         base,
         fields,
-    }) = read_section::<_, BytesMut, _>(wire.as_slice(), &EmptyTable, literal, total).unwrap()
+    }) = read_whole(wire.as_slice(), &EmptyTable, literal, total).unwrap()
     else {
         panic!("the empty table blocked a section");
     };

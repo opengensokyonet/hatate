@@ -14,7 +14,7 @@ use hatate_wire::{
     frame::{
         GoawayId, Http3FrameType, PushId,
         codec::{ReadFrameError, ReadFrameHeadError, UnexpectedFrameTypeError},
-        payload::PayloadError,
+        payload::{PayloadError, PayloadSource},
         push_promise::PushPromisePayload,
         set::FrameSetOn,
     },
@@ -25,11 +25,11 @@ use hatate_wire::{
         set::{Settings, SettingsOf},
     },
     stream::{
-        FrameStream, NextFrameError,
+        FrameStream, FrameStreamParts, FrameStreamState, NextFrameError,
         kind::{ControlStreamKind, PushStreamKind, RequestStreamKind, StreamKind},
     },
 };
-use nitori_call::{ReceiverAccess, call};
+use nitori_call::{AccessPlan, Lent, ProvideAccess, ReceiverAccess, call};
 use nitori_codec::{DecodeFrom as _, Encode as _, payload::Buffered};
 use nitori_io::{Read, Skip, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
@@ -989,4 +989,236 @@ fn a_failed_payload_skip_keeps_reporting_a_skip_failure() {
     ));
     assert_eq!(stream.frame().into_payload().remaining(), 1);
     assert_eq!(stream.into_io().input, b"b\x00\x01c");
+}
+
+/// The IO and the state of a split request stream, as a wrapper does: the
+/// state lends the access to the rest of the current payload on the IO.
+struct Split<A> {
+    io: A,
+    state: FrameStreamState<Parts, RequestStreamKind, ()>,
+}
+
+impl<A: ReceiverAccess> ProvideAccess for Split<A> {
+    type AccessFamily = PayloadSource<Lent<A::Family>>;
+    type Lentness = A::Lentness;
+
+    fn access_plan<'a>(
+        &'a mut self,
+    ) -> impl AccessPlan<'a, Family = Self::AccessFamily, Lentness = Self::Lentness> {
+        self.state.payload_access(&mut self.io)
+    }
+}
+
+/// What the state of a split stream says of a frame, and the bytes read of
+/// its payload.
+#[derive(Debug, PartialEq, Eq)]
+struct Reading {
+    ty: Ty,
+    length: u64,
+    remaining_at_start: u64,
+    payload: Vec<u8>,
+    remaining_after: u64,
+}
+
+/// Reads the frames of a request stream through a split stream: at most
+/// `take` bytes of each payload on the access the state lends, then
+/// [`FrameStreamState::advance`] on the IO.
+#[call(sync)]
+async fn split_walk<F>(io: &mut impl ReceiverAccess<Family = F>, take: usize) -> Vec<Reading>
+where
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+{
+    let stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Server)
+        .await
+        .unwrap()
+        .unwrap();
+    let FrameStreamParts { io, state } = stream.into_parts();
+    assert_eq!(state.role(), Role::Server);
+    let mut split = Split { io, state };
+    let mut readings = Vec::new();
+    loop {
+        let ty = ty(split.state.frame_type());
+        let length = split.state.length();
+        let remaining_at_start = split.state.remaining();
+        let payload = read_some(&mut split, take).await.unwrap();
+        readings.push(Reading {
+            ty,
+            length,
+            remaining_at_start,
+            payload,
+            remaining_after: split.state.remaining(),
+        });
+        if !split.state.advance(&mut split.io).await.unwrap() {
+            break;
+        }
+    }
+    // The end of the stream at a frame boundary: no frame, over and over;
+    // the state keeps the last frame, with nothing left of its payload.
+    for _ in 0..3 {
+        assert!(!split.state.advance(&mut split.io).await.unwrap());
+    }
+    assert_eq!(split.state.remaining(), 0);
+    assert_eq!(ty(split.state.frame_type()), readings.last().unwrap().ty);
+    assert!(read_some(&mut split, 8).await.unwrap().is_empty());
+    readings
+}
+
+#[test]
+fn a_split_stream_reads_frames_through_its_state_and_its_io() {
+    // HEADERS "abc"; a reserved type 0x21 with 4 bytes; DATA "hello"; an
+    // empty DATA.
+    let input = [
+        &[0x01, 0x03][..],
+        b"abc",
+        &[0x40, 0x21, 0x04],
+        b"wxyz",
+        &[0x00, 0x05],
+        b"hello",
+        &[0x00, 0x00],
+    ]
+    .concat();
+    let expected = |take: usize| {
+        let reading = |ty, payload: &[u8]| {
+            let payload = &payload[..payload.len().min(take)];
+            Reading {
+                ty,
+                length: 0,
+                remaining_at_start: 0,
+                payload: payload.to_vec(),
+                remaining_after: 0,
+            }
+        };
+        [
+            (h3(Http3FrameType::Headers), &b"abc"[..]),
+            (Ty::Reserved(0x21), b"wxyz"),
+            (h3(Http3FrameType::Data), b"hello"),
+            (h3(Http3FrameType::Data), b""),
+        ]
+        .map(|(ty, payload)| {
+            let length = payload.len() as u64;
+            let read = reading(ty, payload);
+            Reading {
+                length,
+                remaining_at_start: length,
+                remaining_after: length - read.payload.len() as u64,
+                ..read
+            }
+        })
+        .into_iter()
+        .collect::<Vec<_>>()
+    };
+    for take in [0, 2, 100] {
+        let mut access = &input[..];
+        assert_eq!(access.sync_split_walk_unpin(take), expected(take));
+        let mut dribbled = Dribble::new(&input, 1);
+        assert_eq!(run(dribbled.split_walk_unpin(take)).0, expected(take));
+    }
+}
+
+/// Reads one byte of the first payload on the access of a split stream,
+/// joins the parts, and goes on with the stream.
+#[call(sync)]
+async fn rejoined<F>(io: &mut impl ReceiverAccess<Family = F>) -> Vec<String>
+where
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+{
+    let stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Client)
+        .await
+        .unwrap()
+        .unwrap();
+    let FrameStreamParts { io, state } = stream.into_parts();
+    let mut split = Split { io, state };
+    let mut seen = vec![format!("{:?}", read_some(&mut split, 1).await.unwrap())];
+    let Split { io, state } = split;
+    let mut stream = FrameStream::from_parts(FrameStreamParts { io, state });
+    assert_eq!(stream.role(), Role::Client);
+    // The payload goes on where the access left it.
+    seen.push(format!(
+        "{:?}",
+        read_some(stream.frame().payload(), 8).await.unwrap()
+    ));
+    let mut frame = stream.next_frame().await.unwrap().unwrap();
+    seen.push(format!(
+        "{:?} {:?}",
+        ty(frame.frame_type()),
+        read_some(frame.payload(), 8).await.unwrap()
+    ));
+    assert!(stream.next_frame().await.unwrap().is_none());
+    seen
+}
+
+#[test]
+fn parts_join_into_a_stream_that_goes_on_where_they_left_off() {
+    let input = [&[0x01, 0x03][..], b"abc", &[0x00, 0x02], b"de"].concat();
+    let expected = [
+        "[97]".to_owned(),
+        "[98, 99]".to_owned(),
+        format!("{:?} [100, 101]", h3(Http3FrameType::Data)),
+    ];
+    let mut access = &input[..];
+    assert_eq!(access.sync_rejoined_unpin(), expected);
+    let mut dribbled = Dribble::new(&input, 1);
+    assert_eq!(run(dribbled.rejoined_unpin()).0, expected);
+}
+
+/// Polls `advance` of a state `polls` times, which must all be pending, and
+/// drops it; then calls it again twice. Returns the two outcomes, and the
+/// type and remaining payload of the frame the state kept.
+#[call(sync)]
+async fn advance_dropped<F>(
+    io: &mut impl ReceiverAccess<Family = F>,
+    polls: usize,
+) -> (Vec<String>, Ty, u64)
+where
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+{
+    use core::{future::poll_fn, pin::pin, task::Poll};
+    let stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Server)
+        .await
+        .unwrap()
+        .unwrap();
+    let FrameStreamParts { mut io, mut state } = stream.into_parts();
+    {
+        let mut call = pin!(state.advance(&mut io));
+        for _ in 0..polls {
+            let polled = poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+            assert!(polled.is_pending(), "the call was meant to be suspended");
+        }
+    }
+    let mut outcomes = Vec::new();
+    for _ in 0..2 {
+        outcomes.push(match state.advance(&mut io).await {
+            Ok(true) => format!("frame {} {}", state.length(), state.remaining()),
+            Ok(false) => "end".to_owned(),
+            Err(NextFrameError::Interrupted) => "interrupted".to_owned(),
+            Err(_) => "failed".to_owned(),
+        });
+    }
+    (outcomes, ty(state.frame_type()), state.remaining())
+}
+
+#[test]
+fn a_state_whose_head_was_begun_and_dropped_is_interrupted() {
+    // An empty DATA frame, then the head of another with a two-byte
+    // Length, of which the call reads one byte before it is dropped. The
+    // host answers `Pending` before every read, so each of the two polls
+    // goes as far as the next read.
+    let input = [0x00, 0x00, 0x00, 0x40, 0x01, b'x'];
+    let mut host = Dribble::new(&input, 1);
+    let (outcomes, ty, remaining) = run(host.advance_dropped_unpin(2)).0;
+    assert_eq!(outcomes, ["interrupted", "interrupted"]);
+    // The state kept the frame it had.
+    assert_eq!(ty, h3(Http3FrameType::Data));
+    assert_eq!(remaining, 0);
+}
+
+#[test]
+fn a_state_whose_head_was_not_begun_and_dropped_reads_it_again() {
+    // One poll: the host answers `Pending` before it gives the first byte.
+    let input = [0x00, 0x01, b'a', 0x00, 0x02, b'b', b'c'];
+    let mut host = Dribble::new(&input, 1);
+    let (outcomes, ty, remaining) = run(host.advance_dropped_unpin(1)).0;
+    assert_eq!(outcomes, ["frame 2 2", "end"]);
+    assert_eq!(ty, h3(Http3FrameType::Data));
+    assert_eq!(remaining, 0);
 }

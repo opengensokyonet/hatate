@@ -4,7 +4,7 @@
 
 use super::{
     ConnectionSpecificFieldSnafu, DecodeHeadError, Decoded, DuplicatePseudoHeaderSnafu,
-    InvalidFieldNameSnafu, InvalidFieldValueSnafu, MalformedError, PrefixSnafu,
+    InvalidFieldNameSnafu, InvalidFieldValueSnafu, MalformedError, PrefixReadSnafu, PrefixSnafu,
     PseudoHeaderAfterFieldSnafu, PseudoHeaderInTrailersSnafu, RequestPseudoHeaderInResponseSnafu,
     ResponsePseudoHeaderInRequestSnafu, UnknownPseudoHeaderSnafu, UppercaseFieldNameSnafu,
 };
@@ -20,6 +20,7 @@ use hatate_qpack::static_table::{ENTRIES, Index};
 use hatate_qpack::string_literal::StringLiteral;
 use iku_semantics::connection::is_connection_specific;
 use iku_semantics::field::{FieldName, FieldSection, FieldValue};
+use nitori_codec::host::DecodeHostExt as _;
 use snafu::ResultExt;
 
 /// What a field section is the head or the trailers of, which decides the
@@ -109,24 +110,32 @@ pub(super) struct Section {
 /// entries the table has not received is [blocked](Decoded::Blocked), and no
 /// line of it is read.
 pub(super) fn read_section(
-    payload: Bytes,
+    mut payload: Bytes,
     maximum_size: usize,
     kind: MessageKind,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<Section>, DecodeHeadError> {
-    let section =
-        match read_qpack_section::<_, Vec<u8>, _>(payload, table, maximum_size, maximum_size)
-            .context(PrefixSnafu)?
-        {
-            SectionStatus::Ready(section) => section,
-            SectionStatus::Blocked {
+    let prefix = payload
+        .sync_decode_unpin::<SectionPrefix>()
+        .context(PrefixReadSnafu)?;
+    let section = match read_qpack_section::<_, Vec<u8>, _>(
+        prefix,
+        payload,
+        table,
+        maximum_size,
+        maximum_size,
+    )
+    .context(PrefixSnafu)?
+    {
+        SectionStatus::Ready(section) => section,
+        SectionStatus::Blocked {
+            required_insert_count,
+        } => {
+            return Ok(Decoded::Blocked {
                 required_insert_count,
-            } => {
-                return Ok(Decoded::Blocked {
-                    required_insert_count,
-                });
-            }
-        };
+            });
+        }
+    };
     let required_insert_count = section.required_insert_count;
     let mut pseudo = PseudoHeaders::default();
     let mut fields = FieldSection::new();

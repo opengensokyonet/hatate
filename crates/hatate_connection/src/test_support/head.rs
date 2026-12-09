@@ -81,7 +81,7 @@ pub enum HeadOutcome {
 impl From<&DecodeHeadError> for HeadFailure {
     fn from(error: &DecodeHeadError) -> Self {
         match error {
-            DecodeHeadError::Prefix { .. } => Self::Prefix,
+            DecodeHeadError::PrefixRead { .. } | DecodeHeadError::Prefix { .. } => Self::Prefix,
             DecodeHeadError::FieldLine { .. } => Self::FieldLine,
             DecodeHeadError::InvalidReference { .. } => Self::InvalidReference,
             DecodeHeadError::TooLarge => Self::TooLarge,

@@ -6,13 +6,13 @@ use crate::{
     frame::{
         Frame, FrameType,
         codec::{ReadFrameHeadError, check_frame_type, read_length, read_type},
-        payload::{FramePayload, PayloadError, PayloadLimit},
+        payload::{FramePayload, PayloadError, PayloadLimit, PayloadSource},
         set::FrameSetOn,
     },
 };
 use core::marker::PhantomData;
 use hatate_qpack::progress::{Progress, TrackProgress};
-use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
+use nitori_call::{AccessMode, AccessOperation, AccessPlan, Lent, ReceiverAccess};
 use nitori_codec::staged::MapIo;
 use nitori_io::{Combine, Infinite, Min, Read, Skip, Value};
 use sakuya_var_int::{VarInt, VarIntField};
@@ -34,6 +34,12 @@ use snafu::Snafu;
 /// the next head. A stream whose next head was begun but not read whole,
 /// because the call was dropped, failed or the head was rejected, is
 /// interrupted and is abandoned. [`into_io`](Self::into_io) gives the IO back.
+///
+/// [`into_parts`](Self::into_parts) splits the stream into the IO and the
+/// [`FrameStreamState`], which reads the frames on any IO it is given, and
+/// [`from_parts`](Self::from_parts) joins them again. The split lets a
+/// wrapper around the IO own the state and lend both to the code that reads
+/// a payload.
 #[derive(MapIo)]
 #[map_io(I)]
 pub struct FrameStream<L: FrameSetOn<K>, K: StreamKind, I, M = ()> {
@@ -41,12 +47,58 @@ pub struct FrameStream<L: FrameSetOn<K>, K: StreamKind, I, M = ()> {
     state: FrameStreamState<L, K, M>,
 }
 
-struct FrameStreamState<L: FrameSetOn<K>, K: StreamKind, M> {
+/// The position of a [`FrameStream`] in its stream, without the IO: the
+/// role of this endpoint, the head of the current frame, and what is left of
+/// its payload.
+///
+/// A state is made by [`FrameStream::into_parts`] and goes back to a stream
+/// by [`FrameStream::from_parts`]. It reads on the IO it is given, which must
+/// be the IO it was split from, at the place the state left it. Every
+/// method that reads takes the IO by `&mut`.
+///
+/// - [`advance`](Self::advance) skips what is left of the current payload
+///   and reads the next frame head, as
+///   [`FrameStream::next_frame`] does, with the same checks of the frame
+///   type for the stream kind and the role ([RFC 9114 §7.2]), the same
+///   resumption of an interrupted skip and the same interruption of a head
+///   begun and not read whole.
+/// - [`payload_access`](Self::payload_access) gives access to the rest of the
+///   current payload.
+///
+/// [RFC 9114 §7.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2
+pub struct FrameStreamState<L: FrameSetOn<K>, K: StreamKind, M> {
     role: Role,
     head: Head<L, K, M>,
     limit: PayloadLimit,
     next_head: NextHead,
     marker: PhantomData<fn() -> (L, K)>,
+}
+
+/// The two halves of a [`FrameStream`]: the IO it reads, and its
+/// [`FrameStreamState`].
+///
+/// Made by [`FrameStream::into_parts`]; [`FrameStream::from_parts`] joins
+/// them again. The state must be joined with the IO it was split from, or
+/// with the same stream behind another handle, and not changed in between
+/// except through the state's own methods.
+pub struct FrameStreamParts<L: FrameSetOn<K>, K: StreamKind, I, M = ()> {
+    /// The receiver or access the stream reads.
+    pub io: I,
+    /// The current frame and the progress through it.
+    pub state: FrameStreamState<L, K, M>,
+}
+
+impl<L: FrameSetOn<K>, K: StreamKind, I: core::fmt::Debug, M: core::fmt::Debug> core::fmt::Debug
+    for FrameStreamParts<L, K, I, M>
+where
+    L::FrameType: core::fmt::Debug,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FrameStreamParts")
+            .field("io", &self.io)
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -218,17 +270,35 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
 
 impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
     pub(super) fn frame_type(&self) -> FrameType<L::FrameType> {
-        self.state.head.frame_type()
+        self.state.frame_type()
     }
 
     /// The role of this endpoint, which receives the frames.
     pub const fn role(&self) -> Role {
-        self.state.role
+        self.state.role()
     }
 
     /// The receiver or access, giving up the stream, wherever it is.
     pub fn into_io(self) -> I {
         self.io
+    }
+
+    /// Splits the stream into the IO and the state of the frames, to read
+    /// them apart ([`FrameStreamState`]).
+    pub fn into_parts(self) -> FrameStreamParts<L, K, I, M> {
+        FrameStreamParts {
+            io: self.io,
+            state: self.state,
+        }
+    }
+
+    /// Joins the IO and the state of a stream split by
+    /// [`into_parts`](Self::into_parts).
+    pub fn from_parts(parts: FrameStreamParts<L, K, I, M>) -> Self {
+        Self {
+            io: parts.io,
+            state: parts.state,
+        }
     }
 
     pub(super) async fn advance_with<'s, How: AccessMode, O>(
@@ -371,9 +441,61 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
     }
 }
 
+impl<L: FrameSetOn<K>, K: StreamKind, M> FrameStreamState<L, K, M> {
+    /// The type of the current frame.
+    pub fn frame_type(&self) -> FrameType<L::FrameType> {
+        self.head.frame_type()
+    }
+
+    /// The Length of the current frame, in bytes of its payload.
+    pub fn length(&self) -> u64 {
+        self.head.length().get().get()
+    }
+
+    /// The bytes of the payload of the current frame that are not read or
+    /// skipped yet.
+    pub const fn remaining(&self) -> u64 {
+        self.limit.remaining()
+    }
+
+    /// The role of this endpoint, which receives the frames.
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
+    /// Access to the rest of the payload of the current frame on `io`:
+    /// reads and skips end at the end of the payload, which this state keeps
+    /// count of, so whoever consumes the access cannot read the next frame.
+    ///
+    /// The access reads and skips as `io` does, and reports its exact
+    /// remaining length; a stream that ends inside the payload is a
+    /// truncated frame ([`PayloadError::Truncated`]). It also keeps the
+    /// record of the [`Whole`](nitori_codec::Whole) values read from the
+    /// payload.
+    pub fn payload_access<'a, A: ReceiverAccess>(
+        &'a mut self,
+        io: &'a mut A,
+    ) -> impl AccessPlan<'a, Family = PayloadSource<Lent<A::Family>>, Lentness = A::Lentness> {
+        self.limit.access_plan(io)
+    }
+}
+
 impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K, M> {
-    /// Moves to the next frame; `false` at the end of the stream.
-    async fn advance<A>(
+    /// Skips what is left of the current payload on `io` and reads the next
+    /// frame head, which becomes the current one. Returns whether there is
+    /// a next frame, or `false` if the stream ended at the frame boundary;
+    /// every later call returns `false` too.
+    ///
+    /// The call is cancellation safe as [`FrameStream::next_frame`] is:
+    /// skipping resumes where it stopped, and so does a call dropped or
+    /// failing before it read any byte of the next head. A head begun and not
+    /// read whole, or rejected, interrupts the state ([`NextFrameError::Interrupted`]).
+    ///
+    /// # Errors
+    ///
+    /// [`NextFrameError`]; its [`ErrorCodeOf::error_code`] gives the
+    /// connection error the failure calls for, if any.
+    pub async fn advance<A>(
         &mut self,
         io: &mut A,
     ) -> Result<bool, NextFrameError<<A::Family as Read>::Error>>
@@ -410,31 +532,51 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
     }
 }
 
+impl<L: FrameSetOn<K>, K: StreamKind, M: core::fmt::Debug> core::fmt::Debug
+    for FrameStreamState<L, K, M>
+where
+    L::FrameType: core::fmt::Debug,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.fmt_as("FrameStreamState", f)
+    }
+}
+
+impl<L: FrameSetOn<K>, K: StreamKind, M: core::fmt::Debug> FrameStreamState<L, K, M>
+where
+    L::FrameType: core::fmt::Debug,
+{
+    /// Writes the state as a struct of the given name.
+    fn fmt_as(&self, name: &str, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct(name)
+            .field("role", &self.role)
+            .field(
+                "type",
+                &Value {
+                    value: self.head.r#type(),
+                    metadata: self.head.type_metadata(),
+                },
+            )
+            .field(
+                "length",
+                &Value {
+                    value: self.head.length(),
+                    metadata: self.head.length_metadata(),
+                },
+            )
+            .field("payload", &self.limit)
+            .field("next_head", &self.next_head)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<L: FrameSetOn<K>, K: StreamKind, I, M: core::fmt::Debug> core::fmt::Debug
     for FrameStream<L, K, I, M>
 where
     L::FrameType: core::fmt::Debug,
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("FrameStream")
-            .field("role", &self.state.role)
-            .field(
-                "type",
-                &Value {
-                    value: self.state.head.r#type(),
-                    metadata: self.state.head.type_metadata(),
-                },
-            )
-            .field(
-                "length",
-                &Value {
-                    value: self.state.head.length(),
-                    metadata: self.state.head.length_metadata(),
-                },
-            )
-            .field("payload", &self.state.limit)
-            .field("next_head", &self.state.next_head)
-            .finish_non_exhaustive()
+        self.state.fmt_as("FrameStream", f)
     }
 }
 
