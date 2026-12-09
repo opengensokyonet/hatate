@@ -13,7 +13,7 @@ use core::{
     task::{Context, Poll},
 };
 use frunk_core::{HList, coproduct::Coproduct};
-use hatate_wire::test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError};
+use hatate_wire::test_support::{BorrowedFrames, PacedSlice, PacedSliceError};
 use hatate_wire::{
     Part, Role,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -34,7 +34,7 @@ use hatate_wire_qpack::stream::{
     CriticalStream, CriticalStreamError, QpackDecoderStream, QpackEncoderStream,
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, Poison};
+use nitori_codec::DecodeFrom;
 use nitori_io::{Value, prelude::*};
 use sakuya_var_int::VarIntField;
 
@@ -306,7 +306,7 @@ enum Then {
 /// frame cannot be read, else of the failure of `then`.
 #[call(sync)]
 async fn control_failure<
-    F: Poison + Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -368,10 +368,10 @@ async fn control_failure<
 }
 
 fn control(wire: &[u8], then: Then) -> Option<ErrorCode> {
-    let mut input = RecordedSlice::new(wire);
+    let mut input = PacedSlice::new(wire);
     let code = input.sync_control_failure_unpin(then);
     // The same, a byte at a time with a suspension before each read.
-    let mut dribbled = RecordedSlice::dribbling(wire, 1);
+    let mut dribbled = PacedSlice::dribbling(wire, 1);
     let (again, _) = run(dribbled.control_failure_unpin(then));
     assert_eq!(code, again, "{wire:?}");
     code
@@ -460,8 +460,7 @@ fn the_control_stream_ending_before_its_first_frame_is_closed() {
 /// and gives the code of the failure.
 #[call(sync)]
 async fn encoder_failure<
-    F: Poison
-        + Read<Error = RecordedSliceError, Metadata = ()>
+    F: Read<Error = PacedSliceError, Metadata = ()>
         + ReadChunk<Metadata = ()>
         + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
@@ -477,9 +476,9 @@ async fn encoder_failure<
 }
 
 fn encoder(wire: &[u8]) -> Option<ErrorCode> {
-    let mut input = RecordedSlice::new(wire);
+    let mut input = PacedSlice::new(wire);
     let code = input.sync_encoder_failure_unpin();
-    let mut dribbled = RecordedSlice::dribbling(wire, 1);
+    let mut dribbled = PacedSlice::dribbling(wire, 1);
     let (again, _) = run(dribbled.encoder_failure_unpin());
     assert_eq!(code, again, "{wire:?}");
     code
@@ -554,7 +553,7 @@ fn the_encoder_stream_ending_in_a_value_is_closed() {
 /// Reads the decoder stream's instructions until one fails.
 #[call(sync)]
 async fn decoder_failure<
-    F: Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -583,13 +582,13 @@ fn the_decoder_stream_ending_is_closed_at_a_boundary_and_inside_a_number() {
         (&[0xff], 0),
         (&[0x05, 0x3f, 0x80], 1),
     ] {
-        let mut input = RecordedSlice::new(wire);
+        let mut input = PacedSlice::new(wire);
         assert_eq!(
             input.sync_decoder_failure_unpin(),
             (whole, CLOSED),
             "{wire:?}"
         );
-        let mut dribbled = RecordedSlice::dribbling(wire, 1);
+        let mut dribbled = PacedSlice::dribbling(wire, 1);
         let (found, _) = run(dribbled.decoder_failure_unpin());
         assert_eq!(found, (whole, CLOSED), "{wire:?}");
     }
@@ -602,7 +601,7 @@ fn the_decoder_stream_ending_is_closed_at_a_boundary_and_inside_a_number() {
 /// `count` frames, or the code of the failure.
 #[call(sync)]
 async fn request_ends<
-    F: Poison + Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -625,7 +624,7 @@ async fn request_ends<
 
 #[call(sync)]
 async fn push_ends<
-    F: Poison + Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -667,10 +666,10 @@ async fn push_ends<
 fn a_request_stream_keeps_its_end() {
     // HEADERS with an empty payload and DATA with one byte, then the end.
     let wire = [0x01, 0x00, 0x00, 0x01, 0xaa];
-    let mut input = RecordedSlice::new(&wire);
+    let mut input = PacedSlice::new(&wire);
     assert_eq!(input.sync_request_ends_unpin(), Ok(2));
     // No frame at all.
-    let mut input = RecordedSlice::new(&[]);
+    let mut input = PacedSlice::new(&[]);
     assert_eq!(input.sync_request_ends_unpin(), Ok(0));
     // Cut in a payload that is skipped, and in the head of the next frame.
     for wire in [
@@ -678,7 +677,7 @@ fn a_request_stream_keeps_its_end() {
         &[0x01, 0x00, 0x00, 0x05],
         &[0x01, 0x00, 0x40],
     ] {
-        let mut input = RecordedSlice::new(wire);
+        let mut input = PacedSlice::new(wire);
         assert_eq!(
             input.sync_request_ends_unpin(),
             Err(Some(ErrorCode::H3_FRAME_ERROR)),
@@ -691,14 +690,14 @@ fn a_request_stream_keeps_its_end() {
 fn a_push_stream_keeps_its_end() {
     // Type 0x01, Push ID 0, a HEADERS frame and a DATA frame, then the end.
     let wire = [0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0xaa];
-    let mut input = RecordedSlice::new(&wire);
+    let mut input = PacedSlice::new(&wire);
     assert_eq!(input.sync_push_ends_unpin(), Ok(2));
     for wire in [
         &[0x01, 0x00, 0x01, 0x02, 0xaa][..],
         &[0x01, 0x00, 0x01, 0x00, 0x00],
         &[0x01, 0x00, 0x01, 0x00, 0x40],
     ] {
-        let mut input = RecordedSlice::new(wire);
+        let mut input = PacedSlice::new(wire);
         assert_eq!(
             input.sync_push_ends_unpin(),
             Err(Some(ErrorCode::H3_FRAME_ERROR)),

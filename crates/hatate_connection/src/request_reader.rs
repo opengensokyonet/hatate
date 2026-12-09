@@ -33,10 +33,12 @@ use bytes::Bytes;
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
-    stream::{FrameStream, FrameStreamParts, kind::RequestStreamKind},
+    poisonable::Poisonable,
+    stream::{FrameStream, FrameStreamParts, ReadFirstFrameError, kind::RequestStreamKind},
 };
 use iku_semantics::{head::ResponseHead, method::Method, status::StatusClass};
 use nitori_call::OnReceiver;
+use nitori_codec::staged::MapIo;
 
 pub use error::ReadRequestStreamError;
 pub use frame::{Data, DataPayload, ReceivedRequestFrame, RequestStreamFrame};
@@ -56,6 +58,21 @@ use crate::{
 use content::{Content, request_content, response_content};
 use input::{Head, HeadFailure, Input, next_head};
 use section::{SectionFault, read_section};
+
+/// The receiving end of a request stream that its reader gave up
+/// ([`RequestStreamReader::into_stream`]), over the stream `R` of the QUIC
+/// layer.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the application matches it as soon as it is given; boxing the frames would allocate for each"
+)]
+pub enum ReleasedReceiveStream<R> {
+    /// The reader had read nothing: the stream as the layer gave it.
+    Unread(R),
+    /// The reader was at a frame: the frames of the stream, read from the
+    /// next head on with the poison state the heads are read on.
+    Frames(FrameStream<Parts, RequestStreamKind, R, ()>),
+}
 
 /// Where a reader is in the frames of the message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +122,9 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// are read from the reader. A server reads the head of the request, the
 /// DATA frames, and the trailers; a client reads the informational
 /// responses, the final response, the DATA frames and the trailers. The
-/// stream ending at a frame boundary is `None`.
+/// stream ending at a frame boundary after the head is `None`; before it, in
+/// a request that has no frame or a response that has no final one, it is
+/// [`ReadRequestStreamError::Incomplete`].
 ///
 /// # Checks
 ///
@@ -241,7 +260,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         receive: <S::Layer as QuicLayer>::ReceiveStream,
     ) -> Self {
         let io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), stop_on_drop(role));
-        Self::with_input(shared, id, role, Input::Unread(io))
+        Self::with_input(shared, id, role, Input::Unread(Poisonable::new(io)))
     }
 
     fn with_input(shared: S, id: StreamId, role: Role, input: Input<S::Layer>) -> Self {
@@ -278,7 +297,10 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     }
 
     /// The next frame of the message, or `None` when the stream ended at a
-    /// frame boundary, which it does for good ([RFC 9114 §4.1]).
+    /// frame boundary after the head, which it does for good ([RFC 9114
+    /// §4.1]). A stream that ended before the head is complete is an error
+    /// ([`ReadRequestStreamError::Incomplete`]), and the reader reads no
+    /// more; the sending end of the stream is not touched.
     ///
     /// A HEADERS frame is given decoded; a DATA frame is given with its
     /// payload, which borrows the reader and is read from it. What is left of
@@ -324,28 +346,32 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         self.cancellation.cancel_now();
     }
 
-    /// Gives the frames of the stream up for the raw stream, which the
-    /// connection no longer reads: the stream at the frame the reader is at,
-    /// with what is left of its payload. The peer's QPACK encoder is told
-    /// that this endpoint no longer reads the stream, and so is not the one
-    /// to acknowledge what comes on it.
+    /// Gives the receiving end of the stream up, which the connection no
+    /// longer reads: the raw stream if the reader has read nothing of it, and
+    /// the stream at the frame the reader is at, with what is left of its
+    /// payload, if it has ([`ReleasedReceiveStream`]). The peer's QPACK encoder is
+    /// told that this endpoint no longer reads the stream, and so is not the
+    /// one to acknowledge what comes on it. The peer is not stopped.
     ///
     /// It is `None` when the reader has no stream any more: it was stopped,
-    /// or it failed, or the stream ended. It is also `None` for the reader of
-    /// a client that has not read the first frame: there are no frames yet
-    /// to give the stream at, and the stream is given up as when the reader
-    /// is dropped, which stops the peer.
-    pub fn into_frame_stream(
+    /// or it failed, or the stream ended.
+    pub fn into_stream(
         mut self,
-    ) -> Option<FrameStream<Parts, RequestStreamKind, <S::Layer as QuicLayer>::ReceiveStream, ()>>
-    {
+    ) -> Option<ReleasedReceiveStream<<S::Layer as QuicLayer>::ReceiveStream>> {
         self.cancellation.cancel_now();
-        let frames = self.input.take_frames()?;
-        let FrameStreamParts { io, state } = frames.into_parts();
-        Some(FrameStream::from_parts(FrameStreamParts {
-            io: io.into_stream(),
-            state,
-        }))
+        match core::mem::replace(&mut self.input, Input::Gone) {
+            Input::Unread(io) => Some(ReleasedReceiveStream::Unread(io.into_inner().into_stream())),
+            Input::First(frames) | Input::Frames(frames) => {
+                let FrameStreamParts { io, state } = frames.into_parts();
+                Some(ReleasedReceiveStream::Frames(FrameStream::from_parts(
+                    FrameStreamParts {
+                        io: io.map_io(StoppedOnDrop::into_stream),
+                        state,
+                    },
+                )))
+            }
+            Input::Gone => None,
+        }
     }
 
     /// Whether this endpoint sent SETTINGS_ENABLE_CONNECT_PROTOCOL, so that
@@ -414,11 +440,9 @@ impl<S: SharedConnection> RequestStreamReader<S> {
                 self.input = Input::First(FrameStream::from_parts(FrameStreamParts { io, state }));
                 Ok(true)
             }
-            Ok(None) => {
-                self.input = Input::Gone;
-                Ok(false)
-            }
-            Err(error) if input::head_refused(&error) => Err(self.interrupted()),
+            // The stream ended: `end` gives the stream up as one that is done.
+            Ok(None) => Ok(false),
+            Err(ReadFirstFrameError::Refused { .. }) => Err(self.interrupted()),
             Err(error) => {
                 self.input = Input::Gone;
                 Err(match error.error_code() {
@@ -558,7 +582,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         Ok(Step::Headers(trailer_headers(fields)))
     }
 
-    /// The stream ended at a frame boundary.
+    /// The stream ended at a frame boundary: all was well after the head of
+    /// the message, and the message is incomplete before it.
     fn end(&mut self) -> Result<Step, ReadRequestStreamError> {
         self.cancellation.disarm();
         if let Some(io) = self.input.take_io() {
@@ -567,11 +592,18 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         let content = self.content;
         let received = self.received;
         let was = self.stage;
+        if was == Stage::Head {
+            // The stream ended before the head of the message: nothing is
+            // sent to the peer, and the sending end is left to the
+            // application.
+            self.stage = Stage::Failed;
+            return Err(ReadRequestStreamError::Incomplete);
+        }
         self.stage = Stage::Ended;
         match content {
             Content::Message {
                 announced: Some(announced),
-            } if was != Stage::Head && announced != received => {
+            } if announced != received => {
                 self.stage = Stage::Failed;
                 Err(ReadRequestStreamError::Malformed {
                     source: MalformedMessageError::new(MalformedError::ContentLengthMismatch {

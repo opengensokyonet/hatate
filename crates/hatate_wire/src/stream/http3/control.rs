@@ -7,12 +7,13 @@ use crate::{
         payload::{FramePayload, PayloadLimit},
         set::FrameSetOn,
     },
+    poisonable::{Poisonable, PoisonableSource},
     registry::ClaimedValue,
     stream::{NextFrame, NextFrameError, NextKnownFrame, kind::ControlStreamKind},
     stream_type::Http3StreamType,
 };
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
-use nitori_codec::{Poison, staged::MapIo};
+use nitori_codec::staged::MapIo;
 use nitori_io::{Combine, Infinite, Min, Read, Skip};
 use sakuya_var_int::VarInt;
 use snafu::{ResultExt, Snafu};
@@ -111,20 +112,14 @@ pub struct NextControlFrame<'s, L: FrameSetOn<ControlStreamKind>, M> {
     frames: NextFrame<'s, L, ControlStreamKind, M>,
 }
 
-impl<L, A, M, E> AccessOperation<A> for NextControlFrame<'_, L, M>
+impl<L, A, G, M, E> AccessOperation<A> for NextControlFrame<'_, L, M>
 where
     L: FrameSetOn<ControlStreamKind>,
-    A: ReceiverAccess<
-        Family: Poison
-                    + Skip<
-            Count: Clone + Min<u64, Output = u64>,
-            Metadata = M,
-            Error = CriticalStreamError<E>,
-        >,
-    >,
+    A: ReceiverAccess<Family = PoisonableSource<G>>,
+    G: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M, Error = CriticalStreamError<E>>,
     M: Combine + Unpin,
-    u64: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
-    Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
+    u64: Min<G::Count, Output = G::Count>,
+    Infinite: Min<G::Count, Output = G::Count>,
 {
     type Output = Result<(), ControlStreamError<CriticalStreamError<E>>>;
 
@@ -144,20 +139,14 @@ pub struct NextKnownControlFrame<'s, L: FrameSetOn<ControlStreamKind>, M> {
     frames: NextKnownFrame<'s, L, ControlStreamKind, M>,
 }
 
-impl<L, A, M, E> AccessOperation<A> for NextKnownControlFrame<'_, L, M>
+impl<L, A, G, M, E> AccessOperation<A> for NextKnownControlFrame<'_, L, M>
 where
     L: FrameSetOn<ControlStreamKind>,
-    A: ReceiverAccess<
-        Family: Poison
-                    + Skip<
-            Count: Clone + Min<u64, Output = u64>,
-            Metadata = M,
-            Error = CriticalStreamError<E>,
-        >,
-    >,
+    A: ReceiverAccess<Family = PoisonableSource<G>>,
+    G: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M, Error = CriticalStreamError<E>>,
     M: Combine + Unpin,
-    u64: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
-    Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
+    u64: Min<G::Count, Output = G::Count>,
+    Infinite: Min<G::Count, Output = G::Count>,
 {
     type Output = Result<(), ControlStreamError<CriticalStreamError<E>>>;
 
@@ -198,7 +187,7 @@ impl<L: FrameSetOn<ControlStreamKind>, I, M: Clone> ControlStream<L, I, M> {
     ) -> Result<ControlFrame<'_, L, I, M>, ControlStreamError<CriticalStreamError<E>>>
     where
         for<'a> NextControlFrame<'a, L, M>: AccessOperation<
-                CriticalStream<I>,
+                Poisonable<CriticalStream<I>>,
                 How,
                 Output = Result<(), ControlStreamError<CriticalStreamError<E>>>,
             >,
@@ -220,7 +209,7 @@ impl<L: FrameSetOn<ControlStreamKind>, I, M: Clone> ControlStream<L, I, M> {
     ) -> Result<ControlFrame<'_, L, I, M>, ControlStreamError<CriticalStreamError<E>>>
     where
         for<'a> NextKnownControlFrame<'a, L, M>: AccessOperation<
-                CriticalStream<I>,
+                Poisonable<CriticalStream<I>>,
                 How,
                 Output = Result<(), ControlStreamError<CriticalStreamError<E>>>,
             >,
@@ -250,9 +239,7 @@ impl<L: FrameSetOn<ControlStreamKind>, I, M> TypedStream for ControlStream<L, I,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Part, Role, frame::GoawayId, stream::FrameStreamParts, test_support::RecordedSlice,
-    };
+    use crate::{Part, Role, frame::GoawayId, stream::FrameStreamParts, test_support::PacedSlice};
     use frunk_core::HList;
     use nitori_call::__private::run_sync;
     use nitori_io::Value;
@@ -263,7 +250,7 @@ mod tests {
         type Parts = HList![Part];
         // SETTINGS, a reserved frame, GOAWAY 4, then EOF.
         let bytes = [0x04, 0x00, 0x21, 0x01, 0xaa, 0x07, 0x01, 0x04];
-        let mut io = CriticalStream::new(RecordedSlice::new(&bytes));
+        let mut io = Poisonable::new(CriticalStream::new(PacedSlice::new(&bytes)));
         let state = run_sync(FrameStream::<Parts, ControlStreamKind, _>::read(
             &mut io,
             Role::Client,

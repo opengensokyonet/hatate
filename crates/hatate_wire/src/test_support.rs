@@ -1,17 +1,20 @@
-//! An in-memory source of bytes that keeps the record of the [`Whole`]
-//! values read from it, for tests of the code that reads frames.
+//! An in-memory source of bytes for tests of the code that reads frames, and
+//! the reading of the first frame of a stream that a test borrows.
 //!
-//! The frames of a stream are read as [`Whole`] values on a resource whose
-//! family is [`Poison`]: [`RecordedSlice`] is such a resource. It gives its
-//! bytes whole or a few at a time, as the test needs. [`BorrowedFrames`]
-//! reads the first frame of a stream that a test borrows from its source.
+//! [`PacedSlice`] gives its bytes whole or a few at a time, as the test needs,
+//! and can fail once. It is not poisonable by the [`Whole`] values read from
+//! it: the frame stream keeps its own poison state ([`Poisonable`]). [`BorrowedFrames`] reads the
+//! first frame of a stream that a test borrows from its source.
 //!
 //! [`Whole`]: nitori_codec::Whole
 use crate::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{codec::ReadFrameHeadError, set::FrameSetOn},
-    stream::{FrameStream, FrameStreamParts, FrameStreamState, ReadFrameStream, kind::StreamKind},
+    poisonable::Poisonable,
+    stream::{
+        FrameStream, FrameStreamState, ReadFirstFrameError, ReadFrameStream, kind::StreamKind,
+    },
 };
 use bytes::BufMut;
 use core::{
@@ -21,38 +24,26 @@ use core::{
     task::{Context, Poll},
 };
 use nitori_call::{AccessMode, AccessOperation};
-use nitori_codec::{Poison, PoisonError, PoisonState};
 use nitori_io::{AtEnd, ChunkSegment, ExactLen, Min, Read, ReadChunk, ReadSegment, Skip};
 use snafu::Snafu;
 
-/// Why a read of a [`RecordedSlice`] failed.
+/// Why a read of a [`PacedSlice`] failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-pub enum RecordedSliceError {
-    /// The failure that [`failing_at`](RecordedSlice::failing_at) asked for.
+pub enum PacedSliceError {
+    /// The failure that [`failing_at`](PacedSlice::failing_at) asked for.
     #[snafu(display("the source failed where it was asked to"))]
     Failed,
-    /// A [`Whole`] value stopped midway on the source, or failed after it
-    /// moved bytes: the source refuses the read.
-    ///
-    /// [`Whole`]: nitori_codec::Whole
-    #[snafu(display("the source refused the read"))]
-    Refused {
-        /// Why the source refused.
-        source: PoisonError,
-    },
 }
 
-/// A source has no code of its own, whether it failed or refused.
-impl ErrorCodeOf<ErrorCode> for RecordedSliceError {
+/// A source has no code of its own.
+impl ErrorCodeOf<ErrorCode> for PacedSliceError {
     fn error_code(&self) -> Option<ErrorCode> {
         None
     }
 }
 
-/// A slice that is read as a stream, and keeps the record of the [`Whole`]
-/// values read from it ([`PoisonState`]): once a read of one was dropped or
-/// failed after a byte, every other read fails with
-/// [`RecordedSliceError::Refused`].
+/// A slice that is read as a stream, and is not poisoned by what is read from
+/// it.
 ///
 /// It gives at most `chunk` bytes per read, skip or chunk. After
 /// [`new`](Self::new) that is as many as asked; after
@@ -61,12 +52,9 @@ impl ErrorCodeOf<ErrorCode> for RecordedSliceError {
 /// exercised, and after [`paced`](Self::paced) before every `period`-th one.
 /// [`failing_at`](Self::failing_at) makes it fail once, and
 /// [`with_metadata`](Self::with_metadata) gives each byte the metadata `M`.
-/// It has [`Read`], [`ReadChunk`], [`Skip`], [`AtEnd`] and [`ExactLen`], each
-/// checking the record first.
-///
-/// [`Whole`]: nitori_codec::Whole
+/// It has [`Read`], [`ReadChunk`], [`Skip`], [`AtEnd`] and [`ExactLen`].
 #[derive(Debug)]
-pub struct RecordedSlice<'a, M = ()> {
+pub struct PacedSlice<'a, M = ()> {
     input: &'a [u8],
     /// How many bytes were given or skipped.
     position: usize,
@@ -82,10 +70,9 @@ pub struct RecordedSlice<'a, M = ()> {
     failure: Option<usize>,
     /// The metadata of the byte at a position.
     marks: fn(usize) -> M,
-    record: PoisonState,
 }
 
-impl<'a> RecordedSlice<'a> {
+impl<'a> PacedSlice<'a> {
     /// A source that gives `input` as fast as it is asked for.
     pub const fn new(input: &'a [u8]) -> Self {
         Self {
@@ -97,7 +84,6 @@ impl<'a> RecordedSlice<'a> {
             waiting: false,
             failure: None,
             marks: |_| (),
-            record: PoisonState::new(),
         }
     }
 
@@ -127,8 +113,8 @@ impl<'a> RecordedSlice<'a> {
     }
 }
 
-impl<'a, M> RecordedSlice<'a, M> {
-    /// The source, failing once, with [`RecordedSliceError::Failed`], at the
+impl<'a, M> PacedSlice<'a, M> {
+    /// The source, failing once, with [`PacedSliceError::Failed`], at the
     /// first call after `position` bytes were given or skipped. A read or
     /// skip that would pass `position` stops there. The call after the
     /// failure goes on.
@@ -141,8 +127,8 @@ impl<'a, M> RecordedSlice<'a, M> {
     /// The source, giving the byte at position `p` the metadata `marks(p)`.
     /// A segment has one metadata, so it gives one byte at a time.
     #[must_use]
-    pub fn with_metadata<N>(self, marks: fn(usize) -> N) -> RecordedSlice<'a, N> {
-        RecordedSlice {
+    pub fn with_metadata<N>(self, marks: fn(usize) -> N) -> PacedSlice<'a, N> {
+        PacedSlice {
             input: self.input,
             position: self.position,
             chunk: 1,
@@ -151,7 +137,6 @@ impl<'a, M> RecordedSlice<'a, M> {
             waiting: self.waiting,
             failure: self.failure,
             marks,
-            record: self.record,
         }
     }
 
@@ -161,12 +146,9 @@ impl<'a, M> RecordedSlice<'a, M> {
     }
 
     /// How many bytes at most the call that is about to run may give or
-    /// skip, if it may run: `Err` if the record refuses it or the source is
-    /// due to fail, `Ok(None)` if the call must answer `Pending` now.
-    fn begin(&mut self, cx: &mut Context<'_>) -> Result<Option<usize>, RecordedSliceError> {
-        self.record
-            .check()
-            .map_err(|source| RecordedSliceError::Refused { source })?;
+    /// skip, if it may run: `Err` if the source is due to fail, `Ok(None)` if
+    /// the call must answer `Pending` now.
+    fn begin(&mut self, cx: &mut Context<'_>) -> Result<Option<usize>, PacedSliceError> {
         if self.period != 0 && !self.waiting && self.calls.is_multiple_of(self.period) {
             self.waiting = true;
             cx.waker().wake_by_ref();
@@ -177,7 +159,7 @@ impl<'a, M> RecordedSlice<'a, M> {
         match self.failure {
             Some(at) if at == self.position => {
                 self.failure = None;
-                Err(RecordedSliceError::Failed)
+                Err(PacedSliceError::Failed)
             }
             Some(at) => Ok(Some(Ord::min(self.chunk, at - self.position))),
             None => Ok(Some(self.chunk)),
@@ -193,23 +175,10 @@ impl<'a, M> RecordedSlice<'a, M> {
     }
 }
 
-nitori_call::family_receiver!(impl ['a, M] for RecordedSlice<'a, M>);
+nitori_call::family_receiver!(impl ['a, M] for PacedSlice<'a, M>);
 
-/// The source keeps the record of the values read from it.
-impl<M> Poison for RecordedSlice<'_, M> {
-    fn visit_poison_state<'v, R>(
-        view: Pin<&mut Self::ReceiverView<'v>>,
-        visit: impl FnOnce(&mut PoisonState) -> R,
-    ) -> R
-    where
-        Self: 'v,
-    {
-        visit(&mut view.get_pin_mut().get_mut().record)
-    }
-}
-
-impl<M> Read for RecordedSlice<'_, M> {
-    type Error = RecordedSliceError;
+impl<M> Read for PacedSlice<'_, M> {
+    type Error = PacedSliceError;
     type Metadata = M;
 
     fn poll_read<'visit, B: BufMut + ?Sized>(
@@ -235,7 +204,7 @@ impl<M> Read for RecordedSlice<'_, M> {
     }
 }
 
-impl<'a, M> ReadChunk for RecordedSlice<'a, M> {
+impl<'a, M> ReadChunk for PacedSlice<'a, M> {
     type Chunk = &'a [u8];
 
     fn poll_read_chunk<'visit>(
@@ -264,7 +233,7 @@ impl<'a, M> ReadChunk for RecordedSlice<'a, M> {
     }
 }
 
-impl<M> Skip for RecordedSlice<'_, M> {
+impl<M> Skip for PacedSlice<'_, M> {
     type Count = usize;
 
     fn poll_skip<'visit, N: Min<usize, Output = usize> + Clone>(
@@ -290,43 +259,33 @@ impl<M> Skip for RecordedSlice<'_, M> {
     }
 }
 
-impl<M> AtEnd for RecordedSlice<'_, M> {
-    type RemainderError = RecordedSliceError;
+impl<M> AtEnd for PacedSlice<'_, M> {
+    type RemainderError = PacedSliceError;
 
     fn poll_at_end<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         _: &mut Context<'_>,
-    ) -> Poll<Result<bool, RecordedSliceError>>
+    ) -> Poll<Result<bool, PacedSliceError>>
     where
         Self: 'visit,
     {
         let this = host.get_pin_mut().get_mut();
-        Poll::Ready(
-            this.record
-                .check()
-                .map(|()| this.input.is_empty())
-                .map_err(|source| RecordedSliceError::Refused { source }),
-        )
+        Poll::Ready(Ok(this.input.is_empty()))
     }
 }
 
-impl<M> ExactLen for RecordedSlice<'_, M> {
+impl<M> ExactLen for PacedSlice<'_, M> {
     type Length = usize;
 
     fn poll_remaining_len<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         _: &mut Context<'_>,
-    ) -> Poll<Result<usize, RecordedSliceError>>
+    ) -> Poll<Result<usize, PacedSliceError>>
     where
         Self: 'visit,
     {
         let this = host.get_pin_mut().get_mut();
-        Poll::Ready(
-            this.record
-                .check()
-                .map(|()| this.input.len())
-                .map_err(|source| RecordedSliceError::Refused { source }),
-        )
+        Poll::Ready(Ok(this.input.len()))
     }
 }
 
@@ -336,24 +295,23 @@ pub struct BorrowedFrames<L, K>(PhantomData<fn() -> (L, K)>);
 
 impl<L: FrameSetOn<K>, K: StreamKind> BorrowedFrames<L, K> {
     /// Reads the first frame of the stream `io` at an endpoint of role
-    /// `role` ([`FrameStream::read`]), and gives the stream at it, which
-    /// borrows `io`. Returns `None` if the stream ends before the first byte.
+    /// `role` ([`FrameStream::read`]) on a [`Poisonable`] of its own, and
+    /// gives the stream at it, which borrows `io`. Returns `None` if the stream ends before the first byte.
     ///
     /// # Errors
     ///
-    /// [`ReadFrameHeadError`], as for [`FrameStream::read`].
-    pub async fn read<How: AccessMode, A, M, E>(
-        io: &mut A,
+    /// [`ReadFrameHeadError`].
+    pub async fn read<'a, How: AccessMode, A, M, E>(
+        io: &'a mut A,
         role: Role,
-    ) -> Result<Option<FrameStream<L, K, &mut A, M>>, ReadFrameHeadError<E>>
+    ) -> Result<Option<FrameStream<L, K, &'a mut A, M>>, ReadFrameHeadError<E>>
     where
         ReadFrameStream<L, K, M>: AccessOperation<
-                A,
+                Poisonable<&'a mut A>,
                 How,
-                Output = Result<Option<FrameStreamState<L, K, M>>, ReadFrameHeadError<E>>,
+                Output = Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<E>>,
             >,
     {
-        let state = FrameStream::<L, K, A, M>::read::<How, E>(&mut *io, role).await?;
-        Ok(state.map(|state| FrameStream::from_parts(FrameStreamParts { io, state })))
+        FrameStream::<L, K, &'a mut A, M>::start::<How, E>(io, role).await
     }
 }

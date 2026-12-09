@@ -8,7 +8,7 @@ mod common;
 
 use common::{Ty, known, run, ty};
 use frunk_core::{HList, coproduct::Coproduct, hlist::HNil};
-use hatate_wire::test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError};
+use hatate_wire::test_support::{BorrowedFrames, PacedSlice, PacedSliceError};
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf as _},
@@ -22,7 +22,6 @@ use hatate_wire::{
     stream::kind::{ControlStreamKind, PushStreamKind, RequestStreamKind, StreamKind},
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::Poison;
 use nitori_io::Read;
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -51,7 +50,7 @@ type ReceivedResult<E> = Result<Option<Received>, ReadFrameHeadError<E>>;
 /// Reads the first frame of a stream of kind `K`, with the parts `L`, at an
 /// endpoint of this role, and reports its head.
 #[call(sync)]
-async fn read_on<K: StreamKind, L, F: Read<Metadata = ()> + Poison, A: ReceiverAccess<Family = F>>(
+async fn read_on<K: StreamKind, L, F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
     _kind: K,
     _parts: core::marker::PhantomData<L>,
@@ -75,16 +74,16 @@ where
     Ok(Some(Received { ty, head }))
 }
 
-fn on<K: StreamKind>(kind: K, role: Role, input: &[u8]) -> ReceivedResult<RecordedSliceError>
+fn on<K: StreamKind>(kind: K, role: Role, input: &[u8]) -> ReceivedResult<PacedSliceError>
 where
     Parts: FrameSetOn<K>,
 {
-    RecordedSlice::new(input).sync_read_on_unpin(kind, core::marker::PhantomData::<Parts>, role)
+    PacedSlice::new(input).sync_read_on_unpin(kind, core::marker::PhantomData::<Parts>, role)
 }
 
 /// Reads with a list of no parts, which claims no frame type.
-fn on_nothing(input: &[u8]) -> ReceivedResult<RecordedSliceError> {
-    RecordedSlice::new(input).sync_read_on_unpin(
+fn on_nothing(input: &[u8]) -> ReceivedResult<PacedSliceError> {
+    PacedSlice::new(input).sync_read_on_unpin(
         RequestStreamKind,
         core::marker::PhantomData::<HNil>,
         Role::Server,
@@ -93,7 +92,7 @@ fn on_nothing(input: &[u8]) -> ReceivedResult<RecordedSliceError> {
 
 /// Reads on a request stream of a server, which may receive every frame of
 /// RFC 9114 on it except PUSH_PROMISE; for unknown and HTTP/2 types.
-fn on_request(input: &[u8]) -> ReceivedResult<RecordedSliceError> {
+fn on_request(input: &[u8]) -> ReceivedResult<PacedSliceError> {
     on(RequestStreamKind, Role::Server, input)
 }
 
@@ -212,7 +211,7 @@ fn a_known_type_in_a_wider_encoding_is_still_known() {
 /// Whether the first frame of a control stream is a GOAWAY of the kind of the
 /// control stream.
 #[call(sync)]
-async fn first_is_goaway<F: Read<Metadata = ()> + Poison, A: ReceiverAccess<Family = F>>(
+async fn first_is_goaway<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> bool {
     let Ok(Some(mut stream)) =
@@ -227,11 +226,7 @@ async fn first_is_goaway<F: Read<Metadata = ()> + Poison, A: ReceiverAccess<Fami
 }
 
 #[call(sync)]
-async fn first_is_headers<
-    K: StreamKind,
-    F: Read<Metadata = ()> + Poison,
-    A: ReceiverAccess<Family = F>,
->(
+async fn first_is_headers<K: StreamKind, F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
     _kind: K,
 ) -> (bool, bool)
@@ -251,17 +246,17 @@ where
 
 #[test]
 fn the_type_a_frame_gives_is_the_enum_of_its_kind_of_stream() {
-    assert!(RecordedSlice::new(&[0x07, 0x01, 0x04]).sync_first_is_goaway_unpin());
+    assert!(PacedSlice::new(&[0x07, 0x01, 0x04]).sync_first_is_goaway_unpin());
     // The enums of the request and push streams are not the control one;
     // what they name is known to the compiler.
     let _: fn(FrameType<Coproduct<RequestFrameType, frunk_core::coproduct::CNil>>) -> Ty = ty;
     let _: fn(FrameType<Coproduct<PushFrameType, frunk_core::coproduct::CNil>>) -> Ty = ty;
     assert_eq!(
-        RecordedSlice::new(&[0x01, 0x00]).sync_first_is_headers_unpin(RequestStreamKind),
+        PacedSlice::new(&[0x01, 0x00]).sync_first_is_headers_unpin(RequestStreamKind),
         (true, true)
     );
     assert_eq!(
-        RecordedSlice::new(&[0x01, 0x00]).sync_first_is_headers_unpin(PushStreamKind),
+        PacedSlice::new(&[0x01, 0x00]).sync_first_is_headers_unpin(PushStreamKind),
         (true, true)
     );
 }
@@ -480,7 +475,7 @@ fn widths_of_type_and_length_are_kept_and_encoded_back() {
 fn the_head_reads_the_same_with_a_pending_between_every_byte() {
     let wire = [0xc0, 0, 0, 0, 0, 0, 0, 0x04, 0x80, 0, 0x01, 0x00, 0xaa];
     let expected = on(ControlStreamKind, Role::Client, &wire).unwrap().unwrap();
-    let mut host = RecordedSlice::dribbling(&wire, 1);
+    let mut host = PacedSlice::dribbling(&wire, 1);
     let (received, pending) = run(host.read_on_unpin(
         ControlStreamKind,
         core::marker::PhantomData::<Parts>,
@@ -494,7 +489,7 @@ fn the_head_reads_the_same_with_a_pending_between_every_byte() {
 #[test]
 fn only_the_head_is_consumed() {
     let input = [0x01, 0x02, 0xaa, 0xbb, 0x00, 0x00];
-    let mut host = RecordedSlice::new(&input);
+    let mut host = PacedSlice::new(&input);
     let received = host
         .sync_read_on_unpin(
             RequestStreamKind,

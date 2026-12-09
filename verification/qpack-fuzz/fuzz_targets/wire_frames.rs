@@ -31,13 +31,11 @@ use hatate_wire::{
         set::{Settings, SettingsOf},
     },
     stream::kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
-    test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError},
+    test_support::{BorrowedFrames, PacedSlice, PacedSliceError},
 };
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{
-    DecodeFrom as _, Encode as _, Poison, host::EncodeHostExt as _, payload::Chunks,
-};
+use nitori_codec::{DecodeFrom as _, Encode as _, host::EncodeHostExt as _, payload::Chunks};
 use nitori_io::{Read, ReadChunk, Skip, Value, Write, prelude::*};
 use sakuya_var_int::{VarIntField, VarIntWidth};
 
@@ -271,7 +269,7 @@ macro_rules! walk {
 /// `expected`.
 #[call(sync)]
 async fn walk<
-    F: Poison + Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
     W: Write<(), Error = !, Report = ()>,
     B: ReceiverAccess<Family = W>,
@@ -294,7 +292,7 @@ fuzz_target!(|data: &[u8]| {
     let [control, setup, wire @ ..] = data else {
         return;
     };
-    let arrival = RecordedSlice::paced(
+    let arrival = PacedSlice::paced(
         wire,
         usize::from(control & 0x0f) + 1,
         usize::from(control >> 4),

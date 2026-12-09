@@ -2,10 +2,8 @@
 //! midway.
 use super::*;
 use crate::{
-    Part,
-    frame::payload::FramePayload,
-    stream::kind::RequestStreamKind,
-    test_support::{RecordedSlice, RecordedSliceError},
+    Part, frame::payload::FramePayload, poisonable::Poisonable, poisonable::PoisonableError,
+    stream::kind::RequestStreamKind, test_support::PacedSlice,
 };
 use core::{
     future::Future,
@@ -27,12 +25,12 @@ fn poll_once<F: Future>(future: &mut core::pin::Pin<&mut F>) -> Poll<F::Output> 
 }
 
 #[test]
-fn a_head_midway_on_the_source_refuses_a_payload_read_over_it() {
-    // The payload of a frame is read through the source, whose record refuses
-    // the payload's reads as well while a head is midway on it. That cannot
-    // happen while the payload borrows a stream, so the source is made midway
-    // first, and the payload is made over it after.
-    let mut source = RecordedSlice::dribbling(&[0x01, 0x00, 1, 2, 3, 4], 1);
+fn a_head_midway_on_the_poison_state_refuses_a_payload_read_over_it() {
+    // A payload laid over the poisonable IO is refused by its poison state while a
+    // head is midway on it. The payload of a frame stream does not lie over
+    // the poison state (and cannot be made while a head is midway), so the IO is
+    // made midway first, and the payload is made over it after.
+    let mut source = Poisonable::new(PacedSlice::dribbling(&[0x01, 0x00, 1, 2, 3, 4], 1));
     {
         // The Type of a frame is read, and the Length is waited for.
         let read = FrameStream::<Parts, RequestStreamKind, _>::read::<OnReceiver, _>(
@@ -56,7 +54,7 @@ fn a_head_midway_on_the_source_refuses_a_payload_read_over_it() {
     let ReadVarIntError::Receiver {
         source:
             PayloadError::Host {
-                source: RecordedSliceError::Refused { source: refusal },
+                source: PoisonableError::Refused { source: refusal },
             },
         ..
     } = error

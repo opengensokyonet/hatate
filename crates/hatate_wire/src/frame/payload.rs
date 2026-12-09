@@ -8,7 +8,7 @@
 //! stream that ends inside the payload is a truncated frame
 //! ([`PayloadError::Truncated`]), not an early EOF.
 //!
-//! The payload keeps the record of the [`Whole`] values read from it
+//! The payload keeps the poison state of the [`Whole`] values read from it
 //! ([`PoisonState`]). Reads, skips, and the length and end queries through the
 //! limited stream are refused while a value stopped midway: a read fails with
 //! [`PayloadError::Interrupted`], whose `source` is the [`PoisonError`],
@@ -22,7 +22,10 @@
 //! the payload; to read frame after frame, read them on a
 //! [`FrameStream`](crate::stream::FrameStream), which skips for itself.
 use super::codec::DecodeToEndError;
-use crate::error_code::{ErrorCode, ErrorCodeOf};
+use crate::{
+    error_code::{ErrorCode, ErrorCodeOf},
+    poisonable::PoisonableError,
+};
 use bytes::{Buf, BufMut};
 use core::{
     borrow::BorrowMut,
@@ -309,13 +312,13 @@ impl PayloadLimit {
         u64: Min<<S::Family as Skip>::Count, Output = <S::Family as Skip>::Count>,
         Infinite: Min<<S::Family as Skip>::Count, Output = <S::Family as Skip>::Count>,
     {
-        // The record starts over here, which goes beyond the letter of
+        // The poison state starts over here, which goes beyond the letter of
         // `PoisonState` (it replaces the state only when `check` succeeds,
         // that is, when no value is midway). It is sound because this
         // function is the only reset and it takes the limit by `&mut self`:
         // the `FramePayload` and every `Whole` future borrowing the limit
         // are gone, so each value has ended (completed or failed) or has
-        // been dropped, and none can go on with an identity the old record
+        // been dropped, and none can go on with an identity the old poison state
         // handed out. A value left midway is thus no longer refused, and the
         // unread bytes it left can be skipped. Callers: `Finish` and
         // `FrameStream::next_frame`.
@@ -328,7 +331,7 @@ impl PayloadLimit {
 struct PayloadRead {
     remaining: u64,
     state: ReadState,
-    /// The record of the [`Whole`] values read from the payload.
+    /// The poison state of the [`Whole`] values read from the payload.
     poison: PoisonState,
 }
 
@@ -436,6 +439,25 @@ pub enum PayloadError<E> {
     },
 }
 
+impl<E> PayloadError<PoisonableError<E>> {
+    /// The failure as one of the IO below the poisonable, or the refusal of
+    /// the poison state.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, when the failure is the poison state of the IO refusing.
+    pub(crate) fn into_host(self) -> Result<PayloadError<E>, PoisonError> {
+        Ok(match self {
+            Self::Truncated { missing } => PayloadError::Truncated { missing },
+            Self::Host { source } => PayloadError::Host {
+                source: source.into_host()?,
+            },
+            Self::Failed => PayloadError::Failed,
+            Self::Interrupted { source } => PayloadError::Interrupted { source },
+        })
+    }
+}
+
 /// H3_FRAME_ERROR when the stream ended inside the payload
 /// ([RFC 9114 §7.1]); the code of the stream's own failure, such as
 /// H3_CLOSED_CRITICAL_STREAM on a critical stream. `None` for a read after a
@@ -477,8 +499,8 @@ impl<F: ReceiverFamily> ReceiverFamily for PayloadSource<F> {
         Self: 'v;
 }
 
-/// The payload keeps the record of the [`Whole`] values read from it; the
-/// record does not pass on to the stream.
+/// The payload keeps the poison state of the [`Whole`] values read from it; the
+/// poison state does not pass on to the stream.
 impl<F: ReceiverFamily> Poison for PayloadSource<F> {
     fn visit_poison_state<'v, R>(
         view: Pin<&mut Self::ReceiverView<'v>>,

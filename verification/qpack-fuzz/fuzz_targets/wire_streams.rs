@@ -37,12 +37,12 @@ use hatate_wire::{
         },
         http3::Http3UnidirectionalStream,
     },
-    test_support::{RecordedSlice, RecordedSliceError},
+    test_support::{PacedSlice, PacedSliceError},
 };
 use hatate_wire_datagram::{H3_DATAGRAM_ERROR, read_datagram, write_datagram};
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom as _, Poison};
+use nitori_codec::DecodeFrom as _;
 use nitori_io::{Read, Skip};
 use sakuya_var_int::{VarInt, VarIntField};
 
@@ -190,9 +190,7 @@ macro_rules! unidirectional {
     ($name:ident, $class:ty) => {
         #[call(sync)]
         async fn $name<
-            F: Poison
-                + Read<Error = RecordedSliceError, Metadata = ()>
-                + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -248,9 +246,7 @@ macro_rules! bidirectional {
     ($name:ident, $class:ty, |$known:ident| $request:expr) => {
         #[call(sync)]
         async fn $name<
-            F: Poison
-                + Read<Error = RecordedSliceError, Metadata = ()>
-                + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -504,7 +500,7 @@ fn expected_bidirectional(
 
 fn stream(control: u8, setup: u8, wire: &[u8]) {
     let arrival = || {
-        RecordedSlice::paced(
+        PacedSlice::paced(
             wire,
             usize::from(control >> 4 & 0x07) + 1,
             usize::from(control >> 1 & 0x07),

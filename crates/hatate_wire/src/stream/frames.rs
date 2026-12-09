@@ -9,10 +9,11 @@ use crate::{
         payload::{FramePayload, PayloadError, PayloadLimit},
         set::FrameSetOn,
     },
+    poisonable::{Poisonable, PoisonableSource},
 };
 use core::marker::PhantomData;
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
-use nitori_codec::{DecodeFrom, DecodeOn, Poison, Whole, staged::MapIo};
+use nitori_codec::{DecodeFrom, DecodeOn, PoisonError, Whole, staged::MapIo};
 use nitori_io::{Combine, Infinite, Min, Read, Skip, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 use snafu::Snafu;
@@ -20,11 +21,13 @@ use snafu::Snafu;
 /// A stream that carries frames, of kind `K` in a connection whose list of
 /// parts is `L`, and its current frame.
 ///
-/// It holds the receiver or access `I`, the head of the current frame, and
-/// its payload limit. It is made at its first frame
-/// ([`read`](Self::read) and [`from_parts`](Self::from_parts)) and always has
-/// a current frame: after the stream ends at a frame boundary it keeps the
-/// last one, whose payload is then empty.
+/// It holds the receiver or access `I` with the poison state of the heads
+/// read from it ([`Poisonable`]), the head of the current frame, and its
+/// payload limit. It is made at its first frame: the caller makes a
+/// [`Poisonable`], reads the first head on it ([`read`](Self::read)), and
+/// joins the state it gives with the IO ([`from_parts`](Self::from_parts)).
+/// It always has a current frame: after the stream ends at a frame boundary it
+/// keeps the last one, whose payload is then empty.
 ///
 /// The frame [`frame`](Self::frame) gives has a [`FramePayload`] that borrows
 /// the stream and its payload limit. [`next_frame`](Self::next_frame) skips
@@ -33,24 +36,34 @@ use snafu::Snafu;
 ///
 /// # Integrity of the heads
 ///
-/// The IO must keep the record of the [`Whole`] values read from it: its
-/// family is [`Poison`]. Each head is read as one. A call dropped before the
-/// first byte of a head leaves the IO as it was; one dropped or failing after
-/// a byte leaves the IO refusing every read, and the failure of the read after
-/// it is the IO's refusal. A head whose type was rejected was read whole, so
-/// the IO does not refuse; the stream remembers the rejection and is
-/// abandoned ([`NextFrameError::Rejected`]). [`into_io`](Self::into_io)
-/// gives the IO back.
+/// The stream keeps the poison state of the [`Whole`] values read from its IO
+/// ([`Poisonable`]); the IO itself is any receiver or access. Each head is
+/// read as one. A call dropped before the first byte of a head leaves the IO
+/// as it was; one dropped or failing after a byte leaves the stream refusing
+/// every read ([`NextFrameError::Refused`]). A head whose type was rejected
+/// was read whole, so the stream is not poisoned; it remembers the rejection
+/// and is abandoned ([`NextFrameError::Rejected`]).
+/// [`into_io`](Self::into_io) gives the IO back, without the poison state.
 ///
 /// [`into_parts`](Self::into_parts) splits the stream into the IO and its
 /// [`FrameStreamState`], and [`from_parts`](Self::from_parts) joins them
 /// again: the IO can be changed for another handle on the same stream, such
 /// as the stream inside a wrapper, without losing the place in the frames.
-#[derive(MapIo)]
-#[map_io(I)]
 pub struct FrameStream<L: FrameSetOn<K>, K: StreamKind, I, M = ()> {
-    io: I,
+    io: Poisonable<I>,
     state: FrameStreamState<L, K, M>,
+}
+
+impl<L: FrameSetOn<K>, K: StreamKind, I, M> MapIo for FrameStream<L, K, I, M> {
+    type Io = I;
+    type With<U> = FrameStream<L, K, U, M>;
+
+    fn map_io<U>(self, f: impl FnOnce(I) -> U) -> FrameStream<L, K, U, M> {
+        FrameStream {
+            io: self.io.map_io(f),
+            state: self.state,
+        }
+    }
 }
 
 /// The position of a [`FrameStream`] in its stream, without the IO: the
@@ -69,16 +82,17 @@ pub struct FrameStreamState<L: FrameSetOn<K>, K: StreamKind, M> {
     marker: PhantomData<fn() -> (L, K)>,
 }
 
-/// The two halves of a [`FrameStream`]: the IO it reads, and its
-/// [`FrameStreamState`].
+/// The two halves of a [`FrameStream`]: the IO it reads, with its poison
+/// state, and its [`FrameStreamState`].
 ///
 /// Made by [`FrameStream::into_parts`]; [`FrameStream::from_parts`] joins
 /// them again. The state must be joined with the IO it was split from, or
 /// with the same stream behind another handle, which is not read in
-/// between.
+/// between, and with the poison state of that IO.
 pub struct FrameStreamParts<L: FrameSetOn<K>, K: StreamKind, I, M = ()> {
-    /// The receiver or access the stream reads.
-    pub io: I,
+    /// The receiver or access the stream reads, and the poison state of the
+    /// heads read from it.
+    pub io: Poisonable<I>,
     /// The current frame and the progress through it.
     pub state: FrameStreamState<L, K, M>,
 }
@@ -97,7 +111,7 @@ where
 }
 
 /// What is known of the next head. A head begun and not completed is not
-/// kept here: the IO refuses the reads that follow it ([`Whole`]).
+/// kept here: the poison state refuses the reads that follow it ([`Whole`]).
 #[derive(Debug)]
 enum NextHead {
     /// The next head is yet to be read.
@@ -105,7 +119,7 @@ enum NextHead {
     /// The stream ended at a frame boundary.
     Ended,
     /// The head was read whole and its type was rejected: the stream is
-    /// abandoned. The IO is in line, and cannot tell.
+    /// abandoned. The poison state is clean, and cannot tell.
     Rejected,
 }
 
@@ -172,28 +186,42 @@ where
     }
 }
 
-/// Reads the head of the next frame as a [`Whole`] value and checks its
-/// type, or `None` at the end of the stream before the first byte.
+/// Reads the head of the next frame as a [`Whole`] value on the poisonable IO
+/// that `io` reaches, and checks its type, or `None` at the end of the stream
+/// before the first byte.
 ///
 /// A call dropped before the first byte leaves `io` as it was; one dropped or
-/// failing after it leaves `io` refusing every read.
-async fn read_head<
+/// failing after it leaves the poison state refusing every read.
+async fn read_head<L, K, A, G, M>(
+    io: &mut A,
+    role: Role,
+) -> Result<Option<Head<L, K, M>>, ReadFirstFrameError<<G as Read>::Error>>
+where
     L: FrameSetOn<K>,
     K: StreamKind,
-    I: ReceiverAccess<Family: Poison + Read<Metadata = M>>,
+    A: ReceiverAccess<Family = PoisonableSource<G>>,
+    G: Read<Metadata = M>,
     M: Combine + Unpin,
->(
-    io: &mut I,
-    role: Role,
-) -> Result<Option<Head<L, K, M>>, ReadFrameHeadError<<I::Family as Read>::Error>> {
-    let Whole(NextHeadBytes(bytes)) = Whole::<NextHeadBytes<M>>::decode_from(&mut *io)
-        .await
-        .map_err(|source| ReadFrameHeadError::Frame { source })?;
+{
+    let Whole(NextHeadBytes(bytes)) = match Whole::<NextHeadBytes<M>>::decode_from(&mut *io).await {
+        Ok(whole) => whole,
+        Err(source) => {
+            return Err(match source.into_host() {
+                Ok(source) => ReadFirstFrameError::Head {
+                    source: ReadFrameHeadError::Frame { source },
+                },
+                Err(source) => ReadFirstFrameError::Refused { source },
+            });
+        }
+    };
     let Some(HeadBytes { r#type, length }) = bytes else {
         return Ok(None);
     };
-    let frame_type = check_frame_type::<L, K>(r#type.value.get(), role)
-        .map_err(|source| ReadFrameHeadError::Unexpected { source })?;
+    let frame_type = check_frame_type::<L, K>(r#type.value.get(), role).map_err(|source| {
+        ReadFirstFrameError::Head {
+            source: ReadFrameHeadError::Unexpected { source },
+        }
+    })?;
     // invariant: the frame type is the value that was read at this width.
     let value =
         VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");
@@ -213,25 +241,25 @@ type StreamKinds<L, K, M> = PhantomData<fn() -> (L, K, M)>;
 /// stream kind and receiving role, and gives the [`FrameStreamState`] at it.
 /// At a frame boundary, EOF gives `None`.
 ///
-/// The IO is borrowed and its family is [`Poison`]: see
+/// The IO is borrowed with its poison state ([`Poisonable`]): see
 /// [`FrameStream::read`].
 pub struct ReadFrameStream<L, K, M> {
     role: Role,
     marker: StreamKinds<L, K, M>,
 }
 
-impl<L, K, A, M> AccessOperation<A> for ReadFrameStream<L, K, M>
+impl<L, K, A, G, M> AccessOperation<A> for ReadFrameStream<L, K, M>
 where
     L: FrameSetOn<K>,
     K: StreamKind,
-    A: ReceiverAccess<Family: Poison + Read<Metadata = M>>,
+    A: ReceiverAccess<Family = PoisonableSource<G>>,
+    G: Read<Metadata = M>,
     M: Combine + Unpin,
 {
-    type Output =
-        Result<Option<FrameStreamState<L, K, M>>, ReadFrameHeadError<<A::Family as Read>::Error>>;
+    type Output = Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<G::Error>>;
 
     async fn run_on(self, io: &mut A) -> Self::Output {
-        let head = read_head::<L, K, A, M>(io, self.role).await?;
+        let head = read_head::<L, K, A, G, M>(io, self.role).await?;
         Ok(head.map(|head| FrameStreamState::at(self.role, head)))
     }
 }
@@ -243,24 +271,25 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
     ///
     /// Returns `None` if the stream ends before the first byte.
     ///
-    /// The first head is read as a [`Whole`] value on the borrowed `io`,
-    /// whose family must be [`Poison`]. A call dropped before the first byte
-    /// leaves `io` as it was, and a read of it again gives the same head.
-    /// One dropped or failing after a byte leaves `io` refusing every read.
+    /// The first head is read as a [`Whole`] value on the borrowed `io`. A
+    /// call dropped before the first byte leaves `io` as it was, and a read
+    /// of it again gives the same head. One dropped or failing after a byte
+    /// leaves the poison state of `io` refusing every read
+    /// ([`ReadFirstFrameError::Refused`]); the stream cannot be made from it.
     ///
     /// # Errors
     ///
-    /// [`ReadFrameHeadError`]; its [`ErrorCodeOf::error_code`] gives the
+    /// [`ReadFirstFrameError`]; its [`ErrorCodeOf::error_code`] gives the
     /// connection error the failure calls for, if any.
     pub async fn read<How: AccessMode, E>(
-        io: &mut I,
+        io: &mut Poisonable<I>,
         role: Role,
-    ) -> Result<Option<FrameStreamState<L, K, M>>, ReadFrameHeadError<E>>
+    ) -> Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<E>>
     where
         ReadFrameStream<L, K, M>: AccessOperation<
-                I,
+                Poisonable<I>,
                 How,
-                Output = Result<Option<FrameStreamState<L, K, M>>, ReadFrameHeadError<E>>,
+                Output = Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<E>>,
             >,
     {
         ReadFrameStream {
@@ -271,8 +300,37 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
         .await
     }
 
+    /// The stream `io` at its first frame, read on a poison state of its own:
+    /// `None` if the stream ends before the first byte. The state is new, so
+    /// the IO cannot refuse the read.
+    pub(crate) async fn start<How: AccessMode, E>(
+        io: I,
+        role: Role,
+    ) -> Result<Option<Self>, ReadFrameHeadError<E>>
+    where
+        ReadFrameStream<L, K, M>: AccessOperation<
+                Poisonable<I>,
+                How,
+                Output = Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<E>>,
+            >,
+    {
+        let mut io = Poisonable::new(io);
+        match Self::read::<How, E>(&mut io, role).await {
+            Ok(state) => Ok(state.map(|state| Self::from_parts(FrameStreamParts { io, state }))),
+            Err(ReadFirstFrameError::Head { source }) => Err(source),
+            // invariant: a poison state that nothing has been read on does
+            // not refuse, and the read does not poison it before it returns.
+            Err(ReadFirstFrameError::Refused { .. }) => {
+                unreachable!("a new poison state refuses nothing")
+            }
+        }
+    }
+
     /// The stream `io` whose first frame has the Type `r#type`, already
-    /// read: checks the type and reads the Length.
+    /// read: checks the type and reads the Length, then keeps the poison state
+    /// of the heads from here on. The Length is read before the poison state
+    /// starts, as the Type was: a call dropped in between leaves nothing to
+    /// refuse.
     pub(crate) async fn with_type(
         mut io: I,
         role: Role,
@@ -288,7 +346,7 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
 
     fn at(io: I, role: Role, frame: Head<L, K, M>) -> Self {
         Self {
-            io,
+            io: Poisonable::new(io),
             state: FrameStreamState::at(role, frame),
         }
     }
@@ -307,17 +365,26 @@ impl<L: FrameSetOn<K>, K: StreamKind, M> FrameStreamState<L, K, M> {
     }
 }
 
+/// The payload of the current frame, which borrows the IO of the stream
+/// without its poison state (see [`FrameStream::frame`]).
 type BorrowedPayload<'s, I> = FramePayload<&'s mut I, &'s mut PayloadLimit>;
 
 impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
     /// The current frame, with the metadata of the bytes of its head. Its
     /// payload lends the stream limited to what is left of the payload,
     /// which ends at the end of the payload.
+    ///
+    /// The payload reads the IO itself, not through the poison state of the
+    /// heads: a payload exists only while no head is being read, and when a
+    /// read of a head was dropped midway, what is left of the payload of the
+    /// frame it came after is nothing, so it reads nothing. Its errors are
+    /// those of the IO, and the values read from it have a poison state of
+    /// their own.
     pub fn frame(&mut self) -> Frame<FrameType<L::FrameType>, BorrowedPayload<'_, I>, M> {
         self.state
             .head
             .clone()
-            .map_payload(|()| FramePayload::borrowing(&mut self.io, &mut self.state.limit))
+            .map_payload(|()| FramePayload::borrowing(self.io.get_mut(), &mut self.state.limit))
     }
 }
 
@@ -331,13 +398,14 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
         self.state.role()
     }
 
-    /// The receiver or access, giving up the stream, wherever it is.
+    /// The receiver or access, giving up the stream and the poison state,
+    /// wherever it is.
     pub fn into_io(self) -> I {
-        self.io
+        self.io.into_inner()
     }
 
-    /// Splits the stream into the IO and the state of the frames, to read
-    /// them apart ([`FrameStreamState`]).
+    /// Splits the stream into the IO with its poison state and the state of
+    /// the frames, to read them apart ([`FrameStreamState`]).
     pub fn into_parts(self) -> FrameStreamParts<L, K, I, M> {
         FrameStreamParts {
             io: self.io,
@@ -345,8 +413,9 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
         }
     }
 
-    /// Joins the IO and the state of a stream split by
-    /// [`into_parts`](Self::into_parts).
+    /// Joins the IO with its poison state and the state of a stream split by
+    /// [`into_parts`](Self::into_parts), or of the first head read on the
+    /// [`Poisonable`] ([`read`](Self::read)).
     pub fn from_parts(parts: FrameStreamParts<L, K, I, M>) -> Self {
         Self {
             io: parts.io,
@@ -359,7 +428,7 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
         wrap: impl FnOnce(NextFrame<'s, L, K, M>) -> O,
     ) -> O::Output
     where
-        O: AccessOperation<I, How>,
+        O: AccessOperation<Poisonable<I>, How>,
     {
         wrap(NextFrame {
             state: &mut self.state,
@@ -385,16 +454,17 @@ impl<L: FrameSetOn<K>, K: StreamKind, M> NextFrame<'_, L, K, M> {
     }
 }
 
-impl<L, K, A, M> AccessOperation<A> for NextFrame<'_, L, K, M>
+impl<L, K, A, G, M> AccessOperation<A> for NextFrame<'_, L, K, M>
 where
     L: FrameSetOn<K>,
     K: StreamKind,
-    A: ReceiverAccess<Family: Poison + Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
+    A: ReceiverAccess<Family = PoisonableSource<G>>,
+    G: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>,
     M: Combine + Unpin,
-    u64: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
-    Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
+    u64: Min<G::Count, Output = G::Count>,
+    Infinite: Min<G::Count, Output = G::Count>,
 {
-    type Output = Result<bool, NextFrameError<<A::Family as Read>::Error>>;
+    type Output = Result<bool, NextFrameError<G::Error>>;
 
     async fn run_on(self, io: &mut A) -> Self::Output {
         self.state.advance(io).await
@@ -421,16 +491,17 @@ impl<'s, L: FrameSetOn<K>, K: StreamKind, M> NextKnownFrame<'s, L, K, M> {
     }
 }
 
-impl<L, K, A, M> AccessOperation<A> for NextKnownFrame<'_, L, K, M>
+impl<L, K, A, G, M> AccessOperation<A> for NextKnownFrame<'_, L, K, M>
 where
     L: FrameSetOn<K>,
     K: StreamKind,
-    A: ReceiverAccess<Family: Poison + Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
+    A: ReceiverAccess<Family = PoisonableSource<G>>,
+    G: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>,
     M: Combine + Unpin,
-    u64: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
-    Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
+    u64: Min<G::Count, Output = G::Count>,
+    Infinite: Min<G::Count, Output = G::Count>,
 {
-    type Output = Result<bool, NextFrameError<<A::Family as Read>::Error>>;
+    type Output = Result<bool, NextFrameError<G::Error>>;
 
     async fn run_on(mut self, io: &mut A) -> Self::Output {
         while self.frames.reborrow().run_on(io).await? {
@@ -449,9 +520,9 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
     /// Returns `None` if the stream ends at the frame boundary; the stream
     /// keeps the last frame, and every later call returns `None` too.
     ///
-    /// The head is read as a [`Whole`] value: the family of the IO is
-    /// [`Poison`], and a call dropped or failing after a byte of the head
-    /// leaves the IO refusing every read.
+    /// The head is read as a [`Whole`] value on the stream's IO, and a
+    /// call dropped or failing after a byte of the head leaves the stream
+    /// refusing every read ([`NextFrameError::Refused`]).
     ///
     /// The payload is skipped on the stream, which therefore skips
     /// ([`Skip`]); compose [`ReadSkip`](nitori_io::adapters::ReadSkip) or
@@ -467,7 +538,7 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
     ) -> Result<Option<Frame<FrameType<L::FrameType>, BorrowedPayload<'s, I>, M>>, NextFrameError<E>>
     where
         for<'a> NextFrame<'a, L, K, M>:
-            AccessOperation<I, How, Output = Result<bool, NextFrameError<E>>>,
+            AccessOperation<Poisonable<I>, How, Output = Result<bool, NextFrameError<E>>>,
     {
         Ok(self
             .advance_with(core::convert::identity)
@@ -489,7 +560,7 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
     ) -> Result<Option<Frame<FrameType<L::FrameType>, BorrowedPayload<'s, I>, M>>, NextFrameError<E>>
     where
         for<'a> NextKnownFrame<'a, L, K, M>:
-            AccessOperation<I, How, Output = Result<bool, NextFrameError<E>>>,
+            AccessOperation<Poisonable<I>, How, Output = Result<bool, NextFrameError<E>>>,
     {
         Ok(self
             .advance_with(NextKnownFrame::new)
@@ -519,24 +590,23 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
     /// The call is cancellation safe as [`FrameStream::next_frame`] is:
     /// skipping resumes where it stopped, and so does a call dropped or
     /// failing before it read any byte of the next head. A head begun and not
-    /// read whole leaves `io` refusing every read ([`Whole`]); one that was
-    /// read whole and rejected interrupts the state
+    /// read whole leaves the poison state of `io` refusing every read ([`Whole`]);
+    /// one that was read whole and rejected interrupts the state
     /// ([`NextFrameError::Rejected`]).
     ///
     /// # Errors
     ///
     /// [`NextFrameError`]; its [`ErrorCodeOf::error_code`] gives the
     /// connection error the failure calls for, if any.
-    pub(crate) async fn advance<A>(
+    pub(crate) async fn advance<A, G>(
         &mut self,
         io: &mut A,
-    ) -> Result<bool, NextFrameError<<A::Family as Read>::Error>>
+    ) -> Result<bool, NextFrameError<G::Error>>
     where
-        A: ReceiverAccess<
-            Family: Poison + Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>,
-        >,
-        u64: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
-        Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
+        A: ReceiverAccess<Family = PoisonableSource<G>>,
+        G: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>,
+        u64: Min<G::Count, Output = G::Count>,
+        Infinite: Min<G::Count, Output = G::Count>,
     {
         match self.next_head {
             NextHead::Ended => return Ok(false),
@@ -547,9 +617,12 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
             self.limit
                 .skip_to_end(io)
                 .await
-                .map_err(|source| NextFrameError::Skip { source })?;
+                .map_err(|source| match source.into_host() {
+                    Ok(source) => NextFrameError::Skip { source },
+                    Err(source) => NextFrameError::Refused { source },
+                })?;
         }
-        match read_head::<L, K, A, M>(io, self.role).await {
+        match read_head::<L, K, A, G, M>(io, self.role).await {
             Ok(Some(frame)) => {
                 self.limit = PayloadLimit::new(frame.length().get().get());
                 self.head = frame;
@@ -559,7 +632,8 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
                 self.next_head = NextHead::Ended;
                 Ok(false)
             }
-            Err(source) => {
+            Err(ReadFirstFrameError::Refused { source }) => Err(NextFrameError::Refused { source }),
+            Err(ReadFirstFrameError::Head { source }) => {
                 if let ReadFrameHeadError::Unexpected { .. } = source {
                     self.next_head = NextHead::Rejected;
                 }
@@ -617,6 +691,39 @@ where
     }
 }
 
+/// Failures of reading the first frame head of a stream
+/// ([`FrameStream::read`]).
+#[derive(Debug, Snafu)]
+#[snafu(module)]
+pub enum ReadFirstFrameError<E> {
+    /// The head could not be read, or was rejected.
+    #[snafu(display("could not read the first frame head"))]
+    Head {
+        /// The failure of reading the head.
+        source: ReadFrameHeadError<E>,
+    },
+    /// The IO the head was read on is poisoned: a read of a head on it was
+    /// dropped after a byte or failed after one, so what it holds no longer
+    /// lines up with the frames. It refuses every read, for good
+    /// ([`PoisonError`]).
+    #[snafu(display("the io of the stream refuses the read of the first frame head"))]
+    Refused {
+        /// Why the poison state refuses.
+        source: PoisonError,
+    },
+}
+
+/// The code of the failure of reading the head; `None` for an IO that
+/// refuses, whose failure was reported before.
+impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for ReadFirstFrameError<E> {
+    fn error_code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Head { source } => source.error_code(),
+            Self::Refused { .. } => None,
+        }
+    }
+}
+
 /// Failures of [`FrameStream::next_frame`].
 #[derive(Debug, Snafu)]
 #[snafu(module)]
@@ -634,22 +741,31 @@ pub enum NextFrameError<E> {
         /// The failure of reading the head.
         source: ReadFrameHeadError<E>,
     },
+    /// A read of a head on the stream was dropped after a byte or failed
+    /// after one, so the stream no longer lines up with the frames: it refuses
+    /// every read, for good ([`PoisonError`]). Reading the head or skipping
+    /// the payload in this call met the refusal, and it was not the failure
+    /// of the IO below.
+    #[snafu(display("frame stream was left inside a frame head"))]
+    Refused {
+        /// Why the poison state refused.
+        source: PoisonError,
+    },
     /// An earlier call read a head whose type was rejected: the stream is
-    /// abandoned. A head begun and not completed is not this: the IO refuses
-    /// the reads that follow it, and that failure is a
-    /// [`Head`](Self::Head) one.
+    /// abandoned. A head begun and not completed is not this: the stream
+    /// refuses the reads that follow it ([`Refused`](Self::Refused)).
     #[snafu(display("frame stream is at a frame head that was rejected"))]
     Rejected,
 }
 
-/// The code of the failure of skipping or reading; `None` for a stream at a
-/// rejected head, whose failure was reported before.
+/// The code of the failure of skipping or reading; `None` for a stream that
+/// refuses, or is at a rejected head, whose failure was reported before.
 impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for NextFrameError<E> {
     fn error_code(&self) -> Option<ErrorCode> {
         match self {
             Self::Skip { source } => source.error_code(),
             Self::Head { source } => source.error_code(),
-            Self::Rejected => None,
+            Self::Refused { .. } | Self::Rejected => None,
         }
     }
 }

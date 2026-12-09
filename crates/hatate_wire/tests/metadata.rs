@@ -9,7 +9,7 @@ use core::{
     task::{Context, Poll},
 };
 use frunk_core::{HList, coproduct::Coproduct};
-use hatate_wire::test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError};
+use hatate_wire::test_support::{BorrowedFrames, PacedSlice, PacedSliceError};
 use hatate_wire::{
     Part, Role,
     frame::{
@@ -27,7 +27,7 @@ use hatate_wire::{
     },
 };
 use nitori_call::{ReceiverAccess, call, family_receiver};
-use nitori_codec::{DecodeOn, Poison, prelude::*};
+use nitori_codec::{DecodeOn, prelude::*};
 use nitori_io::{
     Combine, Read, ReadSegment, Value, Write, WriteSegment, calls::ReadArrayError, prelude::*,
 };
@@ -64,8 +64,8 @@ fn early<const EARLY: usize>(position: usize) -> Early {
 
 /// A stream that hands out one byte at a time; its first `EARLY` bytes
 /// arrived early.
-fn arrival<const EARLY: usize>(data: &[u8]) -> RecordedSlice<'_, Early> {
-    RecordedSlice::new(data).with_metadata(early::<EARLY>)
+fn arrival<const EARLY: usize>(data: &[u8]) -> PacedSlice<'_, Early> {
+    PacedSlice::new(data).with_metadata(early::<EARLY>)
 }
 
 fn run<T>(future: impl core::future::Future<Output = T>) -> T {
@@ -73,17 +73,15 @@ fn run<T>(future: impl core::future::Future<Output = T>) -> T {
 }
 
 type GoawayError = hatate_wire::frame::codec::DecodeWholeFrameError<
-    RecordedSliceError,
+    PacedSliceError,
     hatate_wire::frame::FrameTypeMismatchError,
     sakuya_var_int::stream::ReadVarIntError<
-        hatate_wire::frame::payload::PayloadError<RecordedSliceError>,
+        hatate_wire::frame::payload::PayloadError<PacedSliceError>,
     >,
 >;
 
 #[call(sync)]
-async fn read_goaway<
-    A: ReceiverAccess<Family: Read<Metadata = Early, Error = RecordedSliceError>>,
->(
+async fn read_goaway<A: ReceiverAccess<Family: Read<Metadata = Early, Error = PacedSliceError>>>(
     io: &mut A,
 ) -> Result<GoawayFrame<Early>, GoawayError> {
     GoawayFrame::<Early>::decode_from(io).await
@@ -197,7 +195,7 @@ fn a_unidirectional_stream_keeps_the_metadata_of_its_type_and_first_frame() {
 
 #[call(sync)]
 async fn check_control_metadata<
-    A: ReceiverAccess<Family: Poison + Read<Metadata = Early, Error = RecordedSliceError>>,
+    A: ReceiverAccess<Family: Read<Metadata = Early, Error = PacedSliceError>>,
 >(
     io: &mut A,
 ) {
@@ -239,7 +237,7 @@ fn a_push_stream_keeps_the_metadata_of_its_push_id() {
 
 #[call(sync)]
 async fn check_push_metadata<
-    A: ReceiverAccess<Family: Poison + Read<Metadata = Early, Error = RecordedSliceError>>,
+    A: ReceiverAccess<Family: Read<Metadata = Early, Error = PacedSliceError>>,
 >(
     io: &mut A,
 ) {

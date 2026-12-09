@@ -19,14 +19,14 @@ use hatate_wire::{
         ReceivedStream, class::ClientInitiatedUnidirectional, codec::ReceivedUnidirectionalStream,
         http3::Http3UnidirectionalStream,
     },
-    test_support::{RecordedSlice, RecordedSliceError},
+    test_support::{PacedSlice, PacedSliceError},
 };
 use hatate_wire_qpack::{
     QpackStreamType,
     stream::{QpackDecoderStream, QpackEncoderStream},
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, Poison};
+use nitori_codec::DecodeFrom;
 use nitori_io::{Combine, Read};
 
 fn run<T>(future: impl core::future::Future<Output = T>) -> T {
@@ -50,8 +50,8 @@ fn at(positions: &[usize]) -> Positions {
 
 /// A stream that hands out one byte per read or chunk; the metadata of each
 /// byte is its position.
-fn numbered(data: &[u8]) -> RecordedSlice<'_, Positions> {
-    RecordedSlice::new(data).with_metadata(|position| Positions(vec![position]))
+fn numbered(data: &[u8]) -> PacedSlice<'_, Positions> {
+    PacedSlice::new(data).with_metadata(|position| Positions(vec![position]))
 }
 
 fn int(value: u64) -> PrefixedField {
@@ -189,12 +189,12 @@ fn the_decoder_stream_has_its_limit_and_gives_the_metadata_of_an_instruction() {
 
 #[test]
 fn the_qpack_streams_read_from_the_wire_start_with_the_default_limits() {
-    RecordedSlice::new(&[0x02]).sync_check_qpack_stream_limits_unpin(QpackStreamType::Encoder);
-    RecordedSlice::new(&[0x03]).sync_check_qpack_stream_limits_unpin(QpackStreamType::Decoder);
+    PacedSlice::new(&[0x02]).sync_check_qpack_stream_limits_unpin(QpackStreamType::Encoder);
+    PacedSlice::new(&[0x03]).sync_check_qpack_stream_limits_unpin(QpackStreamType::Decoder);
 }
 
 #[call(sync)]
-async fn check_qpack_stream_limits<F: Read<Metadata = (), Error = RecordedSliceError> + Poison>(
+async fn check_qpack_stream_limits<F: Read<Metadata = (), Error = PacedSliceError>>(
     io: &mut impl ReceiverAccess<Family = F>,
     expected: QpackStreamType,
 ) {

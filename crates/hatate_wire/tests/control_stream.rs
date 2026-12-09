@@ -15,7 +15,6 @@ use frunk_core::{HList, coproduct::Coproduct};
 use hatate_wire::{
     Part,
     error_code::{ErrorCode, ErrorCodeOf as _},
-    frame::codec::{ReadFrameError, ReadFrameHeadError},
     stream::{
         NextFrameError, ReceivedStream,
         class::{ClientInitiatedUnidirectional, ServerInitiatedUnidirectional},
@@ -23,13 +22,12 @@ use hatate_wire::{
         http3::ControlStreamError,
         http3::{Http3UnidirectionalStream, Http3UnidirectionalStreamError},
     },
-    test_support::{RecordedSlice, RecordedSliceError},
+    test_support::{PacedSlice, PacedSliceError},
 };
 use hatate_wire_qpack::stream::CriticalStreamError;
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, Poison};
+use nitori_codec::DecodeFrom;
 use nitori_io::{Read, Skip};
-use sakuya_var_int::stream::ReadVarIntError;
 
 type Parts = HList![Part];
 
@@ -51,9 +49,7 @@ macro_rules! open {
     ($name:ident, $class:ty) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = RecordedSliceError, Metadata = ()>
-                + Skip<Count = usize, Metadata = ()>
-                + Poison,
+            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -103,11 +99,11 @@ open!(open_from_client, ClientInitiatedUnidirectional);
 open!(open_from_server, ServerInitiatedUnidirectional);
 
 fn opened_from_client(wire: &[u8]) -> Opened {
-    RecordedSlice::new(wire).sync_open_from_client_unpin()
+    PacedSlice::new(wire).sync_open_from_client_unpin()
 }
 
 fn opened_from_server(wire: &[u8]) -> Opened {
-    RecordedSlice::new(wire).sync_open_from_server_unpin()
+    PacedSlice::new(wire).sync_open_from_server_unpin()
 }
 
 #[test]
@@ -191,7 +187,7 @@ enum Step {
 /// the access has left.
 #[call(sync)]
 async fn drop_next<
-    F: Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()> + Poison,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -243,42 +239,25 @@ async fn drop_next<
     (step, leftover!(io))
 }
 
-/// Whether the failure is the source refusing the read of the Type or Length
-/// of the head, because a read of one was dropped after its first byte.
-fn refused(error: &ControlStreamError<CriticalStreamError<RecordedSliceError>>) -> bool {
-    fn host_refused(error: &ReadVarIntError<CriticalStreamError<RecordedSliceError>>) -> bool {
-        matches!(
-            error,
-            ReadVarIntError::Receiver {
-                source: CriticalStreamError::Host {
-                    source: RecordedSliceError::Refused { .. }
-                },
-                ..
-            }
-        )
-    }
-    let ControlStreamError::Next {
-        source:
-            NextFrameError::Head {
-                source: ReadFrameHeadError::Frame { source },
-            },
-    } = error
-    else {
-        return false;
-    };
-    match source {
-        ReadFrameError::Type { source } | ReadFrameError::Length { source } => host_refused(source),
-    }
+/// Whether the failure is the stream refusing the read of the head, because
+/// a read of one was dropped after its first byte.
+fn refused(error: &ControlStreamError<CriticalStreamError<PacedSliceError>>) -> bool {
+    matches!(
+        error,
+        ControlStreamError::Next {
+            source: NextFrameError::Refused { .. }
+        }
+    )
 }
 
 #[test]
 fn a_control_stream_read_dropped_before_the_first_byte_of_a_head_reads_the_next_frame() {
-    let (undropped, _) = run(RecordedSlice::dribbling(&WIRE, 1).drop_next_unpin(vec![]));
+    let (undropped, _) = run(PacedSlice::dribbling(&WIRE, 1).drop_next_unpin(vec![]));
     assert_eq!(undropped, (Step::Frame(0x07), Some(vec![0x00])));
     let mut at_boundary = 0;
     let mut refused = 0;
     for polls in 0..30 {
-        let mut host = RecordedSlice::dribbling(&WIRE, 1);
+        let mut host = PacedSlice::dribbling(&WIRE, 1);
         let (outcome, _) = run(host.drop_next_unpin(vec![polls]));
         match outcome {
             // Before the first byte of the head of the GOAWAY frame: the
@@ -291,11 +270,10 @@ fn a_control_stream_read_dropped_before_the_first_byte_of_a_head_reads_the_next_
                 );
                 at_boundary += 1;
             }
-            // After it: the source refuses every read, and the access is
-            // past the byte the dropped read took.
+            // After it: the stream refuses every read, and the IO it gives up
+            // is past the byte the dropped read took, not refusing.
             (Step::Refused, rest) => {
-                assert_eq!(rest, None, "polls {polls}");
-                assert!(host.rest().len() < 3, "polls {polls}: {:?}", host.rest());
+                assert!(rest.is_some(), "polls {polls}");
                 refused += 1;
             }
             (Step::Interrupted, _) => panic!("polls {polls}: a type was rejected"),
@@ -309,7 +287,7 @@ fn a_control_stream_read_dropped_before_the_first_byte_of_a_head_reads_the_next_
 /// code of the failure.
 #[call(sync)]
 async fn frames_after_the_first<
-    F: Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()> + Poison,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -354,7 +332,7 @@ fn a_second_settings_frame_is_h3_frame_unexpected() {
     let wire = [0x00, 0x04, 0x00, 0x07, 0x01, 0x00, 0x21, 0x00, 0x04, 0x00];
     for (known, types) in [(false, vec![0x07, 0x21]), (true, vec![0x07])] {
         assert_eq!(
-            RecordedSlice::new(&wire).sync_frames_after_the_first_unpin(known),
+            PacedSlice::new(&wire).sync_frames_after_the_first_unpin(known),
             (types, Some(ErrorCode::H3_FRAME_UNEXPECTED), true),
             "{known}"
         );
@@ -362,7 +340,7 @@ fn a_second_settings_frame_is_h3_frame_unexpected() {
     // Without a second SETTINGS, the stream ends as a critical stream does.
     let wire = [0x00, 0x04, 0x00, 0x07, 0x01, 0x00];
     assert_eq!(
-        RecordedSlice::new(&wire).sync_frames_after_the_first_unpin(false),
+        PacedSlice::new(&wire).sync_frames_after_the_first_unpin(false),
         (
             vec![0x07],
             Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM),

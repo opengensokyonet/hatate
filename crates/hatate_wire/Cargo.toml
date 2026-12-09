@@ -8,7 +8,7 @@ description = "HTTP/3 frames, settings and unidirectional stream types, composed
 
 [features]
 default = []
-# An in-memory source that keeps the record of the `Whole` values read from it.
+# An in-memory source for tests of the code that reads frames.
 test-support = []
 
 [dependencies]

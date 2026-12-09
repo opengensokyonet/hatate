@@ -35,11 +35,11 @@ use hatate_wire::{
         NextFrameError,
         kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
     },
-    test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError},
+    test_support::{BorrowedFrames, PacedSlice, PacedSliceError},
 };
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{Poison, payload::Buffered, prelude::*};
+use nitori_codec::{payload::Buffered, prelude::*};
 use nitori_io::{Read, Skip, Write, adapters::ReadSkip, prelude::*};
 
 type Parts = HList![
@@ -113,6 +113,9 @@ fn next_failure<E: ErrorCodeOf<ErrorCode>>(error: &NextFrameError<E>) -> Failure
         }
         NextFrameError::Head { source } => head_failure(source),
         NextFrameError::Rejected => panic!("a stream was interrupted without a failure"),
+        // invariant: the walk reads in order and stops at the first failure,
+        // and no read is dropped, so the stream is never poisoned.
+        NextFrameError::Refused { .. } => panic!("a stream read in order was refused"),
     }
 }
 
@@ -198,9 +201,7 @@ async fn frames_of<I, B>(
 ) -> Outcome
 where
     I: ReceiverAccess<
-        Family: Poison
-                    + Skip<Count = usize, Metadata = ()>
-                    + Read<Error = RecordedSliceError, Metadata = ()>,
+        Family: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     >,
     B: ReceiverAccess<Family: Write<(), Error = !, Report = ()>>,
 {
@@ -214,7 +215,7 @@ where
 /// [`frames_of`] on a host that skips by itself.
 #[call(sync)]
 async fn native<
-    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     W: Write<(), Error = !, Report = ()>,
 >(
     io: &mut impl ReceiverAccess<Family = F>,
@@ -230,7 +231,7 @@ async fn native<
 /// [`frames_of`] on a host that only reads, made to skip by [`ReadSkip`].
 #[call(sync)]
 async fn by_reading<
-    F: Poison + Read<Error = RecordedSliceError, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()>,
     W: Write<(), Error = !, Report = ()>,
 >(
     io: &mut impl ReceiverAccess<Family = F>,
@@ -394,7 +395,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let arrival = || {
-        RecordedSlice::paced(
+        PacedSlice::paced(
             wire,
             usize::from(control & 0x0f) + 1,
             usize::from(control >> 4),

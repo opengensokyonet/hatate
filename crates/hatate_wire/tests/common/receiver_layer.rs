@@ -11,24 +11,24 @@ use core::{
 use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
     frame::payload::{DecodePayloadValue, FramePayload, PayloadLimit},
-    test_support::{RecordedSlice, RecordedSliceError},
+    test_support::{PacedSlice, PacedSliceError},
 };
 use nitori_call::{AccessMode, AccessOperation, BorrowedReceiver, Receiver, ReceiverAccess};
-use nitori_codec::{DecodeOn, Poison, PoisonState};
+use nitori_codec::DecodeOn;
 use nitori_io::{AtEnd, ExactLen, Read, ReadChunk, Skip, prelude::*};
 
 /// A receiver that is not Unpin: at most three bytes per read or skip. It
-/// wraps a [`RecordedSlice`], so it keeps the record of the values read from
+/// wraps a [`PacedSlice`], so it keeps the poison state of the values read from
 /// it, and limits what the slice gives.
 pub struct Fixed<'a> {
-    inner: RecordedSlice<'a>,
+    inner: PacedSlice<'a>,
     _pinned: PhantomPinned,
 }
 
 impl<'a> Fixed<'a> {
     pub fn new(input: &'a [u8]) -> Self {
         Self {
-            inner: RecordedSlice::new(input),
+            inner: PacedSlice::new(input),
             _pinned: PhantomPinned,
         }
     }
@@ -40,7 +40,7 @@ impl<'a> Fixed<'a> {
 /// Runs `with` on the view of the wrapped slice of a pinned `Fixed`.
 fn with_inner<'a, R>(
     host: Pin<&mut BorrowedReceiver<'_, Fixed<'a>>>,
-    with: impl FnOnce(Pin<&mut BorrowedReceiver<'_, RecordedSlice<'a>>>) -> R,
+    with: impl FnOnce(Pin<&mut BorrowedReceiver<'_, PacedSlice<'a>>>) -> R,
 ) -> R {
     // SAFETY: only the `inner` slice, which is Unpin, is borrowed out of the
     // pinned receiver; the receiver itself is never moved.
@@ -51,22 +51,8 @@ fn with_inner<'a, R>(
 
 nitori_call::family_receiver!(impl ['a] for Fixed<'a>);
 
-impl Poison for Fixed<'_> {
-    fn visit_poison_state<'v, R>(
-        view: Pin<&mut Self::ReceiverView<'v>>,
-        visit: impl FnOnce(&mut PoisonState) -> R,
-    ) -> R
-    where
-        Self: 'v,
-    {
-        with_inner(view, |inner| {
-            RecordedSlice::visit_poison_state(inner, visit)
-        })
-    }
-}
-
 impl Read for Fixed<'_> {
-    type Error = RecordedSliceError;
+    type Error = PacedSliceError;
     type Metadata = ();
     fn poll_read<'visit, B: bytes::BufMut + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
@@ -77,7 +63,7 @@ impl Read for Fixed<'_> {
         Self: 'visit,
     {
         with_inner(host, |inner| {
-            <RecordedSlice as Read>::poll_read(inner, cx, &mut bytes::BufMut::limit(&mut *dst, 3))
+            <PacedSlice as Read>::poll_read(inner, cx, &mut bytes::BufMut::limit(&mut *dst, 3))
         })
     }
 }
@@ -95,7 +81,7 @@ impl<'a> ReadChunk for Fixed<'a> {
     {
         let maximum = maximum.min(core::num::NonZeroUsize::new(3).unwrap());
         with_inner(host, |inner| {
-            <RecordedSlice as ReadChunk>::poll_read_chunk(inner, cx, maximum)
+            <PacedSlice as ReadChunk>::poll_read_chunk(inner, cx, maximum)
         })
     }
 }
@@ -111,20 +97,20 @@ impl Skip for Fixed<'_> {
         Self: 'visit,
     {
         let allowed = nitori_io::Min::min(maximum, 3usize);
-        with_inner(host, |inner| RecordedSlice::poll_skip(inner, cx, allowed))
+        with_inner(host, |inner| PacedSlice::poll_skip(inner, cx, allowed))
     }
 }
 
 impl AtEnd for Fixed<'_> {
-    type RemainderError = RecordedSliceError;
+    type RemainderError = PacedSliceError;
     fn poll_at_end<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<bool, RecordedSliceError>>
+    ) -> Poll<Result<bool, PacedSliceError>>
     where
         Self: 'visit,
     {
-        with_inner(host, |inner| RecordedSlice::poll_at_end(inner, cx))
+        with_inner(host, |inner| PacedSlice::poll_at_end(inner, cx))
     }
 }
 
@@ -133,11 +119,11 @@ impl ExactLen for Fixed<'_> {
     fn poll_remaining_len<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<usize, RecordedSliceError>>
+    ) -> Poll<Result<usize, PacedSliceError>>
     where
         Self: 'visit,
     {
-        with_inner(host, |inner| RecordedSlice::poll_remaining_len(inner, cx))
+        with_inner(host, |inner| PacedSlice::poll_remaining_len(inner, cx))
     }
 }
 
@@ -151,7 +137,6 @@ macro_rules! leftover {
     ($io:expr) => {
         match $crate::common::read_some(&mut $io, 1000).await {
             Ok(bytes) => Some(bytes),
-            Err(::hatate_wire::test_support::RecordedSliceError::Refused { .. }) => None,
             Err(error) => panic!("the source failed: {error:?}"),
         }
     };
@@ -165,9 +150,9 @@ macro_rules! leftover {
 macro_rules! agree {
     ($sync:ident, $suspended:ident, $recv:ident, $input:expr $(, $arg:expr)*) => {{
         let input: &[u8] = $input;
-        let mut slice = ::hatate_wire::test_support::RecordedSlice::new(input);
+        let mut slice = ::hatate_wire::test_support::PacedSlice::new(input);
         let expected: $crate::common::receiver_layer::Outcome = slice.$sync($($arg),*);
-        let mut host = ::hatate_wire::test_support::RecordedSlice::dribbling(input, 1);
+        let mut host = ::hatate_wire::test_support::PacedSlice::dribbling(input, 1);
         let (dribbled, _) = $crate::common::run(host.$suspended($($arg),*));
         assert_eq!(dribbled, expected, "call layer, suspended");
         let check = |way: &str, got: $crate::common::receiver_layer::Outcome| {
@@ -176,11 +161,11 @@ macro_rules! agree {
                 assert_eq!(got.1, expected.1, "{way}");
             }
         };
-        let (log, io) = $recv(::hatate_wire::test_support::RecordedSlice::dribbling(input, 1) $(, $arg)*);
+        let (log, io) = $recv(::hatate_wire::test_support::PacedSlice::dribbling(input, 1) $(, $arg)*);
         check("by value", (log, io.map(|io| io.rest().to_vec())));
-        let (log, io) = $recv(::hatate_wire::test_support::RecordedSlice::new(input) $(, $arg)*);
+        let (log, io) = $recv(::hatate_wire::test_support::PacedSlice::new(input) $(, $arg)*);
         check("a slice by value", (log, io.map(|io| io.rest().to_vec())));
-        let mut borrowed = ::hatate_wire::test_support::RecordedSlice::new(input);
+        let mut borrowed = ::hatate_wire::test_support::PacedSlice::new(input);
         let (log, _) = $recv(&mut borrowed $(, $arg)*);
 
         check("borrowed", (log, Some(borrowed.rest().to_vec())));

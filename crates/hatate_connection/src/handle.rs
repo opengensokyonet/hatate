@@ -180,6 +180,19 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// to HEAD has no content, and a successful response to CONNECT starts a
     /// tunnel ([RFC 9114 §4.1.2], [RFC 9114 §4.4]).
     ///
+    /// # The stream is open before the head
+    ///
+    /// The stream is opened before the head of the request is written, so it
+    /// is open when this call completes, whatever the head is. A head that the
+    /// writer refuses to write, such as an extended CONNECT request while the
+    /// peer has not enabled it
+    /// ([`WriteRequestStreamError::ExtendedConnectNotEnabled`](crate::WriteRequestStreamError::ExtendedConnectNotEnabled)),
+    /// is found before anything is written: the stream stays open and the
+    /// writer is as it was, so the head can be corrected and written again.
+    /// Dropping both ends without writing one resets the sending end with
+    /// H3_REQUEST_CANCELLED and stops the peer's sending end with the same
+    /// code ([RFC 9114 §4.1.1]).
+    ///
     /// # Errors
     ///
     /// [`OpenRequestError`]: this endpoint is a server, the server sent a
@@ -192,6 +205,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// completes gives the stream.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
     /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
     /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2

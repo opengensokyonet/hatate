@@ -1,7 +1,7 @@
 //! The streams of RFC 9114 and QPACK: what the HTTP/3 part reads at the
 //! start of a stream, and the streams it gives.
 use super::{
-    FrameStream, FrameStreamParts, TypedStream, UnidirectionalStream,
+    FrameStream, TypedStream, UnidirectionalStream,
     class::{
         ClientInitiatedBidirectional, ClientInitiatedUnidirectional, ServerInitiatedBidirectional,
         ServerInitiatedUnidirectional, StreamClass,
@@ -26,7 +26,7 @@ use hatate_wire_qpack::{
     stream::{CriticalStream, CriticalStreamError, QpackDecoderStream, QpackEncoderStream},
 };
 use nitori_call::ReceiverAccess;
-use nitori_codec::{Poison, prelude::*, staged::MapIo};
+use nitori_codec::{prelude::*, staged::MapIo};
 use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField, stream::ReadVarIntError};
 use snafu::{ResultExt, Snafu};
@@ -299,7 +299,7 @@ async fn read_unidirectional<L, I, M>(
 >
 where
     L: FrameSetOn<ControlStreamKind> + FrameSetOn<PushStreamKind>,
-    I: ReceiverAccess<Family: Poison + Read<Metadata = M>>,
+    I: ReceiverAccess<Family: Read<Metadata = M>>,
     M: Combine + Unpin,
 {
     use http3_unidirectional_stream_error::{
@@ -308,15 +308,11 @@ where
     Ok(match stream_type {
         Http3StreamType::Control => {
             // invariant: a critical stream reports its end as a failure.
-            let mut critical = CriticalStream::new(io);
-            let state = FrameStream::<L, ControlStreamKind, _, M>::read(&mut critical, role)
-                .await
-                .context(ControlSnafu)?
-                .expect("a critical stream does not end");
-            let frames = FrameStream::from_parts(FrameStreamParts {
-                io: critical,
-                state,
-            });
+            let frames =
+                FrameStream::<L, ControlStreamKind, _, M>::start(CriticalStream::new(io), role)
+                    .await
+                    .context(ControlSnafu)?
+                    .expect("a critical stream does not end");
             // The first frame is SETTINGS; a reserved or unknown one is not.
             let settings = Http3FrameType::Settings.value();
             let frame_type = frames.frame_type();
@@ -332,14 +328,11 @@ where
             let push_id = Value::<VarIntField<PushId>, M>::decode_from(&mut io)
                 .await
                 .context(PushIdSnafu)?;
-            let state = FrameStream::<L, PushStreamKind, _, M>::read(&mut io, role)
+            let frames = FrameStream::<L, PushStreamKind, _, M>::start(io, role)
                 .await
                 .context(PushSnafu)?
                 .ok_or(Http3UnidirectionalStreamError::PushEnded)?;
-            Http3UnidirectionalStream::Push(PushStream {
-                push_id,
-                frames: FrameStream::from_parts(FrameStreamParts { io, state }),
-            })
+            Http3UnidirectionalStream::Push(PushStream { push_id, frames })
         }
         Http3StreamType::Qpack(QpackStreamType::Encoder) => {
             Http3UnidirectionalStream::QpackEncoder(QpackEncoderStream::new(io))
@@ -420,7 +413,7 @@ macro_rules! unidirectional_part {
             }
 
             async fn read<
-                I: ReceiverAccess<Family: Poison + Read<Metadata = M>>,
+                I: ReceiverAccess<Family: Read<Metadata = M>>,
                 M: Combine + Unpin + Clone,
             >(
                 claimed: Http3StreamType,

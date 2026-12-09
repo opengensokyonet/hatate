@@ -7,12 +7,13 @@ use super::{
 use crate::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
+    poisonable::PoisonableError,
     stream::kind::StreamKind,
 };
 use core::num::NonZeroU64;
 use length_check::{FramePayloadSink, PayloadWriteLimit, ShortPayloadError};
 use nitori_call::{AccessOperation, ReceiverAccess};
-use nitori_codec::{DecodeFrom, DecodeOn, EncodeInto, EncodeOn, staged::KeepsIo};
+use nitori_codec::{DecodeFrom, DecodeOn, EncodeInto, EncodeOn, PoisonError, staged::KeepsIo};
 use nitori_io::{Combine, Read, Value, Write};
 use sakuya_var_int::{
     VarInt, VarIntField,
@@ -65,6 +66,38 @@ pub enum ReadFrameError<E> {
         /// The failure of reading the integer.
         source: ReadVarIntError<E>,
     },
+}
+
+impl<E> ReadFrameError<PoisonableError<E>> {
+    /// The failure as one of the IO below the poisonable, or the refusal of
+    /// the poison state.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, when the failure is the poison state refusing.
+    pub(crate) fn into_host(self) -> Result<ReadFrameError<E>, PoisonError> {
+        fn into_host_var_int<E>(
+            error: ReadVarIntError<PoisonableError<E>>,
+        ) -> Result<ReadVarIntError<E>, PoisonError> {
+            match error {
+                ReadVarIntError::Incomplete { source } => {
+                    Ok(ReadVarIntError::Incomplete { source })
+                }
+                ReadVarIntError::Receiver { source, completed } => Ok(ReadVarIntError::Receiver {
+                    source: source.into_host()?,
+                    completed,
+                }),
+            }
+        }
+        match self {
+            Self::Type { source } => Ok(ReadFrameError::Type {
+                source: into_host_var_int(source)?,
+            }),
+            Self::Length { source } => Ok(ReadFrameError::Length {
+                source: into_host_var_int(source)?,
+            }),
+        }
+    }
 }
 
 /// H3_FRAME_ERROR when the stream ends inside the head of a frame

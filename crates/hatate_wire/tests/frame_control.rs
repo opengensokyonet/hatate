@@ -13,14 +13,14 @@ use hatate_wire::{
         control::{CancelPushFrame, GoawayFrame, MaxPushIdFrame},
         payload::{FramePayload, PayloadError},
     },
-    test_support::{RecordedSlice, RecordedSliceError},
+    test_support::{PacedSlice, PacedSliceError},
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{Poison, prelude::*};
+use nitori_codec::prelude::*;
 use nitori_io::{Read, Value};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
-type E = PayloadError<RecordedSliceError>;
+type E = PayloadError<PacedSliceError>;
 /// The failures of reading a whole frame of one integer from a source whose
 /// failures are `E`.
 type Error<E> = DecodeWholeFrameError<E, FrameTypeMismatchError, ReadVarIntError<PayloadError<E>>>;
@@ -29,7 +29,7 @@ macro_rules! frame_reader {
     ($name:ident, $frame:ty) => {
         /// Reads one whole frame of the kind from the source.
         #[call(sync)]
-        async fn $name<F: Read<Metadata = ()> + Poison, A: ReceiverAccess<Family = F>>(
+        async fn $name<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
             io: &mut A,
         ) -> Result<$frame, Error<F::Error>> {
             <$frame>::decode_from(&mut *io).await
@@ -64,7 +64,7 @@ fn goaway_keeps_every_width() {
             for width in VarIntWidth::ALL {
                 let widths = FrameWidths::new(type_width, length_width);
                 let bytes = wire(Http3FrameType::Goaway, widths, 4, width);
-                let mut frame = RecordedSlice::new(&bytes).sync_read_goaway_unpin().unwrap();
+                let mut frame = PacedSlice::new(&bytes).sync_read_goaway_unpin().unwrap();
                 assert_eq!(frame.widths(), widths);
                 let id = frame.payload().value;
                 assert_eq!(id.get().get().get(), 4);
@@ -81,7 +81,7 @@ fn goaway_keeps_every_width() {
 fn cancel_push_and_max_push_id_keep_their_widths() {
     let widths = FrameWidths::new(VarIntWidth::Two, VarIntWidth::Four);
     let bytes = wire(Http3FrameType::CancelPush, widths, 9, VarIntWidth::Eight);
-    let mut frame = RecordedSlice::new(&bytes)
+    let mut frame = PacedSlice::new(&bytes)
         .sync_read_cancel_push_unpin()
         .unwrap();
     assert_eq!(frame.widths(), widths);
@@ -98,7 +98,7 @@ fn cancel_push_and_max_push_id_keep_their_widths() {
         1 << 40,
         VarIntWidth::Eight,
     );
-    let mut frame = RecordedSlice::new(&bytes)
+    let mut frame = PacedSlice::new(&bytes)
         .sync_read_max_push_id_unpin()
         .unwrap();
     assert_eq!(frame.widths(), widths);
@@ -157,9 +157,7 @@ fn a_payload_shorter_than_its_integer_is_a_frame_error() {
         &[0x07, 0x01, 0x40],
         &[0x07, 0x03, 0x80, 0, 0],
     ] {
-        let error = RecordedSlice::new(bytes)
-            .sync_read_goaway_unpin()
-            .unwrap_err();
+        let error = PacedSlice::new(bytes).sync_read_goaway_unpin().unwrap_err();
         assert!(
             matches!(
                 &error,
@@ -171,11 +169,11 @@ fn a_payload_shorter_than_its_integer_is_a_frame_error() {
         );
         assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_ERROR));
     }
-    let error = RecordedSlice::new(&[0x03, 0x00])
+    let error = PacedSlice::new(&[0x03, 0x00])
         .sync_read_cancel_push_unpin()
         .unwrap_err();
     assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_ERROR));
-    let error = RecordedSlice::new(&[0x0d, 0x00])
+    let error = PacedSlice::new(&[0x0d, 0x00])
         .sync_read_max_push_id_unpin()
         .unwrap_err();
     assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_ERROR));
@@ -184,7 +182,7 @@ fn a_payload_shorter_than_its_integer_is_a_frame_error() {
 #[test]
 fn bytes_after_the_integer_are_a_frame_error() {
     // The integer ends before the Length does: one and three bytes follow.
-    let error = RecordedSlice::new(&[0x07, 0x02, 0x04, 0xff, 0xee])
+    let error = PacedSlice::new(&[0x07, 0x02, 0x04, 0xff, 0xee])
         .sync_read_goaway_unpin()
         .unwrap_err();
     assert!(
@@ -196,7 +194,7 @@ fn bytes_after_the_integer_are_a_frame_error() {
         "{error:?}"
     );
     assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_ERROR));
-    let error = RecordedSlice::new(&[0x0d, 0x04, 0x04, 1, 2, 3])
+    let error = PacedSlice::new(&[0x0d, 0x04, 0x04, 1, 2, 3])
         .sync_read_max_push_id_unpin()
         .unwrap_err();
     assert!(
@@ -209,11 +207,11 @@ fn bytes_after_the_integer_are_a_frame_error() {
     );
     assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_ERROR));
     // A payload that is exactly the integer is fine, in any width.
-    let mut frame = RecordedSlice::new(&[0x03, 0x02, 0x40, 0x04])
+    let mut frame = PacedSlice::new(&[0x03, 0x02, 0x40, 0x04])
         .sync_read_cancel_push_unpin()
         .unwrap();
     assert_eq!(frame.payload().value.width(), VarIntWidth::Two);
-    let error = RecordedSlice::new(&[0x03, 0x03, 0x05, 0x40, 0x04])
+    let error = PacedSlice::new(&[0x03, 0x03, 0x05, 0x40, 0x04])
         .sync_read_cancel_push_unpin()
         .unwrap_err();
     assert!(
@@ -230,7 +228,7 @@ fn bytes_after_the_integer_are_a_frame_error() {
 #[test]
 fn a_frame_of_another_type_is_not_the_frame() {
     // MAX_PUSH_ID where GOAWAY is read: the type is not the field's.
-    let error = RecordedSlice::new(&[0x0d, 0x01, 0x08])
+    let error = PacedSlice::new(&[0x0d, 0x01, 0x08])
         .sync_read_goaway_unpin()
         .unwrap_err();
     let DecodeWholeFrameError::Frame {
@@ -246,7 +244,7 @@ fn a_frame_of_another_type_is_not_the_frame() {
 
 #[test]
 fn a_type_of_http2_is_rejected() {
-    let error = RecordedSlice::new(&[0x02, 0x01, 0x04])
+    let error = PacedSlice::new(&[0x02, 0x01, 0x04])
         .sync_read_goaway_unpin()
         .unwrap_err();
     let DecodeWholeFrameError::Frame {
@@ -261,7 +259,7 @@ fn a_type_of_http2_is_rejected() {
 
 #[test]
 fn a_stream_that_ends_inside_the_payload_is_a_frame_error() {
-    let error = RecordedSlice::new(&[0x07, 0x02, 0x40])
+    let error = PacedSlice::new(&[0x07, 0x02, 0x40])
         .sync_read_goaway_unpin()
         .unwrap_err();
     assert!(
@@ -278,7 +276,7 @@ fn a_stream_that_ends_inside_the_payload_is_a_frame_error() {
 
 #[test]
 fn the_next_frame_is_left_unread() {
-    let mut input = RecordedSlice::new(&[0x07, 0x01, 0x04, 0x0d, 0x01, 0x08]);
+    let mut input = PacedSlice::new(&[0x07, 0x01, 0x04, 0x0d, 0x01, 0x08]);
     assert_eq!(
         input
             .sync_read_goaway_unpin()
@@ -313,7 +311,7 @@ fn a_pending_between_every_byte_changes_nothing() {
         1 << 30,
         VarIntWidth::Eight,
     );
-    let mut host = RecordedSlice::dribbling(&bytes, 1);
+    let mut host = PacedSlice::dribbling(&bytes, 1);
     let (frame, pending) = run(host.read_goaway_unpin());
     let id = frame.unwrap().into_payload().value;
     assert_eq!(id.get().get().get(), 1 << 30);
@@ -324,7 +322,7 @@ fn a_pending_between_every_byte_changes_nothing() {
 
 /// Reads the integer of a GOAWAY from the payload of its frame, twice.
 #[call(sync)]
-async fn goaway_twice<F: Read<Metadata = ()> + Poison, A: ReceiverAccess<Family = F>>(
+async fn goaway_twice<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> [Result<
     Value<VarIntField<GoawayId>, ()>,
@@ -351,7 +349,7 @@ where
 fn the_error_code_follows_the_failure_of_the_payload() {
     // A failing stream has no code of its own, and neither has the read
     // after it.
-    let mut host = RecordedSlice::new(&[0x07, 0x01]).failing_at(2);
+    let mut host = PacedSlice::new(&[0x07, 0x01]).failing_at(2);
     let (results, _) = run(host.goaway_twice_unpin());
     let [first, second] = results;
     let error = first.unwrap_err();
@@ -389,15 +387,15 @@ fn a_stream_that_ends_inside_the_integer_of_each_frame_is_a_frame_error() {
         (&[0x0d, 0x08, 0xc0][..], "MAX_PUSH_ID"),
     ] {
         let error = match name {
-            "CANCEL_PUSH" => RecordedSlice::new(bytes)
+            "CANCEL_PUSH" => PacedSlice::new(bytes)
                 .sync_read_cancel_push_unpin()
                 .unwrap_err()
                 .error_code(),
-            "GOAWAY" => RecordedSlice::new(bytes)
+            "GOAWAY" => PacedSlice::new(bytes)
                 .sync_read_goaway_unpin()
                 .unwrap_err()
                 .error_code(),
-            _ => RecordedSlice::new(bytes)
+            _ => PacedSlice::new(bytes)
                 .sync_read_max_push_id_unpin()
                 .unwrap_err()
                 .error_code(),

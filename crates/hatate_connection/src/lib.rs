@@ -42,8 +42,8 @@ pub use headers::{
     ResponsePseudoHeaders, WrongPseudoHeadersError,
 };
 pub use request_reader::{
-    Data, DataPayload, ReadRequestStreamError, ReceivedRequestFrame, RequestStreamFrame,
-    RequestStreamReader,
+    Data, DataPayload, ReadRequestStreamError, ReceivedRequestFrame, ReleasedReceiveStream,
+    RequestStreamFrame, RequestStreamReader,
 };
 pub use request_writer::{
     ConnectionSpecificFieldName, DataPayloadSink, FinishRequestStreamError, RequestStreamWriter,

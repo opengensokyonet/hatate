@@ -46,14 +46,58 @@ fn a_reserved_first_frame_is_skipped() {
 }
 
 #[test]
-fn a_stream_that_ends_before_its_first_frame_has_no_frame() {
+fn a_stream_that_ends_before_its_first_frame_is_incomplete() {
     let mut rig = Rig::new();
     let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[]);
     raw.end();
-    for _ in 0..3 {
-        assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
+    let error = rig.run(read_frame(&mut reader)).unwrap_err();
+    assert!(
+        matches!(error, ReadRequestStreamError::Incomplete),
+        "{error:?}"
+    );
+    assert_eq!(error.error_code(), Some(ErrorCode::H3_REQUEST_INCOMPLETE));
+    // The reader reads no more; nothing is sent to the peer.
+    for _ in 0..2 {
+        let error = rig.run(read_frame(&mut reader)).unwrap_err();
+        assert!(matches!(error, ReadRequestStreamError::Failed), "{error:?}");
     }
+    assert_eq!(raw.stopped(), None);
     assert_eq!(rig.closed_with(), None);
+}
+
+#[test]
+fn a_response_stream_that_ends_after_informational_responses_only_is_incomplete() {
+    let mut rig = Rig::new();
+    let bytes = response("103", &[("link", "</a>")]);
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &bytes);
+    raw.end();
+    assert!(matches!(
+        rig.run(read_frame(&mut reader)).unwrap(),
+        Seen::Headers(_)
+    ));
+    let error = rig.run(read_frame(&mut reader)).unwrap_err();
+    assert!(
+        matches!(error, ReadRequestStreamError::Incomplete),
+        "{error:?}"
+    );
+    assert_eq!(error.error_code(), Some(ErrorCode::H3_REQUEST_INCOMPLETE));
+    let error = rig.run(read_frame(&mut reader)).unwrap_err();
+    assert!(matches!(error, ReadRequestStreamError::Failed), "{error:?}");
+    assert_eq!(raw.stopped(), None);
+    assert_eq!(rig.closed_with(), None);
+}
+
+#[test]
+fn a_stream_with_only_skipped_frames_before_its_end_is_incomplete() {
+    let mut rig = Rig::new();
+    // A reserved frame, and the stream ends.
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[0x21, 0x01, b'a']);
+    raw.end();
+    let error = rig.run(read_frame(&mut reader)).unwrap_err();
+    assert!(
+        matches!(error, ReadRequestStreamError::Incomplete),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -137,11 +181,35 @@ fn an_unread_reader_stopped_stops_the_peer_with_the_code_given() {
 }
 
 #[test]
-fn an_unread_reader_has_no_frames_to_give_up() {
+fn an_unread_reader_gives_up_the_raw_stream_without_stopping_the_peer() {
     let mut rig = Rig::new();
-    let (reader, raw) = rig.unread_reader_on(Role::Client, &[]);
-    assert!(reader.into_frame_stream().is_none());
-    assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_CANCELLED));
+    let (reader, raw) = rig.unread_reader_on(Role::Client, &response("200", &[]));
+    let Some(ReleasedReceiveStream::Unread(mut receive)) = reader.into_stream() else {
+        panic!("the raw stream");
+    };
+    assert_eq!(raw.stopped(), None);
+    // The application reads the frames from the start, on a poison state of its own.
+    let mut poisonable = Poisonable::new(&mut receive);
+    let state = rig
+        .run(FrameStream::<Parts, RequestStreamKind, _>::read::<
+            OnReceiver,
+            _,
+        >(&mut poisonable, Role::Client))
+        .expect("the head is read")
+        .expect("a first frame");
+    let frames = FrameStream::<Parts, RequestStreamKind, _>::from_parts(FrameStreamParts {
+        io: poisonable,
+        state,
+    });
+    assert_eq!(frames.role(), Role::Client);
+}
+
+#[test]
+fn a_reader_that_has_nothing_to_give_up_gives_none() {
+    let mut rig = Rig::new();
+    let (mut reader, _raw) = rig.unread_reader_on(Role::Client, &[]);
+    reader.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
+    assert!(reader.into_stream().is_none());
 }
 
 #[test]

@@ -12,10 +12,9 @@ use hatate_wire::{
         set::{Settings, SettingsOf},
     },
     stream::kind::ControlStreamKind,
-    test_support::{BorrowedFrames, RecordedSlice},
+    test_support::{BorrowedFrames, PacedSlice},
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::Poison;
 use nitori_io::{Skip, Value};
 use sakuya_var_int::VarIntField;
 
@@ -24,7 +23,7 @@ hatate_wire::assert_claims_valid!(Parts);
 
 #[call(sync)]
 async fn settings_then_goaway<
-    F: Poison + Skip<Count = usize, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -67,7 +66,7 @@ fn reads_settings_and_goaway() {
     // A control stream: SETTINGS: QPACK_MAX_TABLE_CAPACITY = 0x40 (2
     // bytes), a reserved identifier 0x21 = 0; GOAWAY with ID 4 in two
     // bytes.
-    let mut source = RecordedSlice::new(&[
+    let mut source = PacedSlice::new(&[
         0x04, 0x05, 0x01, 0x40, 0x40, 0x21, 0x00, 0x07, 0x02, 0x40, 0x04,
     ]);
     assert_eq!(source.sync_settings_then_goaway_unpin(), (2, 4));

@@ -23,13 +23,13 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use frunk_core::HList;
-use hatate_wire::test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError};
+use hatate_wire::test_support::{BorrowedFrames, PacedSlice, PacedSliceError};
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf as _},
     frame::{
         GoawayId, Http3FrameType,
-        codec::{DecodeToEndError, ReadFrameError, ReadFrameHeadError},
+        codec::DecodeToEndError,
         payload::{FramePayload, PayloadError, PayloadLimit},
     },
     settings::{
@@ -43,7 +43,7 @@ use hatate_wire::{
     },
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, Poison, PoisonError};
+use nitori_codec::{DecodeFrom, PoisonError};
 use nitori_io::{Read, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
@@ -86,9 +86,9 @@ where
 }
 
 /// The integer of a GOAWAY frame, which must take all the payload.
-async fn read_goaway<S: ReceiverAccess<Family: Read<Error = RecordedSliceError, Metadata = ()>>>(
+async fn read_goaway<S: ReceiverAccess<Family: Read<Error = PacedSliceError, Metadata = ()>>>(
     payload: &mut FramePayload<S, &mut PayloadLimit>,
-) -> Result<u64, DecodeToEndError<ReadVarIntError<PayloadError<RecordedSliceError>>>> {
+) -> Result<u64, DecodeToEndError<ReadVarIntError<PayloadError<PacedSliceError>>>> {
     let id = payload.decode_to_end::<VarIntField<GoawayId>, _>().await?;
     Ok(id.get().get().get())
 }
@@ -105,7 +105,7 @@ enum Again {
 /// its integer after `polls` polls: if `again`, reads it again.
 #[call(sync)]
 async fn goaway_dropped<
-    F: Poison + Read<Error = RecordedSliceError, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -155,7 +155,7 @@ fn a_goaway_dropped_in_the_middle_keeps_the_count_exact() {
     wire.extend([0x0d, 0x01, 0x09]);
     let payload_start = 2;
     for polls in 0..20 {
-        let mut host = RecordedSlice::dribbling(&wire, 1);
+        let mut host = PacedSlice::dribbling(&wire, 1);
         let (done, left, _) = run(host.goaway_dropped_unpin(polls, false)).0;
         let consumed = wire.len() - host.rest().len() - payload_start;
         // The payload counts every byte the host handed over.
@@ -167,7 +167,7 @@ fn a_goaway_dropped_in_the_middle_keeps_the_count_exact() {
         }
         // Continue with a new read, as a caller that treats the drop as
         // "not started" would.
-        let mut host = RecordedSlice::dribbling(&wire, 1);
+        let mut host = PacedSlice::dribbling(&wire, 1);
         let (_, _, again) = run(host.goaway_dropped_unpin(polls, true)).0;
         let (again, left) = again.unwrap();
         // A partial value interrupts the payload before another byte is read.
@@ -181,7 +181,7 @@ fn a_goaway_dropped_in_the_middle_keeps_the_count_exact() {
 
 /// Reads one setting from the payload of the current frame, through
 /// `FramePayload::decode`.
-async fn one_setting<S: ReceiverAccess<Family: Read<Error = RecordedSliceError, Metadata = ()>>>(
+async fn one_setting<S: ReceiverAccess<Family: Read<Error = PacedSliceError, Metadata = ()>>>(
     payload: &mut FramePayload<S, &mut PayloadLimit>,
     settings: &mut Settings<<Parts as SettingsOf>::Settings>,
 ) -> String {
@@ -208,7 +208,7 @@ async fn one_setting<S: ReceiverAccess<Family: Read<Error = RecordedSliceError, 
 /// the end of the payload.
 #[call(sync)]
 async fn setting_dropped<
-    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -275,7 +275,7 @@ fn a_settings_frame_dropped_in_the_middle_keeps_the_count_exact() {
     ]
     .concat();
     for polls in 0..24 {
-        let mut host = RecordedSlice::dribbling(&wire, 1);
+        let mut host = PacedSlice::dribbling(&wire, 1);
         let (done, left, _, _) = run(host.setting_dropped_unpin(polls, false)).0;
         let consumed = wire.len() - host.rest().len() - 2;
         assert_eq!(
@@ -284,7 +284,7 @@ fn a_settings_frame_dropped_in_the_middle_keeps_the_count_exact() {
             "polls {polls}"
         );
 
-        let mut host = RecordedSlice::dribbling(&wire, 1);
+        let mut host = PacedSlice::dribbling(&wire, 1);
         let (_, _, results, end) = run(host.setting_dropped_unpin(polls, true)).0;
         if consumed == 0 {
             // Nothing consumed, nothing lost: the whole frame reads.
@@ -333,19 +333,10 @@ enum Step {
     Failed(Option<ErrorCode>),
 }
 
-/// The refusal of the source inside a failure to read a head, if it is one.
-fn refusal(error: &NextFrameError<RecordedSliceError>) -> Option<PoisonError> {
-    let NextFrameError::Head {
-        source:
-            ReadFrameHeadError::Frame {
-                source: ReadFrameError::Type { source } | ReadFrameError::Length { source },
-            },
-    } = error
-    else {
-        return None;
-    };
-    match source.host_error() {
-        Some(RecordedSliceError::Refused { source }) => Some(*source),
+/// The refusal of the stream's poison state, if the failure is one.
+fn refusal(error: &NextFrameError<PacedSliceError>) -> Option<PoisonError> {
+    match error {
+        NextFrameError::Refused { source } => Some(*source),
         _ => None,
     }
 }
@@ -361,14 +352,14 @@ struct Dropped {
     remaining: u64,
     /// The call after the drops.
     step: Option<Step>,
-    /// What the access gives back, after the call; `None` if the source
-    /// refused the read.
+    /// What the access gives back, after the call; `None` if the read
+    /// failed.
     rest: Option<Vec<u8>>,
 }
 
 #[call(sync)]
 async fn drop_next<
-    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -420,7 +411,7 @@ async fn drop_next<
     }
 }
 
-fn consumed(host: &RecordedSlice<'_>) -> usize {
+fn consumed(host: &PacedSlice<'_>) -> usize {
     FRAMES.len() - host.rest().len()
 }
 
@@ -428,7 +419,7 @@ fn consumed(host: &RecordedSlice<'_>) -> usize {
 fn next_frame_dropped_in_the_middle_never_passes_what_it_reached() {
     let mut consumed_before = 0;
     for polls in 0..60 {
-        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
+        let mut host = PacedSlice::dribbling(&FRAMES, 1);
         let (dropped, _) = run(host.drop_next_unpin(vec![polls], false));
         let consumed = consumed(&host);
         // The first head was read when the stream was made.
@@ -464,11 +455,11 @@ fn next_frame_dropped_in_the_middle_never_passes_what_it_reached() {
 #[test]
 fn next_frame_dropped_before_the_first_byte_of_a_head_resumes_and_after_it_is_interrupted() {
     for polls in 0..60 {
-        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
+        let mut host = PacedSlice::dribbling(&FRAMES, 1);
         let (dropped, _) = run(host.drop_next_unpin(vec![polls], false));
         let consumed = consumed(&host);
 
-        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
+        let mut host = PacedSlice::dribbling(&FRAMES, 1);
         let (resumed, _) = run(host.drop_next_unpin(vec![polls], true));
         let step = resumed.step.as_ref().unwrap();
         if dropped.completed {
@@ -488,16 +479,18 @@ fn next_frame_dropped_before_the_first_byte_of_a_head_resumes_and_after_it_is_in
             assert_eq!(resumed.rest, Some(vec![0xaa, 0xbb]));
         } else {
             // The drop was in the head of the second frame, after its first
-            // byte: the source refuses every later read, the call and the
-            // read of what is left alike, and it is where the dropped call
-            // left it.
+            // byte: the stream refuses every later read, and the IO it gives
+            // up is where the dropped call left it, not refusing.
             assert_eq!(
                 *step,
                 Step::Refused(PoisonError::Midway),
                 "polls {polls}, consumed {consumed}"
             );
-            assert_eq!(resumed.rest, None, "polls {polls}");
-            assert_eq!(host.rest(), &FRAMES[consumed..], "polls {polls}");
+            assert_eq!(
+                resumed.rest,
+                Some(FRAMES[consumed..].to_vec()),
+                "polls {polls}"
+            );
         }
     }
 }
@@ -507,10 +500,10 @@ fn next_frame_dropped_twice_before_the_first_byte_of_a_head_still_resumes() {
     for first in 0..14 {
         for second in 0..14 {
             let drops = vec![first, second];
-            let mut host = RecordedSlice::dribbling(&FRAMES, 1);
+            let mut host = PacedSlice::dribbling(&FRAMES, 1);
             let (dropped, _) = run(host.drop_next_unpin(drops.clone(), false));
             let consumed = consumed(&host);
-            let mut host = RecordedSlice::dribbling(&FRAMES, 1);
+            let mut host = PacedSlice::dribbling(&FRAMES, 1);
             let (resumed, _) = run(host.drop_next_unpin(drops, true));
             let step = resumed.step.unwrap();
             let expected = if dropped.completed {
@@ -527,8 +520,11 @@ fn next_frame_dropped_twice_before_the_first_byte_of_a_head_still_resumes() {
                 );
             } else {
                 assert_eq!(step, Step::Refused(PoisonError::Midway), "{first} {second}");
-                assert_eq!(resumed.rest, None, "{first} {second}");
-                assert_eq!(host.rest(), &FRAMES[consumed..], "{first} {second}");
+                assert_eq!(
+                    resumed.rest,
+                    Some(FRAMES[consumed..].to_vec()),
+                    "{first} {second}"
+                );
             }
         }
     }
@@ -536,14 +532,14 @@ fn next_frame_dropped_twice_before_the_first_byte_of_a_head_still_resumes() {
 
 #[test]
 fn a_next_frame_dropped_at_the_boundary_gives_what_one_never_dropped_gives() {
-    let (undropped, _) = run(RecordedSlice::dribbling(&FRAMES, 1).drop_next_unpin(vec![], true));
+    let (undropped, _) = run(PacedSlice::dribbling(&FRAMES, 1).drop_next_unpin(vec![], true));
     assert_eq!(
         undropped.step,
         Some(Step::Frame(known(Http3FrameType::Headers), 1))
     );
     let mut boundary_drops = 0;
     for polls in 0..60 {
-        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
+        let mut host = PacedSlice::dribbling(&FRAMES, 1);
         let (dropped, _) = run(host.drop_next_unpin(vec![polls], false));
         if consumed(&host) != FIRST_END {
             continue;
@@ -551,26 +547,26 @@ fn a_next_frame_dropped_at_the_boundary_gives_what_one_never_dropped_gives() {
         // The payload is skipped and no byte of the head was read.
         boundary_drops += 1;
         let (resumed, _) =
-            run(RecordedSlice::dribbling(&FRAMES, 1).drop_next_unpin(vec![polls], true));
+            run(PacedSlice::dribbling(&FRAMES, 1).drop_next_unpin(vec![polls], true));
         assert_eq!(resumed.step, undropped.step, "polls {polls}");
         assert_eq!(resumed.rest, undropped.rest, "polls {polls}");
         assert!(!dropped.completed);
     }
     // The host suspends before each byte, so some polls end exactly there.
     assert!(boundary_drops > 0);
-    // After the first byte of the head, the source refuses what follows.
-    let mut host = RecordedSlice::dribbling(&FRAMES, 1);
+    // After the first byte of the head, the stream refuses what follows; the
+    // IO it gives up is where the dropped call left it.
+    let mut host = PacedSlice::dribbling(&FRAMES, 1);
     let (dropped, _) = run(host.drop_next_unpin(vec![FIRST_END - FIRST_HEAD_END + 2], true));
     assert_eq!(dropped.step, Some(Step::Refused(PoisonError::Midway)));
-    assert_eq!(dropped.rest, None);
-    assert_eq!(host.rest(), &FRAMES[FIRST_END + 1..]);
+    assert_eq!(dropped.rest, Some(FRAMES[FIRST_END + 1..].to_vec()));
 }
 
 /// Skips the rest of the payload of the first frame, dropping the skip
 /// after `polls` polls, and again if `again`.
 #[call(sync)]
 async fn skip_dropped<
-    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -593,14 +589,14 @@ async fn skip_dropped<
 #[test]
 fn a_payload_skipped_in_part_and_dropped_keeps_the_count_exact() {
     for polls in 0..20 {
-        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
+        let mut host = PacedSlice::dribbling(&FRAMES, 1);
         let ((done, left, _), _) = run(host.skip_dropped_unpin(polls, false));
         let consumed = consumed(&host);
         // The payload counts every byte skipped, so skipping again takes
         // exactly what is left and stops at the end of the frame.
         assert_eq!(left, (FIRST_END - consumed) as u64, "polls {polls}");
         assert_eq!(done, left == 0, "polls {polls}");
-        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
+        let mut host = PacedSlice::dribbling(&FRAMES, 1);
         let ((_, _, end), _) = run(host.skip_dropped_unpin(polls, true));
         assert_eq!(end, 0);
         assert_eq!(host.rest(), &FRAMES[FIRST_END..], "polls {polls}");
@@ -611,7 +607,7 @@ fn a_payload_skipped_in_part_and_dropped_keeps_the_count_exact() {
 /// polls.
 #[call(sync)]
 async fn first_frame_dropped<
-    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -629,7 +625,7 @@ fn the_first_frame_dropped_while_read_consumes_only_what_it_reached() {
     let wire = [0x40, 0x00, 0x80, 0x00, 0x00, 0x03, b'a', b'b', b'c'];
     let head = 6;
     for polls in 0..20 {
-        let mut host = RecordedSlice::dribbling(&wire, 1);
+        let mut host = PacedSlice::dribbling(&wire, 1);
         let (done, _) = run(host.first_frame_dropped_unpin(polls));
         let consumed = wire.len() - host.rest().len();
         assert!(
@@ -643,7 +639,7 @@ fn the_first_frame_dropped_while_read_consumes_only_what_it_reached() {
 /// A frame head that was rejected, and then another call.
 #[call(sync)]
 async fn after_a_rejected_head<
-    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -677,7 +673,7 @@ fn a_head_that_was_rejected_leaves_the_stream_interrupted() {
     // DATA, then PING with a Length of one, which is read before the type is
     // checked.
     let wire = [0x00, 0x00, 0x06, 0x01, 0xaa];
-    let mut host = RecordedSlice::dribbling(&wire, 1);
+    let mut host = PacedSlice::dribbling(&wire, 1);
     let ((first, second, again, rest), _) = run(host.after_a_rejected_head_unpin());
     assert_eq!(first, Some(ErrorCode::H3_FRAME_UNEXPECTED));
     assert_eq!(second, None);
@@ -690,7 +686,7 @@ fn a_head_that_was_rejected_leaves_the_stream_interrupted() {
 /// again: `true` if the second read was refused as interrupted.
 #[call(sync)]
 async fn direct_dropped<
-    F: Poison + Read<Error = RecordedSliceError, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -722,7 +718,7 @@ fn a_value_decoded_directly_and_dropped_is_not_detected() {
     wire.extend(field(0x0102_0304, VarIntWidth::Eight));
     let mut consumed_some = false;
     for polls in 0..20 {
-        let mut host = RecordedSlice::dribbling(&wire, 1);
+        let mut host = PacedSlice::dribbling(&wire, 1);
         let (refused, _) = run(host.direct_dropped_unpin(polls));
         consumed_some |= wire.len() - host.rest().len() > 2 + 1;
         assert!(!refused, "polls {polls}");

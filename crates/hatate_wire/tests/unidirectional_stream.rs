@@ -7,7 +7,7 @@ mod common;
 use common::{next_critical_decoder, next_critical_encoder};
 use frunk_core::{HList, coproduct::Coproduct};
 use hatate_qpack::decoder_instruction::DecoderInstruction;
-use hatate_wire::test_support::{RecordedSlice, RecordedSliceError};
+use hatate_wire::test_support::{PacedSlice, PacedSliceError};
 use hatate_wire::{
     Part,
     error_code::{ErrorCode, ErrorCodeOf as _},
@@ -29,7 +29,7 @@ use hatate_wire_qpack::{
     stream::{QpackDecoderStream, QpackEncoderStream},
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, Poison};
+use nitori_codec::DecodeFrom;
 use nitori_io::{Read, ReadChunk, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -174,9 +174,7 @@ macro_rules! start {
     ($name:ident, $class:ty) => {
         #[call(sync)]
         async fn $name<
-            F: Poison
-                + Read<Error = RecordedSliceError, Metadata = ()>
-                + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -233,13 +231,13 @@ start!(start_from_client, ClientInitiatedUnidirectional);
 start!(start_from_server, ServerInitiatedUnidirectional);
 
 fn read_from_client(wire: &[u8], discard: bool) -> (Result<Started, Failed>, usize) {
-    let mut input = RecordedSlice::new(wire);
+    let mut input = PacedSlice::new(wire);
     let started = input.sync_start_from_client_unpin(discard);
     (started, input.rest().len())
 }
 
 fn read_from_server(wire: &[u8], discard: bool) -> (Result<Started, Failed>, usize) {
-    let mut input = RecordedSlice::new(wire);
+    let mut input = PacedSlice::new(wire);
     let started = input.sync_start_from_server_unpin(discard);
     (started, input.rest().len())
 }
@@ -630,7 +628,7 @@ fn ended(code: Option<ErrorCode>) -> End {
 /// and unknown ones after the first.
 #[call(sync)]
 async fn control_frames<
-    F: Poison + Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -671,19 +669,19 @@ fn a_control_stream_that_ends_after_a_frame_is_a_closed_critical_stream() {
     let wire = [
         0x00, 0x04, 0x00, 0x21, 0x01, 0xaa, 0x33, 0x00, 0x07, 0x01, 0x00,
     ];
-    let mut input = RecordedSlice::new(&wire);
+    let mut input = PacedSlice::new(&wire);
     let (types, end) = input.sync_control_frames_unpin(false);
     assert_eq!(types, [0x04, 0x21, 0x33, 0x07]);
     assert_eq!(end, End::Closed);
 
     // Skipping the reserved and unknown frames after the first.
-    let mut input = RecordedSlice::new(&wire);
+    let mut input = PacedSlice::new(&wire);
     let (types, end) = input.sync_control_frames_unpin(true);
     assert_eq!(types, [0x04, 0x07]);
     assert_eq!(end, End::Closed);
 
     // Only the first frame.
-    let mut input = RecordedSlice::new(&[0x00, 0x04, 0x00]);
+    let mut input = PacedSlice::new(&[0x00, 0x04, 0x00]);
     assert_eq!(
         input.sync_control_frames_unpin(false),
         (vec![0x04], End::Closed)
@@ -699,7 +697,7 @@ fn a_control_stream_cut_inside_a_frame_is_a_closed_critical_stream() {
         &[0x00, 0x04, 0x00, 0x07],
         &[0x00, 0x04, 0x00, 0x40],
     ] {
-        let mut input = RecordedSlice::new(wire);
+        let mut input = PacedSlice::new(wire);
         let (types, end) = input.sync_control_frames_unpin(false);
         assert_eq!(types, [0x04], "{wire:?}");
         assert_eq!(end, End::Closed, "{wire:?}");
@@ -716,8 +714,7 @@ enum SeenInstruction {
 
 #[call(sync)]
 async fn qpack_instructions<
-    F: Poison
-        + Read<Error = RecordedSliceError, Metadata = ()>
+    F: Read<Error = PacedSliceError, Metadata = ()>
         + ReadChunk<Metadata = ()>
         + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
@@ -762,15 +759,15 @@ async fn qpack_instructions<
 
 #[test]
 fn the_two_qpack_streams_end_only_as_a_closed_critical_stream() {
-    let mut input = RecordedSlice::new(&[0x02, 0x25, 0x01]);
+    let mut input = PacedSlice::new(&[0x02, 0x25, 0x01]);
     let (seen, end) = input.sync_qpack_instructions_unpin();
     assert_eq!(seen.len(), 2);
     assert_eq!(end, End::Closed);
-    let mut input = RecordedSlice::new(&[0x02]);
+    let mut input = PacedSlice::new(&[0x02]);
     assert_eq!(input.sync_qpack_instructions_unpin(), (vec![], End::Closed));
 
     // Insert Count Increment 5, Stream Cancellation of stream 1.
-    let mut input = RecordedSlice::new(&[0x03, 0x05, 0x41]);
+    let mut input = PacedSlice::new(&[0x03, 0x05, 0x41]);
     let (seen, end) = input.sync_qpack_instructions_unpin();
     let [
         SeenInstruction::Decoder(DecoderInstruction::InsertCountIncrement(increment)),
@@ -784,7 +781,7 @@ fn the_two_qpack_streams_end_only_as_a_closed_critical_stream() {
     assert_eq!(cancellation.stream_id.value.value().get(), 1);
     assert_eq!(cancellation.stream_id.value.padding(), 0);
     assert_eq!(end, End::Closed);
-    let mut input = RecordedSlice::new(&[0x03]);
+    let mut input = PacedSlice::new(&[0x03]);
     assert_eq!(input.sync_qpack_instructions_unpin(), (vec![], End::Closed));
 }
 
@@ -792,7 +789,7 @@ fn the_two_qpack_streams_end_only_as_a_closed_critical_stream() {
 fn a_qpack_instruction_cut_in_the_middle_is_a_closed_critical_stream() {
     // The first byte of an integer that goes on, then the end.
     for wire in [&[0x02, 0x3f][..], &[0x03, 0x3f]] {
-        let mut input = RecordedSlice::new(wire);
+        let mut input = PacedSlice::new(wire);
         let (seen, end) = input.sync_qpack_instructions_unpin();
         assert!(seen.is_empty(), "{wire:?}");
         assert_eq!(end, End::Closed, "{wire:?}");

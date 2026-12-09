@@ -32,13 +32,13 @@ use hatate_wire::{
         kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
         part::{StreamSet, StreamVerdict},
     },
-    test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError},
+    test_support::{BorrowedFrames, PacedSlice, PacedSliceError},
 };
 use hatate_wire_datagram::{H3Datagram, H3DatagramValueError};
 use hatate_wire_extended_connect::{EnableConnectProtocol, EnableConnectProtocolValueError};
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom as _, Poison, host::EncodeHostExt as _};
+use nitori_codec::{DecodeFrom as _, host::EncodeHostExt as _};
 use nitori_io::{Read, Skip};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -119,7 +119,7 @@ type Http3List = <Http3Only as SettingsOf>::Settings;
 #[call(sync)]
 async fn read_settings<
     L: SettingList,
-    F: Read + Skip<Count = usize, Metadata = ()> + Poison,
+    F: Read + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -203,7 +203,7 @@ macro_rules! streams {
         /// A client-initiated bidirectional stream.
         #[call(sync)]
         async fn $request<
-            F: Read + Skip<Count = usize, Metadata = ()> + Poison,
+            F: Read + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -234,7 +234,7 @@ macro_rules! streams {
         /// the server opened it.
         #[call(sync)]
         async fn $unidirectional<
-            F: Read + Skip<Count = usize, Metadata = ()> + Poison,
+            F: Read + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -307,12 +307,12 @@ fn frame(payload: &[u8]) -> Vec<u8> {
 
 type AllResult = Result<
     Vec<Setting<AllSetting>>,
-    ReadSettingError<PayloadError<RecordedSliceError>, AllValueErrors>,
+    ReadSettingError<PayloadError<PacedSliceError>, AllValueErrors>,
 >;
 
 fn read_all_into(payload: &[u8], settings: &mut Settings<AllList>) -> AllResult {
     let wire = frame(payload);
-    RecordedSlice::new(&wire).sync_read_settings_unpin(settings)
+    PacedSlice::new(&wire).sync_read_settings_unpin(settings)
 }
 
 fn read_all(payload: &[u8]) -> AllResult {
@@ -321,12 +321,12 @@ fn read_all(payload: &[u8]) -> AllResult {
 
 type Http3Result = Result<
     Vec<Setting<<Http3List as SettingList>::Setting>>,
-    ReadSettingError<PayloadError<RecordedSliceError>, <Http3List as SettingList>::ValueErrors>,
+    ReadSettingError<PayloadError<PacedSliceError>, <Http3List as SettingList>::ValueErrors>,
 >;
 
 fn read_http3(payload: &[u8]) -> Http3Result {
     let wire = frame(payload);
-    RecordedSlice::new(&wire).sync_read_settings_unpin(&mut Settings::<Http3List>::new())
+    PacedSlice::new(&wire).sync_read_settings_unpin(&mut Settings::<Http3List>::new())
 }
 
 fn keyed<T: KeyedSetting, I>(setting: T) -> Setting<AllSetting>
@@ -426,7 +426,7 @@ fn the_order_of_the_parts_decides_the_position_in_the_sum() {
         hatate_wire::Part
     ] as SettingsOf>::Settings;
     let wire = frame(&[0x33, 0x01, 0x08, 0x00, 0x06, 0x02, 0x01, 0x00]);
-    let read = RecordedSlice::new(&wire)
+    let read = PacedSlice::new(&wire)
         .sync_read_settings_unpin(&mut Settings::<Reversed>::new())
         .unwrap();
     let positions: Vec<usize> = read
@@ -581,7 +581,7 @@ fn without_the_extensions_their_settings_are_unknown_and_unchecked() {
     type DatagramOnly =
         <HList![hatate_wire::Part, hatate_wire_datagram::Part] as SettingsOf>::Settings;
     let wire = frame(&[0x33, 0x01, 0x08, 0x02]);
-    let read = RecordedSlice::new(&wire)
+    let read = PacedSlice::new(&wire)
         .sync_read_settings_unpin(&mut Settings::<DatagramOnly>::new())
         .unwrap();
     assert!(matches!(read[0], Setting::Known(_)));
@@ -608,7 +608,7 @@ fn a_frame_of_settings_of_all_parts_is_written_and_read_back() {
     ];
     let wire = write_settings(settings.clone());
     assert_eq!(wire, [0x04, 0x07, 0x33, 0x01, 0x06, 0x43, 0xe8, 0x08, 0x01]);
-    let mut input = RecordedSlice::new(&wire);
+    let mut input = PacedSlice::new(&wire);
     let read = input
         .sync_read_settings_unpin(&mut Settings::<AllList>::new())
         .unwrap();
@@ -631,7 +631,7 @@ fn each_setting_of_the_extensions_is_written_and_read_back() {
         ),
     ] {
         assert_eq!(write_settings(vec![setting]), wire);
-        let mut input = RecordedSlice::new(&wire);
+        let mut input = PacedSlice::new(&wire);
         let read = input
             .sync_read_settings_unpin(&mut Settings::<AllList>::new())
             .unwrap();
@@ -740,7 +740,7 @@ fn a_list_with_the_extensions_reads_request_streams_wherever_the_part_of_http3_i
     for list in 0..3 {
         // A reserved frame before it changes nothing.
         let wire = [&[0x21, 0x00][..], &wire].concat();
-        let mut input = RecordedSlice::new(&wire);
+        let mut input = PacedSlice::new(&wire);
         let started = match list {
             0 => input.sync_request_all_unpin(),
             1 => input.sync_request_reversed_unpin(),
@@ -751,27 +751,27 @@ fn a_list_with_the_extensions_reads_request_streams_wherever_the_part_of_http3_i
     // The values the extensions do not claim are as unknown as without them.
     for value in [0x33u8, 0x0a, 0x0b] {
         let wire = [value, 0x00];
-        let mut input = RecordedSlice::new(&wire);
+        let mut input = PacedSlice::new(&wire);
         assert_eq!(
             input.sync_request_all_unpin(),
             Started::Unknown(u64::from(value))
         );
-        let mut input = RecordedSlice::new(&wire);
+        let mut input = PacedSlice::new(&wire);
         assert_eq!(
             input.sync_request_reversed_unpin(),
             Started::Unknown(u64::from(value))
         );
     }
-    let mut input = RecordedSlice::new(&[]);
+    let mut input = PacedSlice::new(&[]);
     assert_eq!(input.sync_request_all_unpin(), Started::Empty);
     // PUSH_PROMISE, HTTP/2's types and the frames of other streams are
     // rejected as without the extensions.
     for value in [0x02u8, 0x03, 0x04, 0x05, 0x07, 0x0d] {
         let wire = [value, 0x00];
         for started in [
-            RecordedSlice::new(&wire).sync_request_all_unpin(),
-            RecordedSlice::new(&wire).sync_request_reversed_unpin(),
-            RecordedSlice::new(&wire).sync_request_http3_only_unpin(),
+            PacedSlice::new(&wire).sync_request_all_unpin(),
+            PacedSlice::new(&wire).sync_request_reversed_unpin(),
+            PacedSlice::new(&wire).sync_request_http3_only_unpin(),
         ] {
             assert_eq!(started, Started::Rejected(ErrorCode::H3_FRAME_UNEXPECTED));
         }
@@ -784,24 +784,24 @@ fn a_list_with_the_extensions_reads_control_push_and_qpack_streams() {
         ($module:ident) => {
             // The control stream, at its SETTINGS frame, from both sides.
             for server in [false, true] {
-                let mut input = RecordedSlice::new(&[0x00, 0x04, 0x02, 0x33, 0x01]);
+                let mut input = PacedSlice::new(&[0x00, 0x04, 0x02, 0x33, 0x01]);
                 assert_eq!(input.$module(server), Started::Control(0x04));
             }
             // A server's push stream.
-            let mut input = RecordedSlice::new(&[0x01, 0x07, 0x01, 0x00]);
+            let mut input = PacedSlice::new(&[0x01, 0x07, 0x01, 0x00]);
             assert_eq!(input.$module(true), Started::Push(7, 0x01));
-            let mut input = RecordedSlice::new(&[0x02]);
+            let mut input = PacedSlice::new(&[0x02]);
             assert_eq!(input.$module(true), Started::QpackEncoder);
-            let mut input = RecordedSlice::new(&[0x03]);
+            let mut input = PacedSlice::new(&[0x03]);
             assert_eq!(input.$module(false), Started::QpackDecoder);
             // What no part claims is unknown, the types of the extensions
             // included: they have none.
             for value in [0x04u8, 0x08, 0x33] {
                 let wire = [value];
-                let mut input = RecordedSlice::new(&wire);
+                let mut input = PacedSlice::new(&wire);
                 assert_eq!(input.$module(true), Started::Unknown(u64::from(value)));
             }
-            let mut input = RecordedSlice::new(&[]);
+            let mut input = PacedSlice::new(&[]);
             assert_eq!(input.$module(true), Started::Empty);
         };
     }

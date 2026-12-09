@@ -15,24 +15,23 @@ use hatate_wire::{
     Role,
     frame::{Http3FrameType, set::FrameSetOn},
     stream::kind::{ControlStreamKind, RequestStreamKind, StreamKind},
-    test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError},
+    test_support::{BorrowedFrames, PacedSlice, PacedSliceError},
 };
 use nitori_call::{BorrowedReceiver, Receiver, ReceiverAccess, call};
-use nitori_codec::{Poison, PoisonState};
 use nitori_io::{
     ChunkSegment, Read, ReadChunk, ReadSegment, Skip,
     adapters::{ReadChunkSkip, ReadSkip},
 };
 
 /// A stream that can only read, by bytes or by chunks, never skip: at most
-/// `chunk` bytes per read, after one `Pending`. It wraps a [`RecordedSlice`]
-/// and gives only its reads, so it keeps the record of the values read from
-/// it (it is [`Poison`]) and the adapters make it skip.
-struct ReadOnly<'a>(RecordedSlice<'a>);
+/// `chunk` bytes per read, after one `Pending`. It wraps a [`PacedSlice`]
+/// and gives only its reads, so it keeps the poison state of the values read from
+/// it and the adapters make it skip.
+struct ReadOnly<'a>(PacedSlice<'a>);
 
 impl<'a> ReadOnly<'a> {
     fn new(input: &'a [u8], chunk: usize) -> Self {
-        Self(RecordedSlice::dribbling(input, chunk))
+        Self(PacedSlice::dribbling(input, chunk))
     }
 
     /// The bytes not yet read.
@@ -44,7 +43,7 @@ impl<'a> ReadOnly<'a> {
 /// Runs `with` on the view of the wrapped slice.
 fn with_inner<'a, R>(
     host: Pin<&mut BorrowedReceiver<'_, ReadOnly<'a>>>,
-    with: impl FnOnce(Pin<&mut BorrowedReceiver<'_, RecordedSlice<'a>>>) -> R,
+    with: impl FnOnce(Pin<&mut BorrowedReceiver<'_, PacedSlice<'a>>>) -> R,
 ) -> R {
     let this = host.get_pin_mut().get_mut();
     let mut view = Receiver::view(Pin::new(&mut this.0));
@@ -53,22 +52,8 @@ fn with_inner<'a, R>(
 
 nitori_call::family_receiver!(impl ['a] for ReadOnly<'a>);
 
-impl Poison for ReadOnly<'_> {
-    fn visit_poison_state<'v, R>(
-        view: Pin<&mut Self::ReceiverView<'v>>,
-        visit: impl FnOnce(&mut PoisonState) -> R,
-    ) -> R
-    where
-        Self: 'v,
-    {
-        with_inner(view, |inner| {
-            RecordedSlice::visit_poison_state(inner, visit)
-        })
-    }
-}
-
 impl Read for ReadOnly<'_> {
-    type Error = RecordedSliceError;
+    type Error = PacedSliceError;
     type Metadata = ();
 
     fn poll_read<'visit, B: bytes::BufMut + ?Sized>(
@@ -79,7 +64,7 @@ impl Read for ReadOnly<'_> {
     where
         Self: 'visit,
     {
-        with_inner(host, |inner| RecordedSlice::poll_read(inner, cx, dst))
+        with_inner(host, |inner| PacedSlice::poll_read(inner, cx, dst))
     }
 }
 
@@ -95,7 +80,7 @@ impl<'a> ReadChunk for ReadOnly<'a> {
         Self: 'visit,
     {
         with_inner(host, |inner| {
-            RecordedSlice::poll_read_chunk(inner, cx, maximum)
+            PacedSlice::poll_read_chunk(inner, cx, maximum)
         })
     }
 }
@@ -114,9 +99,7 @@ async fn walk<K: StreamKind, F>(
     take: usize,
 ) -> Vec<Seen>
 where
-    F: Skip<Count = usize, Metadata = ()>
-        + Read<Error = RecordedSliceError, Metadata = ()>
-        + Poison,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     Parts: FrameSetOn<K>,
 {
     let mut seen = Vec::new();
@@ -138,10 +121,7 @@ where
 
 /// `ReadSkip` below the frame stream.
 #[call(sync)]
-async fn below_read_skip<
-    K: StreamKind,
-    F: Read<Error = RecordedSliceError, Metadata = ()> + Poison,
->(
+async fn below_read_skip<K: StreamKind, F: Read<Error = PacedSliceError, Metadata = ()>>(
     io: &mut impl ReceiverAccess<Family = F>,
     kind: K,
     take: usize,
@@ -157,7 +137,7 @@ where
 #[call(sync)]
 async fn below_read_chunk_skip<
     K: StreamKind,
-    F: ReadChunk<Error = RecordedSliceError, Metadata = ()> + Poison,
+    F: ReadChunk<Error = PacedSliceError, Metadata = ()>,
 >(
     io: &mut impl ReceiverAccess<Family = F>,
     kind: K,
@@ -231,7 +211,7 @@ fn a_stream_that_only_reads_moves_past_frames_with_read_chunk_skip() {
 fn a_stream_that_skips_by_itself_gives_the_same_frames() {
     let input = wire();
     for take in [0, 2, 100] {
-        let mut access = RecordedSlice::new(&input);
+        let mut access = PacedSlice::new(&input);
         assert_eq!(
             access.sync_walk_unpin(RequestStreamKind, take),
             expected(take)

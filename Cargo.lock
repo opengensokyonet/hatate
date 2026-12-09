@@ -55,7 +55,6 @@ dependencies = [
  "nitori_driver",
  "nitori_io",
  "nitori_sync",
- "pin-project-lite",
  "sakuya_var_int",
  "snafu",
 ]

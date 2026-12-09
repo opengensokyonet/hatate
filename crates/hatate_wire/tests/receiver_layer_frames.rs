@@ -21,14 +21,14 @@ use hatate_wire::{
     Part, Role,
     error_code::ErrorCodeOf,
     frame::set::FrameSetOn,
+    poisonable::Poisonable,
     stream::{
         FrameStream, FrameStreamParts,
         kind::{ControlStreamKind, PushStreamKind, RequestStreamKind, StreamKind},
     },
-    test_support::{RecordedSlice, RecordedSliceError},
+    test_support::{PacedSlice, PacedSliceError},
 };
 use nitori_call::{Receiver, ReceiverAccess, call};
-use nitori_codec::Poison;
 use nitori_io::{Read, Skip};
 
 type Parts = HList![Part];
@@ -36,7 +36,7 @@ type Parts = HList![Part];
 macro_rules! walk_log {
     ($io:expr, $w:ident, $kind:ty, $role:expr, $take:expr, $known:expr, $stop:expr) => {{
         let mut log: Vec<String> = Vec::new();
-        let mut io = $io;
+        let mut io = Poisonable::new($io);
         let head = $w!(FrameStream::<Parts, $kind, _>::read(&mut io, $role));
         match head {
             Ok(Some(state)) => {
@@ -66,9 +66,7 @@ async fn walk_in_call<K: StreamKind, F, A: ReceiverAccess<Family = F>>(
     stop: usize,
 ) -> Outcome
 where
-    F: Skip<Count = usize, Metadata = ()>
-        + Read<Error = RecordedSliceError, Metadata = ()>
-        + Poison,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     Parts: FrameSetOn<K>,
 {
     let (log, back) = walk_log!(&mut *io, aw, K, role, take, known, stop);
@@ -87,9 +85,7 @@ fn walk_on_receiver<K: StreamKind, F, I: Receiver<Family = F> + Unpin>(
     stop: usize,
 ) -> (Vec<String>, Option<I>)
 where
-    F: Skip<Count = usize, Metadata = ()>
-        + Read<Error = RecordedSliceError, Metadata = ()>
-        + Poison,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     Parts: FrameSetOn<K>,
 {
     walk_log!(io, ru, K, role, take, known, stop)
@@ -235,7 +231,7 @@ fn poll_then_drop_frame<T, E>(
 macro_rules! dropped_log {
     ($io:expr, $w:ident, $drops:expr) => {{
         let mut log: Vec<String> = Vec::new();
-        let mut io = $io;
+        let mut io = Poisonable::new($io);
         let state = $w!(FrameStream::<Parts, RequestStreamKind, _>::read(
             &mut io,
             Role::Server
@@ -269,9 +265,7 @@ macro_rules! dropped_log {
 #[call(sync)]
 async fn dropped_in_call<F, A: ReceiverAccess<Family = F>>(io: &mut A, drops: Vec<usize>) -> Outcome
 where
-    F: Skip<Count = usize, Metadata = ()>
-        + Read<Error = RecordedSliceError, Metadata = ()>
-        + Poison,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 {
     let (log, back) = dropped_log!(&mut *io, aw, drops);
     let mut back = back.unwrap();
@@ -283,9 +277,7 @@ fn dropped_on_receiver<F, I: Receiver<Family = F> + Unpin>(
     drops: Vec<usize>,
 ) -> (Vec<String>, Option<I>)
 where
-    F: Skip<Count = usize, Metadata = ()>
-        + Read<Error = RecordedSliceError, Metadata = ()>
-        + Poison,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 {
     dropped_log!(io, ru, drops)
 }
@@ -297,12 +289,11 @@ fn next_frame_dropped_in_the_middle_behaves_as_in_a_call() {
     for first in 0..14 {
         for drops in [vec![first], vec![first, 3]] {
             // Only hosts that suspend, since a drop is a number of polls.
-            let mut host = RecordedSlice::dribbling(&FRAMES, 1);
+            let mut host = PacedSlice::dribbling(&FRAMES, 1);
             let expected = run(host.dropped_in_call_unpin(drops.clone())).0;
-            let (log, io) =
-                dropped_on_receiver(RecordedSlice::dribbling(&FRAMES, 1), drops.clone());
+            let (log, io) = dropped_on_receiver(PacedSlice::dribbling(&FRAMES, 1), drops.clone());
             let rest = io.map(|io| io.rest().to_vec());
-            let mut borrowed = RecordedSlice::dribbling(&FRAMES, 1);
+            let mut borrowed = PacedSlice::dribbling(&FRAMES, 1);
             let (borrowed_log, _) = dropped_on_receiver(&mut borrowed, drops.clone());
             assert_eq!(log, expected.0, "{drops:?}");
             assert_eq!(borrowed_log, expected.0, "{drops:?}");

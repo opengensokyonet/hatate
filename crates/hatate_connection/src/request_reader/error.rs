@@ -17,7 +17,10 @@ use crate::error::{
 /// [`Decompression`](Self::Decompression),
 /// [`TooManyBlockedStreams`](Self::TooManyBlockedStreams)), or the receiving
 /// end of the stream was stopped with H3_MESSAGE_ERROR
-/// ([`Malformed`](Self::Malformed)). The reader reads no more after any of
+/// ([`Malformed`](Self::Malformed)). The stream ending before the head of the
+/// message is complete ([`Incomplete`](Self::Incomplete)) tells the peer
+/// nothing: it is the application that decides what to do with the sending
+/// end. The reader reads no more after any of
 /// them: a later read fails with [`Failed`](Self::Failed).
 ///
 /// [`ErrorCodeOf::error_code`] gives the code of the failure of the
@@ -102,6 +105,20 @@ pub enum ReadRequestStreamError {
         /// That it ended, and how.
         source: ConnectionEndedError,
     },
+    /// The stream ended at a frame boundary before the head of the message was
+    /// complete: before any frame of a request, or before the final response
+    /// (informational responses alone do not complete it) ([RFC 9114 §4.1]).
+    /// The reader reads no more.
+    ///
+    /// Nothing is sent to the peer: the receiving end of the stream is already
+    /// at its end, and the sending end of the same stream is not touched. The
+    /// application decides what the sending end does; a server SHOULD abort
+    /// the response with H3_REQUEST_INCOMPLETE ([RFC 9114 §4.1]), which is the
+    /// code of this error.
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    #[snafu(display("the stream ended before the head of the message"))]
+    Incomplete,
     /// An earlier read was dropped before it completed, in the middle of a
     /// field section or of a frame head: the reader is abandoned, and reads
     /// no more.
@@ -114,14 +131,17 @@ pub enum ReadRequestStreamError {
 }
 
 /// The code of the failure of the connection or of the stream that the error
-/// stands for; none for a failure of the stream itself, a connection that
-/// ended, and a reader that reads no more.
+/// stands for, or the one the application may reset the sending end of the
+/// stream with ([`Incomplete`](ReadRequestStreamError::Incomplete)); none for
+/// a failure of the stream itself, a connection that ended, and a reader that
+/// reads no more.
 impl ErrorCodeOf<ErrorCode> for ReadRequestStreamError {
     fn error_code(&self) -> Option<ErrorCode> {
         match self {
             Self::Frame { code } => Some(*code),
             Self::UnexpectedFrame { source } => Some(source.code()),
             Self::PushNotAllowed => Some(ErrorCode::H3_ID_ERROR),
+            Self::Incomplete => Some(ErrorCode::H3_REQUEST_INCOMPLETE),
             Self::Malformed { .. } => Some(ErrorCode::H3_MESSAGE_ERROR),
             Self::Decompression { .. } | Self::TooManyBlockedStreams => {
                 Some(QpackErrorCode::DecompressionFailed.into())

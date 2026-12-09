@@ -13,6 +13,7 @@ use bytes::{Buf, Bytes};
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
+    poisonable::Poisonable,
 };
 use iku_semantics::{field::FieldName, method::Method, protocol::Protocol, status::StatusCode};
 use nitori_call::OnReceiver;
@@ -154,7 +155,10 @@ impl Rig {
         let Opened { peer_send, receive } = opened;
         let id = receive.stream_id();
         let on_drop = stop_on_drop(role);
-        let mut io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), on_drop);
+        let mut io = Poisonable::new(StoppedOnDrop::new(
+            CodelessReceiveStream::new(receive),
+            on_drop,
+        ));
         let mut start = Box::pin(RequestFrames::<MemoryLayer>::read::<OnReceiver, _>(
             &mut io, role,
         ));

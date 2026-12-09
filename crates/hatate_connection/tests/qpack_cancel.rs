@@ -216,9 +216,11 @@ fn a_response_stream_that_ends_before_the_response_is_not_cancelled() {
     let _peer = Peer::open(&played);
     let (mut reader, _writer, raw) = opened_request(&mut played);
     raw.send.end();
-    // The stream ends before any frame: the reader gives the end.
-    let Poll::Ready(Ok(Seen::End)) = read_step(&mut played, &mut reader) else {
-        panic!("the stream ended");
+    // The stream ends before any frame: the response is incomplete, and the
+    // stream is not cancelled because of it.
+    let Poll::Ready(Err(ReadRequestStreamError::Incomplete)) = read_step(&mut played, &mut reader)
+    else {
+        panic!("the stream ended before the response");
     };
     played.settle();
     let decoder = decoder_stream(&mut played);
