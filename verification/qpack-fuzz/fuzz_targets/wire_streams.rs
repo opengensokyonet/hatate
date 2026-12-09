@@ -16,10 +16,9 @@
 //! the first bytes call for, and carry H3_DATAGRAM_ERROR.
 #![no_main]
 #![feature(impl_trait_in_assoc_type)]
-use bytes::BufMut;
 use core::{
     future::Future,
-    pin::{Pin, pin},
+    pin::pin,
     task::{Context, Poll, Waker},
 };
 use frunk_core::{HList, coproduct::Coproduct};
@@ -38,12 +37,13 @@ use hatate_wire::{
         },
         http3::Http3UnidirectionalStream,
     },
+    test_support::{RecordedSlice, RecordedSliceError},
 };
 use hatate_wire_datagram::{H3_DATAGRAM_ERROR, read_datagram, write_datagram};
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::DecodeFrom as _;
-use nitori_io::{Min, Read, Skip};
+use nitori_codec::{DecodeFrom as _, Poison};
+use nitori_io::{Read, Skip};
 use sakuya_var_int::{VarInt, VarIntField};
 
 type Parts = HList![
@@ -51,84 +51,6 @@ type Parts = HList![
     hatate_wire_datagram::Part,
     hatate_wire_extended_connect::Part
 ];
-
-/// A stream that gives `chunk` bytes at most per read or skip and is pending
-/// on every `period`-th one.
-struct Arrival<'a> {
-    input: &'a [u8],
-    chunk: usize,
-    period: usize,
-    reads: usize,
-    woken: bool,
-}
-
-impl Arrival<'_> {
-    /// Whether this call is the pending one.
-    fn pending(&mut self, cx: &mut Context<'_>) -> bool {
-        if self.period != 0 && !self.woken && self.reads % self.period == 0 {
-            self.woken = true;
-            cx.waker().wake_by_ref();
-            return true;
-        }
-        self.woken = false;
-        self.reads += 1;
-        false
-    }
-}
-
-nitori_call::family_receiver!(impl ['a] for Arrival<'a>);
-
-impl Read for Arrival<'_> {
-    type Error = !;
-    type Metadata = ();
-    fn poll_read<'visit, B: BufMut + ?Sized>(
-        host: Pin<&mut Self::ReceiverView<'visit>>,
-        cx: &mut Context<'_>,
-        dst: &mut B,
-    ) -> Poll<Result<Option<nitori_io::ReadSegment<()>>, Self::Error>>
-    where
-        Self: 'visit,
-    {
-        let this = host.get_pin_mut().get_mut();
-        if this.pending(cx) {
-            return Poll::Pending;
-        }
-        let count = Ord::min(Ord::min(this.chunk, this.input.len()), dst.remaining_mut());
-        let (head, tail) = this.input.split_at(count);
-        dst.put_slice(head);
-        this.input = tail;
-        Poll::Ready(Ok(core::num::NonZeroUsize::new(count).map(|count| {
-            nitori_io::ReadSegment {
-                count,
-                metadata: (),
-            }
-        })))
-    }
-}
-
-impl Skip for Arrival<'_> {
-    type Count = usize;
-    fn poll_skip<'visit, M: Min<usize, Output = usize> + Clone>(
-        host: Pin<&mut Self::ReceiverView<'visit>>,
-        cx: &mut Context<'_>,
-        maximum: M,
-    ) -> Poll<Result<Option<usize>, Self::Error>>
-    where
-        Self: 'visit,
-    {
-        let this = host.get_pin_mut().get_mut();
-        if this.pending(cx) {
-            return Poll::Pending;
-        }
-        let allowed = Min::min(maximum, this.chunk);
-        if allowed != 0 && this.input.is_empty() {
-            return Poll::Ready(Ok(None));
-        }
-        let count = Ord::min(allowed, this.input.len());
-        this.input = &this.input[count..];
-        Poll::Ready(Ok(Some(count)))
-    }
-}
 
 fn complete<T>(future: impl Future<Output = T>) -> T {
     let mut future = pin!(future);
@@ -268,7 +190,9 @@ macro_rules! unidirectional {
     ($name:ident, $class:ty) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = !, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Poison
+                + Read<Error = RecordedSliceError, Metadata = ()>
+                + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -324,7 +248,9 @@ macro_rules! bidirectional {
     ($name:ident, $class:ty, |$known:ident| $request:expr) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = !, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Poison
+                + Read<Error = RecordedSliceError, Metadata = ()>
+                + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -428,12 +354,13 @@ fn head(wire: &[u8], kind: u8, role: Role) -> Result<(usize, First), Option<Erro
     let Some((type_length, frame_type)) = integer_at(wire) else {
         return Err(cut);
     };
-    if let Some(code) = placement(frame_type, kind, role) {
-        return Err(Some(code));
-    }
+    // The head is read whole, and then its type is checked.
     let Some((length_length, length)) = integer_at(&wire[type_length..]) else {
         return Err(cut);
     };
+    if let Some(code) = placement(frame_type, kind, role) {
+        return Err(Some(code));
+    }
     Ok((
         type_length + length_length,
         First {
@@ -576,12 +503,12 @@ fn expected_bidirectional(
 }
 
 fn stream(control: u8, setup: u8, wire: &[u8]) {
-    let arrival = || Arrival {
-        input: wire,
-        chunk: usize::from(control >> 4 & 0x07) + 1,
-        period: usize::from(control >> 1 & 0x07),
-        reads: 0,
-        woken: false,
+    let arrival = || {
+        RecordedSlice::paced(
+            wire,
+            usize::from(control >> 4 & 0x07) + 1,
+            usize::from(control >> 1 & 0x07),
+        )
     };
     let discard = setup & 4 != 0;
     let (result, expected, consumed) = {
@@ -599,8 +526,8 @@ fn stream(control: u8, setup: u8, wire: &[u8]) {
             _ => expected_bidirectional(wire, true, discard),
         };
         assert_eq!(
-            wire.len() - host.input.len(),
-            consumed.unwrap_or(wire.len() - host.input.len())
+            wire.len() - host.rest().len(),
+            consumed.unwrap_or(wire.len() - host.rest().len())
         );
         (result, expected, consumed)
     };

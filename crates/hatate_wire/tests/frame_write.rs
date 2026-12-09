@@ -7,16 +7,17 @@ use bytes::Bytes;
 use common::{field_bytes, frame_bytes};
 use core::num::NonZeroUsize;
 use frunk_core::hlist::HNil;
+use hatate_wire::test_support::{BorrowedFrames, RecordedSlice};
 use hatate_wire::{
     Role,
     frame::{
         Frame, FrameWidths, Http2FrameType, Http3FrameType, NewFrameError, PushId,
         PushPromiseFrameType, push_promise::PushPromisePayload,
     },
-    stream::{FrameStream, kind::RequestStreamKind},
+    stream::kind::RequestStreamKind,
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{payload::Chunks, prelude::*};
+use nitori_codec::{Poison, payload::Chunks, prelude::*};
 use nitori_io::{ExactLen, Read, ReadChunk, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -54,7 +55,7 @@ fn written(r#type: u32, mut payload: &[u8]) -> Vec<u8> {
 /// The Type, Length, widths and unread payload of the frame at the start of
 /// `input`.
 #[call(sync)]
-async fn read_head<F: Read<Metadata = ()>>(
+async fn read_head<F: Read<Metadata = ()> + Poison>(
     io: &mut impl ReceiverAccess<Family = F>,
 ) -> (VarIntField<VarInt>, VarIntField<VarInt>, FrameWidths, u64)
 where
@@ -62,7 +63,7 @@ where
 {
     // Every type is read on a stream of a list of no parts, which looks
     // none up.
-    let mut stream = FrameStream::<HNil, RequestStreamKind, _>::read(&mut *io, Role::Server)
+    let mut stream = BorrowedFrames::<HNil, RequestStreamKind>::read(&mut *io, Role::Server)
         .await
         .unwrap()
         .unwrap();
@@ -104,12 +105,12 @@ fn the_length_takes_the_shortest_width_and_reads_back() {
         .concat();
         assert_eq!(out, expected);
         // And the head reads back with the same widths.
-        let mut read = &out[..];
+        let mut read = RecordedSlice::new(&out);
         let (_, read_length, widths, remaining) = read.sync_read_head_unpin();
         assert_eq!(widths, FrameWidths::new(VarIntWidth::One, width));
         assert_eq!(read_length.get().get(), length as u64);
         assert_eq!(remaining, length as u64);
-        assert_eq!(read, &payload[..]);
+        assert_eq!(read.rest(), &payload[..]);
     }
 }
 
@@ -152,9 +153,9 @@ fn a_length_that_does_not_fit_its_width_cannot_be_made() {
 #[test]
 fn what_is_written_is_read_and_written_back_to_the_same_bytes() {
     let bytes = written(0x00, b"hello");
-    let mut read = &bytes[..];
+    let mut read = RecordedSlice::new(&bytes);
     let (r#type, length, widths, _) = read.sync_read_head_unpin();
-    assert_eq!(frame_bytes(r#type.get(), widths, &read[..5]), bytes);
+    assert_eq!(frame_bytes(r#type.get(), widths, &read.rest()[..5]), bytes);
     assert_eq!(length.get().get(), 5);
 }
 
@@ -188,7 +189,7 @@ fn push_promise_writes_the_push_id_before_the_section() {
             ]
             .concat()
         );
-        let mut read = &out[..];
+        let mut read = RecordedSlice::new(&out);
         let (r#type, length, _, remaining) = read.sync_read_head_unpin();
         assert_eq!(r#type.get().get(), 0x05);
         assert_eq!(length.get().get(), total);

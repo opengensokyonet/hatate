@@ -154,17 +154,18 @@ impl Rig {
         let Opened { peer_send, receive } = opened;
         let id = receive.stream_id();
         let on_drop = stop_on_drop(role);
-        let io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), on_drop);
+        let mut io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), on_drop);
         let mut start = Box::pin(RequestFrames::<MemoryLayer>::read::<OnReceiver, _>(
-            io, role,
+            &mut io, role,
         ));
-        let frames = loop {
+        let state = loop {
             self.settle();
             if let Poll::Ready(read) = poll(&mut start) {
                 break read.expect("the head is read").expect("a first frame");
             }
         };
         drop(start);
+        let frames = RequestFrames::<MemoryLayer>::from_parts(FrameStreamParts { io, state });
         let reader = Reader::new(self.shared.clone(), id, role, frames);
         let reader = match slot {
             Some(slot) => reader.with_method_slot(slot),

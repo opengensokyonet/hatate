@@ -27,6 +27,7 @@ nitori_codec.workspace = true
 nitori_driver.workspace = true
 nitori_io.workspace = true
 nitori_sync.workspace = true
+pin-project-lite.workspace = true
 sakuya_var_int.workspace = true
 snafu.workspace = true
 

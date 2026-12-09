@@ -18,7 +18,7 @@ use core::{fmt, marker::PhantomData};
 use frunk_core::coproduct::Coproduct;
 use nitori_call::{OnAccess, ReceiverAccess};
 use nitori_codec::{
-    DecodeFrom, DecodeOn,
+    DecodeFrom, DecodeOn, Poison,
     staged::{KeepsIo, MapIo},
 };
 use nitori_io::{Combine, Infinite, Min, Read, Skip, Value};
@@ -112,7 +112,7 @@ impl<L, C, A, M> DecodeOn<A> for ReceivedUnidirectionalStream<L, C, A, M>
 where
     C: UnidirectionalClass,
     L: StreamSet<C, L> + StreamTypeSet,
-    A: ReceiverAccess<Family: Read<Metadata = M>>,
+    A: ReceiverAccess<Family: Poison + Read<Metadata = M>>,
     M: Combine + Unpin + Clone,
 {
     type Error = UnidirectionalError<L, C, <A::Family as Read>::Error>;
@@ -235,7 +235,7 @@ impl<L, C, A, M> DecodeOn<A> for ReceivedBidirectionalStream<L, C, A, M>
 where
     C: BidirectionalClass,
     L: StreamSet<C, L>,
-    A: ReceiverAccess<Family: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
+    A: ReceiverAccess<Family: Poison + Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
     M: Combine + Unpin + Clone,
     u64: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
     Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,

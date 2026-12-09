@@ -127,7 +127,14 @@ fn the_raw_stream_is_given_at_the_frame_the_reader_is_at() {
             .await
             .unwrap();
     });
-    let mut frames = reader.into_frame_stream().expect("the stream");
+    let frames = reader.into_frame_stream().expect("the stream");
+    // The raw stream does not keep the record the heads are read on: it is
+    // joined with the state of the frames again, in a stream that does.
+    let FrameStreamParts { io, state } = frames.into_parts();
+    let mut frames = FrameStream::from_parts(FrameStreamParts {
+        io: CodelessReceiveStream::new(io),
+        state,
+    });
     // The peer is not stopped, and the encoder is told this endpoint reads
     // the stream no more.
     assert_eq!(raw.stopped(), None);

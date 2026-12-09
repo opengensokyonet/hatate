@@ -2,11 +2,11 @@
 //! The control stream a connection reads: its first frame must be SETTINGS
 //! (RFC 9114 §6.2.1) and no later one may be (§7.2.4), and dropping a read of its next frame before the first
 //! byte of the head leaves the stream where it was.
+#[macro_use]
 mod common;
 
-use common::{Dribble, read_some, run};
+use common::run;
 use core::{
-    convert::Infallible,
     future::Future,
     pin::pin,
     task::{Context, Poll, Waker},
@@ -15,6 +15,7 @@ use frunk_core::{HList, coproduct::Coproduct};
 use hatate_wire::{
     Part,
     error_code::{ErrorCode, ErrorCodeOf as _},
+    frame::codec::{ReadFrameError, ReadFrameHeadError},
     stream::{
         NextFrameError, ReceivedStream,
         class::{ClientInitiatedUnidirectional, ServerInitiatedUnidirectional},
@@ -22,10 +23,13 @@ use hatate_wire::{
         http3::ControlStreamError,
         http3::{Http3UnidirectionalStream, Http3UnidirectionalStreamError},
     },
+    test_support::{RecordedSlice, RecordedSliceError},
 };
+use hatate_wire_qpack::stream::CriticalStreamError;
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::DecodeFrom;
+use nitori_codec::{DecodeFrom, Poison};
 use nitori_io::{Read, Skip};
+use sakuya_var_int::stream::ReadVarIntError;
 
 type Parts = HList![Part];
 
@@ -47,7 +51,9 @@ macro_rules! open {
     ($name:ident, $class:ty) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = RecordedSliceError, Metadata = ()>
+                + Skip<Count = usize, Metadata = ()>
+                + Poison,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -97,13 +103,11 @@ open!(open_from_client, ClientInitiatedUnidirectional);
 open!(open_from_server, ServerInitiatedUnidirectional);
 
 fn opened_from_client(wire: &[u8]) -> Opened {
-    let mut input = wire;
-    input.sync_open_from_client_unpin()
+    RecordedSlice::new(wire).sync_open_from_client_unpin()
 }
 
 fn opened_from_server(wire: &[u8]) -> Opened {
-    let mut input = wire;
-    input.sync_open_from_server_unpin()
+    RecordedSlice::new(wire).sync_open_from_server_unpin()
 }
 
 #[test]
@@ -175,6 +179,9 @@ const WIRE: [u8; 8] = [0x00, 0x04, 0x02, 0x21, 0x01, 0x07, 0x01, 0x00];
 enum Step {
     Frame(u64),
     Interrupted,
+    /// The source refuses the read: a head was dropped or failed after its
+    /// first byte.
+    Refused,
     /// The stream ended after the frame a drop had reached.
     Closed,
 }
@@ -184,12 +191,12 @@ enum Step {
 /// the access has left.
 #[call(sync)]
 async fn drop_next<
-    F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()> + Poison,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
     drops: Vec<usize>,
-) -> (Step, Vec<u8>) {
+) -> (Step, Option<Vec<u8>>) {
     let stream =
         ReceivedUnidirectionalStream::<Parts, ClientInitiatedUnidirectional, _, ()>::decode_from(
             &mut *io,
@@ -222,6 +229,7 @@ async fn drop_next<
         Err(ControlStreamError::Next {
             source: NextFrameError::Interrupted,
         }) => Step::Interrupted,
+        Err(error) if refused(&error) => Step::Refused,
         Err(error) => {
             assert_eq!(
                 error.error_code(),
@@ -231,42 +239,77 @@ async fn drop_next<
         }
     };
     let mut io = control.into_io();
-    let rest = read_some(&mut io, 100).await.unwrap();
-    (step, rest)
+    // A source that refuses the read has no bytes to give.
+    (step, leftover!(io))
+}
+
+/// Whether the failure is the source refusing the read of the Type or Length
+/// of the head, because a read of one was dropped after its first byte.
+fn refused(error: &ControlStreamError<CriticalStreamError<RecordedSliceError>>) -> bool {
+    fn host_refused(error: &ReadVarIntError<CriticalStreamError<RecordedSliceError>>) -> bool {
+        matches!(
+            error,
+            ReadVarIntError::Receiver {
+                source: CriticalStreamError::Host {
+                    source: RecordedSliceError::Refused { .. }
+                },
+                ..
+            }
+        )
+    }
+    let ControlStreamError::Next {
+        source:
+            NextFrameError::Head {
+                source: ReadFrameHeadError::Frame { source },
+            },
+    } = error
+    else {
+        return false;
+    };
+    match source {
+        ReadFrameError::Type { source } | ReadFrameError::Length { source } => host_refused(source),
+    }
 }
 
 #[test]
 fn a_control_stream_read_dropped_before_the_first_byte_of_a_head_reads_the_next_frame() {
-    let (undropped, _) = run(Dribble::new(&WIRE, 1).drop_next_unpin(vec![]));
-    assert_eq!(undropped, (Step::Frame(0x07), vec![0x00]));
+    let (undropped, _) = run(RecordedSlice::dribbling(&WIRE, 1).drop_next_unpin(vec![]));
+    assert_eq!(undropped, (Step::Frame(0x07), Some(vec![0x00])));
     let mut at_boundary = 0;
-    let mut interrupted = 0;
+    let mut refused = 0;
     for polls in 0..30 {
-        let (outcome, _) = run(Dribble::new(&WIRE, 1).drop_next_unpin(vec![polls]));
+        let mut host = RecordedSlice::dribbling(&WIRE, 1);
+        let (outcome, _) = run(host.drop_next_unpin(vec![polls]));
         match outcome {
             // Before the first byte of the head of the GOAWAY frame: the
             // read starts over and gives it, as if nothing was dropped.
             (Step::Frame(frame_type), rest) => {
-                assert_eq!((frame_type, rest), (0x07, vec![0x00]), "polls {polls}");
+                assert_eq!(
+                    (frame_type, rest),
+                    (0x07, Some(vec![0x00])),
+                    "polls {polls}"
+                );
                 at_boundary += 1;
             }
-            // After it: the stream is abandoned, and the access is past the
-            // byte the dropped read took.
-            (Step::Interrupted, rest) => {
-                assert!(rest.len() < 3, "polls {polls}: {rest:?}");
-                interrupted += 1;
+            // After it: the source refuses every read, and the access is
+            // past the byte the dropped read took.
+            (Step::Refused, rest) => {
+                assert_eq!(rest, None, "polls {polls}");
+                assert!(host.rest().len() < 3, "polls {polls}: {:?}", host.rest());
+                refused += 1;
             }
+            (Step::Interrupted, _) => panic!("polls {polls}: a type was rejected"),
             (Step::Closed, _) => {}
         }
     }
-    assert!(at_boundary > 0 && interrupted > 0);
+    assert!(at_boundary > 0 && refused > 0);
 }
 
 /// How reading the frames after the first ended: the types read, and the
 /// code of the failure.
 #[call(sync)]
 async fn frames_after_the_first<
-    F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()> + Poison,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -310,18 +353,16 @@ fn a_second_settings_frame_is_h3_frame_unexpected() {
     // SETTINGS, GOAWAY, a reserved frame, then SETTINGS again.
     let wire = [0x00, 0x04, 0x00, 0x07, 0x01, 0x00, 0x21, 0x00, 0x04, 0x00];
     for (known, types) in [(false, vec![0x07, 0x21]), (true, vec![0x07])] {
-        let mut input = &wire[..];
         assert_eq!(
-            input.sync_frames_after_the_first_unpin(known),
+            RecordedSlice::new(&wire).sync_frames_after_the_first_unpin(known),
             (types, Some(ErrorCode::H3_FRAME_UNEXPECTED), true),
             "{known}"
         );
     }
     // Without a second SETTINGS, the stream ends as a critical stream does.
     let wire = [0x00, 0x04, 0x00, 0x07, 0x01, 0x00];
-    let mut input = &wire[..];
     assert_eq!(
-        input.sync_frames_after_the_first_unpin(false),
+        RecordedSlice::new(&wire).sync_frames_after_the_first_unpin(false),
         (
             vec![0x07],
             Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM),

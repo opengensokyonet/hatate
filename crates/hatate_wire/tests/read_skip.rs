@@ -4,22 +4,101 @@
 //! past, and the results agree with a stream that skips natively.
 mod common;
 
-use common::{ReadOnly, Ty, known, read_some, run, ty};
-use core::convert::Infallible;
+use common::{Ty, known, read_some, run, ty};
+use core::{
+    num::NonZeroUsize,
+    pin::Pin,
+    task::{Context, Poll},
+};
 use frunk_core::HList;
 use hatate_wire::{
     Role,
     frame::{Http3FrameType, set::FrameSetOn},
-    stream::{
-        FrameStream,
-        kind::{ControlStreamKind, RequestStreamKind, StreamKind},
-    },
+    stream::kind::{ControlStreamKind, RequestStreamKind, StreamKind},
+    test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError},
 };
-use nitori_call::{ReceiverAccess, call};
+use nitori_call::{BorrowedReceiver, Receiver, ReceiverAccess, call};
+use nitori_codec::{Poison, PoisonState};
 use nitori_io::{
-    Read, ReadChunk, Skip,
+    ChunkSegment, Read, ReadChunk, ReadSegment, Skip,
     adapters::{ReadChunkSkip, ReadSkip},
 };
+
+/// A stream that can only read, by bytes or by chunks, never skip: at most
+/// `chunk` bytes per read, after one `Pending`. It wraps a [`RecordedSlice`]
+/// and gives only its reads, so it keeps the record of the values read from
+/// it (it is [`Poison`]) and the adapters make it skip.
+struct ReadOnly<'a>(RecordedSlice<'a>);
+
+impl<'a> ReadOnly<'a> {
+    fn new(input: &'a [u8], chunk: usize) -> Self {
+        Self(RecordedSlice::dribbling(input, chunk))
+    }
+
+    /// The bytes not yet read.
+    fn rest(&self) -> &'a [u8] {
+        self.0.rest()
+    }
+}
+
+/// Runs `with` on the view of the wrapped slice.
+fn with_inner<'a, R>(
+    host: Pin<&mut BorrowedReceiver<'_, ReadOnly<'a>>>,
+    with: impl FnOnce(Pin<&mut BorrowedReceiver<'_, RecordedSlice<'a>>>) -> R,
+) -> R {
+    let this = host.get_pin_mut().get_mut();
+    let mut view = Receiver::view(Pin::new(&mut this.0));
+    with(Pin::new(&mut view))
+}
+
+nitori_call::family_receiver!(impl ['a] for ReadOnly<'a>);
+
+impl Poison for ReadOnly<'_> {
+    fn visit_poison_state<'v, R>(
+        view: Pin<&mut Self::ReceiverView<'v>>,
+        visit: impl FnOnce(&mut PoisonState) -> R,
+    ) -> R
+    where
+        Self: 'v,
+    {
+        with_inner(view, |inner| {
+            RecordedSlice::visit_poison_state(inner, visit)
+        })
+    }
+}
+
+impl Read for ReadOnly<'_> {
+    type Error = RecordedSliceError;
+    type Metadata = ();
+
+    fn poll_read<'visit, B: bytes::BufMut + ?Sized>(
+        host: Pin<&mut Self::ReceiverView<'visit>>,
+        cx: &mut Context<'_>,
+        dst: &mut B,
+    ) -> Poll<Result<Option<ReadSegment<()>>, Self::Error>>
+    where
+        Self: 'visit,
+    {
+        with_inner(host, |inner| RecordedSlice::poll_read(inner, cx, dst))
+    }
+}
+
+impl<'a> ReadChunk for ReadOnly<'a> {
+    type Chunk = &'a [u8];
+
+    fn poll_read_chunk<'visit>(
+        host: Pin<&mut Self::ReceiverView<'visit>>,
+        cx: &mut Context<'_>,
+        maximum: NonZeroUsize,
+    ) -> Poll<Result<Option<ChunkSegment<&'a [u8], ()>>, Self::Error>>
+    where
+        Self: 'visit,
+    {
+        with_inner(host, |inner| {
+            RecordedSlice::poll_read_chunk(inner, cx, maximum)
+        })
+    }
+}
 
 type Parts = HList![hatate_wire::Part];
 
@@ -35,11 +114,13 @@ async fn walk<K: StreamKind, F>(
     take: usize,
 ) -> Vec<Seen>
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
     Parts: FrameSetOn<K>,
 {
     let mut seen = Vec::new();
-    let Some(mut stream) = FrameStream::<Parts, K, _>::read(&mut *io, Role::Server)
+    let Some(mut stream) = BorrowedFrames::<Parts, K>::read(&mut *io, Role::Server)
         .await
         .unwrap()
     else {
@@ -57,7 +138,10 @@ where
 
 /// `ReadSkip` below the frame stream.
 #[call(sync)]
-async fn below_read_skip<K: StreamKind, F: Read<Error = Infallible, Metadata = ()>>(
+async fn below_read_skip<
+    K: StreamKind,
+    F: Read<Error = RecordedSliceError, Metadata = ()> + Poison,
+>(
     io: &mut impl ReceiverAccess<Family = F>,
     kind: K,
     take: usize,
@@ -71,7 +155,10 @@ where
 
 /// `ReadChunkSkip` below the frame stream.
 #[call(sync)]
-async fn below_read_chunk_skip<K: StreamKind, F: ReadChunk<Error = Infallible, Metadata = ()>>(
+async fn below_read_chunk_skip<
+    K: StreamKind,
+    F: ReadChunk<Error = RecordedSliceError, Metadata = ()> + Poison,
+>(
     io: &mut impl ReceiverAccess<Family = F>,
     kind: K,
     take: usize,
@@ -144,7 +231,7 @@ fn a_stream_that_only_reads_moves_past_frames_with_read_chunk_skip() {
 fn a_stream_that_skips_by_itself_gives_the_same_frames() {
     let input = wire();
     for take in [0, 2, 100] {
-        let mut access = &input[..];
+        let mut access = RecordedSlice::new(&input);
         assert_eq!(
             access.sync_walk_unpin(RequestStreamKind, take),
             expected(take)

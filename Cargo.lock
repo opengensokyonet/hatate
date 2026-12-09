@@ -55,6 +55,7 @@ dependencies = [
  "nitori_driver",
  "nitori_io",
  "nitori_sync",
+ "pin-project-lite",
  "sakuya_var_int",
  "snafu",
 ]
@@ -78,6 +79,7 @@ dependencies = [
  "bytes",
  "frunk_core",
  "hatate_qpack",
+ "hatate_wire",
  "hatate_wire_qpack",
  "nitori_call",
  "nitori_codec",

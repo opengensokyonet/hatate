@@ -2,11 +2,11 @@
 //! The start of a bidirectional stream (RFC 9114 §6.1): reserved frames are
 //! skipped and told to the parts, which judge the first value that is not
 //! reserved; a request stream comes back at its first frame.
-use core::convert::Infallible;
 use frunk_core::{
     HList,
     coproduct::{CNil, Coproduct},
 };
+use hatate_wire::test_support::{RecordedSlice, RecordedSliceError};
 use hatate_wire::{
     Part,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -26,7 +26,7 @@ use hatate_wire::{
     },
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::DecodeFrom as _;
+use nitori_codec::{DecodeFrom as _, Poison};
 use nitori_codec::{payload::Buffered, prelude::*};
 use nitori_io::{Combine, Read, Skip, Value, Write, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
@@ -258,7 +258,9 @@ async fn request_frames<L, I>(mut request: FrameStream<L, RequestStreamKind, I>)
 where
     L: hatate_wire::frame::set::FrameSetOn<RequestStreamKind>,
     I: ReceiverAccess<
-        Family: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+        Family: Skip<Count = usize, Metadata = ()>
+                    + Poison
+                    + Read<Error = RecordedSliceError, Metadata = ()>,
     >,
 {
     let mut frames = Vec::new();
@@ -305,7 +307,9 @@ macro_rules! start {
     ($name:ident, $list:ty, $class:ty, |$stream:ident| $known:expr) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Poison
+                + Read<Error = RecordedSliceError, Metadata = ()>
+                + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -379,27 +383,27 @@ start!(
 type Outcome = (Result<Option<Started>, Failed>, usize);
 
 fn client(wire: &[u8], discard: bool) -> Outcome {
-    let mut input = wire;
+    let mut input = RecordedSlice::new(wire);
     let started = input.sync_read_client_plain_unpin(discard);
-    (started, input.len())
+    (started, input.rest().len())
 }
 
 fn server(wire: &[u8], discard: bool) -> Outcome {
-    let mut input = wire;
+    let mut input = RecordedSlice::new(wire);
     let started = input.sync_read_server_plain_unpin(discard);
-    (started, input.len())
+    (started, input.rest().len())
 }
 
 fn client_probing(wire: &[u8]) -> Outcome {
-    let mut input = wire;
+    let mut input = RecordedSlice::new(wire);
     let started = input.sync_read_client_probing_unpin(false);
-    (started, input.len())
+    (started, input.rest().len())
 }
 
 fn server_probing(wire: &[u8]) -> Outcome {
-    let mut input = wire;
+    let mut input = RecordedSlice::new(wire);
     let started = input.sync_read_server_probing_unpin(false);
-    (started, input.len())
+    (started, input.rest().len())
 }
 
 fn frame(frame_type: u64, payload: &[u8]) -> Seen {
@@ -445,10 +449,10 @@ fn a_request_stream_comes_back_at_its_first_frame_and_reads_to_its_end() {
 #[test]
 fn only_the_head_of_the_first_frame_is_read_when_the_stream_comes_back() {
     // The stream is given at the first frame: its payload is still there.
-    let mut input = &[0x01, 0x03, 0xaa, 0xbb, 0xcc, 0x00][..];
+    let mut input = RecordedSlice::new(&[0x01, 0x03, 0xaa, 0xbb, 0xcc, 0x00]);
     let (started, rest) = {
         let started = input.sync_read_client_plain_unpin(false);
-        (started, input.len())
+        (started, input.rest().len())
     };
     assert!(matches!(started, Ok(Some(Started::Request { .. }))));
     assert_eq!(rest, 0);
@@ -601,7 +605,7 @@ fn values_no_part_claims_are_unknown_streams_that_are_discarded_to_the_end() {
 /// second, as the frames are read.
 #[call(sync)]
 async fn rewrite<
-    R: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    R: Poison + Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = R>,
     W: Write<(), Report = ()>,
     B: ReceiverAccess<Family = W>,
@@ -647,9 +651,9 @@ fn the_frames_of_a_request_stream_are_written_back_as_the_bytes_they_were_read_f
     ];
     let wire = [&[0x21, 0x00][..], &frames.concat()].concat();
     // The reserved frames before the first value are not part of the stream.
-    let mut hosts = (&wire[..], Vec::<u8>::new());
+    let mut hosts = (RecordedSlice::new(&wire), Vec::<u8>::new());
     hosts.sync_rewrite_unpin();
-    assert_eq!(hosts.0, [] as [u8; 0]);
+    assert_eq!(hosts.0.rest(), [] as [u8; 0]);
     assert_eq!(hosts.1, frames.concat());
 }
 #[test]

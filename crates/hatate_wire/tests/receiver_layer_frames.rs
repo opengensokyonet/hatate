@@ -10,9 +10,8 @@
 #[macro_use]
 mod common;
 
-use common::{Dribble, Ty, read_some, receiver_layer::Outcome, run, ty};
+use common::{Ty, receiver_layer::Outcome, run, ty};
 use core::{
-    convert::Infallible,
     future::Future,
     pin::pin,
     task::{Context, Poll, Waker},
@@ -23,11 +22,13 @@ use hatate_wire::{
     error_code::ErrorCodeOf,
     frame::set::FrameSetOn,
     stream::{
-        FrameStream,
+        FrameStream, FrameStreamParts,
         kind::{ControlStreamKind, PushStreamKind, RequestStreamKind, StreamKind},
     },
+    test_support::{RecordedSlice, RecordedSliceError},
 };
 use nitori_call::{Receiver, ReceiverAccess, call};
+use nitori_codec::Poison;
 use nitori_io::{Read, Skip};
 
 type Parts = HList![Part];
@@ -35,8 +36,11 @@ type Parts = HList![Part];
 macro_rules! walk_log {
     ($io:expr, $w:ident, $kind:ty, $role:expr, $take:expr, $known:expr, $stop:expr) => {{
         let mut log: Vec<String> = Vec::new();
-        match $w!(FrameStream::<Parts, $kind, _>::read($io, $role)) {
-            Ok(Some(mut stream)) => {
+        let mut io = $io;
+        let head = $w!(FrameStream::<Parts, $kind, _>::read(&mut io, $role));
+        match head {
+            Ok(Some(state)) => {
+                let mut stream = FrameStream::from_parts(FrameStreamParts { io, state });
                 walk_stream!($w, stream, log, $take, $known, $stop);
                 (log, Some(stream.into_io()))
             }
@@ -62,12 +66,14 @@ async fn walk_in_call<K: StreamKind, F, A: ReceiverAccess<Family = F>>(
     stop: usize,
 ) -> Outcome
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
     Parts: FrameSetOn<K>,
 {
     let (log, back) = walk_log!(&mut *io, aw, K, role, take, known, stop);
     match back {
-        Some(mut back) => (log, Some(read_some(&mut back, 1000).await.unwrap())),
+        Some(mut back) => (log, leftover!(back)),
         None => (log, None),
     }
 }
@@ -81,7 +87,9 @@ fn walk_on_receiver<K: StreamKind, F, I: Receiver<Family = F> + Unpin>(
     stop: usize,
 ) -> (Vec<String>, Option<I>)
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
     Parts: FrameSetOn<K>,
 {
     walk_log!(io, ru, K, role, take, known, stop)
@@ -227,12 +235,14 @@ fn poll_then_drop_frame<T, E>(
 macro_rules! dropped_log {
     ($io:expr, $w:ident, $drops:expr) => {{
         let mut log: Vec<String> = Vec::new();
-        let mut stream = $w!(FrameStream::<Parts, RequestStreamKind, _>::read(
-            $io,
+        let mut io = $io;
+        let state = $w!(FrameStream::<Parts, RequestStreamKind, _>::read(
+            &mut io,
             Role::Server
         ))
         .unwrap()
         .unwrap();
+        let mut stream = FrameStream::from_parts(FrameStreamParts { io, state });
         let mut completed = false;
         for polls in $drops {
             if poll_then_drop_frame(stream.next_frame(), polls) {
@@ -259,11 +269,13 @@ macro_rules! dropped_log {
 #[call(sync)]
 async fn dropped_in_call<F, A: ReceiverAccess<Family = F>>(io: &mut A, drops: Vec<usize>) -> Outcome
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
 {
     let (log, back) = dropped_log!(&mut *io, aw, drops);
     let mut back = back.unwrap();
-    (log, Some(read_some(&mut back, 1000).await.unwrap()))
+    (log, leftover!(back))
 }
 
 fn dropped_on_receiver<F, I: Receiver<Family = F> + Unpin>(
@@ -271,7 +283,9 @@ fn dropped_on_receiver<F, I: Receiver<Family = F> + Unpin>(
     drops: Vec<usize>,
 ) -> (Vec<String>, Option<I>)
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
 {
     dropped_log!(io, ru, drops)
 }
@@ -283,18 +297,30 @@ fn next_frame_dropped_in_the_middle_behaves_as_in_a_call() {
     for first in 0..14 {
         for drops in [vec![first], vec![first, 3]] {
             // Only hosts that suspend, since a drop is a number of polls.
-            let mut host = Dribble::new(&FRAMES, 1);
+            let mut host = RecordedSlice::dribbling(&FRAMES, 1);
             let expected = run(host.dropped_in_call_unpin(drops.clone())).0;
-            let (log, io) = dropped_on_receiver(Dribble::new(&FRAMES, 1), drops.clone());
+            let (log, io) =
+                dropped_on_receiver(RecordedSlice::dribbling(&FRAMES, 1), drops.clone());
             let rest = io.map(|io| io.rest().to_vec());
-            assert_eq!((log, rest), expected, "{drops:?}");
-            let mut borrowed = Dribble::new(&FRAMES, 1);
-            let (log, _) = dropped_on_receiver(&mut borrowed, drops.clone());
-
+            let mut borrowed = RecordedSlice::dribbling(&FRAMES, 1);
+            let (borrowed_log, _) = dropped_on_receiver(&mut borrowed, drops.clone());
             assert_eq!(log, expected.0, "{drops:?}");
-            assert_eq!(Some(borrowed.rest().to_vec()), expected.1, "{drops:?}");
+            assert_eq!(borrowed_log, expected.0, "{drops:?}");
+            let borrowed_rest = Some(borrowed.rest().to_vec());
+            match &expected.1 {
+                // A source that was not poisoned: the access has the same
+                // bytes left on every layer.
+                Some(_) => {
+                    assert_eq!(rest, expected.1, "{drops:?}");
+                    assert_eq!(borrowed_rest, expected.1, "{drops:?}");
+                }
+                // A source that refuses the read of the rest (a head was
+                // dropped midway): the call cannot read what is left, so the
+                // two receivers must agree with each other.
+                None => assert_eq!(rest, borrowed_rest, "{drops:?}"),
+            }
             let log = expected.0;
-            if log[1].contains("Interrupted") {
+            if log[1].contains("Refused") {
                 interrupted += 1;
             } else if log[1].starts_with("frame") || log[1].starts_with("reached") {
                 resumed += 1;
@@ -303,6 +329,6 @@ fn next_frame_dropped_in_the_middle_behaves_as_in_a_call() {
     }
     // Both outcomes occur: dropped before the first byte of a head (or while
     // skipping), where the next call goes on, and after it, where the
-    // stream is interrupted.
+    // source refuses every read.
     assert!(interrupted > 0 && resumed > 0, "{interrupted} {resumed}");
 }

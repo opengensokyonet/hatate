@@ -16,20 +16,20 @@
 //! gives one byte at a time, after a suspension before each.
 mod common;
 
-use common::{Dribble, Ty, known, read_some, run, ty};
+use common::{Ty, known, read_some, run, ty};
 use core::{
-    convert::Infallible,
     future::Future,
     pin::pin,
     task::{Context, Poll, Waker},
 };
 use frunk_core::HList;
+use hatate_wire::test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError};
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf as _},
     frame::{
         GoawayId, Http3FrameType,
-        codec::DecodeToEndError,
+        codec::{DecodeToEndError, ReadFrameError, ReadFrameHeadError},
         payload::{FramePayload, PayloadError, PayloadLimit},
     },
     settings::{
@@ -43,7 +43,7 @@ use hatate_wire::{
     },
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, PoisonError};
+use nitori_codec::{DecodeFrom, Poison, PoisonError};
 use nitori_io::{Read, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
@@ -86,9 +86,9 @@ where
 }
 
 /// The integer of a GOAWAY frame, which must take all the payload.
-async fn read_goaway<S: ReceiverAccess<Family: Read<Error = Infallible, Metadata = ()>>>(
+async fn read_goaway<S: ReceiverAccess<Family: Read<Error = RecordedSliceError, Metadata = ()>>>(
     payload: &mut FramePayload<S, &mut PayloadLimit>,
-) -> Result<u64, DecodeToEndError<ReadVarIntError<PayloadError<Infallible>>>> {
+) -> Result<u64, DecodeToEndError<ReadVarIntError<PayloadError<RecordedSliceError>>>> {
     let id = payload.decode_to_end::<VarIntField<GoawayId>, _>().await?;
     Ok(id.get().get().get())
 }
@@ -105,14 +105,14 @@ enum Again {
 /// its integer after `polls` polls: if `again`, reads it again.
 #[call(sync)]
 async fn goaway_dropped<
-    F: Read<Error = Infallible, Metadata = ()>,
+    F: Poison + Read<Error = RecordedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
     polls: usize,
     again: bool,
 ) -> (bool, u64, Option<(Again, u64)>) {
-    let mut stream = FrameStream::<Parts, ControlStreamKind, _>::read(&mut *io, Role::Client)
+    let mut stream = BorrowedFrames::<Parts, ControlStreamKind>::read(&mut *io, Role::Client)
         .await
         .unwrap()
         .unwrap();
@@ -155,7 +155,7 @@ fn a_goaway_dropped_in_the_middle_keeps_the_count_exact() {
     wire.extend([0x0d, 0x01, 0x09]);
     let payload_start = 2;
     for polls in 0..20 {
-        let mut host = Dribble::new(&wire, 1);
+        let mut host = RecordedSlice::dribbling(&wire, 1);
         let (done, left, _) = run(host.goaway_dropped_unpin(polls, false)).0;
         let consumed = wire.len() - host.rest().len() - payload_start;
         // The payload counts every byte the host handed over.
@@ -167,7 +167,7 @@ fn a_goaway_dropped_in_the_middle_keeps_the_count_exact() {
         }
         // Continue with a new read, as a caller that treats the drop as
         // "not started" would.
-        let mut host = Dribble::new(&wire, 1);
+        let mut host = RecordedSlice::dribbling(&wire, 1);
         let (_, _, again) = run(host.goaway_dropped_unpin(polls, true)).0;
         let (again, left) = again.unwrap();
         // A partial value interrupts the payload before another byte is read.
@@ -181,7 +181,7 @@ fn a_goaway_dropped_in_the_middle_keeps_the_count_exact() {
 
 /// Reads one setting from the payload of the current frame, through
 /// `FramePayload::decode`.
-async fn one_setting<S: ReceiverAccess<Family: Read<Error = Infallible, Metadata = ()>>>(
+async fn one_setting<S: ReceiverAccess<Family: Read<Error = RecordedSliceError, Metadata = ()>>>(
     payload: &mut FramePayload<S, &mut PayloadLimit>,
     settings: &mut Settings<<Parts as SettingsOf>::Settings>,
 ) -> String {
@@ -208,14 +208,14 @@ async fn one_setting<S: ReceiverAccess<Family: Read<Error = Infallible, Metadata
 /// the end of the payload.
 #[call(sync)]
 async fn setting_dropped<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
     polls: usize,
     again: bool,
 ) -> (bool, u64, Vec<String>, u64) {
-    let mut stream = FrameStream::<Parts, ControlStreamKind, _>::read(&mut *io, Role::Client)
+    let mut stream = BorrowedFrames::<Parts, ControlStreamKind>::read(&mut *io, Role::Client)
         .await
         .unwrap()
         .unwrap();
@@ -275,7 +275,7 @@ fn a_settings_frame_dropped_in_the_middle_keeps_the_count_exact() {
     ]
     .concat();
     for polls in 0..24 {
-        let mut host = Dribble::new(&wire, 1);
+        let mut host = RecordedSlice::dribbling(&wire, 1);
         let (done, left, _, _) = run(host.setting_dropped_unpin(polls, false)).0;
         let consumed = wire.len() - host.rest().len() - 2;
         assert_eq!(
@@ -284,7 +284,7 @@ fn a_settings_frame_dropped_in_the_middle_keeps_the_count_exact() {
             "polls {polls}"
         );
 
-        let mut host = Dribble::new(&wire, 1);
+        let mut host = RecordedSlice::dribbling(&wire, 1);
         let (_, _, results, end) = run(host.setting_dropped_unpin(polls, true)).0;
         if consumed == 0 {
             // Nothing consumed, nothing lost: the whole frame reads.
@@ -326,8 +326,28 @@ const FIRST_HEAD_END: usize = 2;
 enum Step {
     Frame(Ty, u64),
     End,
+    /// The head was rejected by type, and the stream abandoned.
     Interrupted,
+    /// The source refused the read: a head was dropped or failed midway.
+    Refused(PoisonError),
     Failed(Option<ErrorCode>),
+}
+
+/// The refusal of the source inside a failure to read a head, if it is one.
+fn refusal(error: &NextFrameError<RecordedSliceError>) -> Option<PoisonError> {
+    let NextFrameError::Head {
+        source:
+            ReadFrameHeadError::Frame {
+                source: ReadFrameError::Type { source } | ReadFrameError::Length { source },
+            },
+    } = error
+    else {
+        return None;
+    };
+    match source.host_error() {
+        Some(RecordedSliceError::Refused { source }) => Some(*source),
+        _ => None,
+    }
 }
 
 /// The result of dropping `next_frame` after each number of polls in
@@ -341,20 +361,21 @@ struct Dropped {
     remaining: u64,
     /// The call after the drops.
     step: Option<Step>,
-    /// What the access gives back, after the call.
-    rest: Vec<u8>,
+    /// What the access gives back, after the call; `None` if the source
+    /// refused the read.
+    rest: Option<Vec<u8>>,
 }
 
 #[call(sync)]
 async fn drop_next<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
     drops: Vec<usize>,
     resume: bool,
 ) -> Dropped {
-    let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Server)
+    let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server)
         .await
         .unwrap()
         .unwrap();
@@ -371,7 +392,7 @@ async fn drop_next<
             completed,
             remaining: left,
             step: None,
-            rest: Vec::new(),
+            rest: None,
         };
     }
     let step = if completed {
@@ -383,11 +404,14 @@ async fn drop_next<
             }
             Ok(None) => Step::End,
             Err(NextFrameError::Interrupted) => Step::Interrupted,
-            Err(error) => Step::Failed(error.error_code()),
+            Err(error) => match refusal(&error) {
+                Some(refused) => Step::Refused(refused),
+                None => Step::Failed(error.error_code()),
+            },
         }
     };
     let mut io = stream.into_io();
-    let rest = read_some(&mut io, 100).await.unwrap();
+    let rest = read_some(&mut io, 100).await.ok();
     Dropped {
         completed,
         remaining: left,
@@ -396,7 +420,7 @@ async fn drop_next<
     }
 }
 
-fn consumed(host: &Dribble<'_>) -> usize {
+fn consumed(host: &RecordedSlice<'_>) -> usize {
     FRAMES.len() - host.rest().len()
 }
 
@@ -404,7 +428,7 @@ fn consumed(host: &Dribble<'_>) -> usize {
 fn next_frame_dropped_in_the_middle_never_passes_what_it_reached() {
     let mut consumed_before = 0;
     for polls in 0..60 {
-        let mut host = Dribble::new(&FRAMES, 1);
+        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
         let (dropped, _) = run(host.drop_next_unpin(vec![polls], false));
         let consumed = consumed(&host);
         // The first head was read when the stream was made.
@@ -440,17 +464,17 @@ fn next_frame_dropped_in_the_middle_never_passes_what_it_reached() {
 #[test]
 fn next_frame_dropped_before_the_first_byte_of_a_head_resumes_and_after_it_is_interrupted() {
     for polls in 0..60 {
-        let mut host = Dribble::new(&FRAMES, 1);
+        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
         let (dropped, _) = run(host.drop_next_unpin(vec![polls], false));
         let consumed = consumed(&host);
 
-        let mut host = Dribble::new(&FRAMES, 1);
+        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
         let (resumed, _) = run(host.drop_next_unpin(vec![polls], true));
         let step = resumed.step.as_ref().unwrap();
         if dropped.completed {
             // The second frame was reached before the drop.
             assert_eq!(*step, Step::Frame(known(Http3FrameType::Headers), 1));
-            assert_eq!(resumed.rest, [0xaa, 0xbb]);
+            assert_eq!(resumed.rest, Some(vec![0xaa, 0xbb]));
         } else if consumed <= FIRST_END {
             // The drop was in the middle of skipping the first payload, or
             // at its end before the first byte of the next head: nothing of
@@ -461,17 +485,19 @@ fn next_frame_dropped_before_the_first_byte_of_a_head_resumes_and_after_it_is_in
                 Step::Frame(known(Http3FrameType::Headers), 1),
                 "polls {polls}"
             );
-            assert_eq!(resumed.rest, [0xaa, 0xbb]);
+            assert_eq!(resumed.rest, Some(vec![0xaa, 0xbb]));
         } else {
             // The drop was in the head of the second frame, after its first
-            // byte: the stream is abandoned, and the access is where the
-            // dropped call left it.
+            // byte: the source refuses every later read, the call and the
+            // read of what is left alike, and it is where the dropped call
+            // left it.
             assert_eq!(
                 *step,
-                Step::Interrupted,
+                Step::Refused(PoisonError::Midway),
                 "polls {polls}, consumed {consumed}"
             );
-            assert_eq!(resumed.rest, &FRAMES[consumed..], "polls {polls}");
+            assert_eq!(resumed.rest, None, "polls {polls}");
+            assert_eq!(host.rest(), &FRAMES[consumed..], "polls {polls}");
         }
     }
 }
@@ -481,10 +507,10 @@ fn next_frame_dropped_twice_before_the_first_byte_of_a_head_still_resumes() {
     for first in 0..14 {
         for second in 0..14 {
             let drops = vec![first, second];
-            let mut host = Dribble::new(&FRAMES, 1);
+            let mut host = RecordedSlice::dribbling(&FRAMES, 1);
             let (dropped, _) = run(host.drop_next_unpin(drops.clone(), false));
             let consumed = consumed(&host);
-            let mut host = Dribble::new(&FRAMES, 1);
+            let mut host = RecordedSlice::dribbling(&FRAMES, 1);
             let (resumed, _) = run(host.drop_next_unpin(drops, true));
             let step = resumed.step.unwrap();
             let expected = if dropped.completed {
@@ -500,8 +526,9 @@ fn next_frame_dropped_twice_before_the_first_byte_of_a_head_still_resumes() {
                     "{first} {second}"
                 );
             } else {
-                assert_eq!(step, Step::Interrupted, "{first} {second}");
-                assert_eq!(resumed.rest, &FRAMES[consumed..]);
+                assert_eq!(step, Step::Refused(PoisonError::Midway), "{first} {second}");
+                assert_eq!(resumed.rest, None, "{first} {second}");
+                assert_eq!(host.rest(), &FRAMES[consumed..], "{first} {second}");
             }
         }
     }
@@ -509,46 +536,48 @@ fn next_frame_dropped_twice_before_the_first_byte_of_a_head_still_resumes() {
 
 #[test]
 fn a_next_frame_dropped_at_the_boundary_gives_what_one_never_dropped_gives() {
-    let (undropped, _) = run(Dribble::new(&FRAMES, 1).drop_next_unpin(vec![], true));
+    let (undropped, _) = run(RecordedSlice::dribbling(&FRAMES, 1).drop_next_unpin(vec![], true));
     assert_eq!(
         undropped.step,
         Some(Step::Frame(known(Http3FrameType::Headers), 1))
     );
     let mut boundary_drops = 0;
     for polls in 0..60 {
-        let mut host = Dribble::new(&FRAMES, 1);
+        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
         let (dropped, _) = run(host.drop_next_unpin(vec![polls], false));
         if consumed(&host) != FIRST_END {
             continue;
         }
         // The payload is skipped and no byte of the head was read.
         boundary_drops += 1;
-        let (resumed, _) = run(Dribble::new(&FRAMES, 1).drop_next_unpin(vec![polls], true));
+        let (resumed, _) =
+            run(RecordedSlice::dribbling(&FRAMES, 1).drop_next_unpin(vec![polls], true));
         assert_eq!(resumed.step, undropped.step, "polls {polls}");
         assert_eq!(resumed.rest, undropped.rest, "polls {polls}");
         assert!(!dropped.completed);
     }
     // The host suspends before each byte, so some polls end exactly there.
     assert!(boundary_drops > 0);
-    // After the first byte of the head, the drop is an interruption.
-    let mut host = Dribble::new(&FRAMES, 1);
+    // After the first byte of the head, the source refuses what follows.
+    let mut host = RecordedSlice::dribbling(&FRAMES, 1);
     let (dropped, _) = run(host.drop_next_unpin(vec![FIRST_END - FIRST_HEAD_END + 2], true));
-    assert_eq!(dropped.step, Some(Step::Interrupted));
-    assert_eq!(dropped.rest, &FRAMES[FIRST_END + 1..]);
+    assert_eq!(dropped.step, Some(Step::Refused(PoisonError::Midway)));
+    assert_eq!(dropped.rest, None);
+    assert_eq!(host.rest(), &FRAMES[FIRST_END + 1..]);
 }
 
 /// Skips the rest of the payload of the first frame, dropping the skip
 /// after `polls` polls, and again if `again`.
 #[call(sync)]
 async fn skip_dropped<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
     polls: usize,
     again: bool,
 ) -> (bool, u64, u64) {
-    let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Server)
+    let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server)
         .await
         .unwrap()
         .unwrap();
@@ -564,14 +593,14 @@ async fn skip_dropped<
 #[test]
 fn a_payload_skipped_in_part_and_dropped_keeps_the_count_exact() {
     for polls in 0..20 {
-        let mut host = Dribble::new(&FRAMES, 1);
+        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
         let ((done, left, _), _) = run(host.skip_dropped_unpin(polls, false));
         let consumed = consumed(&host);
         // The payload counts every byte skipped, so skipping again takes
         // exactly what is left and stops at the end of the frame.
         assert_eq!(left, (FIRST_END - consumed) as u64, "polls {polls}");
         assert_eq!(done, left == 0, "polls {polls}");
-        let mut host = Dribble::new(&FRAMES, 1);
+        let mut host = RecordedSlice::dribbling(&FRAMES, 1);
         let ((_, _, end), _) = run(host.skip_dropped_unpin(polls, true));
         assert_eq!(end, 0);
         assert_eq!(host.rest(), &FRAMES[FIRST_END..], "polls {polls}");
@@ -582,14 +611,14 @@ fn a_payload_skipped_in_part_and_dropped_keeps_the_count_exact() {
 /// polls.
 #[call(sync)]
 async fn first_frame_dropped<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
     polls: usize,
 ) -> bool {
     poll_then_drop(
-        FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Server),
+        BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server),
         polls,
     )
 }
@@ -600,7 +629,7 @@ fn the_first_frame_dropped_while_read_consumes_only_what_it_reached() {
     let wire = [0x40, 0x00, 0x80, 0x00, 0x00, 0x03, b'a', b'b', b'c'];
     let head = 6;
     for polls in 0..20 {
-        let mut host = Dribble::new(&wire, 1);
+        let mut host = RecordedSlice::dribbling(&wire, 1);
         let (done, _) = run(host.first_frame_dropped_unpin(polls));
         let consumed = wire.len() - host.rest().len();
         assert!(
@@ -614,12 +643,12 @@ fn the_first_frame_dropped_while_read_consumes_only_what_it_reached() {
 /// A frame head that was rejected, and then another call.
 #[call(sync)]
 async fn after_a_rejected_head<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Poison + Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
 ) -> (Option<ErrorCode>, Option<ErrorCode>, bool, Vec<u8>) {
-    let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Server)
+    let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server)
         .await
         .unwrap()
         .unwrap();
@@ -628,8 +657,8 @@ async fn after_a_rejected_head<
         Err(error @ NextFrameError::Head { .. }) => error.error_code(),
         other => panic!("{:?}", other.map(|frame| frame.is_some())),
     };
-    // The stream is inside the head: it is abandoned, without a code of its
-    // own, and stays so.
+    // The head was read whole and its type rejected: the stream is
+    // abandoned, without a code of its own, and stays so.
     let second = match stream.next_frame().await {
         Err(error @ NextFrameError::Interrupted) => error.error_code(),
         other => panic!("{:?}", other.map(|frame| frame.is_some())),
@@ -645,14 +674,15 @@ async fn after_a_rejected_head<
 
 #[test]
 fn a_head_that_was_rejected_leaves_the_stream_interrupted() {
-    // DATA, then PING with a Length that is not read.
+    // DATA, then PING with a Length of one, which is read before the type is
+    // checked.
     let wire = [0x00, 0x00, 0x06, 0x01, 0xaa];
-    let mut host = Dribble::new(&wire, 1);
+    let mut host = RecordedSlice::dribbling(&wire, 1);
     let ((first, second, again, rest), _) = run(host.after_a_rejected_head_unpin());
     assert_eq!(first, Some(ErrorCode::H3_FRAME_UNEXPECTED));
     assert_eq!(second, None);
     assert!(again);
-    assert_eq!(rest, [0x01, 0xaa]);
+    assert_eq!(rest, [0xaa]);
 }
 
 /// Drops a read of the integer of a GOAWAY frame, made with `decode_from`
@@ -660,13 +690,13 @@ fn a_head_that_was_rejected_leaves_the_stream_interrupted() {
 /// again: `true` if the second read was refused as interrupted.
 #[call(sync)]
 async fn direct_dropped<
-    F: Read<Error = Infallible, Metadata = ()>,
+    F: Poison + Read<Error = RecordedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
     polls: usize,
 ) -> bool {
-    let mut stream = FrameStream::<Parts, ControlStreamKind, _>::read(&mut *io, Role::Client)
+    let mut stream = BorrowedFrames::<Parts, ControlStreamKind>::read(&mut *io, Role::Client)
         .await
         .unwrap()
         .unwrap();
@@ -692,7 +722,7 @@ fn a_value_decoded_directly_and_dropped_is_not_detected() {
     wire.extend(field(0x0102_0304, VarIntWidth::Eight));
     let mut consumed_some = false;
     for polls in 0..20 {
-        let mut host = Dribble::new(&wire, 1);
+        let mut host = RecordedSlice::dribbling(&wire, 1);
         let (refused, _) = run(host.direct_dropped_unpin(polls));
         consumed_some |= wire.len() - host.rest().len() > 2 + 1;
         assert!(!refused, "polls {polls}");

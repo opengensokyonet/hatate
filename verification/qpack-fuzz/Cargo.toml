@@ -16,7 +16,7 @@ nitori_io = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitor
 nitori_call = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "d33b72af6adc3d0e55616aa09ef3b7d5d35aac71", default-features = false }
 nitori_codec = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "d33b72af6adc3d0e55616aa09ef3b7d5d35aac71", default-features = false }
 hatate_qpack = { path = "../../crates/hatate_qpack" }
-hatate_wire = { path = "../../crates/hatate_wire" }
+hatate_wire = { path = "../../crates/hatate_wire", features = ["test-support"] }
 hatate_connection = { path = "../../crates/hatate_connection", features = ["test-support"] }
 hatate_wire_datagram = { path = "../../crates/hatate_wire_datagram" }
 hatate_wire_extended_connect = { path = "../../crates/hatate_wire_extended_connect" }

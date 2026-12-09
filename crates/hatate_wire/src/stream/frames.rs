@@ -5,15 +5,14 @@ use crate::{
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{
         Frame, FrameType,
-        codec::{ReadFrameHeadError, check_frame_type, read_length, read_type},
+        codec::{ReadFrameError, ReadFrameHeadError, check_frame_type, read_length, read_type},
         payload::{FramePayload, PayloadError, PayloadLimit},
         set::FrameSetOn,
     },
 };
 use core::marker::PhantomData;
-use hatate_qpack::progress::{Progress, TrackProgress};
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
-use nitori_codec::staged::MapIo;
+use nitori_codec::{DecodeFrom, DecodeOn, Poison, Whole, staged::MapIo};
 use nitori_io::{Combine, Infinite, Min, Read, Skip, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 use snafu::Snafu;
@@ -23,17 +22,25 @@ use snafu::Snafu;
 ///
 /// It holds the receiver or access `I`, the head of the current frame, and
 /// its payload limit. It is made at its first frame
-/// ([`read`](Self::read)) and always has a current frame: after the stream
-/// ends at a frame boundary it keeps the last one, whose payload is then
-/// empty.
+/// ([`read`](Self::read) and [`from_parts`](Self::from_parts)) and always has
+/// a current frame: after the stream ends at a frame boundary it keeps the
+/// last one, whose payload is then empty.
 ///
 /// The frame [`frame`](Self::frame) gives has a [`FramePayload`] that borrows
 /// the stream and its payload limit. [`next_frame`](Self::next_frame) skips
 /// the remaining payload. Skipping resumes where it stopped if the call is
-/// dropped, and so does a call dropped or failing before it read any byte of
-/// the next head. A stream whose next head was begun but not read whole,
-/// because the call was dropped, failed or the head was rejected, is
-/// interrupted and is abandoned. [`into_io`](Self::into_io) gives the IO back.
+/// dropped.
+///
+/// # Integrity of the heads
+///
+/// The IO must keep the record of the [`Whole`] values read from it: its
+/// family is [`Poison`]. Each head is read as one. A call dropped before the
+/// first byte of a head leaves the IO as it was; one dropped or failing after
+/// a byte leaves the IO refusing every read, and the failure of the read after
+/// it is the IO's refusal. A head whose type was rejected was read whole, so
+/// the IO does not refuse; the stream remembers the rejection and is
+/// abandoned ([`NextFrameError::Interrupted`]). [`into_io`](Self::into_io)
+/// gives the IO back.
 ///
 /// [`into_parts`](Self::into_parts) splits the stream into the IO and its
 /// [`FrameStreamState`], and [`from_parts`](Self::from_parts) joins them
@@ -89,22 +96,17 @@ where
     }
 }
 
+/// What is known of the next head. A head begun and not completed is not
+/// kept here: the IO refuses the reads that follow it ([`Whole`]).
 #[derive(Debug)]
 enum NextHead {
-    /// No byte of the next head has been read.
-    NotBegun,
-    /// Bytes of the next head were read, and the head is unfinished.
-    Begun,
+    /// The next head is yet to be read.
+    Unread,
     /// The stream ended at a frame boundary.
     Ended,
-}
-
-impl TrackProgress for NextHead {
-    fn progressed(&mut self) {
-        if let Self::NotBegun = self {
-            *self = Self::Begun;
-        }
-    }
+    /// The head was read whole and its type was rejected: the stream is
+    /// abandoned. The IO is in line, and cannot tell.
+    Rejected,
 }
 
 /// The head of a frame that a [`FrameStream`] of `L` on `K` reads, with
@@ -141,32 +143,78 @@ async fn read_after_type<
     ))
 }
 
-/// Reads and checks the head of the next frame, or `None` at the end of the
-/// stream.
+/// The Type and Length of a frame, as read and before the type is checked.
+struct HeadBytes<M> {
+    r#type: Value<VarIntField<VarInt>, M>,
+    length: Value<VarIntField<VarInt>, M>,
+}
+
+/// The head of the next frame as one value, or `None` if the stream ends
+/// before its first byte: the value that is read as a [`Whole`].
+///
+/// The type is checked after the value is read: the check needs the role of
+/// the endpoint, which a [`DecodeOn`] value has no place for.
+struct NextHeadBytes<M>(Option<HeadBytes<M>>);
+
+impl<S, M> DecodeOn<S> for NextHeadBytes<M>
+where
+    S: ReceiverAccess<Family: Read<Metadata = M>>,
+    M: Combine + Unpin,
+{
+    type Error = ReadFrameError<<S::Family as Read>::Error>;
+
+    async fn decode_on(io: &mut S) -> Result<Self, Self::Error> {
+        let Some(r#type) = read_type(&mut *io).await? else {
+            return Ok(Self(None));
+        };
+        let length = read_length(&mut *io).await?;
+        Ok(Self(Some(HeadBytes { r#type, length })))
+    }
+}
+
+/// Reads the head of the next frame as a [`Whole`] value and checks its
+/// type, or `None` at the end of the stream before the first byte.
+///
+/// A call dropped before the first byte leaves `io` as it was; one dropped or
+/// failing after it leaves `io` refusing every read.
 async fn read_head<
     L: FrameSetOn<K>,
     K: StreamKind,
-    I: ReceiverAccess<Family: Read<Metadata = M>>,
+    I: ReceiverAccess<Family: Poison + Read<Metadata = M>>,
     M: Combine + Unpin,
 >(
     io: &mut I,
     role: Role,
 ) -> Result<Option<Head<L, K, M>>, ReadFrameHeadError<<I::Family as Read>::Error>> {
-    let Some(r#type) = read_type(&mut *io)
+    let Whole(NextHeadBytes(bytes)) = Whole::<NextHeadBytes<M>>::decode_from(&mut *io)
         .await
-        .map_err(|source| ReadFrameHeadError::Frame { source })?
-    else {
+        .map_err(|source| ReadFrameHeadError::Frame { source })?;
+    let Some(HeadBytes { r#type, length }) = bytes else {
         return Ok(None);
     };
-    read_after_type::<L, K, I, M>(io, role, r#type)
-        .await
-        .map(Some)
+    let frame_type = check_frame_type::<L, K>(r#type.value.get(), role)
+        .map_err(|source| ReadFrameHeadError::Unexpected { source })?;
+    // invariant: the frame type is the value that was read at this width.
+    let value =
+        VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");
+    Ok(Some(Frame::from_parts(
+        Value {
+            value,
+            metadata: r#type.metadata,
+        },
+        length,
+        (),
+    )))
 }
 
 type StreamKinds<L, K, M> = PhantomData<fn() -> (L, K, M)>;
 
 /// Reads the first frame head of a stream, checking its type for the
-/// stream kind and receiving role. At a frame boundary, EOF gives `None`.
+/// stream kind and receiving role, and gives the [`FrameStreamState`] at it.
+/// At a frame boundary, EOF gives `None`.
+///
+/// The IO is borrowed and its family is [`Poison`]: see
+/// [`FrameStream::read`].
 pub struct ReadFrameStream<L, K, M> {
     role: Role,
     marker: StreamKinds<L, K, M>,
@@ -176,41 +224,51 @@ impl<L, K, A, M> AccessOperation<A> for ReadFrameStream<L, K, M>
 where
     L: FrameSetOn<K>,
     K: StreamKind,
-    A: ReceiverAccess<Family: Read<Metadata = M>>,
+    A: ReceiverAccess<Family: Poison + Read<Metadata = M>>,
     M: Combine + Unpin,
 {
-    type Output = Result<Option<Head<L, K, M>>, ReadFrameHeadError<<A::Family as Read>::Error>>;
+    type Output =
+        Result<Option<FrameStreamState<L, K, M>>, ReadFrameHeadError<<A::Family as Read>::Error>>;
 
     async fn run_on(self, io: &mut A) -> Self::Output {
-        read_head::<L, K, A, M>(io, self.role).await
+        let head = read_head::<L, K, A, M>(io, self.role).await?;
+        Ok(head.map(|head| FrameStreamState::at(self.role, head)))
     }
 }
 
 impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
     /// Reads the first frame of the stream `io` at an endpoint of role
-    /// `role`, which receives the frames, and gives the stream at it.
+    /// `role`, which receives the frames, and gives the state of a stream at
+    /// it: [`from_parts`](Self::from_parts) joins it with `io`.
     ///
     /// Returns `None` if the stream ends before the first byte.
+    ///
+    /// The first head is read as a [`Whole`] value on the borrowed `io`,
+    /// whose family must be [`Poison`]. A call dropped before the first byte
+    /// leaves `io` as it was, and a read of it again gives the same head.
+    /// One dropped or failing after a byte leaves `io` refusing every read.
     ///
     /// # Errors
     ///
     /// [`ReadFrameHeadError`]; its [`ErrorCodeOf::error_code`] gives the
     /// connection error the failure calls for, if any.
     pub async fn read<How: AccessMode, E>(
-        mut io: I,
+        io: &mut I,
         role: Role,
-    ) -> Result<Option<Self>, ReadFrameHeadError<E>>
+    ) -> Result<Option<FrameStreamState<L, K, M>>, ReadFrameHeadError<E>>
     where
-        ReadFrameStream<L, K, M>:
-            AccessOperation<I, How, Output = Result<Option<Head<L, K, M>>, ReadFrameHeadError<E>>>,
+        ReadFrameStream<L, K, M>: AccessOperation<
+                I,
+                How,
+                Output = Result<Option<FrameStreamState<L, K, M>>, ReadFrameHeadError<E>>,
+            >,
     {
-        let head = ReadFrameStream {
+        ReadFrameStream {
             role,
             marker: PhantomData,
         }
-        .run_on(&mut io)
-        .await?;
-        Ok(head.map(|head| Self::at(io, role, head)))
+        .run_on(io)
+        .await
     }
 
     /// The stream `io` whose first frame has the Type `r#type`, already
@@ -231,13 +289,20 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
     fn at(io: I, role: Role, frame: Head<L, K, M>) -> Self {
         Self {
             io,
-            state: FrameStreamState {
-                role,
-                limit: PayloadLimit::new(frame.length().get().get()),
-                head: frame,
-                next_head: NextHead::NotBegun,
-                marker: PhantomData,
-            },
+            state: FrameStreamState::at(role, frame),
+        }
+    }
+}
+
+impl<L: FrameSetOn<K>, K: StreamKind, M> FrameStreamState<L, K, M> {
+    /// The state at the first frame, whose head is `frame`.
+    fn at(role: Role, frame: Head<L, K, M>) -> Self {
+        Self {
+            role,
+            limit: PayloadLimit::new(frame.length().get().get()),
+            head: frame,
+            next_head: NextHead::Unread,
+            marker: PhantomData,
         }
     }
 }
@@ -324,7 +389,7 @@ impl<L, K, A, M> AccessOperation<A> for NextFrame<'_, L, K, M>
 where
     L: FrameSetOn<K>,
     K: StreamKind,
-    A: ReceiverAccess<Family: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
+    A: ReceiverAccess<Family: Poison + Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
     M: Combine + Unpin,
     u64: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
     Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
@@ -360,7 +425,7 @@ impl<L, K, A, M> AccessOperation<A> for NextKnownFrame<'_, L, K, M>
 where
     L: FrameSetOn<K>,
     K: StreamKind,
-    A: ReceiverAccess<Family: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
+    A: ReceiverAccess<Family: Poison + Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
     M: Combine + Unpin,
     u64: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
     Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
@@ -383,6 +448,10 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
     ///
     /// Returns `None` if the stream ends at the frame boundary; the stream
     /// keeps the last frame, and every later call returns `None` too.
+    ///
+    /// The head is read as a [`Whole`] value: the family of the IO is
+    /// [`Poison`], and a call dropped or failing after a byte of the head
+    /// leaves the IO refusing every read.
     ///
     /// The payload is skipped on the stream, which therefore skips
     /// ([`Skip`]); compose [`ReadSkip`](nitori_io::adapters::ReadSkip) or
@@ -450,7 +519,9 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
     /// The call is cancellation safe as [`FrameStream::next_frame`] is:
     /// skipping resumes where it stopped, and so does a call dropped or
     /// failing before it read any byte of the next head. A head begun and not
-    /// read whole, or rejected, interrupts the state ([`NextFrameError::Interrupted`]).
+    /// read whole leaves `io` refusing every read ([`Whole`]); one that was
+    /// read whole and rejected interrupts the state
+    /// ([`NextFrameError::Interrupted`]).
     ///
     /// # Errors
     ///
@@ -461,14 +532,16 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
         io: &mut A,
     ) -> Result<bool, NextFrameError<<A::Family as Read>::Error>>
     where
-        A: ReceiverAccess<Family: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
+        A: ReceiverAccess<
+            Family: Poison + Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>,
+        >,
         u64: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
         Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
     {
         match self.next_head {
             NextHead::Ended => return Ok(false),
-            NextHead::Begun => return Err(NextFrameError::Interrupted),
-            NextHead::NotBegun => {}
+            NextHead::Rejected => return Err(NextFrameError::Interrupted),
+            NextHead::Unread => {}
         }
         if self.limit.remaining() != 0 {
             self.limit
@@ -476,19 +549,22 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
                 .await
                 .map_err(|source| NextFrameError::Skip { source })?;
         }
-        let mut io = Progress::borrowing(io, &mut self.next_head);
-        match read_head::<L, K, _, M>(&mut io, self.role).await {
+        match read_head::<L, K, A, M>(io, self.role).await {
             Ok(Some(frame)) => {
                 self.limit = PayloadLimit::new(frame.length().get().get());
                 self.head = frame;
-                self.next_head = NextHead::NotBegun;
                 Ok(true)
             }
             Ok(None) => {
                 self.next_head = NextHead::Ended;
                 Ok(false)
             }
-            Err(source) => Err(NextFrameError::Head { source }),
+            Err(source) => {
+                if let ReadFrameHeadError::Unexpected { .. } = source {
+                    self.next_head = NextHead::Rejected;
+                }
+                Err(NextFrameError::Head { source })
+            }
         }
     }
 }
@@ -558,10 +634,11 @@ pub enum NextFrameError<E> {
         /// The failure of reading the head.
         source: ReadFrameHeadError<E>,
     },
-    /// An earlier call began reading a head and did not complete it, or
-    /// failed after it began: the stream is inside a frame head and is
-    /// abandoned.
-    #[snafu(display("frame stream is inside a frame head"))]
+    /// An earlier call read a head whose type was rejected: the stream is
+    /// abandoned. A head begun and not completed is not this: the IO refuses
+    /// the reads that follow it, and that failure is a
+    /// [`Head`](Self::Head) one.
+    #[snafu(display("frame stream is at a frame head that was rejected"))]
     Interrupted,
 }
 
@@ -576,3 +653,6 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for NextFrameError<E> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

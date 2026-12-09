@@ -5,11 +5,10 @@
 mod common;
 
 use common::{
-    Collected, Dribble, Ty, read_some,
+    Collected, Ty,
     receiver_layer::{Outcome, read_payload},
     run, table_capacity,
 };
-use core::convert::Infallible;
 use frunk_core::{HList, coproduct::Coproduct};
 use hatate_qpack::{
     decoder_instruction::DecoderStreamLimits,
@@ -23,7 +22,7 @@ use hatate_wire::{
         payload::FramePayload,
     },
     stream::{
-        FrameStream, ReceivedStream, TypedStream as _,
+        ReceivedStream, TypedStream as _,
         class::{
             ClientInitiatedBidirectional, ClientInitiatedUnidirectional,
             ServerInitiatedUnidirectional,
@@ -35,10 +34,11 @@ use hatate_wire::{
         http3::Http3UnidirectionalStream,
         kind::RequestStreamKind,
     },
+    test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError},
 };
 use hatate_wire_qpack::stream::{QpackDecoderStream, QpackEncoderStream};
 use nitori_call::{OnAccess, OnReceiver, Receiver, ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, EncodeInto as _, payload::Chunks};
+use nitori_codec::{DecodeFrom, EncodeInto as _, Poison, payload::Chunks};
 use nitori_io::{Read, ReadChunk, Skip, Value};
 use sakuya_var_int::VarIntField;
 
@@ -187,12 +187,13 @@ macro_rules! start_pair {
         async fn $call<F, A: ReceiverAccess<Family = F>>(io: &mut A, discard: bool) -> Outcome
         where
             F: Skip<Count = usize, Metadata = ()>
-                + Read<Error = Infallible, Metadata = ()>
+                + Read<Error = RecordedSliceError, Metadata = ()>
+                + Poison
                 + ReadChunk<Metadata = ()>,
         {
             let (log, back) = start_log!(&mut *io, aw, $class, OnAccess, discard);
             match back {
-                Some(mut back) => (log, Some(read_some(&mut back, 1000).await.unwrap())),
+                Some(mut back) => (log, leftover!(back)),
                 None => (log, None),
             }
         }
@@ -204,7 +205,8 @@ macro_rules! start_pair {
         ) -> (Vec<String>, Option<I>)
         where
             F: Skip<Count = usize, Metadata = ()>
-                + Read<Error = Infallible, Metadata = ()>
+                + Read<Error = RecordedSliceError, Metadata = ()>
+                + Poison
                 + ReadChunk<Metadata = ()>,
         {
             start_log!(io, ru, $class, OnReceiver, discard)
@@ -228,7 +230,7 @@ macro_rules! agree_start {
         let input: &[u8] = $input;
         let discard = $discard;
         let expected = agree!($sync, $suspended, $recv, input, discard);
-        let mut dribble = Dribble::new(input, 1);
+        let mut dribble = RecordedSlice::dribbling(input, 1);
         let actual = run(core::pin::Pin::new(&mut dribble).$pinned(discard)).0;
         assert_eq!(actual, expected, "suspended receiver");
         let mut pinned = core::pin::pin!(common::receiver_layer::Fixed::new(input));
@@ -385,11 +387,13 @@ macro_rules! bidi_log {
 #[call(sync)]
 async fn bidi_in_call<F, A: ReceiverAccess<Family = F>>(io: &mut A, discard: bool) -> Outcome
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
 {
     let (log, back) = bidi_log!(&mut *io, aw, OnAccess, discard);
     match back {
-        Some(mut back) => (log, Some(read_some(&mut back, 1000).await.unwrap())),
+        Some(mut back) => (log, leftover!(back)),
         None => (log, None),
     }
 }
@@ -399,7 +403,9 @@ fn bidi_on_receiver<F, I: Receiver<Family = F> + Unpin>(
     discard: bool,
 ) -> (Vec<String>, Option<I>)
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
 {
     bidi_log!(io, ru, OnReceiver, discard)
 }
@@ -449,8 +455,8 @@ fn assert_send<T: Send>(_: &T) {}
 #[test]
 fn the_streams_and_their_futures_are_send_when_the_receiver_is() {
     let input = [0x01, 0x01, b'a', 0x00, 0x00];
-    let read =
-        FrameStream::<Parts, RequestStreamKind, _>::read(Dribble::new(&input, 1), Role::Server);
+    let mut io = RecordedSlice::dribbling(&input, 1);
+    let read = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut io, Role::Server);
     assert_send(&read);
     let mut stream = run(read).0.unwrap().unwrap();
     assert_send(&stream);
@@ -462,7 +468,7 @@ fn the_streams_and_their_futures_are_send_when_the_receiver_is() {
         let next = stream.next_known_frame();
         assert_send(&next);
     }
-    let mut host = Dribble::new(&input, 1);
+    let mut host = RecordedSlice::dribbling(&input, 1);
     let start = host.start_server_in_call_unpin(false);
     assert_send(&start);
     drop(start);
@@ -472,7 +478,7 @@ fn the_streams_and_their_futures_are_send_when_the_receiver_is() {
         <ReceivedBidirectionalStream<Parts, ClientInitiatedBidirectional, _, ()> as DecodeFrom<
             _,
             OnReceiver,
-        >>::decode_from(Dribble::new(&input, 1));
+        >>::decode_from(RecordedSlice::dribbling(&input, 1));
     assert_send(&bidirectional);
 }
 
@@ -480,27 +486,27 @@ fn the_streams_and_their_futures_are_send_when_the_receiver_is() {
 fn the_qpack_streams_and_their_reads_are_send_when_the_receiver_is() {
     let input = [0x20];
     // The access held by value.
-    let mut encoder = QpackEncoderStream::new(Dribble::new(&input, 1));
+    let mut encoder = QpackEncoderStream::new(RecordedSlice::dribbling(&input, 1));
     assert_send(&encoder);
     {
         let read = encoder.next_instruction::<common::Collected, Vec<u8>, (), _>();
         assert_send(&read);
     }
     // The access held by `&mut`.
-    let mut host = Dribble::new(&input, 1);
+    let mut host = RecordedSlice::dribbling(&input, 1);
     let mut encoder = QpackEncoderStream::new(&mut host);
     assert_send(&encoder);
     {
         let read = encoder.next_instruction::<common::Collected, Vec<u8>, (), _>();
         assert_send(&read);
     }
-    let mut decoder = QpackDecoderStream::new(Dribble::new(&input, 1));
+    let mut decoder = QpackDecoderStream::new(RecordedSlice::dribbling(&input, 1));
     assert_send(&decoder);
     {
         let read = decoder.next_instruction::<(), _>();
         assert_send(&read);
     }
-    let mut host = Dribble::new(&input, 1);
+    let mut host = RecordedSlice::dribbling(&input, 1);
     let mut decoder = QpackDecoderStream::new(&mut host);
     assert_send(&decoder);
     {
@@ -513,8 +519,9 @@ fn the_qpack_streams_and_their_reads_are_send_when_the_receiver_is() {
 fn the_frame_reads_and_writes_are_send_when_the_io_is() {
     let input = [0x07, 0x01, 0x04, b'a', b'b'];
     // The stages of a frame.
-    let staged =
-        Frame::<GoawayFrameType, FramePayload<_>, ()>::decode_from(Dribble::new(&input, 1));
+    let staged = Frame::<GoawayFrameType, FramePayload<_>, ()>::decode_from(
+        RecordedSlice::dribbling(&input, 1),
+    );
     assert_send(&staged);
     let mut frame = run(staged).0.unwrap();
     assert_send(&frame);
@@ -565,12 +572,12 @@ async fn frame_futures<R, W, A: ReceiverAccess<Family = R>, B: ReceiverAccess<Fa
 
 #[test]
 fn the_control_and_push_streams_and_their_reads_are_send_in_a_call() {
-    let mut control = &[0x00, 0x04, 0x00, 0x07, 0x01, 0x04][..];
+    let mut control = RecordedSlice::new(&[0x00, 0x04, 0x00, 0x07, 0x01, 0x04]);
     let call = control.start_client_in_call_unpin(false);
     assert_send(&call);
     let (log, _) = run(call).0;
     assert!(closed(log.last().unwrap()));
-    let mut push = &[0x01, 0x01, 0x00, 0x01, b'a'][..];
+    let mut push = RecordedSlice::new(&[0x01, 0x01, 0x00, 0x01, b'a']);
     let call = push.start_server_in_call_unpin(false);
     assert_send(&call);
     let (log, _) = run(call).0;
@@ -585,7 +592,7 @@ fn the_control_and_push_streams_and_their_reads_are_send_when_the_receiver_is() 
         <ReceivedUnidirectionalStream<Parts, ClientInitiatedUnidirectional, _, ()> as DecodeFrom<
             _,
             OnReceiver,
-        >>::decode_from(Dribble::new(&control, 1));
+        >>::decode_from(RecordedSlice::dribbling(&control, 1));
     assert_send(&start);
     let ReceivedStream::Known(known) = run(start).0.unwrap().transpose() else {
         panic!("a known stream");
@@ -607,7 +614,7 @@ fn the_control_and_push_streams_and_their_reads_are_send_when_the_receiver_is() 
         <ReceivedUnidirectionalStream<Parts, ServerInitiatedUnidirectional, _, ()> as DecodeFrom<
             _,
             OnReceiver,
-        >>::decode_from(Dribble::new(&push, 1));
+        >>::decode_from(RecordedSlice::dribbling(&push, 1));
     assert_send(&start);
     let ReceivedStream::Known(known) = run(start).0.unwrap().transpose() else {
         panic!("a known stream");

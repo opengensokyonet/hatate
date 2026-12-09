@@ -16,6 +16,7 @@ sakuya_var_int.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]
+hatate_wire = { workspace = true, features = ["test-support"] }
 hatate_wire_extended_connect.workspace = true
 hatate_wire_qpack.workspace = true
 nitori_call.workspace = true

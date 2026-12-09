@@ -22,6 +22,12 @@
 //! splits the stream into its IO and its [`FrameStreamState`], to change the
 //! IO without losing the place in the frames.
 //!
+//! The head of each frame is read as a [`Whole`](nitori_codec::Whole)
+//! value, so the IO of a stream is a resource that keeps the record of such
+//! values (its family is [`Poison`](nitori_codec::Poison)): a read of a head
+//! that is dropped before its first byte loses nothing, and one dropped or
+//! failing after it leaves the IO refusing every read.
+//!
 //! [RFC 9114 §6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6
 use frunk_core::coproduct::{CNil, Coproduct};
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};

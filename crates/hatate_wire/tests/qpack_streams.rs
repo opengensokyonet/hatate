@@ -3,13 +3,7 @@
 //! those of a peer without a dynamic table, and the metadata of each field.
 mod common;
 
-use bytes::BufMut;
 use common::{Collected, table_capacity};
-use core::{
-    num::NonZeroUsize,
-    pin::Pin,
-    task::{Context, Poll},
-};
 use frunk_core::{HList, coproduct::Coproduct};
 use hatate_qpack::{
     decoder_instruction::{DecoderInstruction, DecoderStreamLimits, StreamId},
@@ -25,14 +19,15 @@ use hatate_wire::{
         ReceivedStream, class::ClientInitiatedUnidirectional, codec::ReceivedUnidirectionalStream,
         http3::Http3UnidirectionalStream,
     },
+    test_support::{RecordedSlice, RecordedSliceError},
 };
 use hatate_wire_qpack::{
     QpackStreamType,
     stream::{QpackDecoderStream, QpackEncoderStream},
 };
-use nitori_call::{ReceiverAccess, call, family_receiver};
-use nitori_codec::DecodeFrom;
-use nitori_io::{ChunkSegment, Combine, Read, ReadChunk, ReadSegment};
+use nitori_call::{ReceiverAccess, call};
+use nitori_codec::{DecodeFrom, Poison};
+use nitori_io::{Combine, Read};
 
 fn run<T>(future: impl core::future::Future<Output = T>) -> T {
     nitori_call::__private::run_sync(future)
@@ -55,64 +50,8 @@ fn at(positions: &[usize]) -> Positions {
 
 /// A stream that hands out one byte per read or chunk; the metadata of each
 /// byte is its position.
-struct Numbered<'a> {
-    data: &'a [u8],
-    position: usize,
-}
-
-family_receiver!(impl ['a] for Numbered<'a>);
-
-impl Read for Numbered<'_> {
-    type Error = !;
-    type Metadata = Positions;
-    fn poll_read<'v, O: BufMut + ?Sized>(
-        host: Pin<&mut Self::ReceiverView<'v>>,
-        _: &mut Context<'_>,
-        out: &mut O,
-    ) -> Poll<Result<Option<ReadSegment<Positions>>, !>>
-    where
-        Self: 'v,
-    {
-        let this = host.get_pin_mut().get_mut();
-        let Some((&byte, rest)) = this.data.split_first().filter(|_| out.has_remaining_mut())
-        else {
-            return Poll::Ready(Ok(None));
-        };
-        out.put_u8(byte);
-        this.data = rest;
-        let metadata = Positions(vec![this.position]);
-        this.position += 1;
-        Poll::Ready(Ok(Some(ReadSegment {
-            count: NonZeroUsize::MIN,
-            metadata,
-        })))
-    }
-}
-
-impl<'a> ReadChunk for Numbered<'a> {
-    type Chunk = &'a [u8];
-    fn poll_read_chunk<'v>(
-        host: Pin<&mut Self::ReceiverView<'v>>,
-        _: &mut Context<'_>,
-        _: NonZeroUsize,
-    ) -> Poll<Result<Option<ChunkSegment<&'a [u8], Positions>>, !>>
-    where
-        Self: 'v,
-    {
-        let this = host.get_pin_mut().get_mut();
-        if this.data.is_empty() {
-            return Poll::Ready(Ok(None));
-        }
-        let (chunk, rest) = this.data.split_at(1);
-        this.data = rest;
-        let metadata = Positions(vec![this.position]);
-        this.position += 1;
-        Poll::Ready(Ok(Some(ChunkSegment { chunk, metadata })))
-    }
-}
-
-fn numbered(data: &[u8]) -> Numbered<'_> {
-    Numbered { data, position: 0 }
+fn numbered(data: &[u8]) -> RecordedSlice<'_, Positions> {
+    RecordedSlice::new(data).with_metadata(|position| Positions(vec![position]))
 }
 
 fn int(value: u64) -> PrefixedField {
@@ -250,12 +189,12 @@ fn the_decoder_stream_has_its_limit_and_gives_the_metadata_of_an_instruction() {
 
 #[test]
 fn the_qpack_streams_read_from_the_wire_start_with_the_default_limits() {
-    (&[0x02][..]).sync_check_qpack_stream_limits_unpin(QpackStreamType::Encoder);
-    (&[0x03][..]).sync_check_qpack_stream_limits_unpin(QpackStreamType::Decoder);
+    RecordedSlice::new(&[0x02]).sync_check_qpack_stream_limits_unpin(QpackStreamType::Encoder);
+    RecordedSlice::new(&[0x03]).sync_check_qpack_stream_limits_unpin(QpackStreamType::Decoder);
 }
 
 #[call(sync)]
-async fn check_qpack_stream_limits<F: Read<Metadata = (), Error = !>>(
+async fn check_qpack_stream_limits<F: Read<Metadata = (), Error = RecordedSliceError> + Poison>(
     io: &mut impl ReceiverAccess<Family = F>,
     expected: QpackStreamType,
 ) {

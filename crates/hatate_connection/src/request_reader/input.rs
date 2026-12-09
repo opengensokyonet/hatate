@@ -3,21 +3,26 @@
 use frunk_core::coproduct::Coproduct;
 use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
-    frame::{FrameType, RequestFrameType},
+    frame::{
+        FrameType, RequestFrameType,
+        codec::{ReadFrameError, ReadFrameHeadError},
+        payload::PayloadError,
+    },
+    stream::NextFrameError,
 };
 use nitori_call::OnReceiver;
 
-use crate::{codeless::StoppedOnDrop, quic::QuicLayer, state::RequestFrames};
+use crate::{
+    codeless::{CodelessReadError, StoppedOnDrop},
+    quic::QuicLayer,
+    state::RequestFrames,
+};
 
 /// What a reader has of its stream.
 pub(super) enum Input<Y: QuicLayer> {
     /// The receiving end of a client's reader, which has read nothing: the
     /// first frame of the response is yet to be read.
     Unread(StoppedOnDrop<Y::ReceiveStream>),
-    /// The first frame is being read, and the read holds the receiving end.
-    /// A read dropped there leaves the reader in this state, which is found
-    /// the next time it reads: the stream is given up.
-    Reading,
     /// At the first frame, which was read before the reader was made, or by
     /// its first read, and which the reader has not looked at.
     First(RequestFrames<Y>),
@@ -33,7 +38,7 @@ impl<Y: QuicLayer> Input<Y> {
     pub(super) const fn frames_mut(&mut self) -> Option<&mut RequestFrames<Y>> {
         match self {
             Self::First(frames) | Self::Frames(frames) => Some(frames),
-            Self::Unread(_) | Self::Reading | Self::Gone => None,
+            Self::Unread(_) | Self::Gone => None,
         }
     }
 
@@ -93,6 +98,32 @@ pub(super) enum HeadFailure {
     Interrupted,
 }
 
+/// Whether the stream refused the read of a head: a read of it was dropped
+/// after a byte, or failed after one, and the stream is out of line.
+pub(super) fn head_refused<E>(error: &ReadFrameHeadError<CodelessReadError<E>>) -> bool {
+    matches!(
+        error,
+        ReadFrameHeadError::Frame {
+            source: ReadFrameError::Type { source } | ReadFrameError::Length { source },
+        } if matches!(source.host_error(), Some(CodelessReadError::Refused(_)))
+    )
+}
+
+/// Whether the stream refused the read that failed: the read of a head, or
+/// of the payload that is skipped before it.
+fn refused<E>(error: &NextFrameError<CodelessReadError<E>>) -> bool {
+    match error {
+        NextFrameError::Head { source } => head_refused(source),
+        NextFrameError::Skip {
+            source:
+                PayloadError::Host {
+                    source: CodelessReadError::Refused(_),
+                },
+        } => true,
+        _ => false,
+    }
+}
+
 /// Reads the head of the next frame of a type this endpoint knows, skipping
 /// the reserved and unknown frames. With `current`, the frame the stream is
 /// at is the one if it is of a type this endpoint knows.
@@ -120,9 +151,10 @@ pub(super) async fn next_head<Y: QuicLayer>(
                 }
             },
             Ok(None) => return Ok(Head::End),
-            Err(hatate_wire::stream::NextFrameError::Interrupted) => {
+            Err(NextFrameError::Interrupted) => {
                 return Err(HeadFailure::Interrupted);
             }
+            Err(error) if refused(&error) => return Err(HeadFailure::Interrupted),
             Err(error) => {
                 return Err(match error.error_code() {
                     Some(code) => HeadFailure::Code(code),

@@ -14,6 +14,7 @@ use frunk_core::{
     hlist::{HCons, HNil},
 };
 use nitori_call::ReceiverAccess;
+use nitori_codec::Poison;
 use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 
@@ -81,8 +82,11 @@ pub trait StreamPart<C: StreamClass, L> {
 
     /// Reads what follows the value `claimed`, read as `field` with the
     /// metadata of its bytes, from `io`, and gives the stream of this part.
+    ///
+    /// The family of `io` is [`Poison`]: a stream that carries frames reads
+    /// their heads as [`Whole`](nitori_codec::Whole) values.
     #[allow(clippy::type_complexity)] // The part's stream and failure on `I`.
-    fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+    fn read<I: ReceiverAccess<Family: Poison + Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Self::Claimed,
         field: Value<VarIntField<VarInt>, M>,
         io: I,
@@ -119,7 +123,7 @@ pub trait StreamSet<C: StreamClass, L> {
 
     /// Reads what follows `claimed`, as the part that claims it does.
     #[allow(clippy::type_complexity)] // The part's stream and failure on `I`.
-    fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+    fn read<I: ReceiverAccess<Family: Poison + Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Self::Claimed,
         field: Value<VarIntField<VarInt>, M>,
         io: I,
@@ -140,7 +144,10 @@ impl<C: StreamClass, L> StreamSet<C, L> for HNil {
         StreamVerdict::NotClaimed
     }
 
-    async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+    async fn read<
+        I: ReceiverAccess<Family: Poison + Read<Metadata = M>>,
+        M: Combine + Unpin + Clone,
+    >(
         claimed: CNil,
         _field: Value<VarIntField<VarInt>, M>,
         _io: I,
@@ -178,7 +185,10 @@ impl<C: StreamClass, L, P: StreamPart<C, L>, Ps: StreamSet<C, L>> StreamSet<C, L
         }
     }
 
-    async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+    async fn read<
+        I: ReceiverAccess<Family: Poison + Read<Metadata = M>>,
+        M: Combine + Unpin + Clone,
+    >(
         claimed: Self::Claimed,
         field: Value<VarIntField<VarInt>, M>,
         io: I,

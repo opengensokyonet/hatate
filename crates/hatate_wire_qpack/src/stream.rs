@@ -36,7 +36,7 @@ use nitori_call::{
     AccessMode, AccessOperation, AccessPlan, Lent, ProvideAccess, Receiver, ReceiverAccess,
     ReceiverFamily, ViewProjection, project_access,
 };
-use nitori_codec::staged::MapIo;
+use nitori_codec::{Poison, PoisonState, staged::MapIo};
 use nitori_io::{AtEnd, ChunkSegment, Min, Read, ReadChunk, ReadSegment, Skip};
 use snafu::{ResultExt, Snafu};
 
@@ -102,6 +102,20 @@ impl<F: ReceiverFamily> ReceiverFamily for CriticalSource<F> {
         = CriticalStream<F::ReceiverView<'v>>
     where
         Self: 'v;
+}
+
+/// The wrapper keeps no record of its own: a visit goes on to the wrapped
+/// stream, whose end it reports as a failure and whose bytes it passes on.
+impl<F: Poison> Poison for CriticalSource<F> {
+    fn visit_poison_state<'v, R>(
+        view: Pin<&mut Self::ReceiverView<'v>>,
+        visit: impl FnOnce(&mut PoisonState) -> R,
+    ) -> R
+    where
+        Self: 'v,
+    {
+        F::visit_poison_state(view.project().io, visit)
+    }
 }
 
 struct CriticalProjection;

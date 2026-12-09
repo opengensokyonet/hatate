@@ -6,6 +6,11 @@ publish.workspace = true
 license.workspace = true
 description = "HTTP/3 frames, settings and unidirectional stream types, composed of parts"
 
+[features]
+default = []
+# An in-memory source that keeps the record of the `Whole` values read from it.
+test-support = []
+
 [dependencies]
 bytes.workspace = true
 frunk_core.workspace = true
@@ -19,4 +24,5 @@ sakuya_var_int.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]
+hatate_wire = { path = ".", features = ["test-support"] }
 nitori_io = { workspace = true, features = ["std"] }

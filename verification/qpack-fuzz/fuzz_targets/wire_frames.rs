@@ -14,10 +14,9 @@
 //! stream) and bit 2 the role of the endpoint. The rest is the stream.
 #![no_main]
 #![feature(impl_trait_in_assoc_type)]
-use bytes::BufMut;
 use core::{
     future::Future,
-    pin::{Pin, pin},
+    pin::pin,
     task::{Context, Poll, Waker},
 };
 use frunk_core::HList;
@@ -31,15 +30,15 @@ use hatate_wire::{
         codec::{SettingParameter, SettingsPayload, SettingsPayloadError},
         set::{Settings, SettingsOf},
     },
-    stream::{
-        FrameStream,
-        kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
-    },
+    stream::kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
+    test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError},
 };
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom as _, Encode as _, host::EncodeHostExt as _, payload::Chunks};
-use nitori_io::{Min, Read, ReadChunk, Skip, Value, Write, prelude::*};
+use nitori_codec::{
+    DecodeFrom as _, Encode as _, Poison, host::EncodeHostExt as _, payload::Chunks,
+};
+use nitori_io::{Read, ReadChunk, Skip, Value, Write, prelude::*};
 use sakuya_var_int::{VarIntField, VarIntWidth};
 
 type Parts = HList![
@@ -47,84 +46,6 @@ type Parts = HList![
     hatate_wire_datagram::Part,
     hatate_wire_extended_connect::Part
 ];
-
-/// A stream that gives `chunk` bytes at most per read or skip and is pending
-/// on every `period`-th one.
-struct Arrival<'a> {
-    input: &'a [u8],
-    chunk: usize,
-    period: usize,
-    reads: usize,
-    woken: bool,
-}
-
-impl Arrival<'_> {
-    /// Whether this call is the pending one.
-    fn pending(&mut self, cx: &mut Context<'_>) -> bool {
-        if self.period != 0 && !self.woken && self.reads % self.period == 0 {
-            self.woken = true;
-            cx.waker().wake_by_ref();
-            return true;
-        }
-        self.woken = false;
-        self.reads += 1;
-        false
-    }
-}
-
-nitori_call::family_receiver!(impl ['a] for Arrival<'a>);
-
-impl Read for Arrival<'_> {
-    type Error = !;
-    type Metadata = ();
-    fn poll_read<'visit, B: BufMut + ?Sized>(
-        host: Pin<&mut Self::ReceiverView<'visit>>,
-        cx: &mut Context<'_>,
-        dst: &mut B,
-    ) -> Poll<Result<Option<nitori_io::ReadSegment<()>>, Self::Error>>
-    where
-        Self: 'visit,
-    {
-        let this = host.get_pin_mut().get_mut();
-        if this.pending(cx) {
-            return Poll::Pending;
-        }
-        let count = Ord::min(Ord::min(this.chunk, this.input.len()), dst.remaining_mut());
-        let (head, tail) = this.input.split_at(count);
-        dst.put_slice(head);
-        this.input = tail;
-        Poll::Ready(Ok(core::num::NonZeroUsize::new(count).map(|count| {
-            nitori_io::ReadSegment {
-                count,
-                metadata: (),
-            }
-        })))
-    }
-}
-
-impl Skip for Arrival<'_> {
-    type Count = usize;
-    fn poll_skip<'visit, M: Min<usize, Output = usize> + Clone>(
-        host: Pin<&mut Self::ReceiverView<'visit>>,
-        cx: &mut Context<'_>,
-        maximum: M,
-    ) -> Poll<Result<Option<usize>, Self::Error>>
-    where
-        Self: 'visit,
-    {
-        let this = host.get_pin_mut().get_mut();
-        if this.pending(cx) {
-            return Poll::Pending;
-        }
-        let allowed = Min::min(maximum, this.chunk);
-        if allowed != 0 && this.input.is_empty() {
-            return Poll::Ready(Ok(None));
-        }
-        let count = Ord::min(allowed, this.input.len());
-        this.input = &this.input[count..];
-        Poll::Ready(Ok(Some(count)))
-    }
-}
 
 fn complete<T>(future: impl Future<Output = T>) -> T {
     let mut future = pin!(future);
@@ -174,7 +95,7 @@ async fn write_push_promise<R: ReadChunk<Metadata = ()>, W: Write<(), Report = (
 macro_rules! walk {
     ($io:expr, $kind:ty, $role:expr, $wire:expr, $out:expr, $expected:expr) => {{
         let wire: &[u8] = $wire;
-        let Ok(Some(mut stream)) = FrameStream::<Parts, $kind, _>::read($io, $role).await else {
+        let Ok(Some(mut stream)) = BorrowedFrames::<Parts, $kind>::read($io, $role).await else {
             return;
         };
         let mut start = 0usize;
@@ -350,7 +271,7 @@ macro_rules! walk {
 /// `expected`.
 #[call(sync)]
 async fn walk<
-    F: Read<Error = !, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Poison + Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
     W: Write<(), Error = !, Report = ()>,
     B: ReceiverAccess<Family = W>,
@@ -373,13 +294,11 @@ fuzz_target!(|data: &[u8]| {
     let [control, setup, wire @ ..] = data else {
         return;
     };
-    let arrival = Arrival {
-        input: wire,
-        chunk: usize::from(control & 0x0f) + 1,
-        period: usize::from(control >> 4),
-        reads: 0,
-        woken: false,
-    };
+    let arrival = RecordedSlice::paced(
+        wire,
+        usize::from(control & 0x0f) + 1,
+        usize::from(control >> 4),
+    );
     let role = if setup & 4 == 0 {
         Role::Client
     } else {

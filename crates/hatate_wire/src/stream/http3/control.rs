@@ -12,7 +12,7 @@ use crate::{
     stream_type::Http3StreamType,
 };
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
-use nitori_codec::staged::MapIo;
+use nitori_codec::{Poison, staged::MapIo};
 use nitori_io::{Combine, Infinite, Min, Read, Skip};
 use sakuya_var_int::VarInt;
 use snafu::{ResultExt, Snafu};
@@ -115,7 +115,8 @@ impl<L, A, M, E> AccessOperation<A> for NextControlFrame<'_, L, M>
 where
     L: FrameSetOn<ControlStreamKind>,
     A: ReceiverAccess<
-        Family: Skip<
+        Family: Poison
+                    + Skip<
             Count: Clone + Min<u64, Output = u64>,
             Metadata = M,
             Error = CriticalStreamError<E>,
@@ -147,7 +148,8 @@ impl<L, A, M, E> AccessOperation<A> for NextKnownControlFrame<'_, L, M>
 where
     L: FrameSetOn<ControlStreamKind>,
     A: ReceiverAccess<
-        Family: Skip<
+        Family: Poison
+                    + Skip<
             Count: Clone + Min<u64, Output = u64>,
             Metadata = M,
             Error = CriticalStreamError<E>,
@@ -248,7 +250,9 @@ impl<L: FrameSetOn<ControlStreamKind>, I, M> TypedStream for ControlStream<L, I,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Part, Role, frame::GoawayId};
+    use crate::{
+        Part, Role, frame::GoawayId, stream::FrameStreamParts, test_support::RecordedSlice,
+    };
     use frunk_core::HList;
     use nitori_call::__private::run_sync;
     use nitori_io::Value;
@@ -258,13 +262,15 @@ mod tests {
     fn control_frames_advance_on_a_receiver() {
         type Parts = HList![Part];
         // SETTINGS, a reserved frame, GOAWAY 4, then EOF.
-        let io = &[0x04, 0x00, 0x21, 0x01, 0xaa, 0x07, 0x01, 0x04][..];
-        let frames = run_sync(FrameStream::<Parts, ControlStreamKind, _>::read(
-            CriticalStream::new(io),
+        let bytes = [0x04, 0x00, 0x21, 0x01, 0xaa, 0x07, 0x01, 0x04];
+        let mut io = CriticalStream::new(RecordedSlice::new(&bytes));
+        let state = run_sync(FrameStream::<Parts, ControlStreamKind, _>::read(
+            &mut io,
             Role::Client,
         ))
         .unwrap()
         .unwrap();
+        let frames = FrameStream::from_parts(FrameStreamParts { io, state });
         let mut control = ControlStream { frames };
         assert!(is_settings(control.frame().frame_type()));
         let frame = run_sync(control.next_known_frame()).unwrap();

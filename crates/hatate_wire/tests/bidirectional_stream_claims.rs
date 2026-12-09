@@ -2,11 +2,11 @@
 //! A part that has a frame type of its own on bidirectional streams, as
 //! WebTransport has 0x41: HTTP/3's verdict on a client's stream that starts
 //! with it gives way to the part's claim, and stands if no part claims it.
-use core::convert::Infallible;
 use frunk_core::{
     HList,
     coproduct::{CNil, Coproduct},
 };
+use hatate_wire::test_support::{RecordedSlice, RecordedSliceError};
 use hatate_wire::{
     Part,
     error_code::{ErrorCode, ErrorCodeOf as _},
@@ -24,7 +24,7 @@ use hatate_wire::{
     },
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::DecodeFrom as _;
+use nitori_codec::{DecodeFrom as _, Poison};
 use nitori_io::{Combine, Read, Skip, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 
@@ -144,7 +144,7 @@ macro_rules! start {
     ($name:ident, $list:ty, |$known:ident| $whose:expr) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Poison + Read<Error = RecordedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -203,13 +203,14 @@ const WIRE: [u8; 4] = [0x40, 0x41, 0x00, 0xaa];
 
 #[test]
 fn a_stream_that_starts_with_a_frame_of_another_part_is_its_stream_if_it_claims_it() {
-    let mut input = &WIRE[..];
+    let mut input = RecordedSlice::new(&WIRE);
     assert_eq!(input.sync_read_with_claiming_unpin(), Whose::Claiming);
     // Only the value was read.
-    assert_eq!(input.len(), 2);
+    assert_eq!(input.rest().len(), 2);
     // A frame of another stream of HTTP/3 is no one's: still the error.
     for value in [0x03, 0x04, 0x07, 0x0d] {
-        let mut input = &[value, 0x00][..];
+        let bytes = [value, 0x00];
+        let mut input = RecordedSlice::new(&bytes);
         assert_eq!(
             input.sync_read_with_claiming_unpin(),
             Whose::Rejected(
@@ -223,7 +224,7 @@ fn a_stream_that_starts_with_a_frame_of_another_part_is_its_stream_if_it_claims_
 
 #[test]
 fn a_frame_type_a_part_has_but_no_part_claims_is_h3_frame_unexpected() {
-    let mut input = &WIRE[..];
+    let mut input = RecordedSlice::new(&WIRE);
     assert_eq!(
         input.sync_read_with_listing_unpin(),
         Whose::Rejected(
@@ -233,18 +234,20 @@ fn a_frame_type_a_part_has_but_no_part_claims_is_h3_frame_unexpected() {
         )
     );
     // Only the value was read.
-    assert_eq!(input.len(), 2);
+    assert_eq!(input.rest().len(), 2);
 }
 
 #[test]
 fn the_frames_of_http3_and_of_http2_keep_their_verdicts_beside_a_claiming_part() {
     for value in [0x00, 0x01] {
-        let mut input = &[value, 0x00][..];
+        let bytes = [value, 0x00];
+        let mut input = RecordedSlice::new(&bytes);
         assert_eq!(input.sync_read_with_claiming_unpin(), Whose::Http3);
     }
     // HTTP/2's types, and a type nothing has.
     for value in [0x02, 0x06, 0x08, 0x09] {
-        let mut input = &[value, 0x00][..];
+        let bytes = [value, 0x00];
+        let mut input = RecordedSlice::new(&bytes);
         assert_eq!(
             input.sync_read_with_claiming_unpin(),
             Whose::Rejected(
@@ -254,9 +257,9 @@ fn the_frames_of_http3_and_of_http2_keep_their_verdicts_beside_a_claiming_part()
             )
         );
     }
-    let mut input = &[0x33, 0x00][..];
+    let mut input = RecordedSlice::new(&[0x33, 0x00]);
     assert_eq!(input.sync_read_with_claiming_unpin(), Whose::Unknown(0x33));
     // Without the part, 0x41 is a frame no part has.
-    let mut input = &WIRE[..];
+    let mut input = RecordedSlice::new(&WIRE);
     assert_eq!(input.sync_read_alone_unpin(), Whose::Unknown(0x41));
 }

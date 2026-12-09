@@ -70,23 +70,43 @@ fn a_first_read_waits_for_the_first_byte() {
 }
 
 #[test]
-fn a_first_read_dropped_while_it_waits_abandons_the_reader_and_stops_the_peer() {
+fn a_first_read_dropped_before_its_first_byte_leaves_the_reader_as_it_was() {
     let mut rig = Rig::new();
-    let _peer = rig.open_peer();
-    let decoder = rig.decoder_stream();
-    decoder.read_available();
     let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[]);
     {
         let mut next = Box::pin(read_frame(&mut reader));
         assert!(rig.waits(&mut next));
     }
-    // The read held the stream, and dropping it stopped the peer.
-    assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_CANCELLED));
+    // The read borrowed the stream: dropping it before a byte stopped no one.
+    assert_eq!(raw.stopped(), None);
+    raw.write(&response("200", &[]));
+    assert!(matches!(
+        rig.run(read_frame(&mut reader)).unwrap(),
+        Seen::Headers(_)
+    ));
+    assert_eq!(raw.stopped(), None);
+}
+
+#[test]
+fn a_first_read_dropped_inside_the_head_abandons_the_reader_and_stops_the_peer() {
+    let mut rig = Rig::new();
+    let _peer = rig.open_peer();
+    let decoder = rig.decoder_stream();
+    decoder.read_available();
+    // The Type of a HEADERS frame, and not its Length.
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[0x01]);
+    {
+        let mut next = Box::pin(read_frame(&mut reader));
+        assert!(rig.waits(&mut next));
+    }
+    // Not stopped yet: the reader is, when it finds the stream out of line.
+    assert_eq!(raw.stopped(), None);
     let error = rig.run(read_frame(&mut reader)).unwrap_err();
     assert!(
         matches!(error, ReadRequestStreamError::Interrupted),
         "{error:?}"
     );
+    assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_CANCELLED));
     assert!(matches!(
         rig.run(read_frame(&mut reader)),
         Err(ReadRequestStreamError::Failed)

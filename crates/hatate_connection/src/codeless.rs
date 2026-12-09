@@ -21,16 +21,23 @@ use core::{
 use bytes::BufMut;
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use nitori_call::{Receiver, ReceiverFamily};
+use nitori_codec::{Poison, PoisonError, PoisonState};
 use nitori_io::{ChunkResult, Min, Read, ReadChunk, ReadResult, Skip};
 
 use crate::quic::ReceiveStream;
 
 /// The failure of reading a stream, which has no code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CodelessReadError<E>(
-    // Kept for the `Debug` output, which is what shows it.
-    #[allow(dead_code, reason = "read through Debug")] E,
-);
+pub enum CodelessReadError<E> {
+    /// The stream failed.
+    Host(
+        // Kept for the `Debug` output, which is what shows it.
+        #[allow(dead_code, reason = "read through Debug")] E,
+    ),
+    /// A `Whole` value stopped midway on the stream, or failed after it
+    /// moved bytes: the stream refused the read.
+    Refused(#[allow(dead_code, reason = "read through Debug")] PoisonError),
+}
 
 impl<E> ErrorCodeOf<ErrorCode> for CodelessReadError<E> {
     fn error_code(&self) -> Option<ErrorCode> {
@@ -38,19 +45,26 @@ impl<E> ErrorCodeOf<ErrorCode> for CodelessReadError<E> {
     }
 }
 
-/// A receive stream read through [`Codeless`].
-pub(crate) struct CodelessReceiveStream<S>(S);
+/// A receive stream read through [`Codeless`], which keeps the record of
+/// the `Whole` values read from it ([`PoisonState`]).
+pub(crate) struct CodelessReceiveStream<S> {
+    stream: S,
+    poison: PoisonState,
+}
 
 impl<S> CodelessReceiveStream<S> {
     pub(crate) const fn new(stream: S) -> Self {
-        Self(stream)
+        Self {
+            stream,
+            poison: PoisonState::new(),
+        }
     }
 }
 
 impl<S> CodelessReceiveStream<S> {
     /// The stream.
     pub(crate) fn into_inner(self) -> S {
-        self.0
+        self.stream
     }
 }
 
@@ -58,7 +72,7 @@ impl<S: ReceiveStream> CodelessReceiveStream<S> {
     /// Stops the peer from sending on the stream: see
     /// [`ReceiveStream::stop_sending`].
     pub(crate) fn stop_sending(&mut self, code: ErrorCode) {
-        self.0.stop_sending(code);
+        self.stream.stop_sending(code);
     }
 }
 
@@ -68,9 +82,36 @@ pub struct Codeless<F>(PhantomData<fn(F) -> F>);
 
 impl<F: ReceiverFamily> ReceiverFamily for Codeless<F> {
     type ReceiverView<'v>
-        = F::ReceiverView<'v>
+        = CodelessView<'v, F>
     where
         Self: 'v;
+}
+
+pin_project_lite::pin_project! {
+    /// The view of [`Codeless<F>`]: the view of `F`, and the record of the
+    /// `Whole` values read from the stream.
+    pub struct CodelessView<'v, F>
+    where
+        F: ReceiverFamily,
+        F: 'v,
+    {
+        #[pin]
+        inner: F::ReceiverView<'v>,
+        poison: &'v mut PoisonState,
+    }
+}
+
+/// The stream keeps the record of the `Whole` values read from it.
+impl<F: ReceiverFamily> Poison for Codeless<F> {
+    fn visit_poison_state<'v, R>(
+        view: Pin<&mut Self::ReceiverView<'v>>,
+        visit: impl FnOnce(&mut PoisonState) -> R,
+    ) -> R
+    where
+        Self: 'v,
+    {
+        visit(view.project().poison)
+    }
 }
 
 impl<S: Receiver + Unpin> Receiver for CodelessReceiveStream<S> {
@@ -80,7 +121,11 @@ impl<S: Receiver + Unpin> Receiver for CodelessReceiveStream<S> {
     where
         Self::Family: 'v,
     {
-        Pin::new(&mut self.get_mut().0).view()
+        let this = self.get_mut();
+        CodelessView {
+            inner: Pin::new(&mut this.stream).view(),
+            poison: &mut this.poison,
+        }
     }
 }
 
@@ -96,7 +141,11 @@ impl<F: Read> Read for Codeless<F> {
     where
         Self: 'visit,
     {
-        F::poll_read(host, cx, destination).map_err(CodelessReadError)
+        let this = host.project();
+        if let Err(refusal) = this.poison.check() {
+            return Poll::Ready(Err(CodelessReadError::Refused(refusal)));
+        }
+        F::poll_read(this.inner, cx, destination).map_err(CodelessReadError::Host)
     }
 }
 
@@ -111,7 +160,11 @@ impl<F: ReadChunk> ReadChunk for Codeless<F> {
     where
         Self: 'visit,
     {
-        F::poll_read_chunk(host, cx, maximum).map_err(CodelessReadError)
+        let this = host.project();
+        if let Err(refusal) = this.poison.check() {
+            return Poll::Ready(Err(CodelessReadError::Refused(refusal)));
+        }
+        F::poll_read_chunk(this.inner, cx, maximum).map_err(CodelessReadError::Host)
     }
 }
 
@@ -127,7 +180,11 @@ impl<F: Skip> Skip for Codeless<F> {
         Self: 'visit,
         M: Min<Self::Count, Output = Self::Count> + Clone,
     {
-        F::poll_skip(host, cx, maximum).map_err(CodelessReadError)
+        let this = host.project();
+        if let Err(refusal) = this.poison.check() {
+            return Poll::Ready(Err(CodelessReadError::Refused(refusal)));
+        }
+        F::poll_skip(this.inner, cx, maximum).map_err(CodelessReadError::Host)
     }
 }
 

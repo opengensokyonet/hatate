@@ -167,10 +167,10 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// leaves the reader abandoned: later reads fail with
 /// [`ReadRequestStreamError::Interrupted`], and the stream is given up as
 /// above. The first [`next_frame`](Self::next_frame) of a client's reader,
-/// which reads the first frame of the response from a stream that was
-/// not read at all, is the exception: the read holds the stream while it waits
-/// for the first byte, so it is abandoned if dropped there, whatever the
-/// stream had given.
+/// which reads the first frame of the response from a stream that was not
+/// read at all, is no exception: dropped while it waits for the first byte,
+/// it loses nothing, and dropped after it, in the head, it abandons the
+/// reader.
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
@@ -370,9 +370,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             Stage::Failed => return Err(ReadRequestStreamError::Failed),
             _ => {}
         }
-        if self.reading_section || matches!(self.input, Input::Reading) {
-            // A read was dropped in the middle of a field section, or of the
-            // first frame of the stream.
+        if self.reading_section {
+            // A read was dropped in the middle of a field section.
             return Err(self.interrupted());
         }
         if matches!(self.input, Input::Unread(_)) && !self.read_first_frame().await? {
@@ -400,21 +399,26 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// Reads the first frame of a stream that was not read: whether there is
     /// one, or the stream ended before it.
     ///
-    /// The receiving end is held by the read, which a read that is dropped
-    /// takes with it.
+    /// The receiving end is borrowed by the read, as it is by the reads that
+    /// follow: one dropped before the first byte of the frame leaves it as it
+    /// was, and one dropped after it leaves the stream refusing the next read.
     async fn read_first_frame(&mut self) -> Result<bool, ReadRequestStreamError> {
-        let Input::Unread(io) = core::mem::replace(&mut self.input, Input::Reading) else {
+        let Input::Unread(io) = &mut self.input else {
             return Ok(true);
         };
         match RequestFrames::<S::Layer>::read::<OnReceiver, _>(io, self.role).await {
-            Ok(Some(frames)) => {
-                self.input = Input::First(frames);
+            Ok(Some(state)) => {
+                let Input::Unread(io) = core::mem::replace(&mut self.input, Input::Gone) else {
+                    unreachable!("the input was unread above")
+                };
+                self.input = Input::First(FrameStream::from_parts(FrameStreamParts { io, state }));
                 Ok(true)
             }
             Ok(None) => {
                 self.input = Input::Gone;
                 Ok(false)
             }
+            Err(error) if input::head_refused(&error) => Err(self.interrupted()),
             Err(error) => {
                 self.input = Input::Gone;
                 Err(match error.error_code() {

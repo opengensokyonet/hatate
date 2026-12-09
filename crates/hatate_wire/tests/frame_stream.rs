@@ -5,8 +5,7 @@
 //! before every read, and the results must agree.
 mod common;
 
-use common::{Boom, Dribble, Ty, known, read_some, run, ty};
-use core::convert::Infallible;
+use common::{Ty, known, read_some, run, ty};
 use frunk_core::HList;
 use hatate_wire::{
     Role,
@@ -28,9 +27,10 @@ use hatate_wire::{
         FrameStream, FrameStreamParts, NextFrameError,
         kind::{ControlStreamKind, PushStreamKind, RequestStreamKind, StreamKind},
     },
+    test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError},
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom as _, Encode as _, payload::Buffered};
+use nitori_codec::{DecodeFrom as _, Encode as _, Poison, PoisonError, payload::Buffered};
 use nitori_io::{Read, Skip, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -111,11 +111,13 @@ async fn walk<K: StreamKind, F>(
     take: usize,
 ) -> (Vec<Seen>, End)
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
     Parts: FrameSetOn<K>,
 {
     let mut seen = Vec::new();
-    let mut stream = match FrameStream::<Parts, K, _>::read(&mut *io, role).await {
+    let mut stream = match BorrowedFrames::<Parts, K>::read(&mut *io, role).await {
         Ok(Some(stream)) => stream,
         Ok(None) => return (seen, End::Clean),
         Err(error) => return (seen, End::Failed(error.error_code(), head_failure(&error))),
@@ -145,9 +147,9 @@ fn frames<K: StreamKind + Copy>(kind: K, input: &[u8], role: Role, take: usize) 
 where
     Parts: FrameSetOn<K>,
 {
-    let mut access = input;
+    let mut access = RecordedSlice::new(input);
     let by_slice = access.sync_walk_unpin(kind, role, take);
-    let mut dribbled = Dribble::new(input, 1);
+    let mut dribbled = RecordedSlice::dribbling(input, 1);
     let (by_dribble, pending) = run(dribbled.walk_unpin(kind, role, take));
     assert_eq!(by_slice, by_dribble, "a suspended read disagrees");
     assert!(input.is_empty() || pending > 0);
@@ -214,8 +216,9 @@ fn an_empty_stream_has_no_frames() {
 
 #[test]
 fn a_frame_type_of_http2_is_unexpected() {
-    // DATA, then PING (0x06), whose Length is never read.
-    let (frames, end) = request(&[0x00, 0x00, 0x06], Role::Client, 8);
+    // DATA, then PING (0x06) with its Length, which is read before the Type
+    // is checked.
+    let (frames, end) = request(&[0x00, 0x00, 0x06, 0x00], Role::Client, 8);
     assert_eq!(frames, [seen(h3(Http3FrameType::Data), b"")]);
     assert_eq!(
         end,
@@ -325,8 +328,8 @@ fn frames_check_the_kind_of_stream_and_the_role_after_the_first_frame_too() {
 #[test]
 fn a_push_stream_reads_its_frames() {
     // HEADERS "ab"; DATA "c"; PUSH_PROMISE, which is not allowed on a push
-    // stream.
-    let input = [0x01, 0x02, b'a', b'b', 0x00, 0x01, b'c', 0x05];
+    // stream, with its Length (read before the Type is checked).
+    let input = [0x01, 0x02, b'a', b'b', 0x00, 0x01, b'c', 0x05, 0x00];
     assert_eq!(
         frames(PushStreamKind, &input, Role::Client, 8),
         (
@@ -427,9 +430,11 @@ fn the_types_no_part_has_are_told_reserved_from_unknown() {
 #[call(sync)]
 async fn known_frames<F>(io: &mut impl ReceiverAccess<Family = F>) -> (Ty, Vec<Seen>, Seen, u64)
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
 {
-    let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Server)
+    let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server)
         .await
         .unwrap()
         .unwrap();
@@ -495,17 +500,17 @@ fn next_known_frame_skips_reserved_and_unknown_frames() {
         seen(Ty::Unknown(0x22), b""),
         0,
     );
-    let mut access = &input[..];
+    let mut access = RecordedSlice::new(&input);
     assert_eq!(access.sync_known_frames_unpin(), expected);
-    assert!(access.is_empty());
-    let mut dribbled = Dribble::new(&input, 1);
+    assert!(access.rest().is_empty());
+    let mut dribbled = RecordedSlice::dribbling(&input, 1);
     assert_eq!(run(dribbled.known_frames_unpin()).0, expected);
     assert!(dribbled.rest().is_empty());
 }
 
 #[test]
 fn next_known_frame_of_a_stream_of_one_known_frame_ends_at_it() {
-    let mut access = &[0x00, 0x02, b'a', b'b'][..];
+    let mut access = RecordedSlice::new(&[0x00, 0x02, b'a', b'b']);
     let (first, known, last, remaining) = access.sync_known_frames_unpin();
     assert_eq!(first, h3(Http3FrameType::Data));
     assert!(known.is_empty());
@@ -519,9 +524,11 @@ fn next_known_frame_of_a_stream_of_one_known_frame_ends_at_it() {
 #[call(sync)]
 async fn past_the_end<F>(io: &mut impl ReceiverAccess<Family = F>) -> Vec<u8>
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
 {
-    let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Server)
+    let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server)
         .await
         .unwrap()
         .unwrap();
@@ -550,20 +557,20 @@ where
 #[test]
 fn after_the_end_a_stream_holds_the_last_frame_with_an_empty_payload() {
     let input = [&[0x00, 0x03][..], b"abc", &[0x01, 0x02], b"cd"].concat();
-    let mut access = &input[..];
+    let mut access = RecordedSlice::new(&input);
     assert!(access.sync_past_the_end_unpin().is_empty());
-    assert!(access.is_empty());
-    let mut dribbled = Dribble::new(&input, 1);
+    assert!(access.rest().is_empty());
+    let mut dribbled = RecordedSlice::dribbling(&input, 1);
     assert!(run(dribbled.past_the_end_unpin()).0.is_empty());
 }
 
 /// The first frame's head is read when the stream is made, and the access
 /// comes back at the start of its payload.
 #[call(sync)]
-async fn io_after_the_first_head<F: Read<Error = Infallible, Metadata = ()>>(
+async fn io_after_the_first_head<F: Read<Error = RecordedSliceError, Metadata = ()> + Poison>(
     io: &mut impl ReceiverAccess<Family = F>,
 ) -> Vec<u8> {
-    let stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Server)
+    let stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server)
         .await
         .unwrap()
         .unwrap();
@@ -573,18 +580,18 @@ async fn io_after_the_first_head<F: Read<Error = Infallible, Metadata = ()>>(
 
 #[test]
 fn the_access_comes_back_at_the_payload_of_the_current_frame() {
-    let mut access = &[0x00, 0x03, b'a', b'b', b'c', b'r', b'e', b's', b't'][..];
+    let mut access = RecordedSlice::new(&[0x00, 0x03, b'a', b'b', b'c', b'r', b'e', b's', b't']);
     assert_eq!(access.sync_io_after_the_first_head_unpin(), b"abcrest");
 }
 
 /// Reads the SETTINGS and GOAWAY of a control stream with their readers.
 #[call(sync)]
 async fn settings_and_goaway<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()> + Poison,
 >(
     io: &mut impl ReceiverAccess<Family = F>,
 ) -> (usize, u64) {
-    let mut stream = FrameStream::<Parts, ControlStreamKind, _>::read(&mut *io, Role::Server)
+    let mut stream = BorrowedFrames::<Parts, ControlStreamKind>::read(&mut *io, Role::Server)
         .await
         .unwrap()
         .unwrap();
@@ -617,7 +624,7 @@ async fn settings_and_goaway<
 fn the_frames_of_a_control_stream_read_with_their_readers() {
     // SETTINGS with SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0x40; GOAWAY 4.
     let input = [0x04, 0x03, 0x01, 0x40, 0x40, 0x07, 0x01, 0x04];
-    let mut access = &input[..];
+    let mut access = RecordedSlice::new(&input);
     assert_eq!(access.sync_settings_and_goaway_unpin(), (1, 4));
     assert_eq!(
         frames(ControlStreamKind, &input, Role::Client, 8),
@@ -635,11 +642,11 @@ fn the_frames_of_a_control_stream_read_with_their_readers() {
 /// readers, through the payload of the frame read from the stream.
 #[call(sync)]
 async fn cancel_push_and_max_push_id<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()> + Poison,
 >(
     io: &mut impl ReceiverAccess<Family = F>,
 ) -> (u64, usize, u64, usize) {
-    let mut stream = FrameStream::<Parts, ControlStreamKind, _>::read(&mut *io, Role::Server)
+    let mut stream = BorrowedFrames::<Parts, ControlStreamKind>::read(&mut *io, Role::Server)
         .await
         .unwrap()
         .unwrap();
@@ -669,7 +676,7 @@ async fn cancel_push_and_max_push_id<
 #[test]
 fn cancel_push_and_max_push_id_read_through_the_payload_of_the_current_frame() {
     // CANCEL_PUSH with the Push ID 7 in two bytes, MAX_PUSH_ID with 9.
-    let mut input = &[0x03, 0x02, 0x40, 0x07, 0x0d, 0x01, 0x09][..];
+    let mut input = RecordedSlice::new(&[0x03, 0x02, 0x40, 0x07, 0x0d, 0x01, 0x09]);
     assert_eq!(input.sync_cancel_push_and_max_push_id_unpin(), (7, 2, 9, 1));
 }
 
@@ -678,11 +685,11 @@ fn cancel_push_and_max_push_id_read_through_the_payload_of_the_current_frame() {
 /// payload, and whether the stream ends after it.
 #[call(sync)]
 async fn push_promise<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()> + Poison,
 >(
     io: &mut impl ReceiverAccess<Family = F>,
 ) -> (u64, Vec<u8>, bool) {
-    let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Client)
+    let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Client)
         .await
         .unwrap()
         .unwrap();
@@ -700,7 +707,7 @@ async fn push_promise<
 #[test]
 fn push_promise_reads_its_push_id_through_the_payload_of_the_current_frame() {
     // Push ID 7, then a field section of two bytes.
-    let mut input = &[0x05, 0x03, 0x07, 0xaa, 0xbb][..];
+    let mut input = RecordedSlice::new(&[0x05, 0x03, 0x07, 0xaa, 0xbb]);
     assert_eq!(input.sync_push_promise_unpin(), (7, vec![0xaa, 0xbb], true));
 }
 
@@ -709,8 +716,8 @@ fn push_promise_reads_its_push_id_through_the_payload_of_the_current_frame() {
 #[call(sync)]
 async fn copy_frames<
     K: StreamKind,
-    R: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
-    W: Write<(), Error = Infallible, Report = ()>,
+    R: Skip<Count = usize, Metadata = ()> + Read<Error = RecordedSliceError, Metadata = ()> + Poison,
+    W: Write<(), Error = !, Report = ()>,
 >(
     input: &mut impl ReceiverAccess<Family = R>,
     output: &mut impl ReceiverAccess<Family = W>,
@@ -721,7 +728,7 @@ where
     Parts: FrameSetOn<K>,
 {
     let mut types = Vec::new();
-    let Some(mut stream) = FrameStream::<Parts, K, _>::read(&mut *input, role)
+    let Some(mut stream) = BorrowedFrames::<Parts, K>::read(&mut *input, role)
         .await
         .unwrap()
     else {
@@ -746,9 +753,9 @@ fn copied<K: StreamKind>(kind: K, input: &[u8], role: Role) -> Vec<Ty>
 where
     Parts: FrameSetOn<K>,
 {
-    let mut hosts = (input, Vec::new());
+    let mut hosts = (RecordedSlice::new(input), Vec::new());
     let types = hosts.sync_copy_frames_unpin(kind, role);
-    assert!(hosts.0.is_empty());
+    assert!(hosts.0.rest().is_empty());
     assert_eq!(
         hosts.1, input,
         "the frames are written back as they were read"
@@ -806,84 +813,11 @@ fn frames_read_write_back_to_the_same_bytes() {
 
 /// A stream that gives its bytes one at a time and fails once, when it has
 /// given `fail_after` of them; the read or skip after the failure goes on.
-struct Flaky<'a> {
-    input: &'a [u8],
-    fail_after: usize,
-    given: usize,
-    failed: bool,
-}
-
-nitori_call::family_receiver!(impl ['a] for Flaky<'a>);
-
-impl Flaky<'_> {
-    /// How many bytes, at most `wanted`, the next read or skip gives.
-    fn allowed(&mut self, wanted: usize) -> Result<usize, Boom> {
-        if !self.failed && self.given == self.fail_after {
-            self.failed = true;
-            return Err(Boom);
-        }
-        let count = wanted.min(self.input.len()).min(1);
-        self.given += count;
-        Ok(count)
-    }
-}
-
-impl Read for Flaky<'_> {
-    type Error = Boom;
-    type Metadata = ();
-    fn poll_read<'v, B: bytes::BufMut + ?Sized>(
-        host: core::pin::Pin<&mut Self::ReceiverView<'v>>,
-        _cx: &mut core::task::Context<'_>,
-        dst: &mut B,
-    ) -> core::task::Poll<Result<Option<nitori_io::ReadSegment<()>>, Boom>>
-    where
-        Self: 'v,
-    {
-        let this = host.get_pin_mut().get_mut();
-        let count = match this.allowed(dst.remaining_mut()) {
-            Ok(count) => count,
-            Err(error) => return core::task::Poll::Ready(Err(error)),
-        };
-        dst.put_slice(&this.input[..count]);
-        this.input = &this.input[count..];
-        core::task::Poll::Ready(Ok(core::num::NonZeroUsize::new(count).map(|count| {
-            nitori_io::ReadSegment {
-                count,
-                metadata: (),
-            }
-        })))
-    }
-}
-
-impl Skip for Flaky<'_> {
-    type Count = usize;
-    fn poll_skip<'v, M: nitori_io::Min<usize, Output = usize> + Clone>(
-        host: core::pin::Pin<&mut Self::ReceiverView<'v>>,
-        _cx: &mut core::task::Context<'_>,
-        maximum: M,
-    ) -> core::task::Poll<Result<Option<usize>, Boom>>
-    where
-        Self: 'v,
-    {
-        let this = host.get_pin_mut().get_mut();
-        let wanted = nitori_io::Min::min(maximum, usize::MAX);
-        if wanted != 0 && this.input.is_empty() {
-            return core::task::Poll::Ready(Ok(None));
-        }
-        // A skip stops where the failure is due.
-        let room = if this.failed {
-            usize::MAX
-        } else {
-            this.fail_after - this.given
-        };
-        let count = wanted.min(this.input.len()).min(room);
-        if count == 0 && wanted != 0 {
-            return core::task::Poll::Ready(this.allowed(1).map(|_| Some(0)));
-        }
-        this.input = &this.input[count..];
-        this.given += count;
-        core::task::Poll::Ready(Ok(Some(count)))
-    }
+fn flaky(input: &[u8], fail_after: usize) -> RecordedSlice<'_> {
+    // The metadata gives one byte per read, and a skip stops at the failure.
+    RecordedSlice::new(input)
+        .with_metadata(|_| ())
+        .failing_at(fail_after)
 }
 
 /// What each of `count` calls of `next_frame` on a request stream came to,
@@ -891,10 +825,12 @@ impl Skip for Flaky<'_> {
 #[call(sync)]
 async fn through_a_failure<F>(io: &mut impl ReceiverAccess<Family = F>, count: usize) -> Vec<String>
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Boom, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
 {
     let mut stream =
-        match FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Server).await {
+        match BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server).await {
             Ok(Some(stream)) => stream,
             _ => panic!("the first frame was not read"),
         };
@@ -926,42 +862,101 @@ const THREE_FRAMES: [u8; 9] = [0x00, 0x01, b'a', 0x00, 0x01, b'b', 0x00, 0x01, b
 fn a_host_failure_before_the_first_byte_of_a_head_leaves_the_stream_at_the_boundary() {
     // The first frame's payload is skipped, and the failure is due at the
     // first byte of the next head: the next call reads that head.
-    let mut host = Flaky {
-        input: &THREE_FRAMES,
-        fail_after: 3,
-        given: 0,
-        failed: false,
-    };
+    let mut host = flaky(&THREE_FRAMES, 3);
     let outcomes = host.sync_through_a_failure_unpin(3);
     assert_eq!(outcomes, ["first [97]", "head", "frame [98]", "frame [99]"]);
 }
 
 #[test]
-fn a_host_failure_after_the_first_byte_of_a_head_interrupts_the_stream() {
-    let mut host = Flaky {
-        input: &THREE_FRAMES,
-        fail_after: 4,
-        given: 0,
-        failed: false,
-    };
+fn a_host_failure_after_the_first_byte_of_a_head_makes_the_source_refuse_the_stream() {
+    let mut host = flaky(&THREE_FRAMES, 4);
     let outcomes = host.sync_through_a_failure_unpin(3);
-    assert_eq!(
-        outcomes,
-        ["first [97]", "head", "interrupted", "interrupted"]
+    // The head read stopped after its first byte: the source refuses every
+    // read after it, and each refusal is the failure of a head read.
+    assert_eq!(outcomes, ["first [97]", "head", "head", "head"]);
+
+    let mut host = flaky(&THREE_FRAMES, 4);
+    let mut stream = run(BorrowedFrames::<Parts, RequestStreamKind>::read(
+        &mut host,
+        Role::Server,
+    ))
+    .0
+    .unwrap()
+    .unwrap();
+    // The failure is the source's own, met at the Length.
+    let error = run(stream.next_frame()).0.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            NextFrameError::Head {
+                source: ReadFrameHeadError::Frame {
+                    source: ReadFrameError::Length { source }
+                }
+            } if matches!(source.host_error(), Some(RecordedSliceError::Failed))
+        ),
+        "{error:?}"
     );
+    // After it the source refuses the reads: the stream is no longer
+    // `Interrupted`, the source is.
+    for _ in 0..2 {
+        let error = run(stream.next_frame()).0.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                NextFrameError::Head {
+                    source: ReadFrameHeadError::Frame {
+                        source: ReadFrameError::Type { source }
+                    }
+                } if matches!(
+                    source.host_error(),
+                    Some(RecordedSliceError::Refused { source: PoisonError::Interrupted })
+                )
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_rejected_type_leaves_the_stream_abandoned() {
+    // DATA, then PING (0x06) with its Length: rejected once its head is
+    // read, and the stream is abandoned.
+    let mut host = RecordedSlice::new(&[0x00, 0x00, 0x06, 0x00, 0x00, 0x00]);
+    let mut stream = run(BorrowedFrames::<Parts, RequestStreamKind>::read(
+        &mut host,
+        Role::Client,
+    ))
+    .0
+    .unwrap()
+    .unwrap();
+    let error = run(stream.next_frame()).0.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            NextFrameError::Head {
+                source: ReadFrameHeadError::Unexpected {
+                    source: UnexpectedFrameTypeError::Http2Type { .. }
+                }
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(matches!(
+        run(stream.next_frame()).0,
+        Err(NextFrameError::Interrupted)
+    ));
+    assert!(matches!(
+        run(stream.next_known_frame()).0,
+        Err(NextFrameError::Interrupted)
+    ));
 }
 
 #[test]
 fn a_failed_payload_skip_keeps_reporting_a_skip_failure() {
     // The first payload has one byte left when the host fails its skip.
     let input = [0x00, 0x02, b'a', b'b', 0x00, 0x01, b'c'];
-    let mut host = Flaky {
-        input: &input,
-        fail_after: 3,
-        given: 0,
-        failed: false,
-    };
-    let mut stream = run(FrameStream::<Parts, RequestStreamKind, _>::read(
+    let mut host = flaky(&input, 3);
+    let mut stream = run(BorrowedFrames::<Parts, RequestStreamKind>::read(
         &mut host,
         Role::Server,
     ))
@@ -972,7 +967,9 @@ fn a_failed_payload_skip_keeps_reporting_a_skip_failure() {
     assert!(matches!(
         run(stream.next_frame()).0,
         Err(NextFrameError::Skip {
-            source: PayloadError::Host { source: Boom }
+            source: PayloadError::Host {
+                source: RecordedSliceError::Failed
+            }
         })
     ));
     assert!(matches!(
@@ -988,7 +985,7 @@ fn a_failed_payload_skip_keeps_reporting_a_skip_failure() {
         })
     ));
     assert_eq!(stream.frame().into_payload().remaining(), 1);
-    assert_eq!(stream.into_io().input, b"b\x00\x01c");
+    assert_eq!(stream.into_io().rest(), b"b\x00\x01c");
 }
 
 /// Reads one byte of the first payload, splits the stream into its parts
@@ -996,9 +993,11 @@ fn a_failed_payload_skip_keeps_reporting_a_skip_failure() {
 #[call(sync)]
 async fn rejoined<F>(io: &mut impl ReceiverAccess<Family = F>) -> Vec<String>
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
+    F: Skip<Count = usize, Metadata = ()>
+        + Read<Error = RecordedSliceError, Metadata = ()>
+        + Poison,
 {
-    let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Client)
+    let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Client)
         .await
         .unwrap()
         .unwrap();
@@ -1032,8 +1031,8 @@ fn parts_join_into_a_stream_that_goes_on_where_they_left_off() {
         "[98, 99]".to_owned(),
         format!("{:?} [100, 101]", h3(Http3FrameType::Data)),
     ];
-    let mut access = &input[..];
+    let mut access = RecordedSlice::new(&input);
     assert_eq!(access.sync_rejoined_unpin(), expected);
-    let mut dribbled = Dribble::new(&input, 1);
+    let mut dribbled = RecordedSlice::dribbling(&input, 1);
     assert_eq!(run(dribbled.rejoined_unpin()).0, expected);
 }

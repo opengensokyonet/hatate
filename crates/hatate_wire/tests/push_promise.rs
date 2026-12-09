@@ -2,13 +2,14 @@
 //! The Push ID of PUSH_PROMISE (RFC 9114 §7.2.5).
 mod common;
 
-use common::{Dribble, field_bytes, frame_bytes, read_some, run};
+use common::{field_bytes, frame_bytes, read_some, run};
 use core::{
     num::NonZeroUsize,
     pin::pin,
     task::{Context, Waker},
 };
 use frunk_core::HList;
+use hatate_wire::test_support::{BorrowedFrames, RecordedSlice};
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf as _},
@@ -17,10 +18,10 @@ use hatate_wire::{
         payload::PayloadError,
         push_promise::{DecodePushPromisePayloadError, PushPromisePayload},
     },
-    stream::{FrameStream, kind::RequestStreamKind},
+    stream::{FrameStream, FrameStreamParts, kind::RequestStreamKind},
 };
 use nitori_call::{OnReceiver, ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, PoisonError, payload::Chunks, prelude::*};
+use nitori_codec::{DecodeFrom, Poison, PoisonError, payload::Chunks, prelude::*};
 use nitori_io::{Read, ReadChunk, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
@@ -40,14 +41,14 @@ struct Promise {
 /// Reads a whole PUSH_PROMISE frame: its Push ID, then the rest of the
 /// payload.
 #[call(sync)]
-async fn read_promise<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
+async fn read_promise<F: Poison + Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> Result<Promise, DecodePushPromisePayloadError<ReadVarIntError<PayloadError<F::Error>>>>
 where
     <F as Read>::Error: core::fmt::Debug,
 {
     // A client receives PUSH_PROMISE on a request stream.
-    let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *io, Role::Client)
+    let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Client)
         .await
         .unwrap()
         .unwrap();
@@ -91,7 +92,9 @@ fn the_push_id_of_every_width_is_read_and_the_section_stays_in_the_payload() {
             let widths = FrameWidths::new(type_width, length_width);
             let id = push_id(9, width);
             let bytes = wire(widths, id, b"field section");
-            let promise = (&bytes[..]).sync_read_promise_unpin().unwrap();
+            let promise = RecordedSlice::new(&bytes)
+                .sync_read_promise_unpin()
+                .unwrap();
             assert_eq!(promise.push_id, id);
             assert_eq!(promise.push_id.width(), width);
             assert_eq!(promise.widths, widths);
@@ -101,7 +104,7 @@ fn the_push_id_of_every_width_is_read_and_the_section_stays_in_the_payload() {
         }
     }
     let id = push_id(1 << 40, VarIntWidth::Eight);
-    let promise = (&wire(FrameWidths::SHORTEST, id, b"")[..])
+    let promise = RecordedSlice::new(&wire(FrameWidths::SHORTEST, id, b""))
         .sync_read_promise_unpin()
         .unwrap();
     assert_eq!(promise.push_id.get().get().get(), 1 << 40);
@@ -112,14 +115,14 @@ fn the_push_id_of_every_width_is_read_and_the_section_stays_in_the_payload() {
 /// Reads the PUSH_PROMISE frame at the start of the stream and writes it
 /// back whole, as it was read.
 #[call(sync)]
-async fn write_frame_back<R: ReadChunk<Metadata = ()>, W: Write<(), Report = ()>>(
+async fn write_frame_back<R: Poison + ReadChunk<Metadata = ()>, W: Write<(), Report = ()>>(
     source: &mut impl ReceiverAccess<Family = R>,
     sink: &mut impl ReceiverAccess<Family = W>,
 ) where
     <R as Read>::Error: core::fmt::Debug,
     <W as Write<()>>::Error: core::fmt::Debug,
 {
-    let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *source, Role::Client)
+    let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *source, Role::Client)
         .await
         .unwrap()
         .unwrap();
@@ -133,14 +136,14 @@ async fn write_frame_back<R: ReadChunk<Metadata = ()>, W: Write<(), Report = ()>
 /// Reads the PUSH_PROMISE frame at the start of the stream and writes its
 /// payload back as the Push ID and the section.
 #[call(sync)]
-async fn write_payload_back<R: ReadChunk<Metadata = ()>, W: Write<(), Report = ()>>(
+async fn write_payload_back<R: Poison + ReadChunk<Metadata = ()>, W: Write<(), Report = ()>>(
     source: &mut impl ReceiverAccess<Family = R>,
     sink: &mut impl ReceiverAccess<Family = W>,
 ) where
     <R as Read>::Error: core::fmt::Debug,
     <W as Write<()>>::Error: core::fmt::Debug,
 {
-    let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *source, Role::Client)
+    let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *source, Role::Client)
         .await
         .unwrap()
         .unwrap();
@@ -166,11 +169,11 @@ fn what_is_read_is_written_back_to_the_same_bytes() {
         let id = push_id(5, width);
         let original = wire(widths, id, &[1, 2, 3, 4, 5]);
         let mut output = Vec::new();
-        (&mut &original[..], &mut output).sync_write_frame_back_unpin();
+        (&mut RecordedSlice::new(&original), &mut output).sync_write_frame_back_unpin();
         assert_eq!(output, original);
         // The Push ID keeps its width.
         let mut output = Vec::new();
-        (&mut &original[..], &mut output).sync_write_payload_back_unpin();
+        (&mut RecordedSlice::new(&original), &mut output).sync_write_payload_back_unpin();
         assert_eq!(output, original[4..]);
     }
 }
@@ -197,7 +200,9 @@ fn a_promise_is_written_and_read_back() {
         output.sync_encode_unpin(frame).unwrap();
         let expected = wire(FrameWidths::SHORTEST, id, section);
         assert_eq!(output, expected);
-        let promise = (&expected[..]).sync_read_promise_unpin().unwrap();
+        let promise = RecordedSlice::new(&expected)
+            .sync_read_promise_unpin()
+            .unwrap();
         assert_eq!(promise.push_id, id);
         assert_eq!(promise.section, section);
     }
@@ -207,10 +212,10 @@ fn a_promise_is_written_and_read_back() {
 fn the_next_frame_is_left_unread() {
     let mut bytes = wire(FrameWidths::SHORTEST, push_id(2, VarIntWidth::Two), b"ab");
     bytes.extend([0xee, 0xff]);
-    let mut input = &bytes[..];
+    let mut input = RecordedSlice::new(&bytes);
     let promise = input.sync_read_promise_unpin().unwrap();
     assert_eq!(promise.section, b"ab");
-    assert_eq!(input, [0xee, 0xff]);
+    assert_eq!(input.rest(), [0xee, 0xff]);
 }
 
 #[test]
@@ -222,7 +227,9 @@ fn a_payload_shorter_than_the_push_id_is_a_frame_error() {
         &[0x05, 0x01, 0x40, 0x07, 0xaa],
         &[0x05, 0x03, 0xc0, 0, 0, 0, 0, 0, 0, 0x01],
     ] {
-        let error = (&wire[..]).sync_read_promise_unpin().unwrap_err();
+        let error = RecordedSlice::new(wire)
+            .sync_read_promise_unpin()
+            .unwrap_err();
         assert!(error.read_error().is_incomplete(), "{error:?}");
         assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_ERROR));
     }
@@ -231,7 +238,9 @@ fn a_payload_shorter_than_the_push_id_is_a_frame_error() {
 #[test]
 fn a_stream_that_ends_inside_the_push_id_is_a_frame_error() {
     for wire in [&[0x05, 0x04, 0x80, 0x00][..], &[0x05, 0x04][..]] {
-        let error = (&wire[..]).sync_read_promise_unpin().unwrap_err();
+        let error = RecordedSlice::new(wire)
+            .sync_read_promise_unpin()
+            .unwrap_err();
         assert!(
             matches!(
                 error.read_error().host_error(),
@@ -250,8 +259,10 @@ fn a_pending_between_every_byte_changes_nothing() {
         push_id(5, VarIntWidth::Four),
         b"section",
     );
-    let expected = (&bytes[..]).sync_read_promise_unpin().unwrap();
-    let mut host = Dribble::new(&bytes, 1);
+    let expected = RecordedSlice::new(&bytes)
+        .sync_read_promise_unpin()
+        .unwrap();
+    let mut host = RecordedSlice::dribbling(&bytes, 1);
     let read = host.read_promise_unpin();
     assert_send(&read);
     let (promise, pending) = run(read);
@@ -266,13 +277,15 @@ fn assert_send<T: Send>(_: &T) {}
 fn dropping_a_partly_read_push_id_interrupts_the_payload_on_a_receiver() {
     // PUSH_PROMISE, Length 3, a two-byte Push ID, then the field section.
     let input = [0x05, 0x03, 0x41, 0x07, 0xaa];
-    let mut stream = run(FrameStream::<Parts, RequestStreamKind, _>::read(
-        Dribble::new(&input, 1),
+    let mut io = RecordedSlice::dribbling(&input, 1);
+    let state = run(FrameStream::<Parts, RequestStreamKind, _>::read(
+        &mut io,
         Role::Client,
     ))
     .0
     .unwrap()
     .unwrap();
+    let mut stream = FrameStream::from_parts(FrameStreamParts { io, state });
     let mut frame = stream.frame();
     assert_eq!(frame.payload().remaining(), 3);
     {

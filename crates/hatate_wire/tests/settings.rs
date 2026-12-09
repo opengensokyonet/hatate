@@ -3,7 +3,7 @@
 mod common;
 
 use bytes::Buf;
-use common::{Boom, Dribble, run};
+use common::{Boom, run};
 use core::{
     pin::Pin,
     task::{Context, Poll},
@@ -12,6 +12,7 @@ use frunk_core::{
     HList,
     coproduct::{CoprodInjector, CoproductSelector},
 };
+use hatate_wire::test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError};
 use hatate_wire::{
     Part, Role,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -30,18 +31,18 @@ use hatate_wire::{
         },
         set::{SettingList, Settings, SettingsOf, SettingsPart},
     },
-    stream::{FrameStream, kind::ControlStreamKind},
+    stream::kind::ControlStreamKind,
 };
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use nitori_call::{ReceiverAccess, call, family_receiver};
-use nitori_codec::prelude::*;
+use nitori_codec::{Poison, prelude::*};
 use nitori_io::{Read, Write, WriteSegment};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
 type Parts = HList![Part];
 type List = <Parts as SettingsOf>::Settings;
 type Item = Setting<<List as SettingList>::Setting>;
-type Error = ReadSettingError<PayloadError<!>, <List as SettingList>::ValueErrors>;
+type Error = ReadSettingError<PayloadError<RecordedSliceError>, <List as SettingList>::ValueErrors>;
 
 /// The failures of reading a parameter of a SETTINGS frame and of inserting
 /// it into the settings.
@@ -90,12 +91,16 @@ impl<E: ErrorCodeOf<ErrorCode>, V> ErrorCodeOf<ErrorCode> for ReadSettingError<P
 /// Reads one whole SETTINGS frame into `settings`, and finishes its payload
 /// when every setting was read.
 #[call(sync)]
-async fn read_settings<L: SettingList, F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
+async fn read_settings<
+    L: SettingList,
+    F: Read<Metadata = ()> + Poison,
+    A: ReceiverAccess<Family = F>,
+>(
     io: &mut A,
     settings: &mut Settings<L>,
 ) -> Result<Vec<Setting<L::Setting>>, ReadSettingError<PayloadError<F::Error>, L::ValueErrors>> {
     let Ok(Some(mut stream)) =
-        FrameStream::<Parts, ControlStreamKind, _>::read(&mut *io, Role::Server).await
+        BorrowedFrames::<Parts, ControlStreamKind>::read(&mut *io, Role::Server).await
     else {
         panic!("no frame head");
     };
@@ -125,7 +130,7 @@ fn frame(payload: &[u8]) -> Vec<u8> {
 
 fn read_into(payload: &[u8], settings: &mut Settings<List>) -> Result<Vec<Item>, Error> {
     let wire = frame(payload);
-    (&wire[..]).sync_read_settings_unpin(settings)
+    RecordedSlice::new(&wire).sync_read_settings_unpin(settings)
 }
 
 fn read(payload: &[u8]) -> Result<Vec<Item>, Error> {
@@ -316,12 +321,14 @@ fn a_repeated_known_identifier_is_a_settings_error() {
 fn a_new_set_of_settings_takes_each_identifier_again() {
     let wire = frame(&[0x06, 0x01]);
     let mut settings = Settings::<List>::new();
-    (&wire[..]).sync_read_settings_unpin(&mut settings).unwrap();
+    RecordedSlice::new(&wire)
+        .sync_read_settings_unpin(&mut settings)
+        .unwrap();
     assert!(matches!(
-        (&wire[..]).sync_read_settings_unpin(&mut settings),
+        RecordedSlice::new(&wire).sync_read_settings_unpin(&mut settings),
         Err(ReadSettingError::Duplicate { .. })
     ));
-    (&wire[..])
+    RecordedSlice::new(&wire)
         .sync_read_settings_unpin(&mut Settings::<List>::new())
         .unwrap();
 }
@@ -338,7 +345,7 @@ fn a_payload_that_ends_between_the_pair_is_a_frame_error() {
     // Identifier only; the Length cuts the pair although the stream goes on.
     let mut wire = frame(&[0x01]);
     wire.extend([0x00, 0x04, 0x00]);
-    let error = (&wire[..])
+    let error = RecordedSlice::new(&wire)
         .sync_read_settings_unpin(&mut Settings::<List>::new())
         .unwrap_err();
     assert!(matches!(error, ReadSettingError::Value { .. }), "{error:?}");
@@ -361,7 +368,7 @@ fn a_payload_that_ends_between_the_pair_is_a_frame_error() {
 #[test]
 fn a_stream_that_ends_inside_the_payload_is_a_frame_error() {
     let wire = [0x04, 0x04, 0x06, 0x01];
-    let error = (&wire[..])
+    let error = RecordedSlice::new(&wire)
         .sync_read_settings_unpin(&mut Settings::<List>::new())
         .unwrap_err();
     assert!(
@@ -402,11 +409,11 @@ fn a_read_frame_is_written_back_with_its_shortest_head() {
         0x21, 0x00, // reserved
         0x07, 0x05, // QPACK_BLOCKED_STREAMS = 5
     ];
-    let mut input = &wire[..];
+    let mut input = RecordedSlice::new(&wire);
     let read = input
         .sync_read_settings_unpin(&mut Settings::<List>::new())
         .unwrap();
-    assert!(input.is_empty());
+    assert!(input.rest().is_empty());
     let payload = built(read).unwrap();
     assert_eq!(payload.settings().len(), 4);
     let frame = framed(payload.clone());
@@ -427,7 +434,7 @@ fn each_setting_of_http3_is_written_and_read_back() {
     ] {
         let wire = write(built(vec![setting]).unwrap());
         assert_eq!(wire, [0x04, 9, identifier, 0xc0, 0, 0, 0, 0, 0, 0x12, 0x34]);
-        let mut input = &wire[..];
+        let mut input = RecordedSlice::new(&wire);
         let read = input
             .sync_read_settings_unpin(&mut Settings::<List>::new())
             .unwrap();
@@ -465,7 +472,7 @@ fn a_frame_of_new_settings_is_written_in_order() {
         ]
         .concat()
     );
-    let mut input = &wire[..];
+    let mut input = RecordedSlice::new(&wire);
     let read = input
         .sync_read_settings_unpin(&mut Settings::<List>::new())
         .unwrap();
@@ -573,10 +580,10 @@ fn a_pending_between_every_byte_changes_nothing() {
         0x04, 0x0b, 0x40, 0x01, 0x40, 0x40, 0x21, 0x00, 0x06, 0x80, 0, 0, 0x10, 0xff,
     ];
     let mut expected_settings = Settings::<List>::new();
-    let expected = (&wire[..])
+    let expected = RecordedSlice::new(&wire)
         .sync_read_settings_unpin(&mut expected_settings)
         .unwrap();
-    let mut host = Dribble::new(&wire, 1);
+    let mut host = RecordedSlice::dribbling(&wire, 1);
     let mut settings = Settings::<List>::new();
     let (read, pending) = run(host.read_settings_unpin(&mut settings));
     assert_eq!(read.unwrap(), expected);
@@ -633,7 +640,7 @@ fn a_stream_that_ends_between_the_pair_is_a_frame_error_too() {
         &[0x04, 0x05, 0x06, 0x01, 0x07, 0x80, 0x00][..],
         &[0x04, 0x03, 0x06, 0x01, 0x40][..],
     ] {
-        let error = (&wire[..])
+        let error = RecordedSlice::new(wire)
             .sync_read_settings_unpin(&mut Settings::<List>::new())
             .unwrap_err();
         assert!(

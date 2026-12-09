@@ -34,7 +34,10 @@
 //! integer or setting they began is lost. Reading cannot resume from there;
 //! the stream is inside the object. Decoding on an access to the payload
 //! tracks these interruptions: later reads of the payload fail, and a value
-//! dropped before it read anything starts over. A frame of a
+//! dropped before it read anything starts over. The head of a frame is read
+//! as a [`Whole`](nitori_codec::Whole) value on a source that keeps its
+//! record ([`Poison`](nitori_codec::Poison)): one dropped after its first
+//! byte leaves the source refusing every read. A frame of a
 //! [`FrameStream`](stream::FrameStream) needs no finishing: the next frame
 //! skips what is left of it.
 //!
@@ -59,6 +62,8 @@ pub mod registry;
 pub mod settings;
 pub mod stream;
 pub mod stream_type;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use part::Part;
 

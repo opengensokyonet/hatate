@@ -9,6 +9,7 @@ use core::{
     task::{Context, Poll},
 };
 use frunk_core::{HList, coproduct::Coproduct};
+use hatate_wire::test_support::{BorrowedFrames, RecordedSlice, RecordedSliceError};
 use hatate_wire::{
     Part, Role,
     frame::{
@@ -21,16 +22,14 @@ use hatate_wire::{
         set::{Settings, SettingsOf},
     },
     stream::{
-        FrameStream, ReceivedStream, class::ServerInitiatedUnidirectional,
-        codec::ReceivedUnidirectionalStream, http3::Http3UnidirectionalStream,
-        kind::RequestStreamKind,
+        ReceivedStream, class::ServerInitiatedUnidirectional, codec::ReceivedUnidirectionalStream,
+        http3::Http3UnidirectionalStream, kind::RequestStreamKind,
     },
 };
 use nitori_call::{ReceiverAccess, call, family_receiver};
-use nitori_codec::{DecodeOn, prelude::*};
+use nitori_codec::{DecodeOn, Poison, prelude::*};
 use nitori_io::{
-    Combine, Min, Read, ReadSegment, Skip, Value, Write, WriteSegment, calls::ReadArrayError,
-    prelude::*,
+    Combine, Read, ReadSegment, Value, Write, WriteSegment, calls::ReadArrayError, prelude::*,
 };
 use sakuya_var_int::{VarInt, VarIntField};
 
@@ -58,88 +57,35 @@ impl<A: ReceiverAccess<Family: Read<Metadata = Early>>, const N: usize> DecodeOn
     }
 }
 
-/// A stream that hands out one byte at a time; its first `early` bytes
+/// Whether the byte at `position` is among the first `EARLY`.
+fn early<const EARLY: usize>(position: usize) -> Early {
+    Early(position < EARLY)
+}
+
+/// A stream that hands out one byte at a time; its first `EARLY` bytes
 /// arrived early.
-struct Arrival<'a> {
-    data: &'a [u8],
-    early: usize,
-}
-
-impl<'a> Arrival<'a> {
-    fn new(data: &'a [u8], early: usize) -> Self {
-        Self { data, early }
-    }
-
-    fn take(&mut self, count: usize) -> Early {
-        let early = self.early > 0;
-        self.early = self.early.saturating_sub(count);
-        self.data = &self.data[count..];
-        Early(early)
-    }
-}
-
-family_receiver!(impl ['a] for Arrival<'a>);
-
-impl Read for Arrival<'_> {
-    type Error = !;
-    type Metadata = Early;
-    fn poll_read<'v, O: BufMut + ?Sized>(
-        host: Pin<&mut Self::ReceiverView<'v>>,
-        _: &mut Context<'_>,
-        out: &mut O,
-    ) -> Poll<Result<Option<ReadSegment<Early>>, !>>
-    where
-        Self: 'v,
-    {
-        let this = host.get_pin_mut().get_mut();
-        let Some(&byte) = this.data.first().filter(|_| out.has_remaining_mut()) else {
-            return Poll::Ready(Ok(None));
-        };
-        out.put_u8(byte);
-        let metadata = this.take(1);
-        Poll::Ready(Ok(Some(ReadSegment {
-            count: NonZeroUsize::MIN,
-            metadata,
-        })))
-    }
-}
-
-impl Skip for Arrival<'_> {
-    type Count = usize;
-    fn poll_skip<'v, M: Min<usize, Output = usize> + Clone>(
-        host: Pin<&mut Self::ReceiverView<'v>>,
-        _: &mut Context<'_>,
-        maximum: M,
-    ) -> Poll<Result<Option<usize>, !>>
-    where
-        Self: 'v,
-    {
-        let this = host.get_pin_mut().get_mut();
-        let allowed = Min::min(maximum, 1);
-        if allowed != 0 && this.data.is_empty() {
-            return Poll::Ready(Ok(None));
-        }
-        let count = Ord::min(allowed, this.data.len());
-        this.take(count);
-        Poll::Ready(Ok(Some(count)))
-    }
+fn arrival<const EARLY: usize>(data: &[u8]) -> RecordedSlice<'_, Early> {
+    RecordedSlice::new(data).with_metadata(early::<EARLY>)
 }
 
 fn run<T>(future: impl core::future::Future<Output = T>) -> T {
     nitori_call::__private::run_sync(future)
 }
 
-#[call(sync)]
-async fn read_goaway<A: ReceiverAccess<Family: Read<Metadata = Early, Error = !>>>(
-    io: &mut A,
-) -> Result<
-    GoawayFrame<Early>,
-    hatate_wire::frame::codec::DecodeWholeFrameError<
-        !,
-        hatate_wire::frame::FrameTypeMismatchError,
-        sakuya_var_int::stream::ReadVarIntError<hatate_wire::frame::payload::PayloadError<!>>,
+type GoawayError = hatate_wire::frame::codec::DecodeWholeFrameError<
+    RecordedSliceError,
+    hatate_wire::frame::FrameTypeMismatchError,
+    sakuya_var_int::stream::ReadVarIntError<
+        hatate_wire::frame::payload::PayloadError<RecordedSliceError>,
     >,
-> {
+>;
+
+#[call(sync)]
+async fn read_goaway<
+    A: ReceiverAccess<Family: Read<Metadata = Early, Error = RecordedSliceError>>,
+>(
+    io: &mut A,
+) -> Result<GoawayFrame<Early>, GoawayError> {
     GoawayFrame::<Early>::decode_from(io).await
 }
 
@@ -147,8 +93,8 @@ async fn read_goaway<A: ReceiverAccess<Family: Read<Metadata = Early, Error = !>
 fn a_frame_stream_keeps_the_metadata_of_each_head() {
     // DATA "ab", HEADERS "c"; the first byte arrived early.
     let wire = [0x00, 0x02, b'a', b'b', 0x01, 0x01, b'c'];
-    let mut io = Arrival::new(&wire, 1);
-    let mut stream = run(FrameStream::<Parts, RequestStreamKind, _, Early>::read(
+    let mut io = arrival::<1>(&wire);
+    let mut stream = run(BorrowedFrames::<Parts, RequestStreamKind>::read(
         &mut io,
         Role::Server,
     ))
@@ -172,8 +118,8 @@ fn a_frame_stream_keeps_the_metadata_of_each_head() {
 fn the_metadata_of_a_payload_read_is_that_of_its_bytes() {
     // The whole first frame arrived early but its last byte.
     let wire = [0x00, 0x02, b'a', b'b', 0x01, 0x00];
-    let mut io = Arrival::new(&wire, 3);
-    let mut stream = run(FrameStream::<Parts, RequestStreamKind, _, Early>::read(
+    let mut io = arrival::<3>(&wire);
+    let mut stream = run(BorrowedFrames::<Parts, RequestStreamKind>::read(
         &mut io,
         Role::Server,
     ))
@@ -191,8 +137,8 @@ fn the_metadata_of_a_payload_read_is_that_of_its_bytes() {
         .0;
     assert_eq!(second.metadata, Early(false));
     // Both, as one read.
-    let mut io = Arrival::new(&wire, 3);
-    let mut stream = run(FrameStream::<Parts, RequestStreamKind, _, Early>::read(
+    let mut io = arrival::<3>(&wire);
+    let mut stream = run(BorrowedFrames::<Parts, RequestStreamKind>::read(
         &mut io,
         Role::Server,
     ))
@@ -208,7 +154,7 @@ fn the_metadata_of_a_payload_read_is_that_of_its_bytes() {
 fn a_whole_frame_keeps_the_metadata_of_its_fields() {
     // GOAWAY 4 in two bytes; only its Type arrived early.
     let wire = [0x07, 0x02, 0x40, 0x04];
-    let mut io = Arrival::new(&wire, 1);
+    let mut io = arrival::<1>(&wire);
     let mut frame = io.sync_read_goaway_unpin().unwrap();
     assert_eq!(frame.type_metadata(), &Early(true));
     assert_eq!(frame.length_metadata(), &Early(false));
@@ -216,7 +162,7 @@ fn a_whole_frame_keeps_the_metadata_of_its_fields() {
     assert_eq!(id.value.get().get().get(), 4);
     assert_eq!(id.metadata, Early(false));
     // In stages, the head only.
-    let mut io = Arrival::new(&wire, 2);
+    let mut io = arrival::<2>(&wire);
     let frame =
         run(Frame::<GoawayFrameType, FramePayload<_>, Early>::decode_from(&mut io)).unwrap();
     assert_eq!(frame.type_metadata(), &Early(true));
@@ -228,7 +174,7 @@ fn a_whole_frame_keeps_the_metadata_of_its_fields() {
 fn a_setting_parameter_keeps_the_metadata_of_its_fields() {
     // Identifier 0x21, value 1; only the identifier arrived early.
     let wire = [0x21, 0x01];
-    let mut io = Arrival::new(&wire, 1);
+    let mut io = arrival::<1>(&wire);
     let parameter = io.sync_decode_unpin::<SettingParameter<Early>>().unwrap();
     assert_eq!(parameter.identifier.metadata, Early(true));
     assert_eq!(parameter.value.metadata, Early(false));
@@ -245,12 +191,14 @@ fn a_unidirectional_stream_keeps_the_metadata_of_its_type_and_first_frame() {
     // A control stream: its type byte, then SETTINGS without settings; the
     // type and the Type of the frame arrived early.
     let wire = [0x00, 0x04, 0x00];
-    let mut io = Arrival::new(&wire, 2);
+    let mut io = arrival::<2>(&wire);
     io.sync_check_control_metadata_unpin();
 }
 
 #[call(sync)]
-async fn check_control_metadata<A: ReceiverAccess<Family: Read<Metadata = Early, Error = !>>>(
+async fn check_control_metadata<
+    A: ReceiverAccess<Family: Poison + Read<Metadata = Early, Error = RecordedSliceError>>,
+>(
     io: &mut A,
 ) {
     let stream = ReceivedUnidirectionalStream::<
@@ -285,12 +233,14 @@ fn a_push_stream_keeps_the_metadata_of_its_push_id() {
     // A push stream: its type, the Push ID 7 in two bytes, a DATA frame; the
     // type and the Push ID arrived early, the frame after them.
     let wire = [0x01, 0x40, 0x07, 0x00, 0x01, b'x'];
-    let mut io = Arrival::new(&wire, 3);
+    let mut io = arrival::<3>(&wire);
     io.sync_check_push_metadata_unpin();
 }
 
 #[call(sync)]
-async fn check_push_metadata<A: ReceiverAccess<Family: Read<Metadata = Early, Error = !>>>(
+async fn check_push_metadata<
+    A: ReceiverAccess<Family: Poison + Read<Metadata = Early, Error = RecordedSliceError>>,
+>(
     io: &mut A,
 ) {
     let stream = ReceivedUnidirectionalStream::<
