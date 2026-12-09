@@ -1,6 +1,8 @@
 //! A reader that has read nothing of its stream, as the client's is.
 use alloc::string::ToString as _;
 
+use hatate_wire::stream::kind::RequestStreamKind;
+
 use super::*;
 
 #[test]
@@ -202,6 +204,19 @@ fn an_unread_reader_gives_up_the_raw_stream_without_stopping_the_peer() {
         state,
     });
     assert_eq!(frames.role(), Role::Client);
+}
+
+#[test]
+fn an_unread_reader_whose_first_read_was_dropped_inside_the_head_gives_none() {
+    let mut rig = Rig::new();
+    // The Type of a HEADERS frame, and not its Length.
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[0x01]);
+    {
+        let mut next = Box::pin(read_frame(&mut reader));
+        assert!(rig.waits(&mut next));
+    }
+    assert!(reader.into_stream().is_none());
+    assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_CANCELLED));
 }
 
 #[test]

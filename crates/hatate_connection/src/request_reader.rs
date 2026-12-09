@@ -14,6 +14,7 @@
 //! - [`frame`]: the frames, and the payload of a DATA frame.
 //! - `content`: what the content of a message is, as its head says.
 //! - `input`: what a reader has of its stream, and the heads of its frames.
+//! - `released`: the receiving end a reader gives up.
 //! - `section`: reading the field section of a HEADERS frame, prefix first.
 //!
 //! [`next_frame`]: RequestStreamReader::next_frame
@@ -25,6 +26,7 @@ mod content;
 mod error;
 mod frame;
 mod input;
+mod released;
 mod section;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -34,7 +36,7 @@ use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
     poisonable::Poisonable,
-    stream::{FrameStream, FrameStreamParts, ReadFirstFrameError, kind::RequestStreamKind},
+    stream::{FrameStream, FrameStreamParts, ReadFirstFrameError},
 };
 use iku_semantics::{head::ResponseHead, method::Method, status::StatusClass};
 use nitori_call::OnReceiver;
@@ -42,37 +44,22 @@ use nitori_codec::staged::MapIo;
 
 pub use error::ReadRequestStreamError;
 pub use frame::{Data, DataPayload, ReceivedRequestFrame, RequestStreamFrame};
+pub use released::ReleasedReceiveStream;
 
 use crate::{
     SharedConnection,
     codeless::{CodelessReceiveStream, StoppedOnDrop},
-    error::{ConnectionError, MalformedMessageError},
-    head::{self, MalformedError},
+    error::ConnectionError,
+    head::{self, MalformedMessageError},
     headers::{Headers, request_headers, response_headers, trailer_headers},
     message::{CancelOnDrop, maximum_section_size, stream_read_failure},
     method_slot::{MethodClass, MethodSlot},
-    peer::Parts,
     quic::{QuicLayer, StreamId},
     state::RequestFrames,
 };
 use content::{Content, request_content, response_content};
 use input::{Head, HeadFailure, Input, next_head};
 use section::{SectionFault, read_section};
-
-/// The receiving end of a request stream that its reader gave up
-/// ([`RequestStreamReader::into_stream`]), over the stream `R` of the QUIC
-/// layer.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the application matches it as soon as it is given; boxing the frames would allocate for each"
-)]
-pub enum ReleasedReceiveStream<R> {
-    /// The reader had read nothing: the stream as the layer gave it.
-    Unread(R),
-    /// The reader was at a frame: the frames of the stream, read from the
-    /// next head on with the poison state the heads are read on.
-    Frames(FrameStream<Parts, RequestStreamKind, R, ()>),
-}
 
 /// Where a reader is in the frames of the message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,12 +341,16 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// one to acknowledge what comes on it. The peer is not stopped.
     ///
     /// It is `None` when the reader has no stream any more: it was stopped,
-    /// or it failed, or the stream ended.
+    /// or it failed, or the stream ended. It is `None` as well when a read of
+    /// the first frame was dropped in the middle of its head: the stream is
+    /// inside a frame head, and is given up as when the reader is dropped,
+    /// which stops the peer.
     pub fn into_stream(
         mut self,
     ) -> Option<ReleasedReceiveStream<<S::Layer as QuicLayer>::ReceiveStream>> {
         self.cancellation.cancel_now();
         match core::mem::replace(&mut self.input, Input::Gone) {
+            Input::Unread(io) if io.check().is_err() => None,
             Input::Unread(io) => Some(ReleasedReceiveStream::Unread(io.into_inner().into_stream())),
             Input::First(frames) | Input::Frames(frames) => {
                 let FrameStreamParts { io, state } = frames.into_parts();
@@ -468,10 +459,12 @@ impl<S: SharedConnection> RequestStreamReader<S> {
                 } = self.content
                     && received > announced
                 {
-                    return Err(self.stop_stream(MalformedError::ContentLengthMismatch {
-                        announced,
-                        received,
-                    }));
+                    return Err(
+                        self.stop_stream(MalformedMessageError::ContentLengthMismatch {
+                            announced,
+                            received,
+                        }),
+                    );
                 }
                 self.received = received;
                 Ok(Step::Data { length })
@@ -527,7 +520,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         // [RFC 8441 §4]: https://www.rfc-editor.org/rfc/rfc8441.html#section-4
         // [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
         if head.protocol().is_some() && !self.extended_connect {
-            return Err(self.stop_stream(MalformedError::ProtocolNotEnabled));
+            return Err(self.stop_stream(MalformedMessageError::ProtocolNotEnabled));
         }
         if let Some(slot) = &self.method_slot {
             slot.set(head.method());
@@ -555,7 +548,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             //
             // [RFC 9114 §4.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5
             if status.get() == 101 {
-                return Err(self.stop_stream(MalformedError::SwitchingProtocols));
+                return Err(self.stop_stream(MalformedMessageError::SwitchingProtocols));
             }
             return Ok(Step::Headers(response_headers(head)));
         }
@@ -606,10 +599,10 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             } if announced != received => {
                 self.stage = Stage::Failed;
                 Err(ReadRequestStreamError::Malformed {
-                    source: MalformedMessageError::new(MalformedError::ContentLengthMismatch {
+                    source: MalformedMessageError::ContentLengthMismatch {
                         announced,
                         received,
-                    }),
+                    },
                 })
             }
             _ => Ok(Step::End),
@@ -651,7 +644,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     }
 
     /// The message is not valid: stops the peer with H3_MESSAGE_ERROR.
-    fn stop_stream(&mut self, malformed: MalformedError) -> ReadRequestStreamError {
+    fn stop_stream(&mut self, malformed: MalformedMessageError) -> ReadRequestStreamError {
         self.stage = Stage::Failed;
         if let Some(io) = self.input.take_io() {
             io.stop(ErrorCode::H3_MESSAGE_ERROR);
@@ -659,9 +652,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         // This endpoint reads the stream no more, whether the application
         // drops the reader or not.
         self.cancellation.cancel_now();
-        ReadRequestStreamError::Malformed {
-            source: MalformedMessageError::new(malformed),
-        }
+        ReadRequestStreamError::Malformed { source: malformed }
     }
 
     /// The stream itself failed, or the connection ended.

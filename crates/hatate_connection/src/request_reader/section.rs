@@ -14,7 +14,7 @@ use nitori_io::calls::ReadArrayError;
 use crate::{
     SharedConnection,
     error::ConnectionError,
-    head::{DecodeHeadError, Decoded, MalformedError},
+    head::{DecodeHeadError, Decoded, MalformedMessageError},
     message::{FieldSectionBytes, decode_section, maximum_payload_length},
     qpack_table::{DecodeFailure, DecoderTable},
     quic::StreamId,
@@ -30,7 +30,7 @@ pub(super) enum SectionFault {
     /// The failure of the connection that the section calls for.
     Connection(ConnectionError),
     /// The message is malformed, and its stream is stopped.
-    Malformed(MalformedError),
+    Malformed(MalformedMessageError),
     /// The connection ended while the section waited for the table.
     Ended,
 }
@@ -40,7 +40,7 @@ impl From<DecodeFailure> for SectionFault {
         match failure {
             DecodeFailure::Connection(error) => Self::Connection(error),
             DecodeFailure::Malformed(source) => Self::Malformed(source),
-            DecodeFailure::TooLarge => Self::Malformed(MalformedError::FieldSectionTooLarge),
+            DecodeFailure::TooLarge => Self::Malformed(MalformedMessageError::FieldSectionTooLarge),
         }
     }
 }
@@ -105,7 +105,7 @@ pub(super) async fn read_section<S: SharedConnection, T>(
     // [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
     if payload.remaining() > maximum_payload_length() {
         return Err(SectionFault::Malformed(
-            MalformedError::FieldSectionTooLarge,
+            MalformedMessageError::FieldSectionTooLarge,
         ));
     }
     let prefix = match payload.decode::<SectionPrefix, OnReceiver>().await {

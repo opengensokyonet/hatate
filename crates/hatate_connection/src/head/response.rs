@@ -2,7 +2,7 @@
 
 use super::section::{Lines, MessageKind, PseudoFields, Section, read_section_after_prefix};
 use super::{
-    DecodeHeadError, Decoded, InvalidContentLengthSnafu, InvalidStatusSnafu, MalformedError,
+    DecodeHeadError, Decoded, InvalidContentLengthSnafu, InvalidStatusSnafu, MalformedMessageError,
     MissingStatusSnafu,
 };
 use bytes::{Bytes, BytesMut};
@@ -45,7 +45,7 @@ pub(crate) fn decode_response_head_after_prefix(
 fn response_head(
     pseudo: PseudoFields,
     fields: FieldSection,
-) -> Result<ResponseHead, MalformedError> {
+) -> Result<ResponseHead, MalformedMessageError> {
     ContentLength::from_fields(&fields).context(InvalidContentLengthSnafu)?;
     let status = pseudo.status.context(MissingStatusSnafu)?;
     let status = StatusCode::parse(&status).context(InvalidStatusSnafu)?;

@@ -6,9 +6,9 @@ use super::{
     AuthorityHostMismatchSnafu, ConnectWithPathSnafu, ConnectWithSchemeSnafu,
     ConnectWithoutAuthoritySnafu, DecodeHeadError, Decoded, EmptyPathSnafu,
     InconsistentRequestSnafu, InvalidAuthoritySnafu, InvalidContentLengthSnafu, InvalidHostSnafu,
-    InvalidMethodSnafu, InvalidPathSnafu, InvalidProtocolSnafu, InvalidSchemeSnafu, MalformedError,
-    MissingMethodSnafu, MissingPathSnafu, MissingSchemeSnafu, SchemeWithoutAuthoritySnafu,
-    TeOtherThanTrailersSnafu,
+    InvalidMethodSnafu, InvalidPathSnafu, InvalidProtocolSnafu, InvalidSchemeSnafu,
+    MalformedMessageError, MissingMethodSnafu, MissingPathSnafu, MissingSchemeSnafu,
+    SchemeWithoutAuthoritySnafu, TeOtherThanTrailersSnafu,
 };
 use crate::headers::RequestPseudoHeaders;
 use bytes::{Bytes, BytesMut};
@@ -60,7 +60,10 @@ pub(crate) fn decode_request_head_after_prefix(
     )
 }
 
-fn request_head(pseudo: PseudoFields, fields: FieldSection) -> Result<RequestHead, MalformedError> {
+fn request_head(
+    pseudo: PseudoFields,
+    fields: FieldSection,
+) -> Result<RequestHead, MalformedMessageError> {
     if te::has_member_other_than_trailers(&fields) {
         return TeOtherThanTrailersSnafu.fail();
     }
@@ -116,7 +119,7 @@ fn request_head(pseudo: PseudoFields, fields: FieldSection) -> Result<RequestHea
 fn check_host(
     fields: &FieldSection,
     authority: Option<&Authority>,
-) -> Result<Option<Authority>, MalformedError> {
+) -> Result<Option<Authority>, MalformedMessageError> {
     let host = HostField::from_fields(fields).context(InvalidHostSnafu)?;
     match (host, authority) {
         (None, _) => Ok(None),

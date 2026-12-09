@@ -4,7 +4,7 @@
 
 use super::{
     ConnectionSpecificFieldSnafu, DecodeHeadError, Decoded, DuplicatePseudoHeaderSnafu,
-    InvalidFieldNameSnafu, InvalidFieldValueSnafu, MalformedError, PrefixSnafu,
+    InvalidFieldNameSnafu, InvalidFieldValueSnafu, MalformedMessageError, PrefixSnafu,
     PseudoHeaderAfterFieldSnafu, PseudoHeaderInTrailersSnafu, RequestPseudoHeaderInResponseSnafu,
     ResponsePseudoHeaderInRequestSnafu, UnknownPseudoHeaderSnafu, UppercaseFieldNameSnafu,
 };
@@ -192,7 +192,7 @@ fn accept_line(
     seen_field: &mut bool,
     pseudo: &mut PseudoFields,
     fields: &mut FieldSection,
-) -> Result<(), MalformedError> {
+) -> Result<(), MalformedMessageError> {
     let Field { name, value, .. } = field;
     let (name, value) = (octets(name), octets(value));
     if name.first() == Some(&b':') {

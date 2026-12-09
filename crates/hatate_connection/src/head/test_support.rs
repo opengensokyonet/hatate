@@ -8,7 +8,7 @@ use hatate_qpack::string_literal::StringLiteral;
 use iku_semantics::field::{FieldName, FieldSection, FieldValue};
 use iku_semantics::head::{RequestHead, ResponseHead};
 
-use super::{DecodeHeadError, Decoded, MalformedError};
+use super::{DecodeHeadError, Decoded, MalformedMessageError};
 
 /// A field section whose lines are literals with a literal name, written as
 /// given: the names can be anything, as can the order of the lines.
@@ -52,7 +52,7 @@ pub(crate) enum StaticError {
     /// QPACK cannot read the section, or it is over the limit.
     Head(DecodeHeadError),
     /// The section was read, and its message is malformed.
-    Malformed(MalformedError),
+    Malformed(MalformedMessageError),
 }
 
 impl StaticError {

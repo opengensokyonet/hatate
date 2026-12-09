@@ -1,4 +1,4 @@
-use super::super::MalformedError;
+use super::super::MalformedMessageError;
 use super::super::test_support::decode_request_head;
 use super::super::test_support::{StaticError, fields, section};
 use super::encode_request_head;
@@ -28,7 +28,7 @@ fn decode(lines: &[(&str, &str)]) -> Result<RequestHead, StaticError> {
     decode_request_head(section(lines), LIMIT)
 }
 
-fn malformed(lines: &[(&str, &str)]) -> MalformedError {
+fn malformed(lines: &[(&str, &str)]) -> MalformedMessageError {
     match decode(lines) {
         Err(StaticError::Malformed(source)) => source,
         other => panic!("expected a malformed request, got {other:?}"),
@@ -185,7 +185,7 @@ fn an_extended_connect_request_has_a_protocol_and_a_uri() {
 fn a_field_name_with_an_uppercase_letter_is_malformed() {
     let error = malformed(&with(&[("accept", "a"), ("Accept-Language", "en")]));
     assert!(
-        matches!(error, MalformedError::UppercaseFieldName { line: 5 }),
+        matches!(error, MalformedMessageError::UppercaseFieldName { line: 5 }),
         "{error:?}"
     );
 }
@@ -195,7 +195,10 @@ fn a_field_name_that_is_not_a_token_is_malformed() {
     for name in ["a b", "a(b", "", "a\u{e9}"] {
         let error = malformed(&with(&[(name, "x")]));
         assert!(
-            matches!(error, MalformedError::InvalidFieldName { line: 4, .. }),
+            matches!(
+                error,
+                MalformedMessageError::InvalidFieldName { line: 4, .. }
+            ),
             "{name:?} {error:?}"
         );
     }
@@ -206,7 +209,10 @@ fn a_field_value_with_a_forbidden_character_is_malformed() {
     for value in ["a\nb", "a\rb", "a\0b", " a", "a "] {
         let error = malformed(&with(&[("x", value)]));
         assert!(
-            matches!(error, MalformedError::InvalidFieldValue { line: 4, .. }),
+            matches!(
+                error,
+                MalformedMessageError::InvalidFieldValue { line: 4, .. }
+            ),
             "{value:?} {error:?}"
         );
     }
@@ -223,7 +229,10 @@ fn connection_specific_fields_are_malformed() {
     ] {
         let error = malformed(&with(&[(name, "x")]));
         assert!(
-            matches!(error, MalformedError::ConnectionSpecificField { line: 4 }),
+            matches!(
+                error,
+                MalformedMessageError::ConnectionSpecificField { line: 4 }
+            ),
             "{name} {error:?}"
         );
     }
@@ -234,7 +243,7 @@ fn te_with_a_value_other_than_trailers_is_malformed() {
     for value in ["gzip", "trailers, gzip", "gzip;q=1"] {
         let error = malformed(&with(&[("te", value)]));
         assert!(
-            matches!(error, MalformedError::TeOtherThanTrailers),
+            matches!(error, MalformedMessageError::TeOtherThanTrailers),
             "{value} {error:?}"
         );
     }
@@ -250,7 +259,7 @@ fn a_content_length_that_is_not_valid_is_malformed() {
     for lines in cases {
         let error = malformed(&with(lines));
         assert!(
-            matches!(error, MalformedError::InvalidContentLength { .. }),
+            matches!(error, MalformedMessageError::InvalidContentLength { .. }),
             "{lines:?} {error:?}"
         );
     }
@@ -268,7 +277,10 @@ fn a_pseudo_header_field_after_a_field_is_malformed() {
     ];
     let error = malformed(&lines);
     assert!(
-        matches!(error, MalformedError::PseudoHeaderAfterField { line: 3 }),
+        matches!(
+            error,
+            MalformedMessageError::PseudoHeaderAfterField { line: 3 }
+        ),
         "{error:?}"
     );
 }
@@ -278,7 +290,10 @@ fn an_unknown_pseudo_header_field_is_malformed() {
     for name in [":version", ":Method", ":"] {
         let error = malformed(&[GET, &[(name, "x")]].concat());
         assert!(
-            matches!(error, MalformedError::UnknownPseudoHeader { line: 4 }),
+            matches!(
+                error,
+                MalformedMessageError::UnknownPseudoHeader { line: 4 }
+            ),
             "{name} {error:?}"
         );
     }
@@ -290,7 +305,7 @@ fn a_response_pseudo_header_field_in_a_request_is_malformed() {
     assert!(
         matches!(
             error,
-            MalformedError::ResponsePseudoHeaderInRequest { line: 4 }
+            MalformedMessageError::ResponsePseudoHeaderInRequest { line: 4 }
         ),
         "{error:?}"
     );
@@ -301,7 +316,10 @@ fn a_repeated_pseudo_header_field_is_malformed() {
     for name in [":method", ":scheme", ":authority", ":path"] {
         let error = malformed(&[GET, &[(name, "x")]].concat());
         assert!(
-            matches!(error, MalformedError::DuplicatePseudoHeader { line: 4 }),
+            matches!(
+                error,
+                MalformedMessageError::DuplicatePseudoHeader { line: 4 }
+            ),
             "{name} {error:?}"
         );
     }
@@ -315,7 +333,10 @@ fn a_repeated_pseudo_header_field_is_malformed() {
     ];
     let error = malformed(&lines);
     assert!(
-        matches!(error, MalformedError::DuplicatePseudoHeader { line: 2 }),
+        matches!(
+            error,
+            MalformedMessageError::DuplicatePseudoHeader { line: 2 }
+        ),
         "{error:?}"
     );
 }
@@ -323,19 +344,22 @@ fn a_repeated_pseudo_header_field_is_malformed() {
 #[test]
 fn a_request_without_a_method_is_malformed() {
     let error = malformed(&without(":method"));
-    assert!(matches!(error, MalformedError::MissingMethod), "{error:?}");
+    assert!(
+        matches!(error, MalformedMessageError::MissingMethod),
+        "{error:?}"
+    );
 }
 
 #[test]
 fn a_method_that_is_not_a_token_is_malformed() {
     let error = malformed(&replaced(":method", "GE T"));
     assert!(
-        matches!(error, MalformedError::InvalidMethod { .. }),
+        matches!(error, MalformedMessageError::InvalidMethod { .. }),
         "{error:?}"
     );
     let error = malformed(&replaced(":method", ""));
     assert!(
-        matches!(error, MalformedError::InvalidMethod { .. }),
+        matches!(error, MalformedMessageError::InvalidMethod { .. }),
         "{error:?}"
     );
 }
@@ -343,15 +367,24 @@ fn a_method_that_is_not_a_token_is_malformed() {
 #[test]
 fn a_request_without_a_scheme_or_a_path_is_malformed() {
     let error = malformed(&without(":scheme"));
-    assert!(matches!(error, MalformedError::MissingScheme), "{error:?}");
+    assert!(
+        matches!(error, MalformedMessageError::MissingScheme),
+        "{error:?}"
+    );
     let error = malformed(&without(":path"));
-    assert!(matches!(error, MalformedError::MissingPath), "{error:?}");
+    assert!(
+        matches!(error, MalformedMessageError::MissingPath),
+        "{error:?}"
+    );
 }
 
 #[test]
 fn an_empty_path_is_malformed() {
     let error = malformed(&replaced(":path", ""));
-    assert!(matches!(error, MalformedError::EmptyPath), "{error:?}");
+    assert!(
+        matches!(error, MalformedMessageError::EmptyPath),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -359,7 +392,7 @@ fn a_path_that_is_not_a_path_is_malformed() {
     for path in ["index.html", "/a b", "/a#b", "/%zz"] {
         let error = malformed(&replaced(":path", path));
         assert!(
-            matches!(error, MalformedError::InvalidPath { .. }),
+            matches!(error, MalformedMessageError::InvalidPath { .. }),
             "{path} {error:?}"
         );
     }
@@ -370,7 +403,7 @@ fn a_scheme_that_is_not_a_scheme_is_malformed() {
     for scheme in ["", "1http", "ht tp"] {
         let error = malformed(&replaced(":scheme", scheme));
         assert!(
-            matches!(error, MalformedError::InvalidScheme { .. }),
+            matches!(error, MalformedMessageError::InvalidScheme { .. }),
             "{scheme:?} {error:?}"
         );
     }
@@ -381,7 +414,7 @@ fn an_authority_that_is_not_valid_is_malformed() {
     for authority in ["", "user@example.com", "example.com:99999", "exa mple.com"] {
         let error = malformed(&replaced(":authority", authority));
         assert!(
-            matches!(error, MalformedError::InvalidAuthority { .. }),
+            matches!(error, MalformedMessageError::InvalidAuthority { .. }),
             "{authority:?} {error:?}"
         );
     }
@@ -391,12 +424,12 @@ fn an_authority_that_is_not_valid_is_malformed() {
 fn a_host_field_that_is_not_valid_is_malformed() {
     let error = malformed(&with(&[("host", "user@example.com")]));
     assert!(
-        matches!(error, MalformedError::InvalidHost { .. }),
+        matches!(error, MalformedMessageError::InvalidHost { .. }),
         "{error:?}"
     );
     let error = malformed(&with(&[("host", "example.com"), ("host", "example.com")]));
     assert!(
-        matches!(error, MalformedError::InvalidHost { .. }),
+        matches!(error, MalformedMessageError::InvalidHost { .. }),
         "{error:?}"
     );
 }
@@ -406,7 +439,7 @@ fn an_authority_that_differs_from_the_host_field_is_malformed() {
     for host in ["example.org", "example.com:8443", ""] {
         let error = malformed(&with(&[("host", host)]));
         assert!(
-            matches!(error, MalformedError::AuthorityHostMismatch),
+            matches!(error, MalformedMessageError::AuthorityHostMismatch),
             "{host:?} {error:?}"
         );
     }
@@ -416,20 +449,20 @@ fn an_authority_that_differs_from_the_host_field_is_malformed() {
 fn an_https_request_without_any_authority_is_malformed() {
     let error = malformed(&without(":authority"));
     assert!(
-        matches!(error, MalformedError::SchemeWithoutAuthority { .. }),
+        matches!(error, MalformedMessageError::SchemeWithoutAuthority { .. }),
         "{error:?}"
     );
     let mut lines = without(":authority");
     lines.push(("host", ""));
     let error = malformed(&lines);
     assert!(
-        matches!(error, MalformedError::SchemeWithoutAuthority { .. }),
+        matches!(error, MalformedMessageError::SchemeWithoutAuthority { .. }),
         "{error:?}"
     );
     let lines = [(":method", "OPTIONS"), (":scheme", "http"), (":path", "*")];
     let error = malformed(&lines);
     assert!(
-        matches!(error, MalformedError::SchemeWithoutAuthority { .. }),
+        matches!(error, MalformedMessageError::SchemeWithoutAuthority { .. }),
         "{error:?}"
     );
 }
@@ -445,7 +478,7 @@ fn a_protocol_that_is_not_valid_is_malformed() {
     ];
     let error = malformed(&lines);
     assert!(
-        matches!(error, MalformedError::InvalidProtocol { .. }),
+        matches!(error, MalformedMessageError::InvalidProtocol { .. }),
         "{error:?}"
     );
 }
@@ -454,7 +487,7 @@ fn a_protocol_that_is_not_valid_is_malformed() {
 fn a_connect_request_breaks_the_rules_of_connect() {
     let error = malformed(&[(":method", "CONNECT")]);
     assert!(
-        matches!(error, MalformedError::ConnectWithoutAuthority),
+        matches!(error, MalformedMessageError::ConnectWithoutAuthority),
         "{error:?}"
     );
     let error = malformed(&[
@@ -463,7 +496,7 @@ fn a_connect_request_breaks_the_rules_of_connect() {
         (":scheme", "https"),
     ]);
     assert!(
-        matches!(error, MalformedError::ConnectWithScheme),
+        matches!(error, MalformedMessageError::ConnectWithScheme),
         "{error:?}"
     );
     let error = malformed(&[
@@ -472,14 +505,14 @@ fn a_connect_request_breaks_the_rules_of_connect() {
         (":path", "/"),
     ]);
     assert!(
-        matches!(error, MalformedError::ConnectWithPath),
+        matches!(error, MalformedMessageError::ConnectWithPath),
         "{error:?}"
     );
     let error = malformed(&[(":method", "CONNECT"), (":authority", "example.com")]);
     assert!(
         matches!(
             error,
-            MalformedError::InconsistentRequest {
+            MalformedMessageError::InconsistentRequest {
                 source: RequestHeadError::ConnectWithoutPort
             }
         ),
@@ -495,7 +528,10 @@ fn an_extended_connect_request_needs_a_scheme_and_a_path() {
         (":authority", "example.com"),
     ];
     let error = malformed(&lines);
-    assert!(matches!(error, MalformedError::MissingScheme), "{error:?}");
+    assert!(
+        matches!(error, MalformedMessageError::MissingScheme),
+        "{error:?}"
+    );
     let lines = [
         (":method", "CONNECT"),
         (":protocol", "websocket"),
@@ -503,7 +539,10 @@ fn an_extended_connect_request_needs_a_scheme_and_a_path() {
         (":authority", "example.com"),
     ];
     let error = malformed(&lines);
-    assert!(matches!(error, MalformedError::MissingPath), "{error:?}");
+    assert!(
+        matches!(error, MalformedMessageError::MissingPath),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -518,7 +557,7 @@ fn a_protocol_on_another_method_than_connect_is_malformed() {
     assert!(
         matches!(
             error,
-            MalformedError::InconsistentRequest {
+            MalformedMessageError::InconsistentRequest {
                 source: RequestHeadError::ProtocolWithoutConnect
             }
         ),
@@ -532,7 +571,7 @@ fn the_asterisk_form_is_only_for_options() {
     assert!(
         matches!(
             error,
-            MalformedError::InconsistentRequest {
+            MalformedMessageError::InconsistentRequest {
                 source: RequestHeadError::AsteriskWithoutOptions
             }
         ),

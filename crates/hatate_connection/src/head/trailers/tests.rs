@@ -1,4 +1,4 @@
-use super::super::MalformedError;
+use super::super::MalformedMessageError;
 use super::super::test_support::decode_trailers;
 use super::super::test_support::{StaticError, fields, section};
 use super::encode_trailers;
@@ -7,7 +7,7 @@ use iku_semantics::field::FieldSection;
 
 const LIMIT: usize = 16384;
 
-fn malformed(lines: &[(&str, &str)]) -> MalformedError {
+fn malformed(lines: &[(&str, &str)]) -> MalformedMessageError {
     match decode_trailers(section(lines), LIMIT) {
         Err(StaticError::Malformed(source)) => source,
         other => panic!("expected malformed trailers, got {other:?}"),
@@ -33,13 +33,19 @@ fn a_pseudo_header_field_in_trailers_is_malformed() {
     for name in [":status", ":method", ":unknown"] {
         let error = malformed(&[("x", "y"), (name, "200")]);
         assert!(
-            matches!(error, MalformedError::PseudoHeaderInTrailers { line: 1 }),
+            matches!(
+                error,
+                MalformedMessageError::PseudoHeaderInTrailers { line: 1 }
+            ),
             "{name} {error:?}"
         );
     }
     let error = malformed(&[(":status", "200")]);
     assert!(
-        matches!(error, MalformedError::PseudoHeaderInTrailers { line: 0 }),
+        matches!(
+            error,
+            MalformedMessageError::PseudoHeaderInTrailers { line: 0 }
+        ),
         "{error:?}"
     );
 }
@@ -48,17 +54,23 @@ fn a_pseudo_header_field_in_trailers_is_malformed() {
 fn the_fields_of_trailers_follow_the_rules_of_fields() {
     let error = malformed(&[("X", "y")]);
     assert!(
-        matches!(error, MalformedError::UppercaseFieldName { line: 0 }),
+        matches!(error, MalformedMessageError::UppercaseFieldName { line: 0 }),
         "{error:?}"
     );
     let error = malformed(&[("a b", "y")]);
     assert!(
-        matches!(error, MalformedError::InvalidFieldName { line: 0, .. }),
+        matches!(
+            error,
+            MalformedMessageError::InvalidFieldName { line: 0, .. }
+        ),
         "{error:?}"
     );
     let error = malformed(&[("x", " y")]);
     assert!(
-        matches!(error, MalformedError::InvalidFieldValue { line: 0, .. }),
+        matches!(
+            error,
+            MalformedMessageError::InvalidFieldValue { line: 0, .. }
+        ),
         "{error:?}"
     );
     for name in [
@@ -71,7 +83,10 @@ fn the_fields_of_trailers_follow_the_rules_of_fields() {
     ] {
         let error = malformed(&[("x", "y"), (name, "trailers")]);
         assert!(
-            matches!(error, MalformedError::ConnectionSpecificField { line: 1 }),
+            matches!(
+                error,
+                MalformedMessageError::ConnectionSpecificField { line: 1 }
+            ),
             "{name} {error:?}"
         );
     }

@@ -84,7 +84,7 @@ pub(crate) enum Decoded<T> {
     /// (RFC 9114 §4.1.2).
     Malformed {
         /// The rule it breaks.
-        source: MalformedError,
+        source: MalformedMessageError,
         /// The Required Insert Count of the section, as for
         /// [`Ready`](Self::Ready).
         required_insert_count: u64,
@@ -105,7 +105,7 @@ impl<T> Decoded<T> {
     /// same.
     pub(crate) fn try_map<U>(
         self,
-        make: impl FnOnce(T) -> Result<U, MalformedError>,
+        make: impl FnOnce(T) -> Result<U, MalformedMessageError>,
     ) -> Decoded<U> {
         match self {
             Self::Ready {
@@ -202,14 +202,20 @@ impl ErrorCodeOf<ErrorCode> for DecodeHeadError {
     }
 }
 
-/// The rule of RFC 9114 that a message breaks, found in its field section.
-/// A section number is one of RFC 9114 unless another RFC is named.
+/// A message that breaks a rule of HTTP/3 ([RFC 9114 §4.1.2]): one variant
+/// for each rule, found in its field section or in the lengths of its DATA
+/// frames. A section number is one of RFC 9114 unless another RFC is named.
+/// The error of a stream that reads such a message has told the peer
+/// H3_MESSAGE_ERROR.
 ///
 /// A `line` is the position of a field line in the section, counting from 0
 /// and counting the pseudo-header fields.
+///
+/// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(self)))]
-pub(crate) enum MalformedError {
+#[non_exhaustive]
+pub enum MalformedMessageError {
     /// A field name has an uppercase letter (§4.2).
     #[snafu(display("the name of field line {line} has an uppercase letter"))]
     UppercaseFieldName {

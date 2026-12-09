@@ -41,7 +41,7 @@ use instructions::DecoderInstructions;
 
 use crate::{
     error::{ConnectionError, FieldSectionDecompressionError},
-    head::{DecodeHeadError, Decoded, MalformedError},
+    head::{DecodeHeadError, Decoded, MalformedMessageError},
     quic::StreamId,
     state::Closing,
 };
@@ -60,7 +60,7 @@ pub(crate) enum DecodeFailure {
     Connection(ConnectionError),
     /// The section was read, and it is a message that is not valid HTTP. The
     /// decoder has acknowledged it, if it required insertions.
-    Malformed(MalformedError),
+    Malformed(MalformedMessageError),
     /// The section is larger than the reader allows.
     TooLarge,
 }
@@ -290,7 +290,7 @@ mod tests {
     use sakuya_var_int::VarInt;
 
     use super::{decoder::TableEntry, *};
-    use crate::{head::MalformedError, state::CloseReason};
+    use crate::{head::MalformedMessageError, state::CloseReason};
 
     fn stream(number: u32) -> StreamId {
         StreamId::new(VarInt::from_u32(number * 4))
@@ -343,19 +343,21 @@ mod tests {
         let cx = Context::from_waker(Waker::noop());
         let read = tables.poll_decode(&mut closing, &cx, stream(1), |_| {
             Ok(Decoded::<()>::Malformed {
-                source: MalformedError::MissingStatus,
+                source: MalformedMessageError::MissingStatus,
                 required_insert_count: 1,
             })
         });
         assert!(matches!(
             read,
-            Poll::Ready(Err(DecodeFailure::Malformed(MalformedError::MissingStatus)))
+            Poll::Ready(Err(DecodeFailure::Malformed(
+                MalformedMessageError::MissingStatus
+            )))
         ));
         assert_eq!(tables.poll_instruction_octets(&cx), Poll::Ready(vec![0x84]));
         // One that required none is not.
         let read = tables.poll_decode(&mut closing, &cx, stream(2), |_| {
             Ok(Decoded::<()>::Malformed {
-                source: MalformedError::MissingStatus,
+                source: MalformedMessageError::MissingStatus,
                 required_insert_count: 0,
             })
         });

@@ -1,4 +1,4 @@
-use super::super::MalformedError;
+use super::super::MalformedMessageError;
 use super::super::test_support::decode_response_head;
 use super::super::test_support::{StaticError, fields, section};
 use super::encode_response_head;
@@ -8,7 +8,7 @@ use iku_semantics::status::{ParseStatusCodeError, StatusCode};
 
 const LIMIT: usize = 16384;
 
-fn malformed(lines: &[(&str, &str)]) -> MalformedError {
+fn malformed(lines: &[(&str, &str)]) -> MalformedMessageError {
     match decode_response_head(section(lines), LIMIT) {
         Err(StaticError::Malformed(source)) => source,
         other => panic!("expected a malformed response, got {other:?}"),
@@ -46,7 +46,10 @@ fn an_interim_response_is_read() {
 #[test]
 fn a_response_without_a_status_is_malformed() {
     let error = malformed(&[("x", "y")]);
-    assert!(matches!(error, MalformedError::MissingStatus), "{error:?}");
+    assert!(
+        matches!(error, MalformedMessageError::MissingStatus),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -56,7 +59,7 @@ fn a_status_that_is_not_three_digits_is_malformed() {
         assert!(
             matches!(
                 error,
-                MalformedError::InvalidStatus {
+                MalformedMessageError::InvalidStatus {
                     source: ParseStatusCodeError::NotThreeDigits
                 }
             ),
@@ -68,7 +71,7 @@ fn a_status_that_is_not_three_digits_is_malformed() {
         assert!(
             matches!(
                 error,
-                MalformedError::InvalidStatus {
+                MalformedMessageError::InvalidStatus {
                     source: ParseStatusCodeError::OutOfRange { .. }
                 }
             ),
@@ -84,7 +87,7 @@ fn a_request_pseudo_header_field_in_a_response_is_malformed() {
         assert!(
             matches!(
                 error,
-                MalformedError::RequestPseudoHeaderInResponse { line: 1 }
+                MalformedMessageError::RequestPseudoHeaderInResponse { line: 1 }
             ),
             "{name} {error:?}"
         );
@@ -95,12 +98,18 @@ fn a_request_pseudo_header_field_in_a_response_is_malformed() {
 fn an_unknown_or_repeated_pseudo_header_field_in_a_response_is_malformed() {
     let error = malformed(&[(":status", "200"), (":reason", "OK")]);
     assert!(
-        matches!(error, MalformedError::UnknownPseudoHeader { line: 1 }),
+        matches!(
+            error,
+            MalformedMessageError::UnknownPseudoHeader { line: 1 }
+        ),
         "{error:?}"
     );
     let error = malformed(&[(":status", "200"), (":status", "200")]);
     assert!(
-        matches!(error, MalformedError::DuplicatePseudoHeader { line: 1 }),
+        matches!(
+            error,
+            MalformedMessageError::DuplicatePseudoHeader { line: 1 }
+        ),
         "{error:?}"
     );
 }
@@ -109,7 +118,10 @@ fn an_unknown_or_repeated_pseudo_header_field_in_a_response_is_malformed() {
 fn a_pseudo_header_field_after_a_field_is_malformed() {
     let error = malformed(&[("x", "y"), (":status", "200")]);
     assert!(
-        matches!(error, MalformedError::PseudoHeaderAfterField { line: 1 }),
+        matches!(
+            error,
+            MalformedMessageError::PseudoHeaderAfterField { line: 1 }
+        ),
         "{error:?}"
     );
 }
@@ -118,17 +130,23 @@ fn a_pseudo_header_field_after_a_field_is_malformed() {
 fn a_response_with_fields_that_are_not_valid_is_malformed() {
     let error = malformed(&[(":status", "200"), ("X-Y", "z")]);
     assert!(
-        matches!(error, MalformedError::UppercaseFieldName { line: 1 }),
+        matches!(error, MalformedMessageError::UppercaseFieldName { line: 1 }),
         "{error:?}"
     );
     let error = malformed(&[(":status", "200"), ("x y", "z")]);
     assert!(
-        matches!(error, MalformedError::InvalidFieldName { line: 1, .. }),
+        matches!(
+            error,
+            MalformedMessageError::InvalidFieldName { line: 1, .. }
+        ),
         "{error:?}"
     );
     let error = malformed(&[(":status", "200"), ("x", "z\n")]);
     assert!(
-        matches!(error, MalformedError::InvalidFieldValue { line: 1, .. }),
+        matches!(
+            error,
+            MalformedMessageError::InvalidFieldValue { line: 1, .. }
+        ),
         "{error:?}"
     );
 }
@@ -146,7 +164,10 @@ fn connection_specific_fields_in_a_response_are_malformed() {
     ] {
         let error = malformed(&[(":status", "200"), (name, "trailers")]);
         assert!(
-            matches!(error, MalformedError::ConnectionSpecificField { line: 1 }),
+            matches!(
+                error,
+                MalformedMessageError::ConnectionSpecificField { line: 1 }
+            ),
             "{name} {error:?}"
         );
     }
@@ -156,7 +177,7 @@ fn connection_specific_fields_in_a_response_are_malformed() {
 fn a_content_length_that_is_not_valid_is_malformed() {
     let error = malformed(&[(":status", "200"), ("content-length", "1,2")]);
     assert!(
-        matches!(error, MalformedError::InvalidContentLength { .. }),
+        matches!(error, MalformedMessageError::InvalidContentLength { .. }),
         "{error:?}"
     );
     let wire = section(&[(":status", "200"), ("content-length", "7")]);

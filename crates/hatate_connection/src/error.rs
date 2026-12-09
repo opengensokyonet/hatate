@@ -10,8 +10,11 @@ use hatate_wire::{
 use hatate_wire_qpack::QpackErrorCode;
 use snafu::Snafu;
 
-pub use crate::qpack_table::{DecoderInstructionError, EncoderInstructionError};
 use crate::quic::{LayerEnd, StreamId};
+pub use crate::{
+    head::MalformedMessageError,
+    qpack_table::{DecoderInstructionError, EncoderInstructionError},
+};
 
 /// A critical stream, of which each endpoint opens one and the peer opens at
 /// most one ([RFC 9114 §6.2.1], [RFC 9204 §4.2]).
@@ -379,26 +382,6 @@ pub enum SendGoawayError {
         /// application has taken.
         accepted: StreamId,
     },
-}
-
-/// A message that breaks a rule of HTTP/3 that its field section shows
-/// ([RFC 9114 §4.1.2]): a field that is not valid or not allowed, a
-/// pseudo-header field that is missing, misplaced or repeated, a head that
-/// no request or response makes. The rule is in the source chain, for the
-/// log; the error of a stream that reads such a message tells
-/// the peer H3_MESSAGE_ERROR.
-///
-/// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
-#[derive(Debug, Snafu)]
-#[snafu(display("the message is malformed"))]
-pub struct MalformedMessageError {
-    source: crate::head::MalformedError,
-}
-
-impl MalformedMessageError {
-    pub(crate) const fn new(source: crate::head::MalformedError) -> Self {
-        Self { source }
-    }
 }
 
 /// A field section that QPACK cannot read with the state of this endpoint: its

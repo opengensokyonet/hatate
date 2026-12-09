@@ -5,7 +5,8 @@ use super::test_support::{
     StaticError, decode_request_head, decode_response_head, decode_trailers, fields, section,
 };
 use super::{
-    DecodeHeadError, MalformedError, encode_request_head, encode_response_head, encode_trailers,
+    DecodeHeadError, MalformedMessageError, encode_request_head, encode_response_head,
+    encode_trailers,
 };
 use alloc::vec;
 use bytes::{Bytes, BytesMut};
@@ -152,7 +153,10 @@ fn a_long_literal_is_too_large_and_not_a_failure_of_the_line() {
 fn a_malformed_message_is_not_a_failure_of_the_section() {
     let error = decode_response_head(section(&[("a", "b")]), LIMIT).unwrap_err();
     assert!(
-        matches!(error, StaticError::Malformed(MalformedError::MissingStatus)),
+        matches!(
+            error,
+            StaticError::Malformed(MalformedMessageError::MissingStatus)
+        ),
         "{error:?}"
     );
 }
