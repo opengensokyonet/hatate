@@ -1,23 +1,25 @@
 #![feature(impl_trait_in_assoc_type)]
 mod common;
 
-use common::{Flaky, PausingSink, Trickle, encoder_stream, next_encoder};
+use common::{Flaky, PausingSink, Trickle, encoder_stream, next_encoder, plain};
 use core::fmt::Debug;
 use hatate_qpack::{
     encoder_instruction::{
-        DecodeEncoderInstructionError as StartError, DecodeLiteralError,
+        DecodeEncoderInstructionError as StartError, DecodeLiteralError, Duplicate,
         EncodeEncoderInstructionError, EncoderInstruction as E, EncoderStream, EncoderStreamLimits,
+        SetDynamicTableCapacity,
     },
     instruction::WireLimitError,
     integer::{PrefixedField, PrefixedInt},
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::EncodeInto;
 use nitori_io::prelude::*;
 
 fn capacity_of<S, H>(instruction: &E<S, H>) -> Option<u64> {
     match instruction {
-        E::SetDynamicTableCapacity { capacity } => Some(capacity.value().get()),
+        E::SetDynamicTableCapacity(SetDynamicTableCapacity { capacity }) => {
+            Some(capacity.value.value().get())
+        }
         _ => None,
     }
 }
@@ -131,8 +133,8 @@ async fn walk<F: ReadChunk<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     for _ in 0..count {
         outcomes.push(match next_encoder(&mut stream, 64, 64).await {
             Ok(None) => "end",
-            Ok(Some(E::SetDynamicTableCapacity { .. })) => "capacity",
-            Ok(Some(E::Duplicate { .. })) => "duplicate",
+            Ok(Some(E::SetDynamicTableCapacity(SetDynamicTableCapacity { .. }))) => "capacity",
+            Ok(Some(E::Duplicate(Duplicate { .. }))) => "duplicate",
             Ok(Some(_)) => "insertion",
             Err(StartError::Interrupted) => "interrupted",
             Err(_) => "error",
@@ -181,7 +183,9 @@ async fn handed_back<F: ReadChunk<Metadata = ()>, A: ReceiverAccess<Family = F>>
 ) -> [&'static str; 4] {
     let mut stream = encoder_stream(io);
     let first = match next_encoder(&mut stream, 64, 64).await {
-        Ok(Some(E::Duplicate { index })) if index.value().get() == 2 => "duplicate",
+        Ok(Some(E::Duplicate(Duplicate { index }))) if index.value.value().get() == 2 => {
+            "duplicate"
+        }
         _ => "other",
     };
     let mut stream = encoder_stream(stream.into_io());
@@ -259,12 +263,12 @@ fn reject_impossible_insertions_at_the_first_decisive_octet() {
 /// (four), drops the write after `polls` pending polls, then writes
 /// Duplicate 0: whether that was written.
 #[call(sync)]
-async fn dropped_write<G: Write<Report = ()>>(
+async fn dropped_write<G: Write<(), Report = ()>>(
     io: &mut impl ReceiverAccess<Family = G>,
     polls: usize,
 ) -> bool
 where
-    <G as Write>::Error: Debug,
+    <G as Write<()>>::Error: Debug,
 {
     use core::{
         future::{Future, poll_fn},
@@ -274,8 +278,10 @@ where
     let mut writer = EncoderStream::new(io, EncoderStreamLimits::default());
     let capacity = PrefixedField::new::<5>(PrefixedInt::from(220u8), 1).unwrap();
     {
-        let first: E<&[u8], &[u8]> = E::SetDynamicTableCapacity { capacity };
-        let mut write = pin!(first.encode_into(&mut writer));
+        let first: E<&[u8], &[u8]> = E::SetDynamicTableCapacity(SetDynamicTableCapacity {
+            capacity: plain(capacity),
+        });
+        let mut write = pin!(writer.write_instruction(first));
         poll_fn(|cx| {
             for _ in 0..polls {
                 assert!(write.as_mut().poll(cx).is_pending());
@@ -284,10 +290,10 @@ where
         })
         .await;
     }
-    let second: E<&[u8], &[u8]> = E::Duplicate {
-        index: PrefixedField::shortest(PrefixedInt::ZERO),
-    };
-    match second.encode_into(&mut writer).await {
+    let second: E<&[u8], &[u8]> = E::Duplicate(Duplicate {
+        index: plain(PrefixedField::shortest(PrefixedInt::ZERO)),
+    });
+    match writer.write_instruction(second).await {
         Ok(_) => true,
         Err(EncodeEncoderInstructionError::Interrupted) => false,
         Err(other) => panic!("{other:?}"),

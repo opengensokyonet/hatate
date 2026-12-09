@@ -11,14 +11,16 @@
 //! insertion beyond them is QPACK_ENCODER_STREAM_ERROR (RFC 9204 §3.2.2).
 mod common;
 
-use common::{next_critical_decoder, next_critical_encoder, next_decoder, next_encoder, run};
-use hatate_qpack::{decoder_instruction::DecoderStream, encoder_instruction::EncoderStream};
+use common::{Collected, run, table_capacity};
+use hatate_qpack::{
+    decoder_instruction::{DecoderStream, DecoderStreamLimits},
+    encoder_instruction::{EncoderStream, EncoderStreamLimits},
+};
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use hatate_wire_qpack::{
     QpackErrorCode,
     stream::{QpackDecoderStream, QpackEncoderStream},
 };
-use nitori_call::ConstructedAccess;
 
 fn encoder_error() -> Option<ErrorCode> {
     Some(QpackErrorCode::EncoderStreamError.into())
@@ -36,23 +38,18 @@ fn closed() -> Option<ErrorCode> {
 /// code of the first failure.
 type Ended = Result<(), Option<ErrorCode>>;
 
-macro_rules! decoder_plain {
-    ($reader:ident, $wire:expr) => {
-        run(next_decoder(&mut $reader, $wire)).0
-    };
-}
-macro_rules! decoder_critical {
-    ($reader:ident, $wire:expr) => {
-        run(next_critical_decoder(&mut $reader, $wire)).0.map(Some)
-    };
-}
-
 /// Reads every instruction of a stream that is not critical within
 /// `max_wire` and `max_decoded`, until the stream ends or fails.
 fn encoder_plain(wire: &[u8], max_wire: usize, max_decoded: usize) -> Ended {
-    let mut reader = EncoderStream::new(ConstructedAccess::new(wire), Default::default());
+    let mut reader = EncoderStream::new(
+        wire,
+        EncoderStreamLimits {
+            max_wire_len: max_wire,
+            max_decoded_len: max_decoded,
+        },
+    );
     loop {
-        match run(next_encoder(&mut reader, max_wire, max_decoded)).0 {
+        match run(reader.next_instruction::<Collected, Vec<u8>, (), _>()).0 {
             Ok(Some(_)) => {}
             Ok(None) => break Ok(()),
             Err(error) => break Err(error.error_code()),
@@ -63,41 +60,41 @@ fn encoder_plain(wire: &[u8], max_wire: usize, max_decoded: usize) -> Ended {
 /// Reads every instruction of a critical encoder stream within the limits
 /// of a table of `capacity` octets, until the stream fails.
 fn encoder_critical(wire: &[u8], capacity: u64) -> Ended {
-    let mut reader = QpackEncoderStream::new(ConstructedAccess::new(wire));
+    let mut reader = QpackEncoderStream::new(wire);
+    reader.set_max_table_capacity(table_capacity(capacity));
     loop {
-        if let Err(error) = run(next_critical_encoder(&mut reader, capacity)).0 {
+        if let Err(error) = run(reader.next_instruction::<Collected, Vec<u8>, (), _>()).0 {
             break Err(error.error_code());
         }
     }
 }
 
-macro_rules! decoder_ended {
-    ($make:expr, $next:ident, $wire:expr) => {{
-        let mut reader = $make;
-        loop {
-            match $next!(reader, $wire) {
-                Ok(Some(_)) => {}
-                Ok(None) => break Ok(()),
-                Err(error) => break Err(error.error_code()),
-            }
-        }
-    }};
-}
-
 fn decoder_plain(wire: &[u8], max_wire: usize) -> Ended {
-    decoder_ended!(
-        DecoderStream::new(ConstructedAccess::new(wire), Default::default()),
-        decoder_plain,
-        max_wire
-    )
+    let mut reader = DecoderStream::new(
+        wire,
+        DecoderStreamLimits {
+            max_wire_len: max_wire,
+        },
+    );
+    loop {
+        match run(reader.next_instruction()).0 {
+            Ok(Some(_)) => {}
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error.error_code()),
+        }
+    }
 }
 
 fn decoder_critical(wire: &[u8], max_wire: usize) -> Ended {
-    decoder_ended!(
-        QpackDecoderStream::new(ConstructedAccess::new(wire)),
-        decoder_critical,
-        max_wire
-    )
+    let mut reader = QpackDecoderStream::new(wire);
+    reader.set_limits(DecoderStreamLimits {
+        max_wire_len: max_wire,
+    });
+    loop {
+        if let Err(error) = run(reader.next_instruction()).0 {
+            break Err(error.error_code());
+        }
+    }
 }
 
 /// An integer of a prefix of `first` that goes on for eleven continuation
@@ -228,22 +225,33 @@ fn an_abandoned_encoder_stream_has_no_code() {
     // An instruction that cannot be interpreted, then the next read: it is
     // Interrupted, on both kinds of stream.
     let wire = [0xff, 0x25, 0x00, 0x20];
-    let mut plain = EncoderStream::new(ConstructedAccess::new(&wire[..]), Default::default());
-    let first = run(next_encoder(&mut plain, 64, 64)).0.unwrap_err();
+    let mut plain = EncoderStream::new(
+        &wire[..],
+        EncoderStreamLimits {
+            max_wire_len: 64,
+            max_decoded_len: 64,
+        },
+    );
+    let first = run(plain.next_instruction::<Collected, Vec<u8>, (), _>())
+        .0
+        .unwrap_err();
     assert_eq!(first.error_code(), encoder_error());
     assert_eq!(
-        run(next_encoder(&mut plain, 64, 64))
+        run(plain.next_instruction::<Collected, Vec<u8>, (), _>())
             .0
             .err()
             .unwrap()
             .error_code(),
         None
     );
-    let mut critical = QpackEncoderStream::new(ConstructedAccess::new(&wire[..]));
-    let first = run(next_critical_encoder(&mut critical, 96)).0.unwrap_err();
+    let mut critical = QpackEncoderStream::new(&wire[..]);
+    critical.set_max_table_capacity(table_capacity(96));
+    let first = run(critical.next_instruction::<Collected, Vec<u8>, (), _>())
+        .0
+        .unwrap_err();
     assert_eq!(first.error_code(), encoder_error());
     assert_eq!(
-        run(next_critical_encoder(&mut critical, 96))
+        run(critical.next_instruction::<Collected, Vec<u8>, (), _>())
             .0
             .err()
             .unwrap()
@@ -301,19 +309,16 @@ fn a_limit_the_end_and_an_abandoned_decoder_stream_are_not_interpretation_failur
     assert_eq!(decoder(&[0x3f]), (Err(None), Err(closed())));
     assert_eq!(decoder(&[0x84, 0x7f, 0x80]), (Err(None), Err(closed())));
     // After a failure the stream is abandoned.
-    let mut plain = DecoderStream::new(ConstructedAccess::new(&[0x3f][..]), Default::default());
-    assert!(run(next_decoder(&mut plain, 16)).0.is_err());
+    let mut plain = DecoderStream::new(&[0x3f][..], DecoderStreamLimits { max_wire_len: 16 });
+    assert!(run(plain.next_instruction()).0.is_err());
     assert_eq!(
-        run(next_decoder(&mut plain, 16))
-            .0
-            .err()
-            .unwrap()
-            .error_code(),
+        run(plain.next_instruction()).0.err().unwrap().error_code(),
         None
     );
-    let mut critical = QpackDecoderStream::new(ConstructedAccess::new(&[0x00][..]));
+    let mut critical = QpackDecoderStream::new(&[0x00][..]);
+    critical.set_limits(DecoderStreamLimits { max_wire_len: 16 });
     assert_eq!(
-        run(next_critical_decoder(&mut critical, 16))
+        run(critical.next_instruction())
             .0
             .err()
             .unwrap()
@@ -321,7 +326,7 @@ fn a_limit_the_end_and_an_abandoned_decoder_stream_are_not_interpretation_failur
         decoder_error()
     );
     assert_eq!(
-        run(next_critical_decoder(&mut critical, 16))
+        run(critical.next_instruction())
             .0
             .err()
             .unwrap()

@@ -25,8 +25,8 @@ use crate::{
     Role,
     registry::{ClaimedValue, ClaimedValues, UnclaimedValueError, is_reserved},
 };
-use nitori_codec::EncodedLen;
-use nitori_io::calls::ReadValue;
+use nitori_codec::{EncodedLen, KnownLen, Widen, staged::MapIo};
+use nitori_io::Value;
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 use set::FrameKind;
 use snafu::Snafu;
@@ -463,39 +463,80 @@ impl<T: ClaimedValue> From<FrameType<T>> for VarInt {
 /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Frame<T, P, M = ()> {
-    r#type: ReadValue<VarIntField<T>, M>,
-    length: ReadValue<VarIntField<VarInt>, M>,
+    r#type: Value<VarIntField<T>, M>,
+    length: Value<VarIntField<VarInt>, M>,
     payload: P,
 }
 
-impl<T: Copy + Into<VarInt> + TryFrom<VarInt>, P: EncodedLen> Frame<T, P> {
+impl<T, P: MapIo, M> MapIo for Frame<T, P, M> {
+    type Io = P::Io;
+    type With<U> = Frame<T, P::With<U>, M>;
+
+    fn map_io<U>(self, f: impl FnOnce(Self::Io) -> U) -> Self::With<U> {
+        self.map_payload(|payload| payload.map_io(f))
+    }
+}
+
+impl<T, P> Frame<T, P>
+where
+    T: Copy + Into<VarInt> + TryFrom<VarInt>,
+    P: KnownLen<Length: Widen<u64>>,
+{
     /// The frame of type `r#type` with the payload `payload`, whose Length
     /// is the encoded length of the payload.
     ///
-    /// The Type and the Length are written at the shortest width; a frame
-    /// with longer encodings is one read from the wire.
+    /// The Type and the Length are written at the shortest width.
+    ///
+    /// # Errors
+    ///
+    /// [`NewFrameError`]: the type is one of HTTP/2, or the length exceeds
+    /// 2^62 - 1.
+    pub fn new(r#type: T, payload: P) -> Result<Self, NewFrameError<!>> {
+        check_send_type(r#type)?;
+        let length = payload.known_len().widen();
+        Self::with_measured_payload(r#type, payload, length)
+    }
+}
+
+impl<T, P> Frame<T, P>
+where
+    T: Copy + Into<VarInt> + TryFrom<VarInt>,
+    P: EncodedLen<Length: Widen<u64>>,
+{
+    /// The frame of type `r#type` with the payload `payload`, which may
+    /// wait to learn its encoded length.
+    ///
+    /// The Type and the Length are written at the shortest width.
     ///
     /// # Errors
     ///
     /// [`NewFrameError`]: the type is one of HTTP/2, the payload cannot tell
     /// its length, or the length exceeds 2^62 - 1.
-    pub async fn new(r#type: T, mut payload: P) -> Result<Self, NewFrameError<P::LengthError>> {
-        if let Some(frame_type) = Http2FrameType::of(r#type.into()) {
-            return Err(NewFrameError::Http2Type {
-                source: Http2FrameTypeError::new(frame_type),
-            });
-        }
+    pub async fn new_async(
+        r#type: T,
+        mut payload: P,
+    ) -> Result<Self, NewFrameError<P::LengthError>> {
+        check_send_type(r#type)?;
         let length = payload
             .encoded_len()
             .await
-            .map_err(|source| NewFrameError::Length { source })?;
+            .map_err(|source| NewFrameError::Length { source })?
+            .widen();
+        Self::with_measured_payload(r#type, payload, length)
+    }
+
+    fn with_measured_payload<E>(
+        r#type: T,
+        payload: P,
+        length: u64,
+    ) -> Result<Self, NewFrameError<E>> {
         let length = VarInt::new(length).map_err(|_| NewFrameError::TooLong { length })?;
         Ok(Self {
-            r#type: ReadValue {
+            r#type: Value {
                 value: VarIntField::shortest(r#type),
                 metadata: (),
             },
-            length: ReadValue {
+            length: Value {
                 value: VarIntField::shortest(length),
                 metadata: (),
             },
@@ -504,7 +545,16 @@ impl<T: Copy + Into<VarInt> + TryFrom<VarInt>, P: EncodedLen> Frame<T, P> {
     }
 }
 
-/// Failures of [`Frame::new`].
+fn check_send_type<T: Into<VarInt>, E>(r#type: T) -> Result<(), NewFrameError<E>> {
+    if let Some(frame_type) = Http2FrameType::of(r#type.into()) {
+        return Err(NewFrameError::Http2Type {
+            source: Http2FrameTypeError::new(frame_type),
+        });
+    }
+    Ok(())
+}
+
+/// Failures of [`Frame::new`] and [`Frame::new_async`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
 #[snafu(module)]
 pub enum NewFrameError<E> {
@@ -532,8 +582,8 @@ pub enum NewFrameError<E> {
 impl<T, P, M> Frame<T, P, M> {
     /// The frame of the Type and Length read from the wire, with `payload`.
     pub(crate) const fn from_parts(
-        r#type: ReadValue<VarIntField<T>, M>,
-        length: ReadValue<VarIntField<VarInt>, M>,
+        r#type: Value<VarIntField<T>, M>,
+        length: Value<VarIntField<VarInt>, M>,
         payload: P,
     ) -> Self {
         Self {

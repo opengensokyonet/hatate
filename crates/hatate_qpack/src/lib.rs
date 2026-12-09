@@ -34,6 +34,8 @@ pub mod field_line;
 pub mod huffman;
 pub mod instruction;
 pub mod integer;
+#[doc(hidden)]
+pub mod progress;
 pub mod static_section;
 pub mod static_table;
 pub mod string_literal;

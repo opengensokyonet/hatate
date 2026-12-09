@@ -21,7 +21,6 @@
 #![feature(impl_trait_in_assoc_type)]
 use bytes::BufMut;
 use core::{
-    convert::Infallible,
     future::Future,
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
@@ -39,7 +38,7 @@ use hatate_wire::{
     },
 };
 use libfuzzer_sys::fuzz_target;
-use nitori_call::{AsAccess, ReceiverAccess, call};
+use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{payload::Buffered, prelude::*};
 use nitori_io::{Min, Read, Skip, Write, adapters::ReadSkip, prelude::*};
 
@@ -76,7 +75,7 @@ impl Arrival<'_> {
 nitori_call::family_receiver!(impl ['a] for Arrival<'a>);
 
 impl Read for Arrival<'_> {
-    type Error = Infallible;
+    type Error = !;
     type Metadata = ();
     fn poll_read<'visit, B: BufMut + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
@@ -196,7 +195,7 @@ fn next_failure<E: ErrorCodeOf<ErrorCode>>(error: &NextFrameError<E>) -> Failure
 }
 
 /// Reads at most `take` bytes from `io`, stopping at EOF.
-async fn read_some<A: AsAccess<Family: Read<Metadata = ()>>>(
+async fn read_some<A: ReceiverAccess<Family: Read<Metadata = ()>>>(
     io: &mut A,
     take: usize,
 ) -> Result<Vec<u8>, <A::Family as Read>::Error> {
@@ -205,7 +204,6 @@ async fn read_some<A: AsAccess<Family: Read<Metadata = ()>>>(
     while bytes.len() < take {
         let want = Ord::min(take - bytes.len(), buffer.len());
         let count = io
-            .access()
             .read(&mut &mut buffer[..want])
             .await?
             .map_or(0, |segment| segment.count.get());
@@ -277,10 +275,8 @@ async fn frames_of<I, B>(
     known: bool,
 ) -> Outcome
 where
-    I: ReceiverAccess<
-        Family: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
-    >,
-    B: ReceiverAccess<Family: Write<Error = Infallible, Report = ()>>,
+    I: ReceiverAccess<Family: Skip<Count = usize, Metadata = ()> + Read<Error = !, Metadata = ()>>,
+    B: ReceiverAccess<Family: Write<(), Error = !, Report = ()>>,
 {
     match kind & 3 {
         1 => walk!(io, ControlStreamKind, role, take, known, out),
@@ -292,8 +288,8 @@ where
 /// [`frames_of`] on a host that skips by itself.
 #[call(sync)]
 async fn native<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
-    W: Write<Error = Infallible, Report = ()>,
+    F: Skip<Count = usize, Metadata = ()> + Read<Error = !, Metadata = ()>,
+    W: Write<(), Error = !, Report = ()>,
 >(
     io: &mut impl ReceiverAccess<Family = F>,
     out: &mut impl ReceiverAccess<Family = W>,
@@ -307,10 +303,7 @@ async fn native<
 
 /// [`frames_of`] on a host that only reads, made to skip by [`ReadSkip`].
 #[call(sync)]
-async fn by_reading<
-    F: Read<Error = Infallible, Metadata = ()>,
-    W: Write<Error = Infallible, Report = ()>,
->(
+async fn by_reading<F: Read<Error = !, Metadata = ()>, W: Write<(), Error = !, Report = ()>>(
     io: &mut impl ReceiverAccess<Family = F>,
     out: &mut impl ReceiverAccess<Family = W>,
     kind: u8,
@@ -318,7 +311,7 @@ async fn by_reading<
     take: usize,
     known: bool,
 ) -> Outcome {
-    let mut skipping = io.compose(ReadSkip);
+    let mut skipping = ReadSkip::new(io);
     frames_of(&mut skipping, out, kind, role, take, known).await
 }
 

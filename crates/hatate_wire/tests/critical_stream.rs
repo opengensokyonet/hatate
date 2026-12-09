@@ -8,7 +8,6 @@ mod common;
 use bytes::{BufMut, Bytes};
 use common::{Boom, Broken, ReadOnly, next_critical_decoder, next_critical_encoder, run};
 use core::{
-    convert::Infallible,
     num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll},
@@ -23,8 +22,10 @@ use hatate_wire::{
         set::{Settings, SettingsOf},
     },
     stream::{
-        FrameStream, ReceivedStream, class::ServerInitiatedUnidirectional,
-        codec::read_unidirectional_stream, http3::Http3UnidirectionalStream,
+        FrameStream, ReceivedStream,
+        class::ServerInitiatedUnidirectional,
+        codec::{ReadUnidirectionalStreamError, ReceivedUnidirectionalStream},
+        http3::Http3UnidirectionalStream,
         kind::RequestStreamKind,
     },
 };
@@ -32,7 +33,8 @@ use hatate_wire_qpack::stream::{
     CriticalStream, CriticalStreamError, QpackDecoderStream, QpackEncoderStream,
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_io::{Read, ReadChunk, Skip, calls::ReadValue, prelude::*};
+use nitori_codec::DecodeFrom;
+use nitori_io::{Value, prelude::*};
 use sakuya_var_int::VarIntField;
 
 type Parts = HList![Part];
@@ -104,7 +106,7 @@ impl Skip for Failing {
 async fn read_to_failure<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> (Vec<u8>, CriticalStreamError<F::Error>) {
-    let mut critical = io.compose(CriticalStream);
+    let mut critical = CriticalStream::new(io);
     let mut got = Vec::new();
     loop {
         let mut buffer = [0; 4];
@@ -125,7 +127,7 @@ async fn read_chunks_to_failure<F: ReadChunk<Metadata = ()>, A: ReceiverAccess<F
 where
     <F as ReadChunk>::Chunk: AsRef<[u8]>,
 {
-    let mut critical = io.compose(CriticalStream);
+    let mut critical = CriticalStream::new(io);
     let mut got = Vec::new();
     loop {
         match critical.read_chunk(NonZeroUsize::new(3).unwrap()).await {
@@ -141,7 +143,7 @@ where
 async fn skip_to_failure<F: Skip<Count = usize, Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> (usize, CriticalStreamError<F::Error>) {
-    let mut critical = io.compose(CriticalStream);
+    let mut critical = CriticalStream::new(io);
     let mut skipped = 0;
     loop {
         match critical.skip(3usize).await {
@@ -190,13 +192,15 @@ fn a_critical_stream_that_ends_is_closed_on_every_path() {
 /// Reads a little by each path, none of it to the end.
 #[call(sync)]
 async fn read_before_the_end<
-    F: ReadChunk<Chunk = &'static [u8], Error = Infallible, Metadata = ()>
-        + Skip<Count = usize, Metadata = ()>,
+    F: ReadChunk<Chunk = &'static [u8], Error = !, Metadata = ()>
+        + Skip<Count = usize, Metadata = ()>
+        + AtEnd<RemainderError = !>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
 ) -> (usize, Vec<u8>, usize, usize) {
-    let mut critical = io.compose(CriticalStream);
+    let mut critical = CriticalStream::new(io);
+    assert!(!critical.at_end().await.unwrap());
     let mut buffer = [0; 3];
     let first = critical
         .read(&mut &mut buffer[..])
@@ -218,6 +222,10 @@ async fn read_before_the_end<
         .unwrap()
         .map_or(0, |segment| segment.count.get());
     assert_eq!(rest[..last], [7]);
+    assert!(matches!(
+        critical.at_end().await,
+        Err(CriticalStreamError::Closed)
+    ));
     (first, chunk.to_vec(), skipped, last)
 }
 
@@ -236,7 +244,7 @@ fn a_critical_stream_that_has_not_ended_reads_as_it_is() {
 async fn read_nothing<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> Option<usize> {
-    let mut critical = io.compose(CriticalStream);
+    let mut critical = CriticalStream::new(io);
     critical
         .read(&mut &mut [0u8; 0][..])
         .await
@@ -297,19 +305,24 @@ enum Then {
 /// frame cannot be read, else of the failure of `then`.
 #[call(sync)]
 async fn control_failure<
-    F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = !, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
     then: Then,
 ) -> Option<ErrorCode> {
-    let stream =
-        match read_unidirectional_stream::<Parts, ServerInitiatedUnidirectional, _, ()>(&mut *io)
-            .await
-        {
-            Ok(stream) => stream.expect("a type"),
-            Err(error) => return error.error_code(),
-        };
+    let stream = match ReceivedUnidirectionalStream::<
+        Parts,
+        ServerInitiatedUnidirectional,
+        _,
+        (),
+    >::decode_from(&mut *io)
+    .await
+    {
+        Ok(stream) => stream,
+        Err(ReadUnidirectionalStreamError::EndedBeforeType) => panic!("a type"),
+        Err(error) => return error.error_code(),
+    };
     let ReceivedStream::Known(known) = stream.transpose() else {
         panic!("not a stream of a part");
     };
@@ -340,7 +353,7 @@ async fn control_failure<
                 if let Then::Goaway = then {
                     match frame
                         .payload()
-                        .decode_to_end::<ReadValue<VarIntField<GoawayId>, ()>, _>()
+                        .decode_to_end::<Value<VarIntField<GoawayId>, ()>, _>()
                         .await
                     {
                         Ok(_) => panic!("a whole GOAWAY"),
@@ -537,7 +550,7 @@ fn the_encoder_stream_ending_in_a_value_is_closed() {
 /// Reads the decoder stream's instructions until one fails.
 #[call(sync)]
 async fn decoder_failure<
-    F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = !, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -585,7 +598,7 @@ fn the_decoder_stream_ending_is_closed_at_a_boundary_and_inside_a_number() {
 /// `count` frames, or the code of the failure.
 #[call(sync)]
 async fn request_ends<
-    F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = !, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -608,18 +621,23 @@ async fn request_ends<
 
 #[call(sync)]
 async fn push_ends<
-    F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = !, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
 ) -> Result<usize, Option<ErrorCode>> {
-    let stream =
-        match read_unidirectional_stream::<Parts, ServerInitiatedUnidirectional, _, ()>(&mut *io)
-            .await
-        {
-            Ok(stream) => stream.expect("a type"),
-            Err(error) => return Err(error.error_code()),
-        };
+    let stream = match ReceivedUnidirectionalStream::<
+        Parts,
+        ServerInitiatedUnidirectional,
+        _,
+        (),
+    >::decode_from(&mut *io)
+    .await
+    {
+        Ok(stream) => stream,
+        Err(ReadUnidirectionalStreamError::EndedBeforeType) => panic!("a type"),
+        Err(error) => return Err(error.error_code()),
+    };
     let ReceivedStream::Known(known) = stream.transpose() else {
         panic!("not a stream of a part");
     };

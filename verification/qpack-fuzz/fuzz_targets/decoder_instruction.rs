@@ -7,14 +7,13 @@ use core::num::NonZeroU64;
 use hatate_qpack::{
     decoder_instruction::{
         DecodeDecoderInstructionError, DecoderInstruction as D, DecoderStream, DecoderStreamLimits,
-        Increment, StreamId,
+        Increment, InsertCountIncrement, SectionAcknowledgment, StreamCancellation, StreamId,
     },
     integer::{self, PrefixedField},
 };
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, EncodeInto};
-use nitori_io::{Read, Write, calls::ReadValue};
+use nitori_io::{Read, Value, Write};
 
 /// One instruction from a fresh stream; after a failure the same stream must
 /// report the interruption, unless nothing was read: a failure before the
@@ -25,18 +24,18 @@ async fn read_one<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     max_wire_len: usize,
 ) -> Result<Option<D>, ()> {
     let mut stream = DecoderStream::new(io, DecoderStreamLimits { max_wire_len });
-    match Option::<ReadValue<D, ()>>::decode_from(&mut stream).await {
-        Ok(instruction) => Ok(instruction.map(|read| read.value)),
+    match stream.next_instruction::<(), _>().await {
+        Ok(instruction) => Ok(instruction),
         Err(DecodeDecoderInstructionError::Prefix { .. }) => {
             assert!(matches!(
-                Option::<ReadValue<D, ()>>::decode_from(&mut stream).await,
+                stream.next_instruction::<(), _>().await,
                 Err(DecodeDecoderInstructionError::Prefix { .. })
             ));
             Err(())
         }
         Err(_) => {
             assert!(matches!(
-                Option::<ReadValue<D, ()>>::decode_from(&mut stream).await,
+                stream.next_instruction::<(), _>().await,
                 Err(DecodeDecoderInstructionError::Interrupted)
             ));
             Err(())
@@ -46,13 +45,13 @@ async fn read_one<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
 
 /// Writes one instruction to a fresh stream within `max_wire_len`.
 #[call(sync)]
-async fn write_one<G: Write<Report = ()>, A: ReceiverAccess<Family = G>>(
+async fn write_one<G: Write<(), Report = ()>, A: ReceiverAccess<Family = G>>(
     io: &mut A,
     instruction: D,
     max_wire_len: usize,
 ) -> bool {
     let mut stream = DecoderStream::new(io, DecoderStreamLimits { max_wire_len });
-    instruction.encode_into(&mut stream).await.is_ok()
+    stream.write_instruction(instruction).await.is_ok()
 }
 
 fn reference(first: u8, rest: &mut &[u8]) -> Option<D> {
@@ -60,23 +59,32 @@ fn reference(first: u8, rest: &mut &[u8]) -> Option<D> {
         0x80..=0xff => {
             let field = integer::read::<7>(first, rest).ok()?;
             let id = StreamId::try_from(field.value().get()).ok()?;
-            Some(D::SectionAcknowledgment {
-                stream_id: PrefixedField::new::<7>(id, field.padding()).unwrap(),
-            })
+            Some(D::SectionAcknowledgment(SectionAcknowledgment {
+                stream_id: Value {
+                    value: PrefixedField::new::<7>(id, field.padding()).unwrap(),
+                    metadata: (),
+                },
+            }))
         }
         0x40..=0x7f => {
             let field = integer::read::<6>(first, rest).ok()?;
             let id = StreamId::try_from(field.value().get()).ok()?;
-            Some(D::StreamCancellation {
-                stream_id: PrefixedField::new::<6>(id, field.padding()).unwrap(),
-            })
+            Some(D::StreamCancellation(StreamCancellation {
+                stream_id: Value {
+                    value: PrefixedField::new::<6>(id, field.padding()).unwrap(),
+                    metadata: (),
+                },
+            }))
         }
         _ => {
             let field = integer::read::<6>(first, rest).ok()?;
             let increment = Increment::new(NonZeroU64::new(field.value().get())?);
-            Some(D::InsertCountIncrement {
-                increment: PrefixedField::new::<6>(increment, field.padding()).unwrap(),
-            })
+            Some(D::InsertCountIncrement(InsertCountIncrement {
+                increment: Value {
+                    value: PrefixedField::new::<6>(increment, field.padding()).unwrap(),
+                    metadata: (),
+                },
+            }))
         }
     }
 }

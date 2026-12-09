@@ -1,16 +1,19 @@
 //! Shared limits and stream operations for QPACK instructions.
 use bytes::Buf;
 use core::ops::ControlFlow;
-use nitori_call::{Composed, ReceiverAccess};
+use nitori_call::ReceiverAccess;
 use nitori_io::{
-    Combine, Write,
-    adapters::WriteLimit,
+    Combine, Read, Value, Write,
+    adapters::{MergedMetadata, WriteLimit},
     calls::{ReadArrayError, WriteAllError},
     prelude::*,
 };
 use snafu::{ResultExt, Snafu};
 
-use crate::integer::{self, PrefixedField};
+use crate::{
+    integer::{self, PrefixedField},
+    progress::{Progress, TrackProgress},
+};
 
 /// An instruction would cross the wire-size limit of its stream.
 #[derive(Debug, PartialEq, Eq, Snafu)]
@@ -82,10 +85,27 @@ pub enum OctetError<E> {
 }
 
 impl<E> OctetError<E> {
-    /// Whether the stream ended cleanly before this octet, with nothing of it
-    /// read: at an instruction boundary, the end of the stream.
+    /// Whether the stream ended cleanly before the first octet was read.
     pub(crate) fn ended_before_first_octet(&self) -> bool {
         matches!(self, Self::Read { source: ReadArrayError::Incomplete { source } } if source.completed() == 0)
+    }
+}
+
+/// Reads a first octet and the metadata that belongs to its field.
+pub(crate) async fn first_octet<F, M>(
+    io: &mut impl ReceiverAccess<Family = F>,
+    budget: &mut WireBudget,
+) -> Result<Option<Value<u8, M>>, OctetError<F::Error>>
+where
+    F: Read<Metadata = M>,
+    M: Combine,
+{
+    let mut metadata = M::default();
+    let mut source = MergedMetadata::borrowing(io, &mut metadata);
+    match octet(&mut source, budget).await {
+        Ok(value) => Ok(Some(Value { value, metadata })),
+        Err(error) if error.ended_before_first_octet() => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -186,88 +206,110 @@ impl<E> NumberError<E> {
 /// A read is inside an instruction from its first octet on. A write is
 /// inside one once the stream has accepted an octet of it.
 #[derive(Debug)]
-pub(crate) struct Position {
-    state: State,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
+pub(crate) enum InstructionProgress {
     /// At an instruction boundary.
     Boundary,
-    /// Inside an instruction that was not finished, or one that failed.
-    Interrupted,
-    /// Writing an instruction of `length` octets, or a write of one that
-    /// ended before it finished. The octets the stream has not accepted yet
-    /// are counted down in `unwritten`, the composition state of the sink
-    /// the instruction is written to, which outlives a write that is dropped.
-    Writing {
-        length: usize,
-        unwritten: WriteLimit,
-    },
+    /// At least one octet has moved and the instruction is unfinished.
+    Inside,
 }
 
-impl Position {
-    pub(crate) const fn new() -> Self {
-        Self {
-            state: State::Boundary,
-        }
-    }
-
-    /// Settle a write that ended without finishing: at the boundary if the
-    /// stream accepted none of its octets, interrupted otherwise.
-    pub(crate) fn settle(&mut self) {
-        if let State::Writing { length, unwritten } = self.state {
-            self.state = if unwritten.0 == length {
-                State::Boundary
-            } else {
-                State::Interrupted
-            };
-        }
-    }
-
-    /// Whether the stream is at an instruction boundary, after settling a
-    /// write that was dropped.
-    pub(crate) fn at_boundary(&mut self) -> bool {
-        self.settle();
-        self.state == State::Boundary
-    }
-
-    /// Enter an instruction being read.
-    pub(crate) fn interrupt(&mut self) {
-        self.state = State::Interrupted;
-    }
-
-    /// Return to the boundary after a whole instruction.
-    pub(crate) fn finish(&mut self) {
-        self.state = State::Boundary;
-    }
-
-    /// Start writing an instruction of `length` octets; gives the count of
-    /// its octets not written yet, to write it with.
-    pub(crate) fn begin_write(&mut self, length: usize) -> &mut WriteLimit {
-        self.state = State::Writing {
-            length,
-            unwritten: WriteLimit(length),
-        };
-        match &mut self.state {
-            State::Writing { unwritten, .. } => unwritten,
-            // invariant: the state was set to writing just above.
-            State::Boundary | State::Interrupted => unreachable!("the state is writing"),
-        }
+impl TrackProgress for InstructionProgress {
+    fn progressed(&mut self) {
+        *self = Self::Inside;
     }
 }
 
 /// The sink an instruction is written into: the stream's access, held to the
 /// octets of the instruction not written yet.
-pub(crate) type Sink<'a, A> = Composed<&'a mut A, &'a mut WriteLimit>;
+pub(crate) type Sink<'a, A> = WriteLimit<&'a mut A, &'a mut usize>;
 
 /// Writes `bytes` whole into the stream's access, counting them off
 /// `unwritten`.
-pub(crate) async fn put<A: ReceiverAccess<Family: Write<Report: Combine>>>(
+pub(crate) async fn put<A, O>(
     io: &mut A,
-    unwritten: &mut WriteLimit,
+    unwritten: &mut usize,
+    progress: &mut InstructionProgress,
     bytes: impl Buf,
-) -> Result<<A::Family as Write>::Report, WriteAllError<<A::Family as Write>::Error>> {
-    let mut sink: Sink<'_, A> = Composed::new(io, unwritten);
-    sink.write_all(bytes).await
+    options: O,
+) -> Result<<A::Family as Write<O>>::Report, WriteAllError<<A::Family as Write<O>>::Error>>
+where
+    A: ReceiverAccess<Family: Write<O, Report: Combine>>,
+{
+    WriteLimit::borrowing(Progress::borrowing(io, progress), unwritten)
+        .write_all(bytes, options)
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OctetError;
+    use crate::{
+        decoder_instruction::{DecodeDecoderInstructionError, DecoderStream, DecoderStreamLimits},
+        encoder_instruction::{DecodeEncoderInstructionError, EncoderStream, EncoderStreamLimits},
+        string_literal::CopiedBytes,
+    };
+    use alloc::vec::Vec;
+    use nitori_call::__private::run_sync;
+
+    #[test]
+    fn zero_wire_budget_is_checked_before_eof() {
+        let input: &[u8] = &[];
+        let mut encoder = EncoderStream::new(
+            input,
+            EncoderStreamLimits {
+                max_wire_len: 0,
+                max_decoded_len: 0,
+            },
+        );
+        assert!(matches!(
+            run_sync(encoder.next_instruction::<CopiedBytes, Vec<u8>, (), _>()),
+            Err(DecodeEncoderInstructionError::Prefix {
+                source: OctetError::WireLimit { .. },
+            })
+        ));
+        encoder.set_limits(EncoderStreamLimits::default());
+        assert!(
+            run_sync(encoder.next_instruction::<CopiedBytes, Vec<u8>, (), _>())
+                .unwrap()
+                .is_none()
+        );
+
+        let mut decoder = DecoderStream::new(input, DecoderStreamLimits { max_wire_len: 0 });
+        assert!(matches!(
+            run_sync(decoder.next_instruction()),
+            Err(DecodeDecoderInstructionError::Prefix {
+                source: OctetError::WireLimit { .. },
+            })
+        ));
+        decoder.set_limits(DecoderStreamLimits::default());
+        assert!(run_sync(decoder.next_instruction()).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_interrupted_instruction_takes_precedence_over_eof() {
+        let mut encoder = EncoderStream::new(
+            &b"\xc0\x02x"[..],
+            EncoderStreamLimits::for_table_capacity(64),
+        );
+        assert!(matches!(
+            run_sync(encoder.next_instruction::<CopiedBytes, Vec<u8>, (), _>()),
+            Err(DecodeEncoderInstructionError::Value { .. })
+        ));
+        assert!(matches!(
+            run_sync(encoder.next_instruction::<CopiedBytes, Vec<u8>, (), _>()),
+            Err(DecodeEncoderInstructionError::Interrupted)
+        ));
+        assert!(encoder.into_io().is_empty());
+
+        let mut decoder = DecoderStream::new(&b"\xff"[..], DecoderStreamLimits::default());
+        assert!(matches!(
+            run_sync(decoder.next_instruction()),
+            Err(DecodeDecoderInstructionError::AcknowledgmentNumber { .. })
+        ));
+        assert!(matches!(
+            run_sync(decoder.next_instruction()),
+            Err(DecodeDecoderInstructionError::Interrupted)
+        ));
+        assert!(decoder.into_io().is_empty());
+    }
 }

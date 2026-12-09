@@ -37,14 +37,41 @@ fn length_padding_is_checked_at_the_given_width() {
 fn a_failing_encoded_len_is_reported() {
     struct Unknown;
     impl EncodedLen for Unknown {
+        type Length = u64;
         type LengthError = &'static str;
         async fn encoded_len(&mut self) -> Result<u64, &'static str> {
             Err("reset")
         }
     }
     assert!(matches!(
-        now(StringLiteral::<Unknown, Vec<u8>>::raw(Unknown)),
+        now(StringLiteral::<Unknown, Vec<u8>>::raw_async(Unknown)),
         Err(LiteralLengthError::Length { source: "reset" })
+    ));
+}
+
+#[test]
+fn a_raw_length_beyond_the_prefixed_integer_range_is_reported_without_truncation() {
+    struct Oversized(u128);
+    impl EncodedLen for Oversized {
+        type Length = u128;
+        type LengthError = !;
+        async fn encoded_len(&mut self) -> Result<u128, !> {
+            Ok(self.known_len())
+        }
+    }
+    impl KnownLen for Oversized {
+        fn known_len(&self) -> u128 {
+            self.0
+        }
+    }
+    let length = u128::from(u64::MAX) + 1;
+    assert!(matches!(
+        StringLiteral::<_, Vec<u8>>::raw(Oversized(length)),
+        Err(LiteralLengthError::TooLong { length: actual }) if actual == length
+    ));
+    assert!(matches!(
+        now(StringLiteral::<_, Vec<u8>>::raw_async(Oversized(length))),
+        Err(LiteralLengthError::TooLong { length: actual }) if actual == length
     ));
 }
 

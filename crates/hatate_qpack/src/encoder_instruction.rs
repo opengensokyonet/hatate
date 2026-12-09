@@ -1,13 +1,12 @@
 //! Instructions sent on the QPACK encoder stream (RFC 9204 §4.3).
 //!
 //! An [`EncoderInstruction`] is the same type whether it was read or is to be
-//! written. Inside a `nitori_call` operation, keep an [`EncoderStream`] over
-//! the current access, made at an instruction boundary with its
-//! [`EncoderStreamLimits`]. Decode the next instruction from it as an
-//! `Option<ReadValue<EncoderInstruction<S, H>, M>>`: the instruction is read
-//! whole before it is handed over, with the merged metadata `M` of all of its
-//! octets. Encode an instruction into it to write it: the stream checks the
-//! instruction against its limits before it writes the first octet.
+//! written. An [`EncoderStream`] holds a receiver or the current access
+//! within a call, starting at an instruction boundary with its
+//! [`EncoderStreamLimits`]. [`EncoderStream::next_instruction`] reads an
+//! `Option<EncoderInstruction<S, H, M>>` with the merged metadata of each
+//! field. [`EncoderStream::write_instruction`] writes an instruction with
+//! each field's options, after checking it against the stream's limits.
 //!
 //! Every integer and literal keeps the details of its encoding: an
 //! instruction read and written back yields the octets it was read from.
@@ -26,29 +25,30 @@
 //! # #![feature(impl_trait_in_assoc_type)]
 //! use bytes::{Bytes, BytesMut};
 //! use core::fmt::Debug;
-//! use hatate_qpack::encoder_instruction::{
-//!     EncoderInstruction, EncoderStream, EncoderStreamLimits,
-//! };
+//! use hatate_qpack::encoder_instruction::{EncoderStream, EncoderStreamLimits};
 //! use hatate_qpack::string_literal::JoinedBytes;
 //! use nitori_call::{ReceiverAccess, call};
-//! use nitori_codec::{DecodeFrom, EncodeInto};
-//! use nitori_io::{calls::ReadValue, prelude::*};
+//! use nitori_io::{Read, ReadChunk, Write};
 //!
-//! /// Reads each instruction of `input` and writes it to `output`.
 //! #[call(sync)]
-//! async fn relay<F: ReadChunk<Chunk = Bytes, Metadata = ()>, G: Write<Report = ()>>(
+//! async fn relay<F, G>(
 //!     input: &mut impl ReceiverAccess<Family = F>,
 //!     output: &mut impl ReceiverAccess<Family = G>,
 //! ) where
-//!     F::Error: Debug,
-//!     G::Error: Debug,
+//!     F: ReadChunk<Chunk = Bytes, Metadata = ()>,
+//!     G: Write<(), Report = ()>,
+//!     <F as Read>::Error: Debug,
+//!     <G as Write<()>>::Error: Debug,
 //! {
 //!     let limits = EncoderStreamLimits::for_table_capacity(220);
 //!     let mut reader = EncoderStream::new(input, limits);
 //!     let mut writer = EncoderStream::new(output, limits);
-//!     type Next = Option<ReadValue<EncoderInstruction<JoinedBytes, BytesMut>, ()>>;
-//!     while let Some(read) = Next::decode_from(&mut reader).await.unwrap() {
-//!         read.value.encode_into(&mut writer).await.unwrap();
+//!     while let Some(instruction) = reader
+//!         .next_instruction::<JoinedBytes, BytesMut, _, _>()
+//!         .await
+//!         .unwrap()
+//!     {
+//!         writer.write_instruction(instruction).await.unwrap();
 //!     }
 //! }
 //!
@@ -59,111 +59,63 @@
 //! hosts.sync_relay_unpin();
 //! assert_eq!(hosts.1, wire);
 //! ```
-mod read;
-mod write;
+mod duplicate;
+mod insert_with_literal_name;
+mod insert_with_name_reference;
+mod literal;
+mod set_dynamic_table_capacity;
+mod stream;
 
-pub use read::{DecodeEncoderInstructionError, DecodeLiteralError, DecodedLengthError};
-pub use write::{EncodeEncoderInstructionError, EncoderInstructionOutput, ShortPayloadError};
-
-use crate::{
-    instruction::Position,
-    integer::{self, PrefixedField},
-    static_table,
-    string_literal::StringLiteral,
+pub use duplicate::Duplicate;
+pub use insert_with_literal_name::InsertWithLiteralName;
+pub use insert_with_name_reference::{InsertWithNameReference, NameReference};
+pub use literal::{DecodeLiteralError, DecodedLengthError, ShortPayloadError};
+pub use set_dynamic_table_capacity::SetDynamicTableCapacity;
+pub use stream::{
+    DecodeEncoderInstructionError, EncodeEncoderInstructionError, EncoderInstructionOutput,
+    NextEncoderInstruction, WriteEncoderInstruction,
 };
+
+use crate::{instruction::InstructionProgress, integer};
 use bytes::Bytes;
 
-/// An encoder-stream name reference. Relative index zero refers to the most
-/// recent insertion when the instruction is applied (RFC 9204 §3.2.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NameReference {
-    /// A known static table entry.
-    Static {
-        /// The entry, with the padding of its encoding.
-        index: PrefixedField<static_table::Index>,
-    },
-    /// A dynamic entry in encoder-stream coordinates.
-    Relative {
-        /// The relative index, with the padding of its encoding.
-        index: PrefixedField,
-    },
-}
-
-/// One encoder instruction (RFC 9204 §4.3): what is read from an encoder
-/// stream and what is written to one.
+/// One encoder instruction (RFC 9204 §4.3). Its fields carry metadata
+/// when read and provide write options when written.
 ///
 /// A raw literal holds its octets in `S`, a Huffman literal its decoded
-/// octets in `H` ([`StringLiteral`]). The literals' lengths were fixed when
-/// they were constructed, so the instruction knows its size on the wire.
+/// octets in `H` ([`StringLiteral`](crate::string_literal::StringLiteral)).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EncoderInstruction<S = Bytes, H = Bytes> {
+pub enum EncoderInstruction<S = Bytes, H = Bytes, M = ()> {
     /// Set Dynamic Table Capacity (RFC 9204 §4.3.1).
-    SetDynamicTableCapacity {
-        /// The new capacity in octets.
-        capacity: PrefixedField,
-    },
+    SetDynamicTableCapacity(SetDynamicTableCapacity<M>),
     /// Insert with Name Reference (RFC 9204 §4.3.2).
-    InsertWithNameReference {
-        /// The entry supplying the name.
-        name: NameReference,
-        /// The value.
-        value: StringLiteral<S, H>,
-    },
+    InsertWithNameReference(InsertWithNameReference<S, H, M>),
     /// Insert with Literal Name (RFC 9204 §4.3.3).
-    InsertWithLiteralName {
-        /// The name.
-        name: StringLiteral<S, H>,
-        /// The value.
-        value: StringLiteral<S, H>,
-    },
+    InsertWithLiteralName(InsertWithLiteralName<S, H, M>),
     /// Duplicate (RFC 9204 §4.3.4).
-    Duplicate {
-        /// The relative index of the entry to duplicate.
-        index: PrefixedField,
-    },
+    Duplicate(Duplicate<M>),
 }
 
-/// The prefix widths of the instruction's integers and literal lengths.
-const CAPACITY_BITS: u8 = 5;
-const DUPLICATE_BITS: u8 = 5;
-const NAME_INDEX_BITS: u8 = 6;
-const NAME_LENGTH_BITS: u8 = 5;
-const VALUE_LENGTH_BITS: u8 = 7;
-
-impl<S, H> EncoderInstruction<S, H> {
-    /// The octets of the whole instruction on the wire: its integers and its
-    /// literals with their length prefixes. Saturates at `u64::MAX`. Exact
-    /// for an instruction whose integers and lengths have an encoding in
-    /// their positions, as one read or constructed for them has.
+impl<S, H, M> EncoderInstruction<S, H, M> {
+    /// The octets of the whole instruction on the wire, including every
+    /// prefix. Saturates at `u64::MAX`.
     pub fn wire_len(&self) -> u64 {
         match self {
-            Self::SetDynamicTableCapacity { capacity } => {
-                capacity.encoded_len::<CAPACITY_BITS>() as u64
-            }
-            Self::Duplicate { index } => index.encoded_len::<DUPLICATE_BITS>() as u64,
-            Self::InsertWithNameReference { name, value } => {
-                let name = match name {
-                    NameReference::Static { index } => index.encoded_len::<NAME_INDEX_BITS>(),
-                    NameReference::Relative { index } => index.encoded_len::<NAME_INDEX_BITS>(),
-                };
-                (name as u64).saturating_add(value.wire_len::<VALUE_LENGTH_BITS>())
-            }
-            Self::InsertWithLiteralName { name, value } => name
-                .wire_len::<NAME_LENGTH_BITS>()
-                .saturating_add(value.wire_len::<VALUE_LENGTH_BITS>()),
+            Self::SetDynamicTableCapacity(value) => value.wire_len(),
+            Self::InsertWithNameReference(value) => value.wire_len(),
+            Self::InsertWithLiteralName(value) => value.wire_len(),
+            Self::Duplicate(value) => value.wire_len(),
         }
     }
 
-    /// The decoded octets of the instruction's literals together: the value
-    /// of an insertion, and its name if that is a literal. A name taken from
-    /// a table entry does not count. Saturates at `u64::MAX`.
+    /// The decoded octets of the instruction's literals together, including
+    /// its name if it is literal. Saturates at `u64::MAX`.
     pub fn decoded_len(&self) -> u64 {
         match self {
-            Self::SetDynamicTableCapacity { .. } | Self::Duplicate { .. } => 0,
-            Self::InsertWithNameReference { value, .. } => value.decoded_len(),
-            Self::InsertWithLiteralName { name, value } => {
-                name.decoded_len().saturating_add(value.decoded_len())
-            }
+            Self::SetDynamicTableCapacity(value) => value.decoded_len(),
+            Self::InsertWithNameReference(value) => value.decoded_len(),
+            Self::InsertWithLiteralName(value) => value.decoded_len(),
+            Self::Duplicate(value) => value.decoded_len(),
         }
     }
 }
@@ -256,8 +208,7 @@ impl Default for EncoderStreamLimits {
     }
 }
 
-/// One encoder stream, read or written instruction by instruction from
-/// within a call.
+/// One encoder stream, read or written instruction by instruction.
 ///
 /// The same type serves both directions: decode instructions from the
 /// stream of the peer's encoder, within this endpoint's limits, or encode
@@ -265,9 +216,8 @@ impl Default for EncoderStreamLimits {
 ///
 /// It is made at an instruction boundary and does nothing until asked for
 /// the next instruction: a peer that does not use the dynamic table may never
-/// send one. The next instruction is decoded from it as an
-/// `Option<ReadValue<EncoderInstruction<S, H>, M>>`, `M` being the metadata
-/// of the stream's octets; it is `None` where the stream ends at an
+/// send one. [`next_instruction`](Self::next_instruction) returns an
+/// `Option<EncoderInstruction<S, H, M>>` with the metadata of each field; it is `None` where the stream ends at an
 /// instruction boundary.
 ///
 /// An instruction that was begun and not finished, because it failed or
@@ -282,18 +232,18 @@ impl Default for EncoderStreamLimits {
 #[derive(Debug)]
 pub struct EncoderStream<A> {
     io: A,
-    position: Position,
+    progress: InstructionProgress,
     limits: EncoderStreamLimits,
 }
 
 impl<A> EncoderStream<A> {
-    /// The stream on `io`, an access or an exclusive borrow of one, at an
-    /// instruction boundary, with the instructions within `limits`. Nothing
+    /// The stream on `io`, a receiver or an access, at an instruction
+    /// boundary, with the instructions within `limits`. Nothing
     /// is read or written.
     pub fn new(io: A, limits: EncoderStreamLimits) -> Self {
         Self {
             io,
-            position: Position::new(),
+            progress: InstructionProgress::Boundary,
             limits,
         }
     }
@@ -309,8 +259,21 @@ impl<A> EncoderStream<A> {
         self.limits = limits;
     }
 
-    /// The access, giving up the stream.
+    /// The receiver or access, giving up the stream.
     pub fn into_io(self) -> A {
         self.io
+    }
+}
+
+impl<A> nitori_codec::staged::MapIo for EncoderStream<A> {
+    type Io = A;
+    type With<U> = EncoderStream<U>;
+
+    fn map_io<U>(self, f: impl FnOnce(A) -> U) -> Self::With<U> {
+        EncoderStream {
+            io: f(self.io),
+            progress: self.progress,
+            limits: self.limits,
+        }
     }
 }

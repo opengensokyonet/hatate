@@ -76,11 +76,7 @@ where
     Ok(Some(Received { ty, head }))
 }
 
-fn on<K: StreamKind>(
-    kind: K,
-    role: Role,
-    mut input: &[u8],
-) -> ReceivedResult<core::convert::Infallible>
+fn on<K: StreamKind>(kind: K, role: Role, mut input: &[u8]) -> ReceivedResult<!>
 where
     Parts: FrameSetOn<K>,
 {
@@ -88,7 +84,7 @@ where
 }
 
 /// Reads with a list of no parts, which claims no frame type.
-fn on_nothing(mut input: &[u8]) -> ReceivedResult<core::convert::Infallible> {
+fn on_nothing(mut input: &[u8]) -> ReceivedResult<!> {
     input.sync_read_on_unpin(
         RequestStreamKind,
         core::marker::PhantomData::<HNil>,
@@ -98,7 +94,7 @@ fn on_nothing(mut input: &[u8]) -> ReceivedResult<core::convert::Infallible> {
 
 /// Reads on a request stream of a server, which may receive every frame of
 /// RFC 9114 on it except PUSH_PROMISE; for unknown and HTTP/2 types.
-fn on_request(input: &[u8]) -> ReceivedResult<core::convert::Infallible> {
+fn on_request(input: &[u8]) -> ReceivedResult<!> {
     on(RequestStreamKind, Role::Server, input)
 }
 

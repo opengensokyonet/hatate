@@ -18,13 +18,14 @@ use hatate_wire::{
     stream::{
         ReceivedStream,
         class::{ClientInitiatedBidirectional, ServerInitiatedBidirectional},
-        codec::{ReadBidirectionalStreamError, read_bidirectional_stream},
+        codec::{ReadBidirectionalStreamError, ReceivedBidirectionalStream},
         kind::StreamKind,
         part::{StreamPart, StreamVerdict},
     },
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_io::{Combine, Read, Skip, calls::ReadValue};
+use nitori_codec::DecodeFrom as _;
+use nitori_io::{Combine, Read, Skip, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 
 const TYPE: u32 = 0x41;
@@ -59,6 +60,10 @@ macro_rules! parts {
             type Stream<I, M> = Taken;
             type ReadError<E> = CNil;
 
+            fn map_stream_io<I, U, M>(stream: Taken, _map: impl FnOnce(I) -> U) -> Taken {
+                stream
+            }
+
             fn judge(value: VarInt, _skipped: bool) -> StreamVerdict<(), CNil> {
                 if $claims && value.get() == u64::from(TYPE) {
                     StreamVerdict::Claimed(())
@@ -72,7 +77,7 @@ macro_rules! parts {
                 M: Combine + Unpin + Clone,
             >(
                 _claimed: (),
-                _field: ReadValue<VarIntField<VarInt>, M>,
+                _field: Value<VarIntField<VarInt>, M>,
                 _io: I,
             ) -> Result<Taken, CNil> {
                 Ok(Taken)
@@ -85,6 +90,10 @@ macro_rules! parts {
             type Stream<I, M> = Taken;
             type ReadError<E> = CNil;
 
+            fn map_stream_io<I, U, M>(stream: Taken, _map: impl FnOnce(I) -> U) -> Taken {
+                stream
+            }
+
             fn judge(_value: VarInt, _skipped: bool) -> StreamVerdict<(), CNil> {
                 StreamVerdict::NotClaimed
             }
@@ -94,7 +103,7 @@ macro_rules! parts {
                 M: Combine + Unpin + Clone,
             >(
                 _claimed: (),
-                _field: ReadValue<VarIntField<VarInt>, M>,
+                _field: Value<VarIntField<VarInt>, M>,
                 _io: I,
             ) -> Result<Taken, CNil> {
                 Ok(Taken)
@@ -140,12 +149,17 @@ macro_rules! start {
         >(
             io: &mut A,
         ) -> Whose {
-            match read_bidirectional_stream::<$list, ClientInitiatedBidirectional, _, ()>(&mut *io)
-                .await
+            match ReceivedBidirectionalStream::<$list, ClientInitiatedBidirectional, _, ()>::decode_from(
+                &mut *io,
+            )
+            .await
             {
-                Ok(Some(ReceivedStream::Known($known))) => $whose,
-                Ok(Some(ReceivedStream::Unknown(unknown))) => Whose::Unknown(unknown.value().get()),
-                Ok(None) => panic!("the stream is empty"),
+                Ok(ReceivedStream::Known(known)) => {
+                    let $known = known.into_stream();
+                    $whose
+                }
+                Ok(ReceivedStream::Unknown(unknown)) => Whose::Unknown(unknown.value().get()),
+                Err(ReadBidirectionalStreamError::EndedBeforeType) => panic!("the stream is empty"),
                 Err(ReadBidirectionalStreamError::Rejected { value, source }) => {
                     let code: Option<ErrorCode> = source.error_code();
                     let code = code.expect("a rejection has a code");

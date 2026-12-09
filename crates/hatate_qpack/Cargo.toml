@@ -13,3 +13,6 @@ nitori_codec.workspace = true
 nitori_io.workspace = true
 pin-project-lite.workspace = true
 snafu.workspace = true
+
+[dev-dependencies]
+nitori_call = { workspace = true, features = ["std"] }

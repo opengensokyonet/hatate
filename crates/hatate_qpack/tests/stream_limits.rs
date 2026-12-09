@@ -4,22 +4,19 @@
 mod common;
 mod support;
 
-use common::{Read as Instruction, octets};
+use common::{Collected, Read as Instruction, octets, plain};
 use hatate_qpack::{
     decoder_instruction::{
         DecodeDecoderInstructionError, DecoderInstruction, DecoderStream, DecoderStreamLimits,
-        StreamId,
+        SectionAcknowledgment, StreamCancellation, StreamId,
     },
     encoder_instruction::{
-        DecodeEncoderInstructionError as StartError, DecodeLiteralError,
+        DecodeEncoderInstructionError as StartError, DecodeLiteralError, Duplicate,
         EncodeEncoderInstructionError, EncoderInstruction, EncoderStream, EncoderStreamLimits,
-        NameReference,
+        InsertWithLiteralName, InsertWithNameReference, NameReference,
     },
     integer::{PrefixedField, PrefixedInt},
 };
-use nitori_call::{ConstructedAccess, ReceiverAccess};
-use nitori_codec::{DecodeFrom, EncodeInto};
-use nitori_io::{Read, ReadChunk, calls::ReadValue};
 
 fn run<T>(future: impl core::future::Future<Output = T>) -> T {
     nitori_call::__private::run_sync(future)
@@ -105,18 +102,16 @@ fn the_defaults_are_those_of_a_table_of_capacity_0() {
     );
 }
 
-async fn next_encoder<A: ReceiverAccess<Family: ReadChunk<Metadata = ()>>>(
-    reader: &mut EncoderStream<A>,
-) -> Result<Option<Instruction>, StartError<<A::Family as Read>::Error>> {
-    let next = Option::<ReadValue<Instruction, ()>>::decode_from(reader).await?;
-    Ok(next.map(|read| read.value))
+async fn next_encoder(
+    reader: &mut EncoderStream<&[u8]>,
+) -> Result<Option<Instruction>, StartError<!>> {
+    reader.next_instruction::<Collected, Vec<u8>, (), _>().await
 }
 
-async fn next_decoder<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
-    reader: &mut DecoderStream<A>,
-) -> Result<Option<DecoderInstruction>, DecodeDecoderInstructionError<F::Error>> {
-    let next = Option::<ReadValue<DecoderInstruction, ()>>::decode_from(reader).await?;
-    Ok(next.map(|read| read.value))
+async fn next_decoder(
+    reader: &mut DecoderStream<&[u8]>,
+) -> Result<Option<DecoderInstruction>, DecodeDecoderInstructionError<!>> {
+    reader.next_instruction::<(), _>().await
 }
 
 fn int(value: u64) -> PrefixedField {
@@ -129,14 +124,11 @@ fn a_stream_reports_the_limits_it_was_given_and_the_ones_set() {
         max_wire_len: 5,
         max_decoded_len: 3,
     };
-    let mut stream = EncoderStream::new(ConstructedAccess::new(&b""[..]), first);
+    let mut stream = EncoderStream::new(&b""[..], first);
     assert_eq!(stream.limits(), first);
     stream.set_limits(EncoderStreamLimits::default());
     assert_eq!(stream.limits(), EncoderStreamLimits::default());
-    let mut stream = DecoderStream::new(
-        ConstructedAccess::new(&b""[..]),
-        DecoderStreamLimits { max_wire_len: 4 },
-    );
+    let mut stream = DecoderStream::new(&b""[..], DecoderStreamLimits { max_wire_len: 4 });
     assert_eq!(stream.limits(), DecoderStreamLimits { max_wire_len: 4 });
     stream.set_limits(DecoderStreamLimits { max_wire_len: 9 });
     assert_eq!(stream.limits(), DecoderStreamLimits { max_wire_len: 9 });
@@ -148,7 +140,7 @@ fn encoder_limits_set_between_instructions_apply_to_the_next_one() {
     // the value "ab", three wire octets, two decoded octets.
     let wire = [0x00, 0xc1, 0x02, b'a', b'b'];
     let mut stream = EncoderStream::new(
-        ConstructedAccess::new(&wire[..]),
+        &wire[..],
         EncoderStreamLimits {
             max_wire_len: 1,
             max_decoded_len: 0,
@@ -156,7 +148,9 @@ fn encoder_limits_set_between_instructions_apply_to_the_next_one() {
     );
     assert_eq!(
         run(next_encoder(&mut stream)).unwrap(),
-        Some(EncoderInstruction::Duplicate { index: int(0) })
+        Some(EncoderInstruction::Duplicate(Duplicate {
+            index: plain(int(0))
+        }))
     );
     // The insertion needs at least two octets before its value.
     stream.set_limits(EncoderStreamLimits {
@@ -168,13 +162,12 @@ fn encoder_limits_set_between_instructions_apply_to_the_next_one() {
         Err(StartError::WireLimit { .. })
     ));
 
-    let mut stream = EncoderStream::new(
-        ConstructedAccess::new(&wire[..]),
-        EncoderStreamLimits::default(),
-    );
+    let mut stream = EncoderStream::new(&wire[..], EncoderStreamLimits::default());
     assert_eq!(
         run(next_encoder(&mut stream)).unwrap(),
-        Some(EncoderInstruction::Duplicate { index: int(0) })
+        Some(EncoderInstruction::Duplicate(Duplicate {
+            index: plain(int(0))
+        }))
     );
     stream.set_limits(EncoderStreamLimits {
         max_wire_len: 4,
@@ -208,15 +201,15 @@ fn a_larger_limit_set_later_admits_what_the_smaller_refused() {
             true,
         ),
     ] {
-        let mut stream = EncoderStream::new(ConstructedAccess::new(&wire[..]), limits);
+        let mut stream = EncoderStream::new(&wire[..], limits);
         let read = run(next_encoder(&mut stream));
         assert_eq!(read.is_ok(), admitted, "{read:?}");
-        if let Ok(Some(EncoderInstruction::InsertWithNameReference {
+        if let Ok(Some(EncoderInstruction::InsertWithNameReference(InsertWithNameReference {
             name: NameReference::Static { index },
             value,
-        })) = read
+        }))) = read
         {
-            assert_eq!(index.value().entry().0, b":path");
+            assert_eq!(index.value.value().entry().0, b":path");
             assert_eq!(octets(&value), b"ab");
         }
     }
@@ -227,25 +220,25 @@ fn decoder_limits_set_between_instructions_apply_to_the_next_one() {
     let id = |id| PrefixedField::shortest(StreamId::try_from(id).unwrap());
     // Stream cancellation of stream 64 takes two octets.
     let wire = [0x84, 0x7f, 0x01];
-    let mut stream = DecoderStream::new(
-        ConstructedAccess::new(&wire[..]),
-        DecoderStreamLimits { max_wire_len: 1 },
-    );
+    let mut stream = DecoderStream::new(&wire[..], DecoderStreamLimits { max_wire_len: 1 });
     assert_eq!(
         run(next_decoder(&mut stream)).unwrap(),
-        Some(DecoderInstruction::SectionAcknowledgment { stream_id: id(4) })
+        Some(DecoderInstruction::SectionAcknowledgment(
+            SectionAcknowledgment {
+                stream_id: plain(id(4))
+            }
+        ))
     );
     assert!(run(next_decoder(&mut stream)).is_err());
 
-    let mut stream = DecoderStream::new(
-        ConstructedAccess::new(&wire[..]),
-        DecoderStreamLimits { max_wire_len: 1 },
-    );
+    let mut stream = DecoderStream::new(&wire[..], DecoderStreamLimits { max_wire_len: 1 });
     run(next_decoder(&mut stream)).unwrap();
     stream.set_limits(DecoderStreamLimits { max_wire_len: 2 });
     assert_eq!(
         run(next_decoder(&mut stream)).unwrap(),
-        Some(DecoderInstruction::StreamCancellation { stream_id: id(64) })
+        Some(DecoderInstruction::StreamCancellation(StreamCancellation {
+            stream_id: plain(id(64))
+        }))
     );
     assert_eq!(run(next_decoder(&mut stream)).unwrap(), None);
 }
@@ -287,8 +280,8 @@ fn the_wire_limit_of_a_capacity_admits_an_insertion_at_the_longest_huffman_wire(
     // The two payloads are longer than one literal of four octets would be.
     assert!(name_octets.len() + value_octets.len() > (4 * 30usize).div_ceil(8));
     assert!(name_octets.len() + value_octets.len() <= limits.max_wire_len - TWO_INTEGERS);
-    let mut stream = EncoderStream::new(ConstructedAccess::new(&wire[..]), limits);
-    let Ok(Some(EncoderInstruction::InsertWithLiteralName { name, value })) =
+    let mut stream = EncoderStream::new(&wire[..], limits);
+    let Ok(Some(EncoderInstruction::InsertWithLiteralName(InsertWithLiteralName { name, value }))) =
         run(next_encoder(&mut stream))
     else {
         panic!("an insertion with a literal name");
@@ -301,26 +294,26 @@ fn a_writer_checks_the_limits_of_a_capacity_before_writing() {
     // The same insertion, made: within the limits of a capacity of 36, and
     // not within those of 35, which leave three decoded octets.
     let insertion = || -> EncoderInstruction<&'static [u8], &'static [u8]> {
-        EncoderInstruction::InsertWithLiteralName {
-            name: support::huffman(&[10][..]),
-            value: support::huffman(&[10; 3][..]),
-        }
+        EncoderInstruction::InsertWithLiteralName(InsertWithLiteralName {
+            name: plain(support::huffman(&[10][..])),
+            value: plain(support::huffman(&[10; 3][..])),
+        })
     };
     assert_eq!((insertion().wire_len(), insertion().decoded_len()), (18, 4));
-    let mut output = ConstructedAccess::new(Vec::new());
+    let mut output = Vec::new();
     let mut stream = EncoderStream::new(&mut output, EncoderStreamLimits::for_table_capacity(35));
     assert!(matches!(
-        run(insertion().encode_into(&mut stream)),
+        run(stream.write_instruction(insertion())),
         Err(EncodeEncoderInstructionError::DecodedLength { source })
             if source.length() == 4 && source.remaining() == 3
     ));
     stream.set_limits(EncoderStreamLimits::for_table_capacity(36));
-    run(insertion().encode_into(&mut stream)).unwrap();
+    run(stream.write_instruction(insertion())).unwrap();
     let mut expected = vec![0x64];
     expected.extend(coded(1));
     expected.push(0x8c);
     expected.extend(coded(3));
-    assert_eq!(output.into_inner(), expected);
+    assert_eq!(output, expected);
 }
 
 #[test]
@@ -329,24 +322,22 @@ fn the_defaults_bound_the_literals_only() {
     // limits, though its entry of 32 octets does not fit a capacity of 0:
     // a referenced name and an empty value, and an empty name and value.
     let wire = [0xc0, 0x00, 0x40, 0x00];
-    let mut stream = EncoderStream::new(
-        ConstructedAccess::new(&wire[..]),
-        EncoderStreamLimits::default(),
-    );
+    let mut stream = EncoderStream::new(&wire[..], EncoderStreamLimits::default());
     assert!(matches!(
         run(next_encoder(&mut stream)),
-        Ok(Some(EncoderInstruction::InsertWithNameReference { .. }))
+        Ok(Some(EncoderInstruction::InsertWithNameReference(
+            InsertWithNameReference { .. }
+        )))
     ));
     assert!(matches!(
         run(next_encoder(&mut stream)),
-        Ok(Some(EncoderInstruction::InsertWithLiteralName { .. }))
+        Ok(Some(EncoderInstruction::InsertWithLiteralName(
+            InsertWithLiteralName { .. }
+        )))
     ));
     // A name of one octet is past them.
     let wire = [0x41, b'x', 0x00];
-    let mut stream = EncoderStream::new(
-        ConstructedAccess::new(&wire[..]),
-        EncoderStreamLimits::default(),
-    );
+    let mut stream = EncoderStream::new(&wire[..], EncoderStreamLimits::default());
     assert!(matches!(
         run(next_encoder(&mut stream)),
         Err(StartError::Name {

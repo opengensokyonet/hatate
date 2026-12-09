@@ -1,7 +1,7 @@
 //! Reading and checking frame heads, and decoding and encoding frames.
 use super::{
     Frame, FrameType, Http2FrameType, Http2FrameTypeError,
-    payload::{FramePayload, PayloadError},
+    payload::{DecodeToEnd, FramePayload, PayloadError, PayloadLimit},
     set::{FrameKind, FrameSetOn},
 };
 use crate::{
@@ -10,10 +10,10 @@ use crate::{
     stream::kind::StreamKind,
 };
 use core::num::NonZeroU64;
-use length_check::{PayloadWriteLimit, ShortPayloadError};
-use nitori_call::{AsAccess, Composed};
-use nitori_codec::{DecodeFrom, EncodeInto};
-use nitori_io::{Combine, Read, Write, calls::ReadValue};
+use length_check::{FramePayloadSink, PayloadWriteLimit, ShortPayloadError};
+use nitori_call::{AccessOperation, ReceiverAccess};
+use nitori_codec::{DecodeFrom, DecodeOn, EncodeInto, EncodeOn, staged::KeepsIo};
+use nitori_io::{Combine, Read, Value, Write};
 use sakuya_var_int::{
     VarInt, VarIntField,
     stream::{ReadVarIntError, WriteVarIntError},
@@ -24,10 +24,10 @@ pub mod length_check;
 
 /// The Type of the next frame, with the metadata of its bytes, or `None` at
 /// the end of the stream.
-pub(crate) async fn read_type<S: AsAccess<Family: Read<Metadata = M>>, M: Combine + Unpin>(
+pub(crate) async fn read_type<S: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin>(
     io: S,
-) -> Result<Option<ReadValue<VarIntField<VarInt>, M>>, ReadFrameError<<S::Family as Read>::Error>> {
-    match ReadValue::<VarIntField<VarInt>, M>::decode_from(io).await {
+) -> Result<Option<Value<VarIntField<VarInt>, M>>, ReadFrameError<<S::Family as Read>::Error>> {
+    match Value::<VarIntField<VarInt>, M>::decode_from(io).await {
         Ok(field) => Ok(Some(field)),
         Err(error) if error.is_incomplete() && error.completed() == 0 => Ok(None),
         Err(source) => Err(ReadFrameError::Type { source }),
@@ -35,10 +35,13 @@ pub(crate) async fn read_type<S: AsAccess<Family: Read<Metadata = M>>, M: Combin
 }
 
 /// The Length of a frame, with the metadata of its bytes.
-pub(crate) async fn read_length<S: AsAccess<Family: Read<Metadata = M>>, M: Combine + Unpin>(
+pub(crate) async fn read_length<
+    S: ReceiverAccess<Family: Read<Metadata = M>>,
+    M: Combine + Unpin,
+>(
     io: S,
-) -> Result<ReadValue<VarIntField<VarInt>, M>, ReadFrameError<<S::Family as Read>::Error>> {
-    ReadValue::<VarIntField<VarInt>, M>::decode_from(io)
+) -> Result<Value<VarIntField<VarInt>, M>, ReadFrameError<<S::Family as Read>::Error>> {
+    Value::<VarIntField<VarInt>, M>::decode_from(io)
         .await
         .context(read_frame_error::LengthSnafu)
 }
@@ -192,6 +195,42 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for ReadFrameHeadError<E>
     }
 }
 
+async fn decode_head<S, T, M>(
+    source: &mut S,
+) -> Result<Frame<T, (), M>, DecodeFrameError<<S::Family as Read>::Error, T::Error>>
+where
+    S: ReceiverAccess<Family: Read<Metadata = M>>,
+    M: Combine + Unpin,
+    T: Copy + Into<VarInt> + TryFrom<VarInt>,
+{
+    let r#type = Value::<VarIntField<VarInt>, M>::decode_from(&mut *source)
+        .await
+        .map_err(|source| DecodeFrameError::Head {
+            source: ReadFrameError::Type { source },
+        })?;
+    let value = r#type.value.get();
+    if let Some(frame_type) = Http2FrameType::of(value) {
+        return Err(DecodeFrameError::Http2Type {
+            source: Http2FrameTypeError::new(frame_type),
+        });
+    }
+    let frame_type = T::try_from(value).map_err(|source| DecodeFrameError::Type { source })?;
+    let length = read_length(source)
+        .await
+        .map_err(|source| DecodeFrameError::Head { source })?;
+    // invariant: the frame type is the value that was read at this width.
+    let type_field =
+        VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");
+    Ok(Frame::from_parts(
+        Value {
+            value: type_field,
+            metadata: r#type.metadata,
+        },
+        length,
+        (),
+    ))
+}
+
 /// Decodes a frame in stages: the Type and the Length now, and the payload,
 /// a [`FramePayload`] that holds the source, for the caller to read
 /// ([RFC 9114 §7.1]). The Type is read as a `VarInt` and converted to `T`.
@@ -203,70 +242,47 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for ReadFrameHeadError<E>
 /// [`FrameStream`](crate::stream::FrameStream).
 ///
 /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
-impl<S, T, M> DecodeFrom<S> for Frame<T, FramePayload<S>, M>
+impl<S, T, M> DecodeOn<S> for Frame<T, FramePayload<S>, M>
 where
-    S: AsAccess<Family: Read<Metadata = M>>,
+    S: ReceiverAccess<Family: Read<Metadata = M>>,
     M: Combine + Unpin,
     T: Copy + Into<VarInt> + TryFrom<VarInt>,
 {
     type Error = DecodeFrameError<<S::Family as Read>::Error, T::Error>;
+    type Decoded = KeepsIo<Self>;
 
-    async fn decode_from(mut source: S) -> Result<Self, Self::Error> {
-        let r#type = ReadValue::<VarIntField<VarInt>, M>::decode_from(source.access())
-            .await
-            .map_err(|source| DecodeFrameError::Head {
-                source: ReadFrameError::Type { source },
-            })?;
-        let value = r#type.value.get();
-        if let Some(frame_type) = Http2FrameType::of(value) {
-            return Err(DecodeFrameError::Http2Type {
-                source: Http2FrameTypeError::new(frame_type),
-            });
-        }
-        let frame_type = T::try_from(value).map_err(|source| DecodeFrameError::Type { source })?;
-        let length = read_length(source.access())
-            .await
-            .map_err(|source| DecodeFrameError::Head { source })?;
-        // invariant: the frame type is the value that was read at this width.
-        let type_field =
-            VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");
-        let payload = FramePayload::new(source, length.value.get().get());
-        Ok(Frame::from_parts(
-            ReadValue {
-                value: type_field,
-                metadata: r#type.metadata,
-            },
-            length,
-            payload,
-        ))
+    async fn decode_on(source: &mut S) -> Result<Self::Decoded, Self::Error> {
+        let head = decode_head(source).await?;
+        let payload_len = head.length().get().get();
+        Ok(KeepsIo::new(|io| {
+            head.map_payload(|()| FramePayload::new(io, payload_len))
+        }))
     }
 }
 
 /// Decodes a whole frame: the Type and the Length, then the payload as a
 /// `P` read from it ([`FramePayload::decode_to_end`]), which must take all of
-/// it, such as `ReadValue<VarIntField<GoawayId>, M>` for a GOAWAY frame.
-impl<S, T, P, M, E> DecodeFrom<S> for Frame<T, P, M>
+/// it, such as `Value<VarIntField<GoawayId>, M>` for a GOAWAY frame.
+impl<S, T, P, M, E> DecodeOn<S> for Frame<T, P, M>
 where
-    S: AsAccess<Family: Read<Metadata = M>>,
+    S: ReceiverAccess<Family: Read<Metadata = M>>,
     M: Combine + Unpin,
     T: Copy + Into<VarInt> + TryFrom<VarInt>,
-    P: for<'a> DecodeFrom<&'a mut FramePayload<S>, Error = E>,
+    nitori_codec::Whole<P>:
+        for<'a> DecodeFrom<FramePayload<&'a mut S, &'a mut PayloadLimit>, Error = E>,
 {
     type Error = DecodeWholeFrameError<<S::Family as Read>::Error, T::Error, E>;
 
-    async fn decode_from(source: S) -> Result<Self, Self::Error> {
-        let Frame {
-            r#type,
-            length,
-            payload: mut staged,
-        } = Frame::<T, FramePayload<S>, M>::decode_from(source)
+    async fn decode_on(source: &mut S) -> Result<Self, Self::Error> {
+        let head = decode_head(source)
             .await
             .map_err(|source| DecodeWholeFrameError::Frame { source })?;
-        let payload = staged
-            .decode_to_end::<P, E>()
+        let mut limit = PayloadLimit::new(head.length().get().get());
+        let payload = DecodeToEnd::<P>::new(&mut limit)
+            .run_on(source)
             .await
             .map_err(|source| DecodeWholeFrameError::Payload { source })?;
-        Ok(Frame::from_parts(r#type, length, payload))
+        Ok(head.map_payload(|()| payload))
     }
 }
 
@@ -410,36 +426,34 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for ReadVarIntError<Paylo
 /// so to write it back its payload must write as many bytes as it read: a
 /// payload that writes a value at another width than the one it read, such
 /// as at its shortest, fails on a peer's longer encoding.
-impl<S, T, P, M, O, E> EncodeInto<S> for Frame<T, P, M>
+impl<S, T, P, M, O, E> EncodeOn<S> for Frame<T, P, M>
 where
-    S: AsAccess<Family: Write<Report: Combine>>,
+    S: ReceiverAccess<Family: Write<M, Report: Combine>>,
     T: Copy + Into<VarInt> + TryFrom<VarInt>,
     P: for<'a> EncodeInto<
-            Composed<&'a mut S::Access, &'a mut PayloadWriteLimit>,
+            FramePayloadSink<&'a mut S, &'a mut PayloadWriteLimit>,
             Output = O,
             Error = E,
         >,
 {
-    type Output = FrameOutput<<S::Family as Write>::Report, O>;
-    type Error = EncodeFrameError<<S::Family as Write>::Error, E>;
+    type Output = FrameOutput<<S::Family as Write<M>>::Report, O>;
+    type Error = EncodeFrameError<<S::Family as Write<M>>::Error, E>;
 
-    async fn encode_into(self, mut sink: S) -> Result<Self::Output, Self::Error> {
+    async fn encode_on(self, sink: &mut S) -> Result<Self::Output, Self::Error> {
         let r#type = self
             .r#type
-            .value
-            .encode_into(sink.access())
+            .encode_into(&mut *sink)
             .await
             .context(encode_frame_error::TypeSnafu)?;
+        let mut limit = PayloadWriteLimit::new(self.length.value.get().get());
         let length = self
             .length
-            .value
-            .encode_into(sink.access())
+            .encode_into(&mut *sink)
             .await
             .context(encode_frame_error::LengthSnafu)?;
-        let mut limit = PayloadWriteLimit::new(self.length.value.get().get());
         let payload = self
             .payload
-            .encode_into(Composed::new(sink.access(), &mut limit))
+            .encode_into(FramePayloadSink::borrowing(sink, &mut limit))
             .await
             .context(encode_frame_error::PayloadSnafu)?;
         limit

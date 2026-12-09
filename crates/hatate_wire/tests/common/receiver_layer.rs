@@ -2,13 +2,19 @@
 //! they share: the same script on the call layer and on every way of holding
 //! a receiver.
 use core::{
+    borrow::BorrowMut,
     fmt::Debug,
     marker::PhantomPinned,
     pin::Pin,
     task::{Context, Poll},
 };
-use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
-use nitori_io::{Read, ReadChunk, Skip};
+use hatate_wire::{
+    error_code::{ErrorCode, ErrorCodeOf},
+    frame::payload::{DecodePayloadValue, FramePayload, PayloadLimit},
+};
+use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
+use nitori_codec::DecodeOn;
+use nitori_io::{Read, ReadChunk, Skip, prelude::*};
 
 /// A receiver that is not Unpin: at most three bytes per read or skip.
 pub struct Fixed<'a> {
@@ -125,18 +131,18 @@ macro_rules! agree {
                 assert_eq!(got.1, expected.1, "{way}");
             }
         };
-        let (log, io) = $recv(::nitori_call::ConstructedAccess::new($crate::common::Dribble::new(input, 1)) $(, $arg)*);
-        check("by value", (log, io.map(|io| io.into_inner().rest().to_vec())));
-        let (log, io) = $recv(::nitori_call::ConstructedAccess::new(input) $(, $arg)*);
-        check("a slice by value", (log, io.map(|io| io.into_inner().to_vec())));
+        let (log, io) = $recv($crate::common::Dribble::new(input, 1) $(, $arg)*);
+        check("by value", (log, io.map(|io| io.rest().to_vec())));
+        let (log, io) = $recv(input $(, $arg)*);
+        check("a slice by value", (log, io.map(|io| io.to_vec())));
         let mut borrowed = input;
-        let (log, _) = $recv(::nitori_call::ConstructedAccess::new(&mut borrowed) $(, $arg)*);
+        let (log, _) = $recv(&mut borrowed $(, $arg)*);
 
         check("borrowed", (log, Some(borrowed.to_vec())));
-        let (log, io) = $recv(::nitori_call::ConstructedAccess::new(Box::pin($crate::common::receiver_layer::Fixed::new(input))) $(, $arg)*);
-        check("pinned in a box", (log, io.map(|io| io.into_inner().rest().to_vec())));
+        let (log, io) = $recv(Box::pin($crate::common::receiver_layer::Fixed::new(input)) $(, $arg)*);
+        check("pinned in a box", (log, io.map(|io| io.rest().to_vec())));
         let mut pinned = ::core::pin::pin!($crate::common::receiver_layer::Fixed::new(input));
-        let (log, _) = $recv(::nitori_call::ConstructedAccess::new(pinned.as_mut()) $(, $arg)*);
+        let (log, _) = $recv(pinned.as_mut() $(, $arg)*);
 
         check("pinned on the stack", (log, Some(pinned.rest().to_vec())));
         expected
@@ -167,6 +173,38 @@ pub fn step_text<T, E: ErrorCodeOf<ErrorCode> + Debug>(
     }
 }
 
+pub struct PayloadOctet(Option<u8>);
+
+impl<A: ReceiverAccess<Family: Read<Metadata = ()>>> DecodeOn<A> for PayloadOctet {
+    type Error = <A::Family as Read>::Error;
+
+    async fn decode_on(io: &mut A) -> Result<Self, Self::Error> {
+        let mut byte = [0];
+        let segment = io.read(&mut byte.as_mut_slice()).await?;
+        Ok(Self(segment.map(|_| byte[0])))
+    }
+}
+
+/// Reads at most `take` bytes from a frame payload, stopping at its end.
+pub async fn read_payload<S, B, How: AccessMode, E>(
+    payload: &mut FramePayload<S, B>,
+    take: usize,
+) -> Result<Vec<u8>, E>
+where
+    B: BorrowMut<PayloadLimit>,
+    for<'a> DecodePayloadValue<'a, PayloadOctet>:
+        AccessOperation<S, How, Output = Result<PayloadOctet, E>>,
+{
+    let mut bytes = Vec::new();
+    for _ in 0..take {
+        let PayloadOctet(Some(byte)) = payload.decode::<PayloadOctet, How>().await? else {
+            break;
+        };
+        bytes.push(byte);
+    }
+    Ok(bytes)
+}
+
 /// From the current frame of `$stream`: its type and at most `$take` payload
 /// bytes, then the next frame (`$known` skips reserved and unknown), until
 /// `$stop` frames were seen or the stream ended or failed; the step after
@@ -178,8 +216,11 @@ macro_rules! walk_stream {
         loop {
             {
                 let mut frame = $stream.frame();
-                let payload = $w!($crate::common::read_some(frame.payload(), $take))
-                    .map_err(|error| format!("payload error {:?}", error.error_code()));
+                let payload = $w!($crate::common::receiver_layer::read_payload(
+                    frame.payload(),
+                    $take
+                ))
+                .map_err(|error| format!("payload error {:?}", error.error_code()));
                 $log.push(format!(
                     "{:?} {:?}",
                     $crate::common::ty(frame.frame_type()),

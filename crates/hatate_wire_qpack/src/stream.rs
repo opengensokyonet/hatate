@@ -2,20 +2,21 @@
 //! ([RFC 9204 §4.2]): unidirectional streams of type 0x02 and 0x03, each
 //! critical, read instruction by instruction.
 //!
-//! A critical stream may not end. [`CriticalStream`] is composition state
-//! that makes the end of a stream a failure of the stream itself,
+//! A critical stream may not end. [`CriticalStream`] wraps the underlying IO
+//! and makes the end of a stream a failure of the stream itself,
 //! [`CriticalStreamError::Closed`], wherever it comes: at an instruction or
 //! frame boundary, or inside one, where the bytes are read through a borrowed
 //! source. The readers above pass the failure of the stream through, so its
 //! code, H3_CLOSED_CRITICAL_STREAM, is that of every read that meets the end.
 //! [`QpackEncoderStream`] and [`QpackDecoderStream`] hold the instruction
-//! streams of `hatate_qpack` on a stream composed with it; the control stream
+//! streams of `hatate_qpack` over this wrapper; the control stream
 //! of `hatate_wire` uses it as well. The instructions this endpoint writes go
 //! to the streams of `hatate_qpack` directly.
 //!
 //! [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 use bytes::BufMut;
 use core::{
+    future::Future,
     marker::PhantomData,
     num::NonZeroUsize,
     pin::Pin,
@@ -24,22 +25,54 @@ use core::{
 use hatate_qpack::{
     decoder_instruction::{
         DecodeDecoderInstructionError, DecoderInstruction, DecoderStream, DecoderStreamLimits,
+        NextDecoderInstruction,
     },
     encoder_instruction::{
         DecodeEncoderInstructionError, EncoderInstruction, EncoderStream, EncoderStreamLimits,
+        NextEncoderInstruction,
     },
 };
-use nitori_call::{Compose, Composed, ReceiverAccess, ReceiverFamily};
-use nitori_codec::DecodeFrom;
-use nitori_io::{ChunkSegment, Combine, Min, Read, ReadChunk, ReadSegment, Skip, calls::ReadValue};
-use snafu::Snafu;
+use nitori_call::{
+    AccessMode, AccessOperation, AccessPlan, Lent, ProvideAccess, Receiver, ReceiverAccess,
+    ReceiverFamily, ViewProjection, project_access,
+};
+use nitori_codec::staged::MapIo;
+use nitori_io::{AtEnd, ChunkSegment, Min, Read, ReadChunk, ReadSegment, Skip};
+use snafu::{ResultExt, Snafu};
 
 use crate::QpackMaxTableCapacity;
 
-/// Composition state for a critical stream: the end of the stream is a
-/// failure, [`CriticalStreamError::Closed`], rather than an end.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct CriticalStream;
+pin_project_lite::pin_project! {
+    /// Wraps the IO of a critical stream. Its end is reported as
+    /// [`CriticalStreamError::Closed`].
+    #[derive(Debug)]
+    pub struct CriticalStream<I> {
+        #[pin]
+        io: I,
+        state: (),
+    }
+}
+
+impl<I> CriticalStream<I> {
+    /// Wrap a receiver or an access without reading from it.
+    pub const fn new(io: I) -> Self {
+        Self { io, state: () }
+    }
+
+    /// The wrapped receiver or access, giving up the wrapper.
+    pub fn into_io(self) -> I {
+        self.io
+    }
+}
+
+impl<I> MapIo for CriticalStream<I> {
+    type Io = I;
+    type With<U> = CriticalStream<U>;
+
+    fn map_io<U>(self, f: impl FnOnce(I) -> U) -> Self::With<U> {
+        CriticalStream::new(f(self.io))
+    }
+}
 
 /// The failures of a critical stream: it ended, or it failed. `E` is the
 /// failure of the stream.
@@ -59,44 +92,52 @@ pub enum CriticalStreamError<E> {
     },
 }
 
-/// The receiver family of a [`CriticalStream`] composed onto a parent
-/// stream. It passes on [`Read`], [`ReadChunk`] and [`Skip`] where the
+/// The receiver family of a [`CriticalStream`] wrapping another stream.
+/// It passes on [`Read`], [`ReadChunk`], [`Skip`] and [`AtEnd`] where the
 /// parent has them, with the end of the stream as a failure.
 pub struct CriticalSource<F>(PhantomData<fn(F) -> F>);
 
-pin_project_lite::pin_project! {
-    /// The view of a [`CriticalSource`] family: the parent view, held by value.
-    pub struct CriticalView<'v, F>
-    where
-        F: ReceiverFamily,
-        F: 'v,
-    {
-        #[pin]
-        parent: F::ReceiverView<'v>,
-    }
-}
-
-impl<F: ReceiverFamily> core::fmt::Debug for CriticalView<'_, F> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("CriticalView").finish_non_exhaustive()
-    }
-}
-
 impl<F: ReceiverFamily> ReceiverFamily for CriticalSource<F> {
     type ReceiverView<'v>
-        = CriticalView<'v, F>
+        = CriticalStream<F::ReceiverView<'v>>
     where
         Self: 'v;
 }
 
-impl<F: ReceiverFamily> Compose<F> for CriticalStream {
+struct CriticalProjection;
+
+impl<F: ReceiverFamily> ViewProjection<F> for CriticalProjection {
+    type State = ();
     type Family = CriticalSource<F>;
-    fn compose<'v>(self: Pin<&'v mut Self>, parent: F::ReceiverView<'v>) -> CriticalView<'v, F>
+
+    fn project<'v>(view: F::ReceiverView<'v>, _: &'v mut ()) -> CriticalStream<F::ReceiverView<'v>>
     where
         F: 'v,
         Self::Family: 'v,
     {
-        CriticalView { parent }
+        CriticalStream::new(view)
+    }
+}
+
+impl<I: Receiver> Receiver for CriticalStream<I> {
+    type Family = CriticalSource<I::Family>;
+
+    fn view<'v>(self: Pin<&'v mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'v>
+    where
+        Self::Family: 'v,
+    {
+        CriticalStream::new(self.project().io.view())
+    }
+}
+
+impl<I: ReceiverAccess> ProvideAccess for CriticalStream<I> {
+    type AccessFamily = CriticalSource<Lent<I::Family>>;
+    type Lentness = I::Lentness;
+
+    fn access_plan<'a>(
+        &'a mut self,
+    ) -> impl AccessPlan<'a, Family = Self::AccessFamily, Lentness = Self::Lentness> {
+        project_access::<_, CriticalProjection>(&mut self.io, &mut self.state)
     }
 }
 
@@ -113,7 +154,7 @@ impl<F: Read> Read for CriticalSource<F> {
     {
         let empty = destination.remaining_mut() == 0;
         Poll::Ready(
-            match ready!(F::poll_read(host.project().parent, cx, destination)) {
+            match ready!(F::poll_read(host.project().io, cx, destination)) {
                 Ok(None) if !empty => Err(CriticalStreamError::Closed),
                 Ok(segment) => Ok(segment),
                 Err(source) => Err(CriticalStreamError::Host { source }),
@@ -133,7 +174,7 @@ impl<F: ReadChunk> ReadChunk for CriticalSource<F> {
         Self: 'v,
     {
         Poll::Ready(
-            match ready!(F::poll_read_chunk(host.project().parent, cx, maximum)) {
+            match ready!(F::poll_read_chunk(host.project().io, cx, maximum)) {
                 Ok(Some(chunk)) => Ok(Some(chunk)),
                 Ok(None) => Err(CriticalStreamError::Closed),
                 Err(source) => Err(CriticalStreamError::Host { source }),
@@ -152,22 +193,37 @@ impl<F: Skip> Skip for CriticalSource<F> {
     where
         Self: 'v,
     {
-        Poll::Ready(
-            match ready!(F::poll_skip(host.project().parent, cx, maximum)) {
-                Ok(Some(count)) => Ok(Some(count)),
-                Ok(None) => Err(CriticalStreamError::Closed),
-                Err(source) => Err(CriticalStreamError::Host { source }),
-            },
-        )
+        Poll::Ready(match ready!(F::poll_skip(host.project().io, cx, maximum)) {
+            Ok(Some(count)) => Ok(Some(count)),
+            Ok(None) => Err(CriticalStreamError::Closed),
+            Err(source) => Err(CriticalStreamError::Host { source }),
+        })
     }
 }
 
-/// The QPACK encoder stream of the peer (stream type 0x02), on the stream
-/// `A` composed with [`CriticalStream`].
+impl<F: AtEnd> AtEnd for CriticalSource<F> {
+    type RemainderError = CriticalStreamError<F::RemainderError>;
+
+    fn poll_at_end<'v>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<bool, Self::RemainderError>>
+    where
+        Self: 'v,
+    {
+        Poll::Ready(match ready!(F::poll_at_end(host.project().io, cx)) {
+            Ok(true) => Err(CriticalStreamError::Closed),
+            Ok(false) => Ok(false),
+            Err(source) => Err(CriticalStreamError::Host { source }),
+        })
+    }
+}
+
+/// The QPACK encoder stream of the peer (stream type 0x02), on the IO
+/// `A` wrapped in [`CriticalStream`].
 ///
-/// The next instruction is decoded from it as a
-/// `ReadValue<EncoderInstruction<S, H>, M>`, `M` being the metadata of the
-/// stream's bytes, as from an [`EncoderStream`] with two differences. The
+/// [`Self::next_instruction`] reads an `EncoderInstruction<S, H, M>` with
+/// each field's metadata, as from an [`EncoderStream`] with two differences. The
 /// stream never ends: its end, at the boundary or inside the instruction, is
 /// [`CriticalStreamError::Closed`] as the failure of the stream, so there is
 /// no `None`. Its limits are always those of the dynamic table capacity this
@@ -176,7 +232,7 @@ impl<F: Skip> Skip for CriticalSource<F> {
 /// [`DecodeQpackEncoderInstructionError`] says so.
 #[derive(Debug)]
 pub struct QpackEncoderStream<A> {
-    stream: EncoderStream<Composed<A, CriticalStream>>,
+    stream: EncoderStream<CriticalStream<A>>,
 }
 
 impl<A> QpackEncoderStream<A> {
@@ -189,7 +245,7 @@ impl<A> QpackEncoderStream<A> {
     /// with [`set_max_table_capacity`](Self::set_max_table_capacity).
     pub fn new(io: A) -> Self {
         Self {
-            stream: EncoderStream::new(Composed::new(io, CriticalStream), Default::default()),
+            stream: EncoderStream::new(CriticalStream::new(io), Default::default()),
         }
     }
 
@@ -208,43 +264,71 @@ impl<A> QpackEncoderStream<A> {
         self.stream
             .set_limits(EncoderStreamLimits::for_table_capacity(octets));
     }
-}
 
-/// Reads the next instruction whole, as [`EncoderStream`] does.
-///
-/// # Errors
-///
-/// [`DecodeQpackEncoderInstructionError`], whose failures of the stream are
-/// [`CriticalStreamError`].
-impl<'s, A, S, H, M> DecodeFrom<&'s mut QpackEncoderStream<A>>
-    for ReadValue<EncoderInstruction<S, H>, M>
-where
-    A: ReceiverAccess,
-    Composed<A, CriticalStream>: ReceiverAccess<Family: ReadChunk<Metadata = M>>,
-    S: Default
-        + Extend<<<Composed<A, CriticalStream> as ReceiverAccess>::Family as ReadChunk>::Chunk>,
-    H: Default + Extend<u8>,
-    M: Combine + Unpin,
-{
-    type Error = DecodeQpackEncoderInstructionError<
-        <<Composed<A, CriticalStream> as ReceiverAccess>::Family as Read>::Error,
-    >;
+    /// Read one instruction with the merged metadata of each field.
+    ///
+    /// The stream may hold a receiver or an access within a call.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeQpackEncoderInstructionError`]; the end of the stream is
+    /// [`CriticalStreamError::Closed`].
+    pub fn next_instruction<S, H, M, How: AccessMode>(
+        &mut self,
+    ) -> impl Future<
+        Output = <NextQpackEncoderInstruction<S, H, M> as AccessOperation<
+            EncoderStream<CriticalStream<A>>,
+            How,
+        >>::Output,
+    >
+    where
+        NextQpackEncoderInstruction<S, H, M>:
+            AccessOperation<EncoderStream<CriticalStream<A>>, How>,
+    {
+        NextQpackEncoderInstruction(PhantomData).run_on(&mut self.stream)
+    }
 
-    async fn decode_from(stream: &'s mut QpackEncoderStream<A>) -> Result<Self, Self::Error> {
-        let instruction =
-            Option::<ReadValue<EncoderInstruction<S, H>, M>>::decode_from(&mut stream.stream)
-                .await
-                .map_err(|source| DecodeQpackEncoderInstructionError { source })?;
-        // invariant: a critical stream reports its end as a failure, so the
-        // instruction stream never sees it end at a boundary.
-        Ok(instruction.expect("a critical stream does not end"))
+    /// The receiver or access, giving up the stream.
+    pub fn into_io(self) -> A {
+        self.stream.into_io().into_io()
     }
 }
 
-impl<A: ReceiverAccess> QpackEncoderStream<A> {
-    /// The access, giving up the stream.
-    pub fn into_io(self) -> A {
-        self.stream.into_io().into_parts().0
+impl<A> MapIo for QpackEncoderStream<A> {
+    type Io = A;
+    type With<U> = QpackEncoderStream<U>;
+
+    fn map_io<U>(self, f: impl FnOnce(A) -> U) -> Self::With<U> {
+        QpackEncoderStream {
+            stream: self.stream.map_io(|io| io.map_io(f)),
+        }
+    }
+}
+
+type InstructionValueMarker<S, H, M> = PhantomData<fn() -> EncoderInstruction<S, H, M>>;
+
+/// The operation behind [`QpackEncoderStream::next_instruction`].
+pub struct NextQpackEncoderInstruction<S, H, M>(InstructionValueMarker<S, H, M>);
+
+impl<A, S, H, M, How: AccessMode, E> AccessOperation<EncoderStream<CriticalStream<A>>, How>
+    for NextQpackEncoderInstruction<S, H, M>
+where
+    for<'s> NextEncoderInstruction<'s, S, H, M>: AccessOperation<
+            CriticalStream<A>,
+            How,
+            Output = Result<Option<EncoderInstruction<S, H, M>>, DecodeEncoderInstructionError<E>>,
+        >,
+{
+    type Output = Result<EncoderInstruction<S, H, M>, DecodeQpackEncoderInstructionError<E>>;
+
+    async fn run_on(self, stream: &mut EncoderStream<CriticalStream<A>>) -> Self::Output {
+        let instruction = stream
+            .next_instruction::<S, H, M, How>()
+            .await
+            .context(DecodeQpackEncoderInstructionSnafu)?;
+        // invariant: a critical stream reports its end as a failure, so the
+        // instruction stream never sees it end at a boundary.
+        Ok(instruction.expect("a critical stream does not end"))
     }
 }
 
@@ -282,17 +366,16 @@ impl<E> DecodeQpackEncoderInstructionError<E> {
     }
 }
 
-/// The QPACK decoder stream of the peer (stream type 0x03), on the stream
-/// `A` composed with [`CriticalStream`].
+/// The QPACK decoder stream of the peer (stream type 0x03), on the IO
+/// `A` wrapped in [`CriticalStream`].
 ///
-/// The next instruction is decoded from it as a
-/// `ReadValue<DecoderInstruction, M>`, `M` being the metadata of the stream's
-/// bytes, as from a [`DecoderStream`] with the difference that the stream
+/// [`Self::next_instruction`] reads a `DecoderInstruction<M>` with each
+/// field's metadata, as from a [`DecoderStream`] except that the stream
 /// never ends: its end is [`CriticalStreamError::Closed`] as the failure of
 /// the stream, so there is no `None`.
 #[derive(Debug)]
 pub struct QpackDecoderStream<A> {
-    stream: DecoderStream<Composed<A, CriticalStream>>,
+    stream: DecoderStream<CriticalStream<A>>,
 }
 
 impl<A> QpackDecoderStream<A> {
@@ -303,7 +386,7 @@ impl<A> QpackDecoderStream<A> {
     /// [`set_limits`](Self::set_limits).
     pub fn new(io: A) -> Self {
         Self {
-            stream: DecoderStream::new(Composed::new(io, CriticalStream), Default::default()),
+            stream: DecoderStream::new(CriticalStream::new(io), Default::default()),
         }
     }
 
@@ -316,35 +399,64 @@ impl<A> QpackDecoderStream<A> {
     pub fn set_limits(&mut self, limits: DecoderStreamLimits) {
         self.stream.set_limits(limits);
     }
-}
 
-/// Reads the next instruction, as [`DecoderStream`] does.
-///
-/// # Errors
-///
-/// [`DecodeDecoderInstructionError`], whose failures of the stream are
-/// [`CriticalStreamError`].
-impl<'s, A, M> DecodeFrom<&'s mut QpackDecoderStream<A>> for ReadValue<DecoderInstruction, M>
-where
-    A: ReceiverAccess,
-    Composed<A, CriticalStream>: ReceiverAccess<Family: Read<Metadata = M>>,
-    M: Combine + Unpin,
-{
-    type Error = DecodeDecoderInstructionError<
-        <<Composed<A, CriticalStream> as ReceiverAccess>::Family as Read>::Error,
-    >;
+    /// Read one instruction with the merged metadata of its field.
+    ///
+    /// The stream may hold a receiver or an access within a call.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeDecoderInstructionError`], whose failures of the stream are
+    /// [`CriticalStreamError`]; the end of the stream is
+    /// [`CriticalStreamError::Closed`].
+    pub fn next_instruction<M, How: AccessMode>(
+        &mut self,
+    ) -> impl Future<
+        Output = <NextQpackDecoderInstruction<M> as AccessOperation<
+            DecoderStream<CriticalStream<A>>,
+            How,
+        >>::Output,
+    >
+    where
+        NextQpackDecoderInstruction<M>: AccessOperation<DecoderStream<CriticalStream<A>>, How>,
+    {
+        NextQpackDecoderInstruction(PhantomData).run_on(&mut self.stream)
+    }
 
-    async fn decode_from(stream: &'s mut QpackDecoderStream<A>) -> Result<Self, Self::Error> {
-        let instruction =
-            Option::<ReadValue<DecoderInstruction, M>>::decode_from(&mut stream.stream).await?;
-        // invariant: as for the encoder stream.
-        Ok(instruction.expect("a critical stream does not end"))
+    /// The receiver or access, giving up the stream.
+    pub fn into_io(self) -> A {
+        self.stream.into_io().into_io()
     }
 }
 
-impl<A: ReceiverAccess> QpackDecoderStream<A> {
-    /// The access, giving up the stream.
-    pub fn into_io(self) -> A {
-        self.stream.into_io().into_parts().0
+impl<A> MapIo for QpackDecoderStream<A> {
+    type Io = A;
+    type With<U> = QpackDecoderStream<U>;
+
+    fn map_io<U>(self, f: impl FnOnce(A) -> U) -> Self::With<U> {
+        QpackDecoderStream {
+            stream: self.stream.map_io(|io| io.map_io(f)),
+        }
+    }
+}
+
+/// The operation behind [`QpackDecoderStream::next_instruction`].
+pub struct NextQpackDecoderInstruction<M>(PhantomData<fn() -> M>);
+
+impl<A, M, How: AccessMode, E> AccessOperation<DecoderStream<CriticalStream<A>>, How>
+    for NextQpackDecoderInstruction<M>
+where
+    for<'s> NextDecoderInstruction<'s, M>: AccessOperation<
+            CriticalStream<A>,
+            How,
+            Output = Result<Option<DecoderInstruction<M>>, DecodeDecoderInstructionError<E>>,
+        >,
+{
+    type Output = Result<DecoderInstruction<M>, DecodeDecoderInstructionError<E>>;
+
+    async fn run_on(self, stream: &mut DecoderStream<CriticalStream<A>>) -> Self::Output {
+        let instruction = stream.next_instruction::<M, How>().await?;
+        // invariant: as for the encoder stream.
+        Ok(instruction.expect("a critical stream does not end"))
     }
 }

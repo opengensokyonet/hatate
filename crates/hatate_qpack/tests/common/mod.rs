@@ -3,10 +3,10 @@
 use bytes::Buf;
 use hatate_qpack::encoder_instruction::{
     DecodeEncoderInstructionError, EncoderInstruction, EncoderStream, EncoderStreamLimits,
+    NextEncoderInstruction,
 };
-use nitori_call::ReceiverAccess;
-use nitori_codec::DecodeFrom;
-use nitori_io::{calls::ReadValue, prelude::*};
+use nitori_call::{AccessMode, AccessOperation};
+use nitori_io::{ReadChunk, Value};
 
 /// The octets of a raw literal, copied from chunks of any type.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,28 +35,41 @@ pub type Read = EncoderInstruction<Collected, Vec<u8>>;
 
 /// Limits `reader` to `wire` and `decoded` octets and reads its next
 /// instruction, whose bytes have no metadata.
-pub async fn next_encoder<A: ReceiverAccess<Family: ReadChunk<Metadata = ()>>>(
+pub async fn next_encoder<A, How: AccessMode, E>(
     reader: &mut EncoderStream<A>,
     wire: usize,
     decoded: usize,
-) -> Result<Option<Read>, DecodeEncoderInstructionError<<A::Family as nitori_io::Read>::Error>> {
+) -> Result<Option<Read>, DecodeEncoderInstructionError<E>>
+where
+    for<'s> NextEncoderInstruction<'s, Collected, Vec<u8>, ()>:
+        AccessOperation<A, How, Output = Result<Option<Read>, DecodeEncoderInstructionError<E>>>,
+{
     reader.set_limits(EncoderStreamLimits {
         max_wire_len: wire,
         max_decoded_len: decoded,
     });
-    let next = Option::<ReadValue<Read, ()>>::decode_from(reader).await?;
-    Ok(next.map(|read| read.value))
+    reader
+        .next_instruction::<Collected, Vec<u8>, (), How>()
+        .await
 }
 
 pub fn encoder_stream<A>(io: A) -> EncoderStream<A> {
     EncoderStream::new(io, EncoderStreamLimits::default())
 }
 
+/// A field whose bytes carry no metadata or write options.
+pub fn plain<V>(value: V) -> Value<V, ()> {
+    Value {
+        value,
+        metadata: (),
+    }
+}
+
 /// The decoded octets of a literal.
-pub fn octets<S: AsRef<[u8]>, H: AsRef<[u8]>>(
-    literal: &hatate_qpack::string_literal::StringLiteral<S, H>,
+pub fn octets<S: AsRef<[u8]>, H: AsRef<[u8]>, M>(
+    literal: &Value<hatate_qpack::string_literal::StringLiteral<S, H>, M>,
 ) -> &[u8] {
-    literal.as_ref()
+    literal.value.as_ref()
 }
 
 /// A source that waits before each octet, read or chunk.
@@ -141,13 +154,14 @@ pub struct PausingSink {
 }
 nitori_call::family_receiver!(impl [] for PausingSink);
 
-impl nitori_io::Write for PausingSink {
+impl nitori_io::Write<()> for PausingSink {
     type Error = !;
     type Report = ();
     fn poll_write<'v, B: Buf + ?Sized>(
         view: core::pin::Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut core::task::Context<'_>,
         src: &mut B,
+        _: &(),
     ) -> core::task::Poll<Result<Option<nitori_io::WriteSegment<()>>, Self::Error>>
     where
         Self: 'v,

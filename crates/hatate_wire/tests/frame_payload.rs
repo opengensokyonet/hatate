@@ -18,8 +18,8 @@ use hatate_wire::{
         payload::{FramePayload, PayloadError},
     },
 };
-use nitori_call::{AsAccess, ReceiverAccess, call};
-use nitori_codec::prelude::*;
+use nitori_call::{ReceiverAccess, call};
+use nitori_codec::{DecodeOn, PoisonError, prelude::*};
 use nitori_io::{Read, ReadChunk, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField};
 
@@ -83,31 +83,27 @@ where
         let result = match *step {
             Step::Some(size) => {
                 let mut buffer = vec![0; size];
-                payload
-                    .access()
-                    .read(&mut &mut buffer[..])
-                    .await
-                    .map(|segment| {
-                        buffer.truncate(segment.map_or(0, |segment| segment.count.get()));
-                        buffer
-                    })
+                payload.read(&mut &mut buffer[..]).await.map(|segment| {
+                    buffer.truncate(segment.map_or(0, |segment| segment.count.get()));
+                    buffer
+                })
             }
             Step::All => {
                 let mut all = Vec::new();
                 loop {
                     let mut buffer = [0; 3];
-                    match payload.access().read(&mut &mut buffer[..]).await {
+                    match payload.read(&mut &mut buffer[..]).await {
                         Ok(Some(segment)) => all.extend_from_slice(&buffer[..segment.count.get()]),
                         Ok(None) => break Ok(all),
                         Err(error) => break Err(error),
                     }
                 }
             }
-            Step::Skip => payload.access().skip_to_end().await.map(|()| Vec::new()),
+            Step::Skip => payload.skip_to_end().await.map(|()| Vec::new()),
         };
         script.steps.push(result);
         script.after.push(payload.remaining());
-        let Ok(length) = payload.access().remaining_len().await;
+        let length = payload.remaining_len().await.unwrap();
         script.exact.push(length);
     }
     script
@@ -133,7 +129,6 @@ where
         let mut chunks = Vec::new();
         let result = loop {
             match payload
-                .access()
                 .read_chunk(NonZeroUsize::new(maximum).unwrap())
                 .await
             {
@@ -456,12 +451,38 @@ fn a_value_dropped_after_some_of_its_bytes_interrupts_the_payload() {
     let (value, remaining) = result;
     let error = value.unwrap_err();
     assert!(
-        matches!(error.host_error(), Some(PayloadError::Interrupted)),
+        matches!(
+            error.host_error(),
+            Some(PayloadError::Interrupted {
+                source: PoisonError::Midway
+            })
+        ),
         "{error:?}"
     );
     assert_eq!(error.error_code(), None);
     // What the dropped read took is gone, and the rest is still to skip.
     assert_eq!(remaining, 2);
+}
+
+#[test]
+fn a_value_dropped_on_a_receiver_interrupts_the_payload() {
+    let wire = [data(&[0x40, 0x07, 0xaa]), vec![0x11]].concat();
+    let source = Dribble::new(&wire, 1);
+    let (frame, _) = run(Frame::<DataFrameType, FramePayload<_>>::decode_from(source));
+    let mut payload = frame.unwrap().into_payload();
+    drop_after(payload.decode::<VarIntField<VarInt>, _>(), 2);
+
+    let (value, _) = run(payload.decode::<VarIntField<VarInt>, _>());
+    let error = value.unwrap_err();
+    assert!(matches!(
+        error.host_error(),
+        Some(PayloadError::Interrupted {
+            source: PoisonError::Midway
+        })
+    ));
+
+    let (source, _) = run(payload.finish());
+    assert_eq!(source.unwrap().rest(), [0x11]);
 }
 
 /// Opens the payload, reads an integer and drops the read after `polls`
@@ -512,14 +533,14 @@ where
     };
     // The next payload, read whole: its source is given back.
     let mut payload = open(io).await;
-    payload.access().read_array::<2>().await.unwrap();
+    payload.read_array::<2>().await.unwrap();
     let two = match payload.into_source() {
         Ok(_) => (true, 0),
         Err(payload) => (false, payload.remaining()),
     };
     // The third: read to its end.
     let mut payload = open(io).await;
-    payload.access().read_array::<1>().await.unwrap();
+    payload.read_array::<1>().await.unwrap();
     let three = match payload.into_source() {
         Ok(_) => (true, 0),
         Err(payload) => (false, payload.remaining()),
@@ -582,13 +603,13 @@ fn a_stream_that_ends_at_a_frame_boundary_is_no_frame_error() {
 #[derive(Debug, PartialEq, Eq)]
 struct Pair(u64, u64);
 
-impl<'a, S> DecodeFrom<&'a mut FramePayload<S>> for Pair
+impl<S> DecodeOn<S> for Pair
 where
-    S: AsAccess<Family: Read<Metadata = ()>>,
+    S: ReceiverAccess<Family: Read<Metadata = ()>>,
 {
-    type Error = sakuya_var_int::stream::ReadVarIntError<PayloadError<<S::Family as Read>::Error>>;
+    type Error = sakuya_var_int::stream::ReadVarIntError<<S::Family as Read>::Error>;
 
-    async fn decode_from(source: &'a mut FramePayload<S>) -> Result<Self, Self::Error> {
+    async fn decode_on(source: &mut S) -> Result<Self, Self::Error> {
         let first = VarIntField::<VarInt>::decode_from(&mut *source).await?;
         let second = VarIntField::<VarInt>::decode_from(&mut *source).await?;
         Ok(Self(first.get().get(), second.get().get()))
@@ -618,11 +639,86 @@ fn a_value_dropped_between_its_fields_interrupts_the_payload() {
     let (result, _) = run(host.drop_a_pair_unpin(2));
     let error = result.unwrap_err();
     assert!(
-        matches!(error.host_error(), Some(PayloadError::Interrupted)),
+        matches!(
+            error.host_error(),
+            Some(PayloadError::Interrupted {
+                source: PoisonError::Midway
+            })
+        ),
         "{error:?}"
     );
     // Dropped before its first byte, it is read again.
     let mut host = Dribble::new(&wire, 1);
     let (result, _) = run(host.drop_a_pair_unpin(1));
     assert_eq!(result.unwrap(), Pair(1, 2));
+}
+
+/// A value that reads one integer and then fails of its own accord.
+#[derive(Debug)]
+struct ReadThenRefuse;
+
+#[derive(Debug)]
+enum Refused<E> {
+    Read(#[allow(dead_code)] sakuya_var_int::stream::ReadVarIntError<E>),
+    Refusal,
+}
+
+impl<S> DecodeOn<S> for ReadThenRefuse
+where
+    S: ReceiverAccess<Family: Read<Metadata = ()>>,
+{
+    type Error = Refused<<S::Family as Read>::Error>;
+
+    async fn decode_on(source: &mut S) -> Result<Self, Self::Error> {
+        VarIntField::<VarInt>::decode_from(&mut *source)
+            .await
+            .map_err(Refused::Read)?;
+        Err(Refused::Refusal)
+    }
+}
+
+/// Opens the payload, reads a [`ReadThenRefuse`] that fails after one byte,
+/// then tries to read an integer, and finally skips with `finish`.
+#[call(sync)]
+async fn refuse_then_read<F: Skip<Count = usize, Metadata = ()>, A: ReceiverAccess<Family = F>>(
+    io: &mut A,
+) -> (
+    bool,
+    Result<VarIntField<VarInt>, sakuya_var_int::stream::ReadVarIntError<PayloadError<F::Error>>>,
+    u8,
+)
+where
+    <F as Read>::Error: core::fmt::Debug,
+{
+    let mut payload = open(io).await;
+    let refused = matches!(
+        payload.decode::<ReadThenRefuse, _>().await,
+        Err(Refused::Refusal)
+    );
+    let again = payload.decode::<VarIntField<VarInt>, _>().await;
+    let io = payload.finish().await.unwrap();
+    let [next] = io.read_array::<1>().await.unwrap().value;
+    (refused, again, next)
+}
+
+#[test]
+fn a_value_that_failed_after_some_of_its_bytes_refuses_reads_until_finish() {
+    // The value takes the first byte and fails; the integer after it must
+    // not be read from the middle of what the value left.
+    let wire = [data(&[0x01, 0x02, 0x03]), vec![0x11]].concat();
+    let mut host = Dribble::new(&wire, 1);
+    let ((refused, again, next), _) = run(host.refuse_then_read_unpin());
+    assert!(refused);
+    let error = again.unwrap_err();
+    assert!(
+        matches!(
+            error.host_error(),
+            Some(PayloadError::Interrupted {
+                source: PoisonError::Interrupted
+            })
+        ),
+        "{error:?}"
+    );
+    // `finish` skips the rest and gives the stream back at the boundary.
+    assert_eq!(next, 0x11);
 }

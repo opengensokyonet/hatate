@@ -19,15 +19,16 @@ use hatate_wire::{
     stream::{
         FrameStream, ReceivedStream,
         class::{ClientInitiatedBidirectional, ServerInitiatedBidirectional},
-        codec::{ReadBidirectionalStreamError, read_bidirectional_stream},
+        codec::{ReadBidirectionalStreamError, ReceivedBidirectionalStream},
         http3::ServerBidirectionalStreamError,
         kind::{RequestStreamKind, StreamKind},
         part::{StreamPart, StreamVerdict},
     },
 };
-use nitori_call::{AsAccess, ReceiverAccess, call};
+use nitori_call::{ReceiverAccess, call};
+use nitori_codec::DecodeFrom as _;
 use nitori_codec::{payload::Buffered, prelude::*};
-use nitori_io::{Combine, Read, Skip, Write, calls::ReadValue, prelude::*};
+use nitori_io::{Combine, Read, Skip, Value, Write, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
 /// A part that exists for these tests: it claims the value 0x41 on the
@@ -78,6 +79,13 @@ macro_rules! probe_part {
             type Stream<I, M> = ProbeStream;
             type ReadError<E> = CNil;
 
+            fn map_stream_io<I, U, M>(
+                stream: ProbeStream,
+                _map: impl FnOnce(I) -> U,
+            ) -> ProbeStream {
+                stream
+            }
+
             fn judge(value: VarInt, skipped: bool) -> StreamVerdict<bool, ProbeRejection> {
                 match value.get() {
                     0x2a => StreamVerdict::Claimed(skipped),
@@ -91,7 +99,7 @@ macro_rules! probe_part {
                 M: Combine + Unpin + Clone,
             >(
                 skipped: bool,
-                _field: ReadValue<VarIntField<VarInt>, M>,
+                _field: Value<VarIntField<VarInt>, M>,
                 _io: I,
             ) -> Result<ProbeStream, CNil> {
                 Ok(ProbeStream { skipped })
@@ -209,6 +217,9 @@ fn failed<
 ) -> Failed {
     let code = error.error_code();
     match error {
+        ReadBidirectionalStreamError::EndedBeforeType => {
+            unreachable!("a stream that ended before its type is no failure here")
+        }
         ReadBidirectionalStreamError::Head { .. } => Failed::Head(code),
         ReadBidirectionalStreamError::ReservedPayload { .. } => Failed::ReservedPayload(code),
         ReadBidirectionalStreamError::Rejected { value, source } => Failed::Rejected {
@@ -221,7 +232,7 @@ fn failed<
 }
 
 /// Reads at most `take` bytes from `io`, stopping at the end.
-async fn read_some<A: AsAccess<Family: Read<Metadata = ()>>>(
+async fn read_some<A: ReceiverAccess<Family: Read<Metadata = ()>>>(
     io: &mut A,
     take: usize,
 ) -> Result<Vec<u8>, <A::Family as Read>::Error> {
@@ -230,7 +241,6 @@ async fn read_some<A: AsAccess<Family: Read<Metadata = ()>>>(
     while bytes.len() < take {
         let want = (take - bytes.len()).min(buffer.len());
         let count = io
-            .access()
             .read(&mut &mut buffer[..want])
             .await?
             .map_or(0, |segment| segment.count.get());
@@ -301,11 +311,14 @@ macro_rules! start {
             io: &mut A,
             discard: bool,
         ) -> Result<Option<Started>, Failed> {
-            let stream = match read_bidirectional_stream::<$list, $class, _, ()>(&mut *io).await {
-                Ok(Some(stream)) => stream,
-                Ok(None) => return Ok(None),
-                Err(error) => return Err(failed(&error)),
-            };
+            let stream =
+                match ReceivedBidirectionalStream::<$list, $class, _, ()>::decode_from(&mut *io)
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(ReadBidirectionalStreamError::EndedBeforeType) => return Ok(None),
+                    Err(error) => return Err(failed(&error)),
+                };
             Ok(Some(match stream {
                 ReceivedStream::Unknown(unknown) => {
                     let value = unknown.value().get();
@@ -314,7 +327,10 @@ macro_rules! start {
                     }
                     Started::Unknown { value }
                 }
-                ReceivedStream::Known($stream) => $known,
+                ReceivedStream::Known(known) => {
+                    let $stream = known.into_stream();
+                    $known
+                }
             }))
         }
     };
@@ -333,9 +349,7 @@ start!(
     read_server_plain,
     Plain,
     ServerInitiatedBidirectional,
-    |known| match known {
-        Coproduct::Inl(none) | Coproduct::Inr(none) => match none {},
-    }
+    |_known| match _known {}
 );
 start!(
     read_client_probing,
@@ -589,7 +603,7 @@ fn values_no_part_claims_are_unknown_streams_that_are_discarded_to_the_end() {
 async fn rewrite<
     R: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = R>,
-    W: Write<Report = ()>,
+    W: Write<(), Report = ()>,
     B: ReceiverAccess<Family = W>,
 >(
     io: &mut A,
@@ -597,13 +611,16 @@ async fn rewrite<
 ) where
     W::Error: core::fmt::Debug,
 {
-    let Some(ReceivedStream::Known(Coproduct::Inl(mut request))) =
-        read_bidirectional_stream::<Plain, ClientInitiatedBidirectional, _, ()>(&mut *io)
-            .await
-            .unwrap()
+    let ReceivedStream::Known(known) =
+        ReceivedBidirectionalStream::<Plain, ClientInitiatedBidirectional, _, ()>::decode_from(
+            &mut *io,
+        )
+        .await
+        .unwrap()
     else {
         panic!("not a request stream");
     };
+    let Coproduct::Inl(mut request) = known.into_stream();
     loop {
         let frame = request.frame().map_payload(|payload| Buffered {
             source: payload,

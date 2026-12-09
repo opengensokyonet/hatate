@@ -1,7 +1,7 @@
 #![feature(impl_trait_in_assoc_type)]
 //! The frame streams that hold their access, on the two layers: inside an
 //! operation, where the access is the operation's, and outside any
-//! operation, where it is a `ConstructedAccess` on a receiver, held by value, by
+//! operation, where the stream holds a receiver by value, by
 //! `&mut` or pinned, and the stream is kept across any number of separate
 //! polls. The same script runs on both, with every step its own poll loop on
 //! the receiver layer, and what it sees must agree: frame streams of the three
@@ -27,7 +27,7 @@ use hatate_wire::{
         kind::{ControlStreamKind, PushStreamKind, RequestStreamKind, StreamKind},
     },
 };
-use nitori_call::{ConstructedAccess, ReceiverAccess, call};
+use nitori_call::{Receiver, ReceiverAccess, call};
 use nitori_io::{Read, Skip};
 
 type Parts = HList![Part];
@@ -72,7 +72,7 @@ where
     }
 }
 
-fn walk_on_receiver<K: StreamKind, F, I: ReceiverAccess<Family = F>>(
+fn walk_on_receiver<K: StreamKind, F, I: Receiver<Family = F> + Unpin>(
     io: I,
     _kind: K,
     role: Role,
@@ -266,7 +266,7 @@ where
     (log, Some(read_some(&mut back, 1000).await.unwrap()))
 }
 
-fn dropped_on_receiver<F, I: ReceiverAccess<Family = F>>(
+fn dropped_on_receiver<F, I: Receiver<Family = F> + Unpin>(
     io: I,
     drops: Vec<usize>,
 ) -> (Vec<String>, Option<I>)
@@ -285,15 +285,11 @@ fn next_frame_dropped_in_the_middle_behaves_as_in_a_call() {
             // Only hosts that suspend, since a drop is a number of polls.
             let mut host = Dribble::new(&FRAMES, 1);
             let expected = run(host.dropped_in_call_unpin(drops.clone())).0;
-            let (log, io) = dropped_on_receiver(
-                ConstructedAccess::new(Dribble::new(&FRAMES, 1)),
-                drops.clone(),
-            );
-            let rest = io.map(|io| io.into_inner().rest().to_vec());
+            let (log, io) = dropped_on_receiver(Dribble::new(&FRAMES, 1), drops.clone());
+            let rest = io.map(|io| io.rest().to_vec());
             assert_eq!((log, rest), expected, "{drops:?}");
             let mut borrowed = Dribble::new(&FRAMES, 1);
-            let (log, _) =
-                dropped_on_receiver(ConstructedAccess::new(&mut borrowed), drops.clone());
+            let (log, _) = dropped_on_receiver(&mut borrowed, drops.clone());
 
             assert_eq!(log, expected.0, "{drops:?}");
             assert_eq!(Some(borrowed.rest().to_vec()), expected.1, "{drops:?}");

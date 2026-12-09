@@ -29,7 +29,7 @@ use hatate_wire::{
     stream_type::StreamTypePart,
 };
 use nitori_call::ReceiverAccess;
-use nitori_io::{Combine, Read, calls::ReadValue};
+use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 use snafu::Snafu;
 
@@ -130,13 +130,17 @@ impl<C: StreamClass, L> StreamPart<C, L> for Part {
     type Stream<I, M> = CNil;
     type ReadError<E> = CNil;
 
+    fn map_stream_io<I, U, M>(stream: CNil, _map: impl FnOnce(I) -> U) -> CNil {
+        match stream {}
+    }
+
     fn judge(_value: VarInt, _skipped: bool) -> StreamVerdict<CNil, CNil> {
         StreamVerdict::NotClaimed
     }
 
     async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: CNil,
-        _field: ReadValue<VarIntField<VarInt>, M>,
+        _field: Value<VarIntField<VarInt>, M>,
         _io: I,
     ) -> Result<CNil, CNil> {
         match claimed {}

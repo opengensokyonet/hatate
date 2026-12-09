@@ -16,10 +16,10 @@ use hatate_wire::{
 };
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::prelude::*;
-use nitori_io::{Read, calls::ReadValue};
+use nitori_io::{Read, Value};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
-type E = PayloadError<core::convert::Infallible>;
+type E = PayloadError<!>;
 /// The failures of reading a whole frame of one integer from a source whose
 /// failures are `E`.
 type Error<E> = DecodeWholeFrameError<E, FrameTypeMismatchError, ReadVarIntError<PayloadError<E>>>;
@@ -103,11 +103,11 @@ fn cancel_push_and_max_push_id_keep_their_widths() {
     assert_eq!(written, bytes);
 }
 
-fn payload_of<T>(value: T) -> ReadValue<VarIntField<T>, ()>
+fn payload_of<T>(value: T) -> Value<VarIntField<T>, ()>
 where
     T: Copy + Into<VarInt> + TryFrom<VarInt>,
 {
-    ReadValue {
+    Value {
         value: VarIntField::shortest(value),
         metadata: (),
     }
@@ -116,29 +116,29 @@ where
 #[test]
 fn new_writes_the_shortest_widths() {
     let mut out = Vec::new();
-    let frame = nitori_call::__private::run_sync(Frame::new(
+    let frame = Frame::new(
         GoawayFrameType,
         payload_of(GoawayId::new(VarInt::from_u32(300))),
-    ))
+    )
     .unwrap();
     assert_eq!(frame.widths(), FrameWidths::SHORTEST);
     out.sync_encode_unpin(frame).unwrap();
     assert_eq!(out, [0x07, 0x02, 0x41, 0x2c]);
 
     let mut out = Vec::new();
-    let frame = nitori_call::__private::run_sync(Frame::new(
+    let frame = Frame::new(
         CancelPushFrameType,
         payload_of(PushId::new(VarInt::from_u32(5))),
-    ))
+    )
     .unwrap();
     out.sync_encode_unpin(frame).unwrap();
     assert_eq!(out, [0x03, 0x01, 0x05]);
 
     let mut out = Vec::new();
-    let frame = nitori_call::__private::run_sync(Frame::new(
+    let frame = Frame::new(
         MaxPushIdFrameType,
         payload_of(PushId::new(VarInt::from_u32(1 << 20))),
-    ))
+    )
     .unwrap();
     out.sync_encode_unpin(frame).unwrap();
     assert_eq!(out, [0x0d, 0x04, 0x80, 0x10, 0x00, 0x00]);
@@ -320,7 +320,7 @@ fn a_pending_between_every_byte_changes_nothing() {
 async fn goaway_twice<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> [Result<
-    ReadValue<VarIntField<GoawayId>, ()>,
+    Value<VarIntField<GoawayId>, ()>,
     DecodeToEndError<ReadVarIntError<PayloadError<F::Error>>>,
 >; 2]
 where
@@ -329,8 +329,14 @@ where
     let mut frame = Frame::<GoawayFrameType, FramePayload<_>, ()>::decode_from(&mut *io)
         .await
         .unwrap();
-    let first = frame.payload().decode_to_end().await;
-    let second = frame.payload().decode_to_end().await;
+    let first = frame
+        .payload()
+        .decode_to_end::<Value<VarIntField<GoawayId>, ()>, _>()
+        .await;
+    let second = frame
+        .payload()
+        .decode_to_end::<Value<VarIntField<GoawayId>, ()>, _>()
+        .await;
     [first, second]
 }
 

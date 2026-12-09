@@ -5,10 +5,11 @@
 //! what it had read: the bytes the host handed over are consumed from the
 //! stream, and the integer or setting they began is lost. `FramePayload`
 //! counts the bytes the host handed over, so its remaining length stays
-//! equal to the unread bytes of the payload. What a new read makes of the
-//! rest is the subject of the tests below: a value decoded directly from
-//! the payload starts in the middle of the lost one, and one decoded
-//! through `FramePayload::decode` fails with `PayloadError::Interrupted`.
+//! equal to the unread bytes of the payload. A later read reports
+//! `PayloadError::Interrupted` after a partial decoding of a value read
+//! through `FramePayload::decode`. A value decoded directly from the payload
+//! with `decode_from` is not tracked: see
+//! `a_value_decoded_directly_and_dropped_is_not_detected`.
 //!
 //! A `FrameStream` is kept inside a call, so each test drops a future in the
 //! call, after a number of polls, and goes on in the same call. Every host
@@ -29,7 +30,7 @@ use hatate_wire::{
     frame::{
         GoawayId, Http3FrameType,
         codec::DecodeToEndError,
-        payload::{FramePayload, PayloadError},
+        payload::{FramePayload, PayloadError, PayloadLimit},
     },
     settings::{
         Setting,
@@ -41,9 +42,9 @@ use hatate_wire::{
         kind::{ControlStreamKind, RequestStreamKind},
     },
 };
-use nitori_call::{AsAccess, ReceiverAccess, call};
-use nitori_codec::DecodeFrom as _;
-use nitori_io::{Read, Skip, calls::ReadValue, prelude::*};
+use nitori_call::{ReceiverAccess, call};
+use nitori_codec::{DecodeFrom, PoisonError};
+use nitori_io::{Read, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
 type Parts = HList![hatate_wire::Part];
@@ -84,25 +85,19 @@ where
     stream.frame().into_payload().remaining()
 }
 
-/// The integer of a GOAWAY frame, which must take all the payload, decoded
-/// directly from the payload.
-async fn read_goaway<S: AsAccess<Family: Read<Error = Infallible, Metadata = ()>>>(
-    payload: &mut FramePayload<S>,
+/// The integer of a GOAWAY frame, which must take all the payload.
+async fn read_goaway<S: ReceiverAccess<Family: Read<Error = Infallible, Metadata = ()>>>(
+    payload: &mut FramePayload<S, &mut PayloadLimit>,
 ) -> Result<u64, DecodeToEndError<ReadVarIntError<PayloadError<Infallible>>>> {
-    let id = ReadValue::<VarIntField<GoawayId>, ()>::decode_from(&mut *payload)
-        .await
-        .map_err(|source| DecodeToEndError::Value { source })?;
-    match core::num::NonZeroU64::new(payload.remaining()) {
-        None => Ok(id.value.get().get().get()),
-        Some(left) => Err(DecodeToEndError::Unread { left }),
-    }
+    let id = payload.decode_to_end::<VarIntField<GoawayId>, _>().await?;
+    Ok(id.get().get().get())
 }
 
 /// What the GOAWAY read again made of the integer.
 #[derive(Debug, PartialEq, Eq)]
 enum Again {
     Id(u64),
-    Trailing(Option<ErrorCode>),
+    Interrupted,
     Other,
 }
 
@@ -122,15 +117,24 @@ async fn goaway_dropped<
         .unwrap()
         .unwrap();
     assert_eq!(remaining(&mut stream), 8);
-    let done = poll_then_drop(read_goaway(&mut **stream.frame().payload()), polls);
+    let done = poll_then_drop(read_goaway(stream.frame().payload()), polls);
     let left = remaining(&mut stream);
     if !again {
         return (done, left, None);
     }
-    let result = read_goaway(&mut **stream.frame().payload()).await;
+    let result = read_goaway(stream.frame().payload()).await;
     let again = match result {
         Ok(id) => Again::Id(id),
-        Err(error @ DecodeToEndError::Unread { .. }) => Again::Trailing(error.error_code()),
+        Err(DecodeToEndError::Value { source })
+            if matches!(
+                source.host_error(),
+                Some(PayloadError::Interrupted {
+                    source: PoisonError::Midway
+                })
+            ) =>
+        {
+            Again::Interrupted
+        }
         Err(_) => Again::Other,
     };
     (done, left, Some((again, remaining(&mut stream))))
@@ -166,23 +170,10 @@ fn a_goaway_dropped_in_the_middle_keeps_the_count_exact() {
         let mut host = Dribble::new(&wire, 1);
         let (_, _, again) = run(host.goaway_dropped_unpin(polls, true)).0;
         let (again, left) = again.unwrap();
-        // Observed: nothing consumed means nothing lost, and the new read
-        // gets the integer. Some of the integer's bytes consumed means the
-        // new read starts in the middle of it: it reads a first byte as the
-        // integer, and the bytes after it are a frame error (Trailing) --
-        // except when only the last byte is left, which reads as a small
-        // integer without any error.
+        // A partial value interrupts the payload before another byte is read.
         match (consumed, again) {
             (0, Again::Id(id)) => assert_eq!(id, 0x0102_0304),
-            (1..=6, Again::Trailing(code)) => {
-                assert_eq!(code, Some(ErrorCode::H3_FRAME_ERROR));
-                assert_eq!(left, 7 - consumed as u64);
-            }
-            (7, Again::Id(id)) => {
-                // The last byte of the integer, 0x04, read as an integer.
-                assert_eq!(id, 0x04);
-                assert_eq!(left, 0);
-            }
+            (1..=7, Again::Interrupted) => assert_eq!(left, 8 - consumed as u64),
             (consumed, again) => panic!("{consumed} bytes consumed: {again:?}"),
         }
     }
@@ -190,8 +181,8 @@ fn a_goaway_dropped_in_the_middle_keeps_the_count_exact() {
 
 /// Reads one setting from the payload of the current frame, through
 /// `FramePayload::decode`.
-async fn one_setting<S: AsAccess<Family: Read<Error = Infallible, Metadata = ()>>>(
-    payload: &mut FramePayload<S>,
+async fn one_setting<S: ReceiverAccess<Family: Read<Error = Infallible, Metadata = ()>>>(
+    payload: &mut FramePayload<S, &mut PayloadLimit>,
     settings: &mut Settings<<Parts as SettingsOf>::Settings>,
 ) -> String {
     if payload.remaining() == 0 {
@@ -229,17 +220,15 @@ async fn setting_dropped<
         .unwrap()
         .unwrap();
     let mut settings = Settings::<<Parts as SettingsOf>::Settings>::new();
-    let done = poll_then_drop(
-        one_setting(&mut **stream.frame().payload(), &mut settings),
-        polls,
-    );
+    let initial = remaining(&mut stream);
+    let done = poll_then_drop(one_setting(stream.frame().payload(), &mut settings), polls);
     let left = remaining(&mut stream);
     let mut results = Vec::new();
     if again {
         // Continue with new reads to the end of the payload: they never
         // panic and never pass its end.
         for _ in 0..6 {
-            let text = one_setting(&mut **stream.frame().payload(), &mut settings).await;
+            let text = one_setting(stream.frame().payload(), &mut settings).await;
             let end = text == "end" || text.starts_with("error");
             results.push(text);
             if end {
@@ -247,17 +236,31 @@ async fn setting_dropped<
             }
         }
     }
+    let mut end = None;
     if again {
         // What is left of the payload can be skipped, interrupted or not.
-        stream
-            .frame()
-            .payload()
-            .access()
-            .skip_to_end()
-            .await
-            .unwrap();
+        // The payload's own skip refuses once a value was left midway (a
+        // read dropped after it took some bytes); the stream skips it at the
+        // frame boundary, and the next frame, a GOAWAY of one byte, shows
+        // the count was exact.
+        let midway = !done && left < initial;
+        match stream.frame().payload().skip_to_end().await {
+            Ok(()) => assert!(
+                !midway,
+                "polls {polls}: skipped after a value dropped midway"
+            ),
+            Err(PayloadError::Interrupted {
+                source: PoisonError::Midway,
+            }) => {
+                assert!(midway, "polls {polls}: refused with no value midway");
+                stream.next_frame().await.unwrap().unwrap();
+                assert_eq!(remaining(&mut stream), 1);
+                end = Some(0);
+            }
+            Err(error) => panic!("{error:?}"),
+        }
     }
-    let end = remaining(&mut stream);
+    let end = end.unwrap_or_else(|| remaining(&mut stream));
     (done, left, results, end)
 }
 
@@ -268,7 +271,7 @@ fn a_settings_frame_dropped_in_the_middle_keeps_the_count_exact() {
     let wire = [
         &[0x04, settings.len() as u8][..],
         &settings,
-        &[0x0d, 0x01, 0x09],
+        &[0x07, 0x01, 0x09],
     ]
     .concat();
     for polls in 0..24 {
@@ -550,16 +553,10 @@ async fn skip_dropped<
         .unwrap()
         .unwrap();
     assert_eq!(remaining(&mut stream), 6);
-    let done = poll_then_drop(stream.frame().payload().access().skip_to_end(), polls);
+    let done = poll_then_drop(stream.frame().payload().skip_to_end(), polls);
     let left = remaining(&mut stream);
     if again {
-        stream
-            .frame()
-            .payload()
-            .access()
-            .skip_to_end()
-            .await
-            .unwrap();
+        stream.frame().payload().skip_to_end().await.unwrap();
     }
     (done, left, remaining(&mut stream))
 }
@@ -656,4 +653,49 @@ fn a_head_that_was_rejected_leaves_the_stream_interrupted() {
     assert_eq!(second, None);
     assert!(again);
     assert_eq!(rest, [0x01, 0xaa]);
+}
+
+/// Drops a read of the integer of a GOAWAY frame, made with `decode_from`
+/// straight on the payload, after `polls` polls, and reads it the same way
+/// again: `true` if the second read was refused as interrupted.
+#[call(sync)]
+async fn direct_dropped<
+    F: Read<Error = Infallible, Metadata = ()>,
+    A: ReceiverAccess<Family = F>,
+>(
+    io: &mut A,
+    polls: usize,
+) -> bool {
+    let mut stream = FrameStream::<Parts, ControlStreamKind, _>::read(&mut *io, Role::Client)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut frame = stream.frame();
+    let payload = frame.payload();
+    poll_then_drop(VarIntField::<GoawayId>::decode_from(&mut *payload), polls);
+    matches!(
+        VarIntField::<GoawayId>::decode_from(&mut *payload).await,
+        Err(error) if matches!(
+            error.host_error(),
+            Some(PayloadError::Interrupted { .. })
+        )
+    )
+}
+
+#[test]
+fn a_value_decoded_directly_and_dropped_is_not_detected() {
+    // A value read with `decode_from` straight on the payload is not a
+    // `Whole`: the payload does not track it, so a later read goes on from
+    // the middle of what it left. This pins that behavior; to detect the
+    // drop, read through `FramePayload::decode`.
+    let mut wire = [0x07, 0x08].to_vec();
+    wire.extend(field(0x0102_0304, VarIntWidth::Eight));
+    let mut consumed_some = false;
+    for polls in 0..20 {
+        let mut host = Dribble::new(&wire, 1);
+        let (refused, _) = run(host.direct_dropped_unpin(polls));
+        consumed_some |= wire.len() - host.rest().len() > 2 + 1;
+        assert!(!refused, "polls {polls}");
+    }
+    assert!(consumed_some);
 }

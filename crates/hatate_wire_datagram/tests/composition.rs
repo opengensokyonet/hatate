@@ -25,7 +25,10 @@ use hatate_wire::{
             ClientInitiatedBidirectional, ClientInitiatedUnidirectional,
             ServerInitiatedBidirectional, ServerInitiatedUnidirectional,
         },
-        codec::{read_bidirectional_stream, read_unidirectional_stream},
+        codec::{
+            ReadBidirectionalStreamError, ReadUnidirectionalStreamError,
+            ReceivedBidirectionalStream, ReceivedUnidirectionalStream,
+        },
         http3::Http3UnidirectionalStream,
         kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
         part::{StreamSet, StreamVerdict},
@@ -35,7 +38,7 @@ use hatate_wire_datagram::{H3Datagram, H3DatagramValueError};
 use hatate_wire_extended_connect::{EnableConnectProtocol, EnableConnectProtocolValueError};
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::prelude::*;
+use nitori_codec::{DecodeFrom as _, host::EncodeHostExt as _};
 use nitori_io::{Read, Skip};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -166,6 +169,32 @@ enum Started {
     Rejected(ErrorCode),
 }
 
+/// What a unidirectional stream that was read comes to, given the part of
+/// HTTP/3's stream out of the known stream's sum.
+macro_rules! started_unidirectional {
+    ($stream:expr, |$known:ident| $http3:expr) => {
+        match $stream.map(|stream| stream.into_stream()) {
+            Err(ReadUnidirectionalStreamError::EndedBeforeType) => Started::Empty,
+            Err(error) => panic!("{error:?}"),
+            Ok(ReceivedStream::Unknown(unknown)) => Started::Unknown(unknown.value().get()),
+            Ok(ReceivedStream::Known(known)) => {
+                let $known = known.into_stream();
+                match $http3 {
+                    Http3UnidirectionalStream::Control(mut control) => {
+                        Started::Control(control.frame().frame_type().value().get())
+                    }
+                    Http3UnidirectionalStream::Push(mut push) => Started::Push(
+                        push.push_id().get().get().get(),
+                        push.frames().frame().frame_type().value().get(),
+                    ),
+                    Http3UnidirectionalStream::QpackEncoder(_) => Started::QpackEncoder,
+                    Http3UnidirectionalStream::QpackDecoder(_) => Started::QpackDecoder,
+                }
+            }
+        }
+    };
+}
+
 /// Reads the start of streams with the parts of a list. `$known` takes the
 /// sum of the streams the parts of the list give and returns the stream of
 /// HTTP/3, the only part that has any; the others' are empty.
@@ -183,15 +212,18 @@ macro_rules! streams {
             <F as Read>::Error: core::fmt::Debug
                 + hatate_wire::error_code::ErrorCodeOf<hatate_wire::error_code::ErrorCode>,
         {
-            match read_bidirectional_stream::<$list, ClientInitiatedBidirectional, _, ()>(&mut *io)
-                .await
+            match ReceivedBidirectionalStream::<$list, ClientInitiatedBidirectional, _, ()>::decode_from(
+                &mut *io,
+            )
+            .await
             {
+                Err(ReadBidirectionalStreamError::EndedBeforeType) => Started::Empty,
                 Err(error) => Started::Rejected(error.error_code().unwrap()),
-                Ok(None) => Started::Empty,
-                Ok(Some(ReceivedStream::Unknown(unknown))) => {
+                Ok(ReceivedStream::Unknown(unknown)) => {
                     Started::Unknown(unknown.value().get())
                 }
-                Ok(Some(ReceivedStream::Known($known))) => {
+                Ok(ReceivedStream::Known(known)) => {
+                    let $known = known.into_stream();
                     let mut request = $http3;
                     Started::Request(request.frame().frame_type().value().get())
                 }
@@ -212,31 +244,24 @@ macro_rules! streams {
             <F as Read>::Error: core::fmt::Debug
                 + hatate_wire::error_code::ErrorCodeOf<hatate_wire::error_code::ErrorCode>,
         {
-            let stream = if server {
-                read_unidirectional_stream::<$list, ServerInitiatedUnidirectional, _, ()>(&mut *io)
-                    .await
-                    .unwrap()
-                    .map(|stream| stream.into_stream())
+            if server {
+                let stream = ReceivedUnidirectionalStream::<
+                    $list,
+                    ServerInitiatedUnidirectional,
+                    _,
+                    (),
+                >::decode_from(&mut *io)
+                .await;
+                started_unidirectional!(stream, |$known| $http3)
             } else {
-                read_unidirectional_stream::<$list, ClientInitiatedUnidirectional, _, ()>(&mut *io)
-                    .await
-                    .unwrap()
-                    .map(|stream| stream.into_stream())
-            };
-            match stream {
-                None => Started::Empty,
-                Some(ReceivedStream::Unknown(unknown)) => Started::Unknown(unknown.value().get()),
-                Some(ReceivedStream::Known($known)) => match $http3 {
-                    Http3UnidirectionalStream::Control(mut control) => {
-                        Started::Control(control.frame().frame_type().value().get())
-                    }
-                    Http3UnidirectionalStream::Push(mut push) => Started::Push(
-                        push.push_id().get().get().get(),
-                        push.frames().frame().frame_type().value().get(),
-                    ),
-                    Http3UnidirectionalStream::QpackEncoder(_) => Started::QpackEncoder,
-                    Http3UnidirectionalStream::QpackDecoder(_) => Started::QpackDecoder,
-                },
+                let stream = ReceivedUnidirectionalStream::<
+                    $list,
+                    ClientInitiatedUnidirectional,
+                    _,
+                    (),
+                >::decode_from(&mut *io)
+                .await;
+                started_unidirectional!(stream, |$known| $http3)
             }
         }
     };
@@ -564,7 +589,7 @@ fn without_the_extensions_their_settings_are_unknown_and_unchecked() {
 /// The bytes of a SETTINGS frame of `settings`, at the shortest widths.
 fn write_settings(settings: Vec<Setting<AllSetting>>) -> Vec<u8> {
     let payload = SettingsPayload::<AllList>::new(settings).unwrap();
-    let frame = nitori_call::__private::run_sync(Frame::new(SettingsFrameType, payload)).unwrap();
+    let frame = Frame::new(SettingsFrameType, payload).unwrap();
     let mut wire = Vec::new();
     wire.sync_encode_unpin(frame).unwrap();
     wire

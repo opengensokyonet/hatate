@@ -17,8 +17,9 @@ use core::{
 };
 use hatate_qpack::{
     encoder_instruction::{
-        DecodeEncoderInstructionError, EncoderInstruction, EncoderStream, EncoderStreamLimits,
-        NameReference,
+        DecodeEncoderInstructionError, Duplicate, EncoderInstruction, EncoderStream,
+        EncoderStreamLimits, InsertWithLiteralName, InsertWithNameReference, NameReference,
+        SetDynamicTableCapacity,
     },
     huffman,
     integer::{self, PrefixedField, PrefixedInt},
@@ -27,8 +28,7 @@ use hatate_qpack::{
 };
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, EncodeInto};
-use nitori_io::{calls::ReadValue, prelude::*};
+use nitori_io::{Value, prelude::*};
 
 /// A source that hands out at most `block` octets per read or chunk.
 struct Blocks<'a> {
@@ -147,20 +147,30 @@ fn reference(src: &mut &[u8], mut decoded: usize) -> Option<Parsed> {
 
 fn parsed(instruction: &Read) -> Parsed {
     match instruction {
-        EncoderInstruction::SetDynamicTableCapacity { capacity } => {
-            Parsed::Capacity(capacity.value().get())
+        EncoderInstruction::SetDynamicTableCapacity(instruction) => {
+            Parsed::Capacity(instruction.capacity.value.value().get())
         }
-        EncoderInstruction::Duplicate { index } => Parsed::Duplicate(index.value().get()),
-        EncoderInstruction::InsertWithNameReference { name, value } => Parsed::Reference(
-            match name {
-                NameReference::Static { index } => Name::Static(index.value().get().into()),
-                NameReference::Relative { index } => Name::Relative(index.value().get()),
+        EncoderInstruction::Duplicate(instruction) => {
+            Parsed::Duplicate(instruction.index.value.value().get())
+        }
+        EncoderInstruction::InsertWithNameReference(instruction) => Parsed::Reference(
+            match &instruction.name {
+                NameReference::Static { index } => Name::Static(index.value.value().get().into()),
+                NameReference::Relative { index } => Name::Relative(index.value.value().get()),
             },
-            value.as_ref().to_vec(),
+            instruction.value.value.as_ref().to_vec(),
         ),
-        EncoderInstruction::InsertWithLiteralName { name, value } => {
-            Parsed::Literal(name.as_ref().to_vec(), value.as_ref().to_vec())
-        }
+        EncoderInstruction::InsertWithLiteralName(instruction) => Parsed::Literal(
+            instruction.name.value.as_ref().to_vec(),
+            instruction.value.value.as_ref().to_vec(),
+        ),
+    }
+}
+
+fn plain<V>(value: V) -> Value<V, ()> {
+    Value {
+        value,
+        metadata: (),
     }
 }
 
@@ -233,14 +243,19 @@ where
     CopiedBytes: Extend<<F as ReadChunk>::Chunk>,
 {
     let mut stream = EncoderStream::new(io, limits(wire, decoded));
-    match Option::<ReadValue<Read, ()>>::decode_from(&mut stream).await {
-        Ok(Some(read)) => Outcome::Item(read.value),
+    match stream
+        .next_instruction::<CopiedBytes, BytesMut, (), _>()
+        .await
+    {
+        Ok(Some(read)) => Outcome::Item(read),
         Ok(None) => Outcome::End,
         Err(error) => {
             // A failed instruction leaves the stream interrupted, unless
             // nothing of it was read: a failure before the first octet leaves
             // the stream at the boundary, to fail the same way again.
-            let again = Option::<ReadValue<Read, ()>>::decode_from(&mut stream).await;
+            let again = stream
+                .next_instruction::<CopiedBytes, BytesMut, (), _>()
+                .await;
             if matches!(error, DecodeEncoderInstructionError::Prefix { .. }) {
                 assert!(matches!(
                     again,
@@ -265,39 +280,32 @@ fn limits(wire: usize, decoded: usize) -> EncoderStreamLimits {
 }
 
 #[call(sync)]
-async fn write_back<W: Write<Report = ()>>(
+async fn write_back<W: Write<(), Report = ()>>(
     out: &mut impl ReceiverAccess<Family = W>,
     instruction: Read,
     wire: usize,
     decoded: usize,
 ) -> bool {
     let mut writer = EncoderStream::new(out, limits(wire, decoded));
-    instruction.encode_into(&mut writer).await.is_ok()
+    writer.write_instruction(instruction).await.is_ok()
 }
 
 #[call(sync)]
-async fn write_insertion<W: Write<Report = ()>>(
+async fn write_insertion<W: Write<(), Report = ()>>(
     out: &mut impl ReceiverAccess<Family = W>,
     insertion: Made<'_>,
     wire: usize,
     decoded: usize,
 ) -> bool {
     let mut writer = EncoderStream::new(out, limits(wire, decoded));
-    insertion.encode_into(&mut writer).await.is_ok()
+    writer.write_instruction(insertion).await.is_ok()
 }
 
 fn literal<'a>(octets: &'a [u8], coded: bool) -> StringLiteral<&'a [u8], &'a [u8]> {
     if coded {
         StringLiteral::huffman(octets).unwrap()
     } else {
-        let mut length = core::pin::pin!(StringLiteral::raw(octets));
-        let Poll::Ready(literal) = core::future::Future::poll(
-            length.as_mut(),
-            &mut Context::from_waker(core::task::Waker::noop()),
-        ) else {
-            unreachable!("a slice knows its length");
-        };
-        literal.unwrap()
+        StringLiteral::raw(octets).unwrap()
     }
 }
 
@@ -322,10 +330,10 @@ fn check_writer(body: &[u8], split: u8, wire: usize, decoded: usize) {
         let mut expected = Vec::new();
         encode_literal::<5>(&mut expected, 0x40, name, name_coded);
         encode_literal::<7>(&mut expected, 0, value, value_coded);
-        let insertion = EncoderInstruction::InsertWithLiteralName {
-            name: literal(name, name_coded),
-            value: literal(value, value_coded),
-        };
+        let insertion = EncoderInstruction::InsertWithLiteralName(InsertWithLiteralName {
+            name: plain(literal(name, name_coded)),
+            value: plain(literal(value, value_coded)),
+        });
         assert_eq!(insertion.wire_len() as usize, expected.len());
         assert_eq!(insertion.decoded_len() as usize, body.len());
         let fits = expected.len() <= wire && body.len() <= decoded;
@@ -374,15 +382,15 @@ fn check_padded(mode: u8, numeric: u64, padding: u8, body: &[u8], split: u8, blo
     let (name_coded, value_coded) = (mode & 8 != 0, mode & 16 != 0);
     let (made, expected): (Made<'_>, Parsed) = match (mode >> 1) & 3 {
         0 => (
-            EncoderInstruction::SetDynamicTableCapacity {
-                capacity: padded::<5, _>(PrefixedInt::from(numeric), padding),
-            },
+            EncoderInstruction::SetDynamicTableCapacity(SetDynamicTableCapacity {
+                capacity: plain(padded::<5, _>(PrefixedInt::from(numeric), padding)),
+            }),
             Parsed::Capacity(numeric),
         ),
         1 => (
-            EncoderInstruction::Duplicate {
-                index: padded::<5, _>(PrefixedInt::from(numeric), padding),
-            },
+            EncoderInstruction::Duplicate(Duplicate {
+                index: plain(padded::<5, _>(PrefixedInt::from(numeric), padding)),
+            }),
             Parsed::Duplicate(numeric),
         ),
         2 => {
@@ -390,31 +398,31 @@ fn check_padded(mode: u8, numeric: u64, padding: u8, body: &[u8], split: u8, blo
                 let index = numeric % 99;
                 (
                     NameReference::Static {
-                        index: padded::<6, _>(Index::try_from(index).unwrap(), padding),
+                        index: plain(padded::<6, _>(Index::try_from(index).unwrap(), padding)),
                     },
                     Name::Static(index),
                 )
             } else {
                 (
                     NameReference::Relative {
-                        index: padded::<6, _>(PrefixedInt::from(numeric), padding),
+                        index: plain(padded::<6, _>(PrefixedInt::from(numeric), padding)),
                     },
                     Name::Relative(numeric),
                 )
             };
             (
-                EncoderInstruction::InsertWithNameReference {
+                EncoderInstruction::InsertWithNameReference(InsertWithNameReference {
                     name,
-                    value: padded_literal::<7>(body, value_coded, padding),
-                },
+                    value: plain(padded_literal::<7>(body, value_coded, padding)),
+                }),
                 Parsed::Reference(parsed, body.to_vec()),
             )
         }
         _ => (
-            EncoderInstruction::InsertWithLiteralName {
-                name: padded_literal::<5>(name, name_coded, padding),
-                value: padded_literal::<7>(value, value_coded, padding),
-            },
+            EncoderInstruction::InsertWithLiteralName(InsertWithLiteralName {
+                name: plain(padded_literal::<5>(name, name_coded, padding)),
+                value: plain(padded_literal::<7>(value, value_coded, padding)),
+            }),
             Parsed::Literal(name.to_vec(), value.to_vec()),
         ),
     };

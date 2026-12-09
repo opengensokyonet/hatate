@@ -1,13 +1,16 @@
 //! Holding the payload of a frame being written to its Length.
 use bytes::Buf;
 use core::{
+    borrow::BorrowMut,
     marker::PhantomData,
     num::{NonZeroU64, NonZeroUsize},
     pin::Pin,
     task::{Context, Poll, ready},
 };
-use nitori_call::{Compose, ReceiverFamily};
-use nitori_io::{LentBuffer, LentOutcome, Write, WriteLent, WriteLentResult, WriteResult};
+use nitori_call::{
+    AccessPlan, Lent, ProvideAccess, ReceiverAccess, ReceiverFamily, ViewProjection, project_access,
+};
+use nitori_io::{Filled, LentBuffer, LentOutcome, Write, WriteLent, WriteLentResult, WriteResult};
 use snafu::Snafu;
 
 /// What a frame being written has left of its Length, as composition state
@@ -104,30 +107,62 @@ impl<F: ReceiverFamily> ReceiverFamily for PayloadSink<F> {
         Self: 'v;
 }
 
-impl<F: ReceiverFamily> Compose<F> for PayloadWriteLimit {
+struct PayloadSinkProjection;
+
+impl<F: ReceiverFamily> ViewProjection<F> for PayloadSinkProjection {
+    type State = PayloadWriteLimit;
     type Family = PayloadSink<F>;
-    fn compose<'v>(self: Pin<&'v mut Self>, parent: F::ReceiverView<'v>) -> PayloadSinkView<'v, F>
+
+    fn project<'v>(
+        parent: F::ReceiverView<'v>,
+        state: &'v mut PayloadWriteLimit,
+    ) -> PayloadSinkView<'v, F>
     where
         F: 'v,
         Self::Family: 'v,
     {
-        PayloadSinkView {
-            parent,
-            state: self.get_mut(),
-        }
+        PayloadSinkView { parent, state }
+    }
+}
+
+/// The sink a frame payload is encoded into, with a write limit held or borrowed.
+///
+/// Ordinary and lent writes share the remaining bytes of the frame's Length.
+/// At the boundary the sink accepts no more bytes.
+#[derive(Debug)]
+pub struct FramePayloadSink<S, B = PayloadWriteLimit> {
+    io: S,
+    limit: B,
+}
+
+impl<'a, S> FramePayloadSink<S, &'a mut PayloadWriteLimit> {
+    pub(super) const fn borrowing(io: S, limit: &'a mut PayloadWriteLimit) -> Self {
+        Self { io, limit }
+    }
+}
+
+impl<S: ReceiverAccess, B: BorrowMut<PayloadWriteLimit>> ProvideAccess for FramePayloadSink<S, B> {
+    type AccessFamily = PayloadSink<Lent<S::Family>>;
+    type Lentness = S::Lentness;
+
+    fn access_plan<'a>(
+        &'a mut self,
+    ) -> impl AccessPlan<'a, Family = Self::AccessFamily, Lentness = Self::Lentness> {
+        project_access::<_, PayloadSinkProjection>(&mut self.io, self.limit.borrow_mut())
     }
 }
 
 /// Passes writes on, held to what is left of the Length. Once it is used
 /// up, it accepts nothing (`Ok(None)`) without asking the sink below.
-impl<F: Write> Write for PayloadSink<F> {
+impl<F: Write<O>, O> Write<O> for PayloadSink<F> {
     type Error = F::Error;
     type Report = F::Report;
     fn poll_write<'v, I: Buf + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut Context<'_>,
         input: &mut I,
-    ) -> Poll<WriteResult<Self>>
+        options: &O,
+    ) -> Poll<WriteResult<Self, O>>
     where
         Self: 'v,
     {
@@ -139,7 +174,8 @@ impl<F: Write> Write for PayloadSink<F> {
         let segment = ready!(F::poll_write(
             view.parent,
             cx,
-            &mut (&mut *input).take(left)
+            &mut (&mut *input).take(left),
+            options,
         ))?;
         if let Some(segment) = &segment {
             view.state.take(segment.count.get());
@@ -153,17 +189,17 @@ impl<F: Write> Write for PayloadSink<F> {
 /// `nitori_io::adapters::WriteLimit` does at its boundary: a copy then probes
 /// whether its source ended, and a full sink below cannot hold up a frame
 /// that is already whole.
-impl<F: WriteLent> WriteLent for PayloadSink<F> {
+impl<F: WriteLent<O>, O> WriteLent<O> for PayloadSink<F> {
     type Buffer<'l> = F::Buffer<'l>;
     fn poll_write_lent<'v, T, A, Fill>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut Context<'_>,
         wanted: NonZeroUsize,
         fill: Fill,
-    ) -> Poll<WriteLentResult<Self, T, A>>
+    ) -> Poll<WriteLentResult<Self, O, T, A>>
     where
         Self: 'v,
-        Fill: for<'l> FnOnce(&mut LentBuffer<Self::Buffer<'l>>) -> Result<T, A>,
+        Fill: for<'l> FnOnce(&mut LentBuffer<Self::Buffer<'l>>) -> Result<Filled<T, O>, A>,
     {
         let view = host.project();
         let Some(left) = NonZeroUsize::new(view.state.left()) else {

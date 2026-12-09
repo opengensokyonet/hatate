@@ -18,12 +18,13 @@ use hatate_wire::{
     stream::{
         NextFrameError, ReceivedStream,
         class::{ClientInitiatedUnidirectional, ServerInitiatedUnidirectional},
-        codec::{ReadUnidirectionalStreamError, read_unidirectional_stream},
+        codec::{ReadUnidirectionalStreamError, ReceivedUnidirectionalStream},
         http3::ControlStreamError,
         http3::{Http3UnidirectionalStream, Http3UnidirectionalStreamError},
     },
 };
 use nitori_call::{ReceiverAccess, call};
+use nitori_codec::DecodeFrom;
 use nitori_io::{Read, Skip};
 
 type Parts = HList![Part];
@@ -51,8 +52,9 @@ macro_rules! open {
         >(
             io: &mut A,
         ) -> Opened {
-            match read_unidirectional_stream::<Parts, $class, _, ()>(&mut *io).await {
-                Ok(Some(stream)) => {
+            match ReceivedUnidirectionalStream::<Parts, $class, _, ()>::decode_from(&mut *io).await
+            {
+                Ok(stream) => {
                     let ReceivedStream::Known(known) = stream.transpose() else {
                         panic!("not a stream of a part");
                     };
@@ -64,7 +66,9 @@ macro_rules! open {
                     };
                     Opened::Control(control.into_stream().frame().frame_type().value().get())
                 }
-                Ok(None) => panic!("the stream is empty"),
+                Err(ReadUnidirectionalStreamError::EndedBeforeType) => {
+                    panic!("the stream is empty")
+                }
                 Err(error @ ReadUnidirectionalStreamError::Part { .. }) => {
                     let code = error.error_code();
                     let ReadUnidirectionalStreamError::Part { source } = error else {
@@ -187,10 +191,11 @@ async fn drop_next<
     drops: Vec<usize>,
 ) -> (Step, Vec<u8>) {
     let stream =
-        read_unidirectional_stream::<Parts, ClientInitiatedUnidirectional, _, ()>(&mut *io)
-            .await
-            .unwrap()
-            .unwrap();
+        ReceivedUnidirectionalStream::<Parts, ClientInitiatedUnidirectional, _, ()>::decode_from(
+            &mut *io,
+        )
+        .await
+        .unwrap();
     let ReceivedStream::Known(known) = stream.transpose() else {
         panic!("not a stream of a part");
     };
@@ -268,10 +273,11 @@ async fn frames_after_the_first<
     known: bool,
 ) -> (Vec<u64>, Option<ErrorCode>, bool) {
     let stream =
-        read_unidirectional_stream::<Parts, ClientInitiatedUnidirectional, _, ()>(&mut *io)
-            .await
-            .unwrap()
-            .unwrap();
+        ReceivedUnidirectionalStream::<Parts, ClientInitiatedUnidirectional, _, ()>::decode_from(
+            &mut *io,
+        )
+        .await
+        .unwrap();
     let ReceivedStream::Known(known_stream) = stream.transpose() else {
         panic!("not a stream of a part");
     };

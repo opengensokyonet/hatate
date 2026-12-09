@@ -1,16 +1,21 @@
 //! The payload of a frame and the stream it is read from.
 //!
 //! [`FramePayload`] holds the stream and what is left of the payload, and
-//! lends the stream limited to that rest ([`AsAccess`]): reads end at the end
-//! of the payload, so whoever consumes the payload cannot read the next frame.
-//! The lent access is a [`Composed`], whose
-//! `parent_mut` and `state_mut` reach past the limit: reading the stream
-//! through them, or changing the state, breaks the payload and the frame
-//! stream it belongs to. Read through the access itself.
+//! lends access limited to that rest ([`ProvideAccess`]): reads end at the
+//! end of the payload, so whoever consumes it cannot read the next frame.
 //! The limited stream passes on [`Read`] and [`ReadChunk`], and [`Skip`] where
 //! the stream skips, and reports its exact remaining length ([`ExactLen`]). A
 //! stream that ends inside the payload is a truncated frame
 //! ([`PayloadError::Truncated`]), not an early EOF.
+//!
+//! The payload keeps the record of the [`Whole`] values read from it
+//! ([`PoisonState`]). Reads, skips, and the length and end queries through the
+//! limited stream are refused while a value stopped midway: a read fails with
+//! [`PayloadError::Interrupted`], whose `source` is the [`PoisonError`],
+//! and the length and end queries fail with the bare [`PoisonError`]. The
+//! refusal lasts until [`FramePayload::finish`] or
+//! [`FrameStream::next_frame`](crate::stream::FrameStream::next_frame)
+//! skips the rest.
 //!
 //! [`FramePayload::finish`] skips what is left and gives the stream back at
 //! the frame boundary. A payload dropped without it leaves the stream inside
@@ -20,46 +25,64 @@ use super::codec::DecodeToEndError;
 use crate::error_code::{ErrorCode, ErrorCodeOf};
 use bytes::{Buf, BufMut};
 use core::{
+    borrow::BorrowMut,
+    future::Future,
     marker::PhantomData,
     num::{NonZeroU64, NonZeroUsize},
     pin::Pin,
     task::{Context, Poll, ready},
 };
-use nitori_call::{AsAccess, Compose, Composed, Lent, ReceiverFamily};
-use nitori_codec::DecodeFrom;
+use nitori_call::{
+    AccessMode, AccessOperation, AccessPlan, Lent, ProvideAccess, Receiver, ReceiverAccess,
+    ReceiverFamily, ViewProjection, project_access,
+};
+use nitori_codec::{DecodeFrom, Poison, PoisonError, PoisonState, Whole, staged::MapIo};
 use nitori_io::{
-    ChunkSegment, ExactLen, Infinite, Min, Read, ReadChunk, ReadSegment, Skip, prelude::*,
+    AtEnd, ChunkSegment, ExactLen, Infinite, Min, Read, ReadChunk, ReadSegment, Skip, prelude::*,
 };
 use snafu::Snafu;
 
-/// The payload of a frame ([RFC 9114 §7.1]): the stream `S` it is read
-/// from, at a point inside the payload, and what is left of the payload.
-///
-/// It lends `S` limited to the rest of the payload ([`AsAccess`]), as an
-/// owned value and as `&mut`. [`finish`](Self::finish) skips what is left
-/// and gives `S` back at the frame boundary; [`into_source`](Self::into_source)
-/// gives it back when nothing is left. Dropped without either, it leaves the
-/// stream inside the payload.
-///
-/// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
-#[must_use = "a payload not finished leaves its stream inside the payload"]
-#[derive(Debug)]
-pub struct FramePayload<S> {
-    /// The stream composed with what is left of the payload.
-    pub(crate) stream: Composed<S, PayloadLimit>,
+pin_project_lite::pin_project! {
+    /// The payload of a frame ([RFC 9114 §7.1]): the stream `S` it is read
+    /// from, at a point inside the payload, and an owned or borrowed limit
+    /// `B` holding what is left of the payload.
+    ///
+    /// It lends access limited to the rest of the payload. [`finish`](Self::finish)
+    /// skips what is left and gives `S` back at the frame boundary;
+    /// [`into_source`](Self::into_source) gives it back when nothing is left.
+    /// Dropped without either, it leaves the stream inside the payload.
+    ///
+    /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
+    #[must_use = "a payload not finished leaves its stream inside the payload"]
+    #[derive(Debug)]
+    pub struct FramePayload<S, B = PayloadLimit> {
+        #[pin]
+        io: S,
+        limit: B,
+    }
+
 }
 
 impl<S> FramePayload<S> {
-    /// The payload of `length` bytes that `source` is at the start of.
-    pub(crate) const fn new(source: S, length: u64) -> Self {
+    /// The payload of `length` bytes that `io` is at the start of.
+    pub(crate) const fn new(io: S, length: u64) -> Self {
         Self {
-            stream: Composed::new(source, PayloadLimit::new(length)),
+            io,
+            limit: PayloadLimit::new(length),
         }
     }
+}
 
+impl<'a, S> FramePayload<S, &'a mut PayloadLimit> {
+    pub(crate) const fn borrowing(io: S, limit: &'a mut PayloadLimit) -> Self {
+        Self { io, limit }
+    }
+}
+
+impl<S, B: BorrowMut<PayloadLimit>> FramePayload<S, B> {
     /// The bytes of the payload not yet consumed.
-    pub const fn remaining(&self) -> u64 {
-        self.stream.state().remaining
+    pub fn remaining(&self) -> u64 {
+        self.limit.borrow().remaining()
     }
 
     /// The stream, at the frame boundary, if nothing of the payload is left
@@ -69,21 +92,14 @@ impl<S> FramePayload<S> {
     ///
     /// The payload, when bytes of it are left or reading it failed.
     pub fn into_source(self) -> Result<S, Self> {
-        let limit = self.stream.state();
-        if limit.remaining == 0 && limit.state != PayloadState::Failed {
-            Ok(self.stream.into_parts().0)
+        let limit = self.limit.borrow();
+        if limit.remaining() == 0 && limit.read.state != ReadState::Failed {
+            Ok(self.io)
         } else {
             Err(self)
         }
     }
-}
 
-impl<S: AsAccess> FramePayload<S>
-where
-    S::Family: Skip<Count: Clone + Min<u64, Output = u64>>,
-    u64: Min<<S::Family as Skip>::Count, Output = <S::Family as Skip>::Count>,
-    Infinite: Min<<S::Family as Skip>::Count, Output = <S::Family as Skip>::Count>,
-{
     /// Skips what is left of the payload and gives the stream back at the
     /// frame boundary.
     ///
@@ -95,40 +111,37 @@ where
     /// [`PayloadError`] when the stream fails or ends inside the payload,
     /// or reading it had already failed; the stream is then inside the
     /// payload and is not given back.
-    pub async fn finish(mut self) -> Result<S, PayloadError<<S::Family as Read>::Error>> {
-        self.access().skip_to_end().await?;
-        Ok(self.stream.into_parts().0)
+    pub async fn finish<How: AccessMode, E>(mut self) -> Result<S, PayloadError<E>>
+    where
+        for<'a> Finish<'a>: AccessOperation<S, How, Output = Result<(), PayloadError<E>>>,
+    {
+        Finish(self.limit.borrow_mut()).run_on(&mut self.io).await?;
+        Ok(self.io)
     }
-}
 
-impl<S: AsAccess> FramePayload<S> {
     /// Reads a value of the payload, such as a field of a frame.
     ///
-    /// A call dropped before it completes is detected: if it read nothing,
-    /// the next value starts over; if it read some of the bytes of the value,
-    /// the payload is interrupted, and later reads of it fail with
-    /// [`PayloadError::Interrupted`], which the value's error carries. What is
-    /// left can still be skipped ([`finish`](Self::finish),
+    /// The value is read as a [`Whole`]: if it stops after it read some of
+    /// its bytes, other reads on that payload fail with
+    /// [`PayloadError::Interrupted`]. The unread bytes can still be
+    /// skipped ([`finish`](Self::finish),
     /// [`FrameStream::next_frame`](crate::stream::FrameStream::next_frame)).
-    /// Decoding `V` from the payload directly does not detect it.
-    ///
-    /// One value is followed at a time. A value read through `decode` reads
-    /// its own fields with their `decode_from` on the payload, not with
-    /// `decode`: a call of `decode` inside another ends the following of
-    /// the outer value, which, dropped between two of its fields, would then
-    /// go undetected.
+    /// A decoding dropped before its first byte can be retried.
     ///
     /// # Errors
     ///
     /// The value's error.
-    pub async fn decode<V, E>(&mut self) -> Result<V, E>
+    pub fn decode<'a, V, How: AccessMode>(
+        &'a mut self,
+    ) -> impl Future<Output = <DecodePayloadValue<'a, V> as AccessOperation<S, How>>::Output>
     where
-        V: for<'a> DecodeFrom<&'a mut Self, Error = E>,
+        DecodePayloadValue<'a, V>: AccessOperation<S, How>,
     {
-        self.stream.state_mut().begin_value();
-        let value = V::decode_from(&mut *self).await;
-        self.stream.state_mut().end_value();
-        value
+        DecodePayloadValue {
+            limit: self.limit.borrow_mut(),
+            value: PhantomData,
+        }
+        .run_on(&mut self.io)
     }
 
     /// Reads a value of the payload as [`decode`](Self::decode) does, which
@@ -138,109 +151,209 @@ impl<S: AsAccess> FramePayload<S> {
     ///
     /// [`DecodeToEndError`]: the value's error, or bytes of the payload
     /// left after it.
-    pub async fn decode_to_end<V, E>(&mut self) -> Result<V, DecodeToEndError<E>>
+    pub fn decode_to_end<'a, V, How: AccessMode>(
+        &'a mut self,
+    ) -> impl Future<Output = <DecodeToEnd<'a, V> as AccessOperation<S, How>>::Output>
     where
-        V: for<'a> DecodeFrom<&'a mut Self, Error = E>,
+        DecodeToEnd<'a, V>: AccessOperation<S, How>,
     {
-        let value = self
-            .decode::<V, E>()
+        DecodeToEnd::<V>::new(self.limit.borrow_mut()).run_on(&mut self.io)
+    }
+}
+
+impl<S, B> MapIo for FramePayload<S, B> {
+    type Io = S;
+    type With<U> = FramePayload<U, B>;
+
+    fn map_io<U>(self, f: impl FnOnce(S) -> U) -> Self::With<U> {
+        FramePayload {
+            io: f(self.io),
+            limit: self.limit,
+        }
+    }
+}
+
+/// A payload held with its stream receives through the stream, limited to
+/// the rest of the payload.
+impl<S: Receiver, B: BorrowMut<PayloadLimit>> Receiver for FramePayload<S, B> {
+    type Family = PayloadSource<S::Family>;
+
+    fn view<'a>(self: Pin<&'a mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'a>
+    where
+        Self::Family: 'a,
+    {
+        let this = self.project();
+        PayloadView {
+            parent: this.io.view(),
+            state: &mut this.limit.borrow_mut().read,
+        }
+    }
+}
+
+impl<S: ReceiverAccess, B: BorrowMut<PayloadLimit>> ProvideAccess for FramePayload<S, B> {
+    type AccessFamily = PayloadSource<Lent<S::Family>>;
+    type Lentness = S::Lentness;
+
+    fn access_plan<'a>(
+        &'a mut self,
+    ) -> impl AccessPlan<'a, Family = Self::AccessFamily, Lentness = Self::Lentness> {
+        self.limit.borrow_mut().access_plan(&mut self.io)
+    }
+}
+
+/// Skips the unread bytes of a frame payload.
+pub struct Finish<'a>(&'a mut PayloadLimit);
+
+impl<S> AccessOperation<S> for Finish<'_>
+where
+    S: ReceiverAccess<Family: Skip<Count: Clone + Min<u64, Output = u64>>>,
+    u64: Min<<S::Family as Skip>::Count, Output = <S::Family as Skip>::Count>,
+    Infinite: Min<<S::Family as Skip>::Count, Output = <S::Family as Skip>::Count>,
+{
+    type Output = Result<(), PayloadError<<S::Family as Read>::Error>>;
+
+    async fn run_on(self, io: &mut S) -> Self::Output {
+        self.0.skip_to_end(io).await
+    }
+}
+
+/// The operation behind [`FramePayload::decode`]: decodes one value of a
+/// frame payload.
+pub struct DecodePayloadValue<'a, V> {
+    limit: &'a mut PayloadLimit,
+    value: PhantomData<fn() -> V>,
+}
+
+impl<S, V, E> AccessOperation<S> for DecodePayloadValue<'_, V>
+where
+    S: ReceiverAccess,
+    Whole<V>: for<'a> DecodeFrom<FramePayload<&'a mut S, &'a mut PayloadLimit>, Error = E>,
+{
+    type Output = Result<V, E>;
+
+    async fn run_on(self, io: &mut S) -> Self::Output {
+        let Whole(value) = Whole::<V>::decode_from(FramePayload::borrowing(io, self.limit)).await?;
+        Ok(value)
+    }
+}
+
+/// Decodes a value that must consume the rest of a frame payload.
+pub struct DecodeToEnd<'a, V> {
+    limit: &'a mut PayloadLimit,
+    value: PhantomData<fn() -> V>,
+}
+
+impl<'a, V> DecodeToEnd<'a, V> {
+    pub(super) fn new(limit: &'a mut PayloadLimit) -> Self {
+        Self {
+            limit,
+            value: PhantomData,
+        }
+    }
+}
+
+impl<S, V, E> AccessOperation<S> for DecodeToEnd<'_, V>
+where
+    S: ReceiverAccess,
+    Whole<V>: for<'a> DecodeFrom<FramePayload<&'a mut S, &'a mut PayloadLimit>, Error = E>,
+{
+    type Output = Result<V, DecodeToEndError<E>>;
+
+    async fn run_on(self, io: &mut S) -> Self::Output {
+        let Whole(value) = Whole::<V>::decode_from(FramePayload::borrowing(io, &mut *self.limit))
             .await
             .map_err(|source| DecodeToEndError::Value { source })?;
-        match NonZeroU64::new(self.stream.state().remaining) {
+        match NonZeroU64::new(self.limit.remaining()) {
             None => Ok(value),
             Some(left) => Err(DecodeToEndError::Unread { left }),
         }
     }
 }
 
-/// The stream limited to the rest of the payload.
-impl<S: AsAccess> AsAccess for FramePayload<S> {
-    type Family = PayloadSource<Lent<S::Family>>;
-    type Access = Composed<S, PayloadLimit>;
-    fn access(&mut self) -> &mut Self::Access {
-        &mut self.stream
-    }
-}
-
-/// The stream limited to the rest of the payload, for a payload borrowed
-/// from a frame.
-impl<S: AsAccess> AsAccess for &mut FramePayload<S> {
-    type Family = PayloadSource<Lent<S::Family>>;
-    type Access = Composed<S, PayloadLimit>;
-    fn access(&mut self) -> &mut Self::Access {
-        &mut self.stream
-    }
-}
-
-/// What is left of the payload of a frame, as composition state on the
-/// stream: it limits reads to the rest of the payload. A [`FramePayload`]
-/// keeps it; its stream, composed with it, is the payload source
-/// ([`PayloadSource`]).
-#[derive(Debug, PartialEq, Eq)]
+/// What is left of the payload of a frame. A [`FramePayload`] keeps it
+/// to limit reads through its [`PayloadSource`].
+#[derive(Debug)]
 pub struct PayloadLimit {
-    remaining: u64,
-    state: PayloadState,
-}
-
-/// Where reading a payload is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PayloadState {
-    /// No value is being read: reads and skips go on.
-    Open,
-    /// A value is being read through [`FramePayload::decode`], which began
-    /// when `start` bytes were left.
-    Value {
-        /// The bytes left when the value began.
-        start: u64,
-    },
-    /// A value was dropped after it had read some of its bytes: what it left
-    /// unread cannot be read as anything else, so reads fail and skips go on.
-    Interrupted,
-    /// Reading failed: neither reads nor skips go on.
-    Failed,
+    read: PayloadRead,
 }
 
 impl PayloadLimit {
     /// A payload of `length` bytes.
     pub(crate) const fn new(length: u64) -> Self {
         Self {
-            remaining: length,
-            state: PayloadState::Open,
+            read: PayloadRead {
+                remaining: length,
+                state: ReadState::Open,
+                poison: PoisonState::new(),
+            },
         }
     }
 
-    /// Whether a read may go on: not after a failure, nor after a value was
-    /// interrupted.
+    pub(crate) const fn remaining(&self) -> u64 {
+        self.read.remaining
+    }
+
+    fn access_plan<'a, S: ReceiverAccess>(
+        &'a mut self,
+        io: &'a mut S,
+    ) -> impl AccessPlan<'a, Family = PayloadSource<Lent<S::Family>>, Lentness = S::Lentness> {
+        project_access::<_, PayloadProjection>(io, &mut self.read)
+    }
+
+    pub(crate) async fn skip_to_end<S>(
+        &mut self,
+        io: &mut S,
+    ) -> Result<(), PayloadError<<S::Family as Read>::Error>>
+    where
+        S: ReceiverAccess<Family: Skip<Count: Clone + Min<u64, Output = u64>>>,
+        u64: Min<<S::Family as Skip>::Count, Output = <S::Family as Skip>::Count>,
+        Infinite: Min<<S::Family as Skip>::Count, Output = <S::Family as Skip>::Count>,
+    {
+        // The record starts over here, which goes beyond the letter of
+        // `PoisonState` (it replaces the state only when `check` succeeds,
+        // that is, when no value is midway). It is sound because this
+        // function is the only reset and it takes the limit by `&mut self`:
+        // the `FramePayload` and every `Whole` future borrowing the limit
+        // are gone, so each value has ended (completed or failed) or has
+        // been dropped, and none can go on with an identity the old record
+        // handed out. A value left midway is thus no longer refused, and the
+        // unread bytes it left can be skipped. Callers: `Finish` and
+        // `FrameStream::next_frame`.
+        self.read.poison = PoisonState::new();
+        FramePayload::borrowing(io, self).skip_to_end().await
+    }
+}
+
+#[derive(Debug)]
+struct PayloadRead {
+    remaining: u64,
+    state: ReadState,
+    /// The record of the [`Whole`] values read from the payload.
+    poison: PoisonState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadState {
+    Open,
+    Failed,
+}
+
+impl PayloadRead {
+    /// Whether a read may go on: not after a failure, nor while the
+    /// payload's [`Whole`] values refuse it.
     fn check_read<E>(&self) -> Result<(), PayloadError<E>> {
         match self.state {
-            PayloadState::Open | PayloadState::Value { .. } => Ok(()),
-            PayloadState::Interrupted => Err(PayloadError::Interrupted),
-            PayloadState::Failed => Err(PayloadError::Failed),
+            ReadState::Open => self.check_values(),
+            ReadState::Failed => Err(PayloadError::Failed),
         }
     }
 
-    /// A value begins. One begun before and dropped before it finished
-    /// either read nothing, and this one starts over, or read some of its
-    /// bytes, and the payload is interrupted.
-    fn begin_value(&mut self) {
-        match self.state {
-            PayloadState::Value { start } if start != self.remaining => {
-                self.state = PayloadState::Interrupted;
-            }
-            PayloadState::Open | PayloadState::Value { .. } => {
-                self.state = PayloadState::Value {
-                    start: self.remaining,
-                };
-            }
-            PayloadState::Interrupted | PayloadState::Failed => {}
-        }
-    }
-
-    /// The value begun last finished, whether it was read or failed.
-    fn end_value(&mut self) {
-        if let PayloadState::Value { .. } = self.state {
-            self.state = PayloadState::Open;
-        }
+    /// Whether the payload's [`Whole`] values let the capability call in
+    /// progress go on.
+    fn check_values<E>(&self) -> Result<(), PayloadError<E>> {
+        self.poison
+            .check()
+            .map_err(|source| PayloadError::Interrupted { source })
     }
 
     /// Takes `count` consumed bytes off the remaining length.
@@ -271,7 +384,7 @@ impl PayloadLimit {
         let result = ready!(F::poll_read(parent, cx, &mut destination.limit(allowed)));
         match result {
             Ok(None) if !empty => {
-                self.state = PayloadState::Failed;
+                self.state = ReadState::Failed;
                 Poll::Ready(Err(PayloadError::Truncated { missing }))
             }
             Ok(None) => Poll::Ready(Ok(None)),
@@ -280,7 +393,7 @@ impl PayloadLimit {
                 Poll::Ready(Ok(Some(segment)))
             }
             Err(source) => {
-                self.state = PayloadState::Failed;
+                self.state = ReadState::Failed;
                 Poll::Ready(Err(PayloadError::Host { source }))
             }
         }
@@ -311,11 +424,16 @@ pub enum PayloadError<E> {
     /// Reading this payload has already failed.
     #[snafu(display("frame payload has already failed"))]
     Failed,
-    /// A value read from this payload was dropped after it had read some of
-    /// its bytes ([`FramePayload::decode`]): the rest of the payload can only
-    /// be skipped.
+    /// A [`Whole`] value read from this payload stopped after it had read
+    /// some of its bytes, or is still reading them: this read is not that
+    /// value's. Once the value is gone, the rest of the payload can only be
+    /// skipped, by [`FramePayload::finish`] or by reading the next frame of
+    /// a [`FrameStream`](crate::stream::FrameStream).
     #[snafu(display("frame payload was left inside a value"))]
-    Interrupted,
+    Interrupted {
+        /// Why the payload's values refused the read.
+        source: PoisonError,
+    },
 }
 
 /// H3_FRAME_ERROR when the stream ended inside the payload
@@ -329,7 +447,7 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for PayloadError<E> {
         match self {
             Self::Truncated { .. } => Some(ErrorCode::H3_FRAME_ERROR),
             Self::Host { source } => source.error_code(),
-            Self::Failed | Self::Interrupted => None,
+            Self::Failed | Self::Interrupted { .. } => None,
         }
     }
 }
@@ -348,7 +466,7 @@ pin_project_lite::pin_project! {
     {
         #[pin]
         parent: F::ReceiverView<'v>,
-        state: &'v mut PayloadLimit,
+        state: &'v mut PayloadRead,
     }
 }
 
@@ -359,33 +477,64 @@ impl<F: ReceiverFamily> ReceiverFamily for PayloadSource<F> {
         Self: 'v;
 }
 
-impl<F: ReceiverFamily> Compose<F> for PayloadLimit {
+/// The payload keeps the record of the [`Whole`] values read from it; the
+/// record does not pass on to the stream.
+impl<F: ReceiverFamily> Poison for PayloadSource<F> {
+    fn visit_poison_state<'v, R>(
+        view: Pin<&mut Self::ReceiverView<'v>>,
+        visit: impl FnOnce(&mut PoisonState) -> R,
+    ) -> R
+    where
+        Self: 'v,
+    {
+        visit(&mut view.project().state.poison)
+    }
+}
+
+struct PayloadProjection;
+
+impl<F: ReceiverFamily> ViewProjection<F> for PayloadProjection {
+    type State = PayloadRead;
     type Family = PayloadSource<F>;
-    fn compose<'v>(self: Pin<&'v mut Self>, parent: F::ReceiverView<'v>) -> PayloadView<'v, F>
+
+    fn project<'v>(parent: F::ReceiverView<'v>, state: &'v mut PayloadRead) -> PayloadView<'v, F>
     where
         F: 'v,
         Self::Family: 'v,
     {
-        PayloadView {
-            parent,
-            state: self.get_mut(),
-        }
+        PayloadView { parent, state }
     }
 }
 
 // A short parent is a truncation error, so reading succeeds to EOF exactly
 // when the rest of the payload has been read, even on a live stream.
-impl<F: ReceiverFamily> ExactLen for PayloadSource<F> {
-    type Length = u64;
-    type LengthError = !;
-    fn poll_remaining_len<'v>(
+impl<F: ReceiverFamily> AtEnd for PayloadSource<F> {
+    type RemainderError = PoisonError;
+
+    fn poll_at_end<'v>(
         view: Pin<&mut Self::ReceiverView<'v>>,
         _: &mut Context<'_>,
-    ) -> Poll<Result<u64, !>>
+    ) -> Poll<Result<bool, PoisonError>>
     where
         Self: 'v,
     {
-        Poll::Ready(Ok(view.project().state.remaining))
+        let state = view.project().state;
+        Poll::Ready(state.poison.check().map(|()| state.remaining == 0))
+    }
+}
+
+impl<F: ReceiverFamily> ExactLen for PayloadSource<F> {
+    type Length = u64;
+
+    fn poll_remaining_len<'v>(
+        view: Pin<&mut Self::ReceiverView<'v>>,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<u64, PoisonError>>
+    where
+        Self: 'v,
+    {
+        let state = view.project().state;
+        Poll::Ready(state.poison.check().map(|()| state.remaining))
     }
 }
 
@@ -434,11 +583,11 @@ impl<F: ReadChunk> ReadChunk for PayloadSource<F> {
                 Poll::Ready(Ok(Some(chunk)))
             }
             Ok(None) => {
-                state.state = PayloadState::Failed;
+                state.state = ReadState::Failed;
                 Poll::Ready(Err(PayloadError::Truncated { missing }))
             }
             Err(source) => {
-                state.state = PayloadState::Failed;
+                state.state = ReadState::Failed;
                 Poll::Ready(Err(PayloadError::Host { source }))
             }
         }
@@ -480,8 +629,8 @@ where
     {
         let view = host.project();
         let state = view.state;
-        if state.state == PayloadState::Failed {
-            return Poll::Ready(Err(PayloadError::Failed));
+        if let Err(error) = state.check_read() {
+            return Poll::Ready(Err(error));
         }
         let Some(missing) = NonZeroU64::new(state.remaining) else {
             return Poll::Ready(Ok(None));
@@ -505,11 +654,11 @@ where
                 Poll::Ready(Ok(Some(count)))
             }
             Ok(None) => {
-                state.state = PayloadState::Failed;
+                state.state = ReadState::Failed;
                 Poll::Ready(Err(PayloadError::Truncated { missing }))
             }
             Err(source) => {
-                state.state = PayloadState::Failed;
+                state.state = ReadState::Failed;
                 Poll::Ready(Err(PayloadError::Host { source }))
             }
         }

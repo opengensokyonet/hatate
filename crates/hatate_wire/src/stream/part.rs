@@ -14,7 +14,7 @@ use frunk_core::{
     hlist::{HCons, HNil},
 };
 use nitori_call::ReceiverAccess;
-use nitori_io::{Combine, Read, calls::ReadValue};
+use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 
 /// A part's verdict on the value at the start of a stream: `T` is the value
@@ -60,6 +60,12 @@ pub trait StreamPart<C: StreamClass, L> {
     /// failures are `E`.
     type ReadError<E>;
 
+    /// Replaces the IO of the part's stream while keeping its state.
+    fn map_stream_io<I, U, M>(
+        stream: Self::Stream<I, M>,
+        map: impl FnOnce(I) -> U,
+    ) -> Self::Stream<U, M>;
+
     /// The verdict on `value` at the start of a stream of class `C`.
     /// `skipped` tells whether reserved frames preceded it, on a
     /// bidirectional stream.
@@ -78,7 +84,7 @@ pub trait StreamPart<C: StreamClass, L> {
     #[allow(clippy::type_complexity)] // The part's stream and failure on `I`.
     fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Self::Claimed,
-        field: ReadValue<VarIntField<VarInt>, M>,
+        field: Value<VarIntField<VarInt>, M>,
         io: I,
     ) -> impl Future<Output = Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>>>;
 }
@@ -102,6 +108,12 @@ pub trait StreamSet<C: StreamClass, L> {
     /// A failure of a part of this list.
     type ReadError<E>;
 
+    /// Replaces the IO of the claimed stream while keeping its state.
+    fn map_stream_io<I, U, M>(
+        stream: Self::Stream<I, M>,
+        map: impl FnOnce(I) -> U,
+    ) -> Self::Stream<U, M>;
+
     /// The verdict of the list on `value`.
     fn judge(value: VarInt, skipped: bool) -> StreamVerdict<Self::Claimed, Self::Rejection>;
 
@@ -109,7 +121,7 @@ pub trait StreamSet<C: StreamClass, L> {
     #[allow(clippy::type_complexity)] // The part's stream and failure on `I`.
     fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Self::Claimed,
-        field: ReadValue<VarIntField<VarInt>, M>,
+        field: Value<VarIntField<VarInt>, M>,
         io: I,
     ) -> impl Future<Output = Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>>>;
 }
@@ -120,13 +132,17 @@ impl<C: StreamClass, L> StreamSet<C, L> for HNil {
     type Stream<I, M> = CNil;
     type ReadError<E> = CNil;
 
+    fn map_stream_io<I, U, M>(stream: CNil, _map: impl FnOnce(I) -> U) -> CNil {
+        match stream {}
+    }
+
     fn judge(_value: VarInt, _skipped: bool) -> StreamVerdict<CNil, CNil> {
         StreamVerdict::NotClaimed
     }
 
     async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: CNil,
-        _field: ReadValue<VarIntField<VarInt>, M>,
+        _field: Value<VarIntField<VarInt>, M>,
         _io: I,
     ) -> Result<CNil, CNil> {
         match claimed {}
@@ -138,6 +154,16 @@ impl<C: StreamClass, L, P: StreamPart<C, L>, Ps: StreamSet<C, L>> StreamSet<C, L
     type Rejection = Coproduct<P::Rejection, Ps::Rejection>;
     type Stream<I, M> = Coproduct<P::Stream<I, M>, Ps::Stream<I, M>>;
     type ReadError<E> = Coproduct<P::ReadError<E>, Ps::ReadError<E>>;
+
+    fn map_stream_io<I, U, M>(
+        stream: Self::Stream<I, M>,
+        map: impl FnOnce(I) -> U,
+    ) -> Self::Stream<U, M> {
+        match stream {
+            Coproduct::Inl(stream) => Coproduct::Inl(P::map_stream_io(stream, map)),
+            Coproduct::Inr(stream) => Coproduct::Inr(Ps::map_stream_io(stream, map)),
+        }
+    }
 
     fn judge(value: VarInt, skipped: bool) -> StreamVerdict<Self::Claimed, Self::Rejection> {
         use StreamVerdict::{Claimed, Error, ErrorUnlessClaimed, NotClaimed};
@@ -154,7 +180,7 @@ impl<C: StreamClass, L, P: StreamPart<C, L>, Ps: StreamSet<C, L>> StreamSet<C, L
 
     async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Self::Claimed,
-        field: ReadValue<VarIntField<VarInt>, M>,
+        field: Value<VarIntField<VarInt>, M>,
         io: I,
     ) -> Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>> {
         match claimed {

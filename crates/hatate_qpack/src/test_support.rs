@@ -3,7 +3,7 @@ use crate::string_literal::StringLiteral;
 use bytes::Buf;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
-use nitori_codec::EncodedLen;
+use nitori_codec::{KnownLen, Widen};
 
 /// Run a future that completes without waiting.
 pub(crate) fn now<F: Future>(future: F) -> F::Output {
@@ -14,8 +14,8 @@ pub(crate) fn now<F: Future>(future: F) -> F::Output {
 }
 
 /// A raw literal with the shortest length prefix.
-pub(crate) fn raw<S: EncodedLen<LengthError = !>, H>(bytes: S) -> StringLiteral<S, H> {
-    now(StringLiteral::raw(bytes)).expect("a test literal has a length")
+pub(crate) fn raw<S: KnownLen<Length: Widen<u128>>, H>(bytes: S) -> StringLiteral<S, H> {
+    StringLiteral::raw(bytes).expect("a test literal has a length")
 }
 
 /// A Huffman literal with the shortest length prefix.

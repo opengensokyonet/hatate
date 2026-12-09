@@ -26,9 +26,8 @@ use hatate_wire::{
 use hatate_wire_qpack::stream::{
     CriticalStream, DecodeQpackEncoderInstructionError, QpackDecoderStream, QpackEncoderStream,
 };
-use nitori_call::{AsAccess, Composed, ReceiverAccess};
-use nitori_codec::DecodeFrom;
-use nitori_io::{Read, ReadChunk, calls::ReadValue, prelude::*};
+use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
+use nitori_io::{Read, ReadChunk, prelude::*};
 
 /// A stream that gives at most `chunk` bytes per read and answers
 /// `Pending` once before every read, so that every state a reader keeps
@@ -202,9 +201,22 @@ impl nitori_io::Read for Liar<'_> {
     }
 }
 
+impl nitori_io::AtEnd for Liar<'_> {
+    type RemainderError = !;
+
+    fn poll_at_end<'visit>(
+        host: Pin<&mut Self::ReceiverView<'visit>>,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<bool, !>>
+    where
+        Self: 'visit,
+    {
+        Poll::Ready(Ok(host.get_pin_mut().data.is_empty()))
+    }
+}
+
 impl nitori_io::ExactLen for Liar<'_> {
     type Length = usize;
-    type LengthError = !;
     fn poll_remaining_len<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         _: &mut Context<'_>,
@@ -536,25 +548,37 @@ pub fn frame_bytes(
 }
 
 /// Reads at most `take` bytes from `io`, stopping at EOF.
-pub async fn read_some<A: AsAccess<Family: Read<Metadata = ()>>>(
+pub fn read_some<A, How: AccessMode>(
     io: &mut A,
     take: usize,
-) -> Result<Vec<u8>, <A::Family as Read>::Error> {
-    let mut bytes = Vec::new();
-    let mut buffer = [0; 7];
-    while bytes.len() < take {
-        let want = (take - bytes.len()).min(buffer.len());
-        let count = io
-            .access()
-            .read(&mut &mut buffer[..want])
-            .await?
-            .map_or(0, |segment| segment.count.get());
-        if count == 0 {
-            break;
+) -> impl Future<Output = <ReadSome as AccessOperation<A, How>>::Output>
+where
+    ReadSome: AccessOperation<A, How>,
+{
+    ReadSome(take).run_on(io)
+}
+
+pub struct ReadSome(usize);
+
+impl<A: ReceiverAccess<Family: Read<Metadata = ()>>> AccessOperation<A> for ReadSome {
+    type Output = Result<Vec<u8>, <A::Family as Read>::Error>;
+
+    async fn run_on(self, io: &mut A) -> Self::Output {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 7];
+        while bytes.len() < self.0 {
+            let want = (self.0 - bytes.len()).min(buffer.len());
+            let count = io
+                .read(&mut &mut buffer[..want])
+                .await?
+                .map_or(0, |segment| segment.count.get());
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..count]);
         }
-        bytes.extend_from_slice(&buffer[..count]);
+        Ok(bytes)
     }
-    Ok(bytes)
 }
 
 /// The octets of a raw literal, copied from chunks of any type.
@@ -593,8 +617,7 @@ pub async fn next_encoder<A: ReceiverAccess<Family: ReadChunk<Metadata = ()>>>(
         max_wire_len: wire,
         max_decoded_len: decoded,
     });
-    let next = Option::<ReadValue<Instruction, ()>>::decode_from(reader).await?;
-    Ok(next.map(|read| read.value))
+    reader.next_instruction().await
 }
 
 /// Reads the next instruction of the critical encoder stream within the
@@ -605,15 +628,14 @@ pub async fn next_critical_encoder<A: ReceiverAccess>(
 ) -> Result<
     Instruction,
     DecodeQpackEncoderInstructionError<
-        <<Composed<A, CriticalStream> as ReceiverAccess>::Family as Read>::Error,
+        <<CriticalStream<A> as ReceiverAccess>::Family as Read>::Error,
     >,
 >
 where
-    Composed<A, CriticalStream>: ReceiverAccess<Family: ReadChunk<Metadata = ()>>,
+    CriticalStream<A>: ReceiverAccess<Family: ReadChunk<Metadata = ()>>,
 {
     reader.set_max_table_capacity(table_capacity(capacity));
-    let next = ReadValue::<Instruction, ()>::decode_from(reader).await?;
-    Ok(next.value)
+    reader.next_instruction().await
 }
 
 /// Limits `reader` to `wire` octets and reads its next instruction.
@@ -622,8 +644,7 @@ pub async fn next_decoder<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>
     wire: usize,
 ) -> Result<Option<DecoderInstruction>, DecodeDecoderInstructionError<F::Error>> {
     reader.set_limits(DecoderStreamLimits { max_wire_len: wire });
-    let next = Option::<ReadValue<DecoderInstruction, ()>>::decode_from(reader).await?;
-    Ok(next.map(|read| read.value))
+    reader.next_instruction().await
 }
 
 /// As [`next_decoder`], on the critical decoder stream.
@@ -632,16 +653,13 @@ pub async fn next_critical_decoder<A: ReceiverAccess>(
     wire: usize,
 ) -> Result<
     DecoderInstruction,
-    DecodeDecoderInstructionError<
-        <<Composed<A, CriticalStream> as ReceiverAccess>::Family as Read>::Error,
-    >,
+    DecodeDecoderInstructionError<<<CriticalStream<A> as ReceiverAccess>::Family as Read>::Error>,
 >
 where
-    Composed<A, CriticalStream>: ReceiverAccess<Family: Read<Metadata = ()>>,
+    CriticalStream<A>: ReceiverAccess<Family: Read<Metadata = ()>>,
 {
     reader.set_limits(DecoderStreamLimits { max_wire_len: wire });
-    let next = ReadValue::<DecoderInstruction, ()>::decode_from(reader).await?;
-    Ok(next.value)
+    reader.next_instruction().await
 }
 
 /// A sink that takes `quota` bytes in all, by writes or by lending its
@@ -672,14 +690,15 @@ impl Quota {
 
 nitori_call::family_receiver!(impl [] for Quota);
 
-impl nitori_io::Write for Quota {
+impl nitori_io::Write<()> for Quota {
     type Error = !;
     type Report = ();
     fn poll_write<'visit, I: Buf + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         _cx: &mut Context<'_>,
         input: &mut I,
-    ) -> Poll<nitori_io::WriteResult<Self>>
+        _: &(),
+    ) -> Poll<nitori_io::WriteResult<Self, ()>>
     where
         Self: 'visit,
     {
@@ -696,17 +715,19 @@ impl nitori_io::Write for Quota {
     }
 }
 
-impl nitori_io::WriteLent for Quota {
+impl nitori_io::WriteLent<()> for Quota {
     type Buffer<'l> = &'l mut bytes::BytesMut;
     fn poll_write_lent<'visit, T, A, Fill>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         _cx: &mut Context<'_>,
         wanted: core::num::NonZeroUsize,
         fill: Fill,
-    ) -> Poll<nitori_io::WriteLentResult<Self, T, A>>
+    ) -> Poll<nitori_io::WriteLentResult<Self, (), T, A>>
     where
         Self: 'visit,
-        Fill: for<'l> FnOnce(&mut nitori_io::LentBuffer<&'l mut bytes::BytesMut>) -> Result<T, A>,
+        Fill: for<'l> FnOnce(
+            &mut nitori_io::LentBuffer<&'l mut bytes::BytesMut>,
+        ) -> Result<nitori_io::Filled<T, ()>, A>,
     {
         use nitori_io::{LentOutcome, LentSegment};
         let this = host.get_pin_mut().get_mut();
@@ -724,9 +745,9 @@ impl nitori_io::WriteLent for Quota {
             (Ok(value), Some(count)) => LentOutcome::Kept(LentSegment {
                 count,
                 report: (),
-                value,
+                value: value.value,
             }),
-            (Ok(value), None) => LentOutcome::NotKept(value),
+            (Ok(value), None) => LentOutcome::NotKept(value.value),
             (Err(abandoned), _) => LentOutcome::GaveUp(abandoned),
         };
         if !matches!(outcome, LentOutcome::Kept(_)) {

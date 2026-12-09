@@ -4,9 +4,9 @@
 //! Each stream belongs to one of the four classes of QUIC stream
 //! ([`class`]). A stream the peer opened starts with a variable-length
 //! integer: the type of a unidirectional stream
-//! ([`codec::read_unidirectional_stream`]), or the type of the first frame of
+//! ([`codec::ReceivedUnidirectionalStream`]), or the type of the first frame of
 //! a bidirectional one after any reserved frames
-//! ([`codec::read_bidirectional_stream`]). The parts of the connection give
+//! ([`codec::ReceivedBidirectionalStream`]). The parts of the connection give
 //! their verdicts on it ([`part`]), and the part that claims it reads the
 //! stream up to where it can be used: a stream that carries frames comes back
 //! as a [`FrameStream`] at its first frame, a push stream with its Push ID.
@@ -16,367 +16,25 @@
 //! The kinds of stream that carry frames ([`kind`]) are derived within the
 //! classes by the parts that define them. A [`FrameStream`] holds the stream
 //! and its current frame: [`FrameStream::frame`] gives the frame, whose
-//! payload is the [`FramePayload`] of the stream limited to what is left of it, and
-//! [`FrameStream::next_frame`] skips what is left and reads the next frame.
+//! payload is the [`FramePayload`](crate::frame::payload::FramePayload) of
+//! the stream limited to what is left of it, and [`FrameStream::next_frame`]
+//! skips what is left and reads the next frame.
 //!
 //! [RFC 9114 §6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6
-use crate::{
-    Role,
-    error_code::{ErrorCode, ErrorCodeOf},
-    frame::{
-        Frame, FrameType,
-        codec::{ReadFrameHeadError, check_frame_type, read_length, read_type},
-        payload::{FramePayload, PayloadError, PayloadLimit},
-        set::FrameSetOn,
-    },
-};
-use core::marker::PhantomData;
 use frunk_core::coproduct::{CNil, Coproduct};
-use kind::StreamKind;
-use nitori_call::{AsAccess, Composed, ReceiverAccess};
-use nitori_io::{
-    Combine, Infinite, Min, Read, Skip, adapters::ReadLimit, calls::ReadValue, prelude::*,
-};
+use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
+use nitori_codec::staged::MapIo;
+use nitori_io::{Infinite, Min, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, VarIntWidthError};
-use snafu::Snafu;
+
+mod frames;
+pub use frames::{FrameStream, NextFrame, NextFrameError, NextKnownFrame, ReadFrameStream};
 
 pub mod class;
 pub mod codec;
 pub mod http3;
 pub mod kind;
 pub mod part;
-
-/// A stream that carries frames, of kind `K` in a connection whose list of
-/// parts is `L`, and its current frame.
-///
-/// It holds the head of the current frame and its payload, a
-/// [`FramePayload`] that holds the access `I` to the stream. It is made at its first frame
-/// ([`read`](Self::read)) and always has a current frame: after the stream
-/// ends at a frame boundary it keeps the last one, whose payload is then
-/// empty.
-///
-/// The frame [`frame`](Self::frame) gives borrows the payload, so it is read
-/// before the next frame is: [`next_frame`](Self::next_frame) skips
-/// what is left of it. Skipping resumes where it stopped if the call is
-/// dropped, and so does a call dropped or failing before it read any byte of
-/// the next head. A stream whose next head was begun but not read whole,
-/// because the call was dropped, failed or the head was rejected, is
-/// interrupted and is abandoned. [`into_io`](Self::into_io) gives the access back.
-pub struct FrameStream<L: FrameSetOn<K>, K: StreamKind, I, M = ()> {
-    role: Role,
-    r#type: ReadValue<VarIntField<FrameType<L::FrameType>>, M>,
-    length: ReadValue<VarIntField<VarInt>, M>,
-    payload: FramePayload<I>,
-    /// What may still be read of the next head: unlimited, and unchanged
-    /// until a byte of it is read.
-    head: ReadLimit<u64>,
-    state: FrameStreamState,
-    marker: PhantomData<fn() -> (L, K)>,
-}
-
-/// Where a [`FrameStream`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FrameStreamState {
-    /// Inside the current frame.
-    InFrame,
-    /// At the boundary after the current frame, reading the head of the
-    /// next one: nothing of it is read while `head` is unchanged.
-    AtHead,
-    /// The stream ended at the boundary after the current frame.
-    Ended,
-    /// Skipping the payload failed, or the head of the next frame was begun
-    /// and not read whole.
-    Interrupted,
-}
-
-/// The head of a frame that a [`FrameStream`] of `L` on `K` reads, with
-/// the metadata `M` of its bytes.
-type Head<L, K, M> = (
-    ReadValue<VarIntField<FrameType<<L as FrameSetOn<K>>::FrameType>>, M>,
-    ReadValue<VarIntField<VarInt>, M>,
-);
-
-/// Reads the Length of the frame whose Type `r#type` was read, after
-/// checking the type, or `None` at the end of the stream.
-async fn read_after_type<
-    L: FrameSetOn<K>,
-    K: StreamKind,
-    I: ReceiverAccess<Family: Read<Metadata = M>>,
-    M: Combine + Unpin,
->(
-    io: &mut I,
-    role: Role,
-    r#type: ReadValue<VarIntField<VarInt>, M>,
-) -> Result<Head<L, K, M>, ReadFrameHeadError<<I::Family as Read>::Error>> {
-    let frame_type = check_frame_type::<L, K>(r#type.value.get(), role)
-        .map_err(|source| ReadFrameHeadError::Unexpected { source })?;
-    let length = read_length(&mut *io)
-        .await
-        .map_err(|source| ReadFrameHeadError::Frame { source })?;
-    // invariant: the frame type is the value that was read at this width.
-    let value =
-        VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");
-    Ok((
-        ReadValue {
-            value,
-            metadata: r#type.metadata,
-        },
-        length,
-    ))
-}
-
-/// Reads and checks the head of the next frame, or `None` at the end of the
-/// stream.
-async fn read_head<
-    L: FrameSetOn<K>,
-    K: StreamKind,
-    I: ReceiverAccess<Family: Read<Metadata = M>>,
-    M: Combine + Unpin,
->(
-    io: &mut I,
-    role: Role,
-) -> Result<Option<Head<L, K, M>>, ReadFrameHeadError<<I::Family as Read>::Error>> {
-    let Some(r#type) = read_type(&mut *io)
-        .await
-        .map_err(|source| ReadFrameHeadError::Frame { source })?
-    else {
-        return Ok(None);
-    };
-    read_after_type::<L, K, I, M>(io, role, r#type)
-        .await
-        .map(Some)
-}
-
-impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M>
-where
-    I: ReceiverAccess<Family: Read<Metadata = M>>,
-    M: Combine + Unpin,
-{
-    /// Reads the first frame of the stream `io` at an endpoint of role
-    /// `role`, which receives the frames, and gives the stream at it.
-    ///
-    /// Returns `None` if the stream ends before the first byte.
-    ///
-    /// # Errors
-    ///
-    /// [`ReadFrameHeadError`]; its [`ErrorCodeOf::error_code`] gives the
-    /// connection error the failure calls for, if any.
-    pub async fn read(
-        mut io: I,
-        role: Role,
-    ) -> Result<Option<Self>, ReadFrameHeadError<<I::Family as Read>::Error>> {
-        let Some((r#type, length)) = read_head::<L, K, I, M>(&mut io, role).await? else {
-            return Ok(None);
-        };
-        Ok(Some(Self::at(io, role, r#type, length)))
-    }
-
-    /// The stream `io` whose first frame has the Type `r#type`, already
-    /// read: checks the type and reads the Length.
-    pub(crate) async fn with_type(
-        mut io: I,
-        role: Role,
-        r#type: ReadValue<VarIntField<VarInt>, M>,
-    ) -> Result<Self, ReadFrameHeadError<<I::Family as Read>::Error>> {
-        let (r#type, length) = read_after_type::<L, K, I, M>(&mut io, role, r#type).await?;
-        Ok(Self::at(io, role, r#type, length))
-    }
-
-    fn at(
-        io: I,
-        role: Role,
-        r#type: ReadValue<VarIntField<FrameType<L::FrameType>>, M>,
-        length: ReadValue<VarIntField<VarInt>, M>,
-    ) -> Self {
-        Self {
-            role,
-            r#type,
-            payload: FramePayload::new(io, length.value.get().get()),
-            length,
-            head: ReadLimit(u64::MAX),
-            state: FrameStreamState::InFrame,
-            marker: PhantomData,
-        }
-    }
-}
-
-impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
-    /// The current frame, with the metadata of the bytes of its head. Its
-    /// payload lends the stream limited to what is left of the payload,
-    /// which ends at the end of the payload.
-    pub fn frame(&mut self) -> Frame<FrameType<L::FrameType>, &mut FramePayload<I>, M> {
-        Frame::from_parts(self.r#type.clone(), self.length.clone(), &mut self.payload)
-    }
-}
-
-impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
-    /// The role of this endpoint, which receives the frames.
-    pub const fn role(&self) -> Role {
-        self.role
-    }
-
-    /// The access, giving up the stream, wherever it is.
-    pub fn into_io(self) -> I {
-        self.payload.stream.into_parts().0
-    }
-}
-
-impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M>
-where
-    I: ReceiverAccess<Family: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
-    M: Combine + Unpin + Clone,
-    u64: Min<<I::Family as Skip>::Count, Output = <I::Family as Skip>::Count>,
-    Infinite: Min<<I::Family as Skip>::Count, Output = <I::Family as Skip>::Count>,
-{
-    /// Skips what is left of the current frame and reads the next frame,
-    /// which becomes the current one.
-    ///
-    /// Returns `None` if the stream ends at the frame boundary; the stream
-    /// keeps the last frame, and every later call returns `None` too.
-    ///
-    /// The payload is skipped on the stream, which therefore skips
-    /// ([`Skip`]); compose [`ReadSkip`](nitori_io::adapters::ReadSkip) or
-    /// [`ReadChunkSkip`](nitori_io::adapters::ReadChunkSkip) onto a stream
-    /// that only reads.
-    ///
-    /// # Errors
-    ///
-    /// [`NextFrameError`]; its [`ErrorCodeOf::error_code`] gives the
-    /// connection error the failure calls for, if any.
-    pub async fn next_frame(
-        &mut self,
-    ) -> Result<
-        Option<Frame<FrameType<L::FrameType>, &mut FramePayload<I>, M>>,
-        NextFrameError<<I::Family as Read>::Error>,
-    > {
-        Ok(if self.advance().await? {
-            Some(self.frame())
-        } else {
-            None
-        })
-    }
-
-    /// Reads frames as [`next_frame`](Self::next_frame) does until one of a
-    /// type a part has on this kind of stream, skipping the reserved and
-    /// unknown ones ([RFC 9114 §9]).
-    ///
-    /// # Errors
-    ///
-    /// [`NextFrameError`], as for [`next_frame`](Self::next_frame).
-    ///
-    /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
-    pub async fn next_known_frame(
-        &mut self,
-    ) -> Result<
-        Option<Frame<FrameType<L::FrameType>, &mut FramePayload<I>, M>>,
-        NextFrameError<<I::Family as Read>::Error>,
-    > {
-        loop {
-            if !self.advance().await? {
-                return Ok(None);
-            }
-            if let FrameType::Known(_) = self.r#type.value.get() {
-                return Ok(Some(self.frame()));
-            }
-        }
-    }
-
-    /// Moves to the next frame; `false` at the end of the stream.
-    async fn advance(&mut self) -> Result<bool, NextFrameError<<I::Family as Read>::Error>> {
-        match self.state {
-            FrameStreamState::InFrame => {
-                // A dropped skip resumes: the payload counts what it skipped.
-                if let Err(source) = self.payload.access().skip_to_end().await {
-                    self.state = FrameStreamState::Interrupted;
-                    return Err(NextFrameError::Skip { source });
-                }
-                self.head = ReadLimit(u64::MAX);
-                self.state = FrameStreamState::AtHead;
-            }
-            // A dropped read of the head that read nothing of it starts over.
-            FrameStreamState::AtHead if self.head.0 == u64::MAX => {}
-            FrameStreamState::AtHead | FrameStreamState::Interrupted => {
-                self.state = FrameStreamState::Interrupted;
-                return Err(NextFrameError::Interrupted);
-            }
-            FrameStreamState::Ended => return Ok(false),
-        }
-        let mut head = Composed::new(self.payload.stream.parent_mut(), &mut self.head);
-        match read_head::<L, K, _, M>(&mut head, self.role).await {
-            Ok(Some((r#type, length))) => {
-                *self.payload.stream.state_mut() = PayloadLimit::new(length.value.get().get());
-                self.r#type = r#type;
-                self.length = length;
-                self.state = FrameStreamState::InFrame;
-                Ok(true)
-            }
-            Ok(None) => {
-                self.state = FrameStreamState::Ended;
-                Ok(false)
-            }
-            Err(source) => {
-                // A failure before the first byte of the head read nothing
-                // of it: the stream stays at the boundary.
-                if self.head.0 != u64::MAX {
-                    self.state = FrameStreamState::Interrupted;
-                }
-                Err(NextFrameError::Head { source })
-            }
-        }
-    }
-}
-
-impl<L: FrameSetOn<K>, K: StreamKind, I, M: core::fmt::Debug> core::fmt::Debug
-    for FrameStream<L, K, I, M>
-where
-    L::FrameType: core::fmt::Debug,
-{
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("FrameStream")
-            .field("role", &self.role)
-            .field("type", &self.r#type)
-            .field("length", &self.length)
-            .field("payload", self.payload.stream.state())
-            .field("state", &self.state)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Failures of [`FrameStream::next_frame`].
-#[derive(Debug, Snafu)]
-#[snafu(module)]
-pub enum NextFrameError<E> {
-    /// What was left of the current frame could not be skipped; the stream is
-    /// inside it.
-    #[snafu(display("could not skip the rest of the frame"))]
-    Skip {
-        /// The failure of skipping the payload.
-        source: PayloadError<E>,
-    },
-    /// The head of the next frame could not be read, or was rejected.
-    #[snafu(display("could not read the next frame"))]
-    Head {
-        /// The failure of reading the head.
-        source: ReadFrameHeadError<E>,
-    },
-    /// An earlier call began reading a head and did not complete it, or
-    /// failed after it began: the stream is inside a frame head and is
-    /// abandoned.
-    #[snafu(display("frame stream is inside a frame head"))]
-    Interrupted,
-}
-
-/// The code of the failure of skipping or reading; `None` for an
-/// interrupted stream, whose failure was reported before.
-impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for NextFrameError<E> {
-    fn error_code(&self) -> Option<ErrorCode> {
-        match self {
-            Self::Skip { source } => source.error_code(),
-            Self::Head { source } => source.error_code(),
-            Self::Interrupted => None,
-        }
-    }
-}
 
 /// A stream that gives its type on the wire, as the start of a
 /// unidirectional stream ([`UnidirectionalStream`]).
@@ -410,6 +68,18 @@ pub enum ReceivedStream<S, U> {
     Unknown(U),
 }
 
+impl<S: MapIo, U: MapIo<Io = S::Io>> MapIo for ReceivedStream<S, U> {
+    type Io = S::Io;
+    type With<I> = ReceivedStream<S::With<I>, U::With<I>>;
+
+    fn map_io<I>(self, f: impl FnOnce(Self::Io) -> I) -> Self::With<I> {
+        match self {
+            Self::Known(stream) => ReceivedStream::Known(stream.map_io(f)),
+            Self::Unknown(stream) => ReceivedStream::Unknown(stream.map_io(f)),
+        }
+    }
+}
+
 impl<S: TypedStream, U: TypedStream> TypedStream for ReceivedStream<S, U> {
     fn stream_type(&self) -> VarInt {
         match self {
@@ -428,7 +98,8 @@ impl<S: TypedStream, U: TypedStream> TypedStream for ReceivedStream<S, U> {
 ///
 /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 #[must_use = "a stream no part claims is discarded or stopped"]
-#[derive(Debug)]
+#[derive(Debug, MapIo)]
+#[map_io(I)]
 pub struct UnknownStream<I> {
     value: VarInt,
     io: I,
@@ -447,17 +118,32 @@ impl<I> UnknownStream<I> {
     }
 }
 
-impl<I: ReceiverAccess<Family: Skip>> UnknownStream<I>
-where
-    Infinite: Min<<I::Family as Skip>::Count, Output = <I::Family as Skip>::Count>,
-{
+/// Reads an unknown stream to its end, discarding what it carries.
+pub struct Discard {
+    _private: (),
+}
+
+impl<I> UnknownStream<I> {
     /// Reads the stream to its end, discarding what it carries.
     ///
     /// # Errors
     ///
     /// The stream's failure.
-    pub async fn discard(self) -> Result<(), <I::Family as Read>::Error> {
-        let mut io = self.io;
+    pub async fn discard<How: AccessMode>(mut self) -> <Discard as AccessOperation<I, How>>::Output
+    where
+        Discard: AccessOperation<I, How>,
+    {
+        Discard { _private: () }.run_on(&mut self.io).await
+    }
+}
+
+impl<A: ReceiverAccess<Family: Skip>> AccessOperation<A> for Discard
+where
+    Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
+{
+    type Output = Result<(), <A::Family as nitori_io::Read>::Error>;
+
+    async fn run_on(self, io: &mut A) -> Self::Output {
         io.skip_to_end().await
     }
 }
@@ -483,6 +169,19 @@ pub struct UnidirectionalStream<S, M = ()> {
     width: VarIntWidth,
     type_metadata: M,
     stream: S,
+}
+
+impl<S: MapIo, M> MapIo for UnidirectionalStream<S, M> {
+    type Io = S::Io;
+    type With<I> = UnidirectionalStream<S::With<I>, M>;
+
+    fn map_io<I>(self, f: impl FnOnce(Self::Io) -> I) -> Self::With<I> {
+        UnidirectionalStream {
+            width: self.width,
+            type_metadata: self.type_metadata,
+            stream: self.stream.map_io(f),
+        }
+    }
 }
 
 impl<S: TypedStream> UnidirectionalStream<S> {
@@ -593,5 +292,19 @@ impl<H, T, M> UnidirectionalStream<Coproduct<H, T>, M> {
                 Coproduct::Inr(UnidirectionalStream::read(stream, width, type_metadata))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nitori_call::__private::run_sync;
+
+    #[test]
+    fn unknown_stream_discards_on_a_receiver() {
+        let mut io = &b"remaining bytes"[..];
+        let stream = UnknownStream::new(VarInt::new(0x21).unwrap(), &mut io);
+        run_sync(stream.discard()).unwrap();
+        assert!(io.is_empty());
     }
 }

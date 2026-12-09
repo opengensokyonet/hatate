@@ -19,7 +19,7 @@ use hatate_wire::{
     },
 };
 use nitori_call::ReceiverAccess;
-use nitori_io::{Combine, Read, calls::ReadValue};
+use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 
 type Plain = HList![Part];
@@ -56,6 +56,8 @@ impl<const VALUE: u32, const VERDICT: u8, C: StreamClass, L> StreamPart<C, L>
     type Stream<I, M> = ();
     type ReadError<E> = CNil;
 
+    fn map_stream_io<I, U, M>((): (), _map: impl FnOnce(I) -> U) {}
+
     fn judge(value: VarInt, _skipped: bool) -> StreamVerdict<(), Reason> {
         if value.get() != u64::from(VALUE) {
             return StreamVerdict::NotClaimed;
@@ -69,7 +71,7 @@ impl<const VALUE: u32, const VERDICT: u8, C: StreamClass, L> StreamPart<C, L>
 
     async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         (): (),
-        _field: ReadValue<VarIntField<VarInt>, M>,
+        _field: Value<VarIntField<VarInt>, M>,
         _io: I,
     ) -> Result<(), CNil> {
         Ok(())

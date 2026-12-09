@@ -2,8 +2,8 @@
 //! back, in memory as a [`Buf`] or to a stream with `nitori_codec`.
 
 use bytes::{Buf, Bytes, BytesMut};
-use nitori_call::AsAccess;
-use nitori_codec::{EncodeInto, EncodedLen};
+use nitori_call::ReceiverAccess;
+use nitori_codec::{EncodeOn, EncodedLen, KnownLen};
 use nitori_io::{
     Combine, Write,
     calls::{WriteAllError, WriteAllExt as _},
@@ -94,21 +94,28 @@ impl Buf for JoinedBytes {
 }
 
 impl EncodedLen for JoinedBytes {
+    type Length = usize;
     type LengthError = !;
-    async fn encoded_len(&mut self) -> Result<u64, !> {
-        Ok(self.remaining() as u64)
+    async fn encoded_len(&mut self) -> Result<usize, !> {
+        Ok(self.known_len())
+    }
+}
+
+impl KnownLen for JoinedBytes {
+    fn known_len(&self) -> usize {
+        self.remaining()
     }
 }
 
 /// Writes the octets whole and returns the merged report.
-impl<S> EncodeInto<S> for JoinedBytes
+impl<S> EncodeOn<S> for JoinedBytes
 where
-    S: AsAccess<Family: Write<Report: Combine>>,
+    S: ReceiverAccess<Family: Write<(), Report: Combine>>,
 {
-    type Output = <S::Family as Write>::Report;
-    type Error = WriteAllError<<S::Family as Write>::Error>;
-    async fn encode_into(self, mut sink: S) -> Result<Self::Output, Self::Error> {
-        sink.access().write_all(self).await
+    type Output = <S::Family as Write<()>>::Report;
+    type Error = WriteAllError<<S::Family as Write<()>>::Error>;
+    async fn encode_on(self, sink: &mut S) -> Result<Self::Output, Self::Error> {
+        sink.write_all(self, ()).await
     }
 }
 
@@ -152,20 +159,27 @@ impl Buf for CopiedBytes {
 }
 
 impl EncodedLen for CopiedBytes {
+    type Length = usize;
     type LengthError = !;
-    async fn encoded_len(&mut self) -> Result<u64, !> {
-        Ok(self.remaining() as u64)
+    async fn encoded_len(&mut self) -> Result<usize, !> {
+        Ok(self.known_len())
+    }
+}
+
+impl KnownLen for CopiedBytes {
+    fn known_len(&self) -> usize {
+        self.remaining()
     }
 }
 
 /// Writes the octets whole and returns the merged report.
-impl<S> EncodeInto<S> for CopiedBytes
+impl<S> EncodeOn<S> for CopiedBytes
 where
-    S: AsAccess<Family: Write<Report: Combine>>,
+    S: ReceiverAccess<Family: Write<(), Report: Combine>>,
 {
-    type Output = <S::Family as Write>::Report;
-    type Error = WriteAllError<<S::Family as Write>::Error>;
-    async fn encode_into(self, mut sink: S) -> Result<Self::Output, Self::Error> {
-        sink.access().write_all(self).await
+    type Output = <S::Family as Write<()>>::Report;
+    type Error = WriteAllError<<S::Family as Write<()>>::Error>;
+    async fn encode_on(self, sink: &mut S) -> Result<Self::Output, Self::Error> {
+        sink.write_all(self, ()).await
     }
 }

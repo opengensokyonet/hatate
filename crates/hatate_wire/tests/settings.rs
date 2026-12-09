@@ -5,7 +5,6 @@ mod common;
 use bytes::Buf;
 use common::{Boom, Dribble, run};
 use core::{
-    convert::Infallible,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -42,7 +41,7 @@ use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 type Parts = HList![Part];
 type List = <Parts as SettingsOf>::Settings;
 type Item = Setting<<List as SettingList>::Setting>;
-type Error = ReadSettingError<PayloadError<Infallible>, <List as SettingList>::ValueErrors>;
+type Error = ReadSettingError<PayloadError<!>, <List as SettingList>::ValueErrors>;
 
 /// The failures of reading a parameter of a SETTINGS frame and of inserting
 /// it into the settings.
@@ -100,12 +99,12 @@ async fn read_settings<L: SettingList, F: Read<Metadata = ()>, A: ReceiverAccess
     else {
         panic!("no frame head");
     };
-    let mut head = stream.frame();
-    assert_eq!(head.frame_type().value(), Http3FrameType::Settings.value());
+    let frame = stream.frame();
+    assert_eq!(frame.frame_type().value(), Http3FrameType::Settings.value());
+    let mut payload = frame.into_payload();
     let mut read = Vec::new();
-    while head.payload().remaining() > 0 {
-        let parameter = head
-            .payload()
+    while payload.remaining() > 0 {
+        let parameter = payload
             .decode::<SettingParameter, _>()
             .await
             .map_err(ReadSettingError::from)?;
@@ -384,7 +383,7 @@ fn built(settings: Vec<Item>) -> Result<SettingsPayload<List>, SettingsPayloadEr
 
 /// The SETTINGS frame of `payload`, whose Type and Length are the shortest.
 fn framed(payload: SettingsPayload<List>) -> SettingsFrame<List> {
-    nitori_call::__private::run_sync(Frame::new(SettingsFrameType, payload)).unwrap()
+    Frame::new(SettingsFrameType, payload).unwrap()
 }
 
 fn write(payload: SettingsPayload<List>) -> Vec<u8> {
@@ -656,10 +655,10 @@ fn a_stream_that_ends_between_the_pair_is_a_frame_error_too() {
 struct Probe<const IDENTIFIER: u32>(VarIntField<VarInt>);
 
 impl<const IDENTIFIER: u32> KeyedSetting for Probe<IDENTIFIER> {
-    type ValueError = Infallible;
+    type ValueError = !;
     const IDENTIFIER: VarInt = VarInt::from_u32(IDENTIFIER);
 
-    fn from_value(value: VarIntField<VarInt>) -> Result<Self, Infallible> {
+    fn from_value(value: VarIntField<VarInt>) -> Result<Self, !> {
         Ok(Self(value))
     }
 
@@ -734,13 +733,14 @@ struct Narrow {
 
 family_receiver!(impl [] for Narrow);
 
-impl Write for Narrow {
+impl Write<()> for Narrow {
     type Error = Boom;
     type Report = ();
     fn poll_write<'v, B: bytes::Buf + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         _: &mut Context<'_>,
         input: &mut B,
+        _: &(),
     ) -> Poll<Result<Option<WriteSegment<()>>, Boom>>
     where
         Self: 'v,

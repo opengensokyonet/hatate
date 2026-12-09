@@ -1,7 +1,7 @@
 //! The streams of RFC 9114 and QPACK: what the HTTP/3 part reads at the
 //! start of a stream, and the streams it gives.
 use super::{
-    FrameStream, NextFrameError, TypedStream, UnidirectionalStream,
+    FrameStream, TypedStream, UnidirectionalStream,
     class::{
         ClientInitiatedBidirectional, ClientInitiatedUnidirectional, ServerInitiatedBidirectional,
         ServerInitiatedUnidirectional, StreamClass,
@@ -13,9 +13,8 @@ use crate::{
     Part, Role,
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{
-        Frame, FrameType, Http3FrameType, PushId,
+        FrameType, Http3FrameType, PushId,
         codec::{ReadFrameHeadError, UnexpectedFrameTypeError, check_frame_type},
-        payload::FramePayload,
         set::FrameSetOn,
     },
     registry::ClaimedValue,
@@ -26,18 +25,24 @@ use hatate_wire_qpack::{
     QpackStreamType,
     stream::{CriticalStream, CriticalStreamError, QpackDecoderStream, QpackEncoderStream},
 };
-use nitori_call::{Composed, ReceiverAccess};
-use nitori_codec::prelude::*;
-use nitori_io::{Combine, Infinite, Min, Read, Skip, calls::ReadValue};
+use nitori_call::ReceiverAccess;
+use nitori_codec::{prelude::*, staged::MapIo};
+use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField, stream::ReadVarIntError};
 use snafu::{ResultExt, Snafu};
 
+mod control;
 mod qpack_error_code;
+
+pub use control::{
+    ControlFrame, ControlStream, ControlStreamError, ControlStreamErrorOf, NextControlFrame,
+    NextKnownControlFrame,
+};
 
 /// A unidirectional stream of the HTTP/3 part, one of its four types. The
 /// type of each kind of stream is a parameter, so that the `transpose` of a
-/// [`UnidirectionalStream`] of it can give each its Stream Type field; [`Http3UnidirectionalStreamOf`] is
-/// the one read from the wire.
+/// [`UnidirectionalStream`] of it can give each its Stream Type field;
+/// [`Http3UnidirectionalStreamOf`] is the one read from the wire.
 #[derive(Debug)]
 pub enum Http3UnidirectionalStream<C, P, E, D> {
     /// A control stream (0x00).
@@ -50,7 +55,27 @@ pub enum Http3UnidirectionalStream<C, P, E, D> {
     QpackDecoder(D),
 }
 
-/// The unidirectional stream of the HTTP/3 part on the access `I`, whose
+impl<C, P, E, D> MapIo for Http3UnidirectionalStream<C, P, E, D>
+where
+    C: MapIo,
+    P: MapIo<Io = C::Io>,
+    E: MapIo<Io = C::Io>,
+    D: MapIo<Io = C::Io>,
+{
+    type Io = C::Io;
+    type With<U> = Http3UnidirectionalStream<C::With<U>, P::With<U>, E::With<U>, D::With<U>>;
+
+    fn map_io<U>(self, f: impl FnOnce(Self::Io) -> U) -> Self::With<U> {
+        match self {
+            Self::Control(stream) => Http3UnidirectionalStream::Control(stream.map_io(f)),
+            Self::Push(stream) => Http3UnidirectionalStream::Push(stream.map_io(f)),
+            Self::QpackEncoder(stream) => Http3UnidirectionalStream::QpackEncoder(stream.map_io(f)),
+            Self::QpackDecoder(stream) => Http3UnidirectionalStream::QpackDecoder(stream.map_io(f)),
+        }
+    }
+}
+
+/// The unidirectional stream of the HTTP/3 part on the access or receiver `I`, whose
 /// bytes carry the metadata `M`, in a connection whose list of parts is `L`.
 pub type Http3UnidirectionalStreamOf<L, I, M = ()> = Http3UnidirectionalStream<
     ControlStream<L, I, M>,
@@ -138,168 +163,24 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for CriticalStreamError<E
     }
 }
 
-/// A control stream of the peer ([RFC 9114 §6.2.1]), which is critical: it
-/// is read through [`CriticalStream`], so its end, at a frame boundary or
-/// inside a frame, is a failure of the stream with the code
-/// H3_CLOSED_CRITICAL_STREAM, and it has no last frame.
-///
-/// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
-pub struct ControlStream<L: FrameSetOn<ControlStreamKind>, I, M = ()> {
-    frames: FrameStream<L, ControlStreamKind, Composed<I, CriticalStream>, M>,
-}
-
-impl<L: FrameSetOn<ControlStreamKind>, I, M: core::fmt::Debug> core::fmt::Debug
-    for ControlStream<L, I, M>
-where
-    L::FrameType: core::fmt::Debug,
-{
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ControlStream")
-            .field("frames", &self.frames)
-            .finish()
-    }
-}
-
-/// The frame a [`ControlStream`] on `I`, whose bytes carry the metadata `M`,
-/// gives.
-pub type ControlFrame<'s, L, I, M = ()> = Frame<
-    FrameType<<L as FrameSetOn<ControlStreamKind>>::FrameType>,
-    &'s mut FramePayload<Composed<I, CriticalStream>>,
-    M,
->;
-
-/// The failure of reading a [`ControlStream`] on `I`.
-pub type ControlStreamErrorOf<I> =
-    ControlStreamError<<<Composed<I, CriticalStream> as ReceiverAccess>::Family as Read>::Error>;
-
-/// Failures of reading the frames of a [`ControlStream`] after the first,
-/// from a stream whose failures are `E`.
-#[derive(Debug, Snafu)]
-#[snafu(module)]
-pub enum ControlStreamError<E> {
-    /// The next frame could not be read.
-    #[snafu(display("could not read the next frame of the control stream"))]
-    Next {
-        /// The failure of reading it.
-        source: NextFrameError<E>,
-    },
-    /// A second SETTINGS frame ([RFC 9114 §7.2.4]).
-    ///
-    /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
-    #[snafu(display("received a second SETTINGS frame on the control stream"))]
-    SecondSettings,
-}
-
-/// The code of the failure of reading the next frame; H3_FRAME_UNEXPECTED
-/// for a second SETTINGS frame.
-impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for ControlStreamError<E> {
-    fn error_code(&self) -> Option<ErrorCode> {
-        match self {
-            Self::Next { source } => source.error_code(),
-            Self::SecondSettings => Some(ErrorCode::H3_FRAME_UNEXPECTED),
-        }
-    }
-}
-
-/// Whether the frame type is SETTINGS.
-fn is_settings<C: ClaimedValue>(frame_type: FrameType<C>) -> bool {
-    matches!(frame_type, FrameType::Known(known) if known.value() == Http3FrameType::Settings.value())
-}
-
-impl<L: FrameSetOn<ControlStreamKind>, I: ReceiverAccess, M> ControlStream<L, I, M>
-where
-    Composed<I, CriticalStream>: ReceiverAccess<Family: Read<Metadata = M>>,
-    M: Combine + Unpin + Clone,
-{
-    /// The current frame, as [`FrameStream::frame`] gives it. The first one
-    /// is SETTINGS ([RFC 9114 §6.2.1]): the stream is read only if it is.
-    ///
-    /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
-    pub fn frame(&mut self) -> ControlFrame<'_, L, I, M> {
-        self.frames.frame()
-    }
-}
-
-impl<L: FrameSetOn<ControlStreamKind>, I: ReceiverAccess, M> ControlStream<L, I, M>
-where
-    Composed<I, CriticalStream>:
-        ReceiverAccess<Family: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
-    M: Combine + Unpin + Clone,
-    u64: Min<
-            <<Composed<I, CriticalStream> as ReceiverAccess>::Family as Skip>::Count,
-            Output = <<Composed<I, CriticalStream> as ReceiverAccess>::Family as Skip>::Count,
-        >,
-    Infinite: Min<
-            <<Composed<I, CriticalStream> as ReceiverAccess>::Family as Skip>::Count,
-            Output = <<Composed<I, CriticalStream> as ReceiverAccess>::Family as Skip>::Count,
-        >,
-{
-    /// Moves to the next frame, as [`FrameStream::next_frame`] does. The
-    /// stream never ends: its end is a failure. The first frame was SETTINGS,
-    /// and no later frame may be.
-    ///
-    /// # Errors
-    ///
-    /// [`ControlStreamError`], whose failures of the stream are
-    /// [`CriticalStreamError`].
-    pub async fn next_frame(
-        &mut self,
-    ) -> Result<ControlFrame<'_, L, I, M>, ControlStreamErrorOf<I>> {
-        let frame = self
-            .frames
-            .next_frame()
-            .await
-            .context(control_stream_error::NextSnafu)?
-            // invariant: a critical stream reports its end as a failure.
-            .expect("a critical stream does not end");
-        if is_settings(frame.frame_type()) {
-            return Err(ControlStreamError::SecondSettings);
-        }
-        Ok(frame)
-    }
-
-    /// Moves to the next frame of a known type, as
-    /// [`FrameStream::next_known_frame`] does.
-    ///
-    /// # Errors
-    ///
-    /// [`ControlStreamError`], as for [`next_frame`](Self::next_frame).
-    pub async fn next_known_frame(
-        &mut self,
-    ) -> Result<ControlFrame<'_, L, I, M>, ControlStreamErrorOf<I>> {
-        let frame = self
-            .frames
-            .next_known_frame()
-            .await
-            .context(control_stream_error::NextSnafu)?
-            // invariant: as for next_frame.
-            .expect("a critical stream does not end");
-        if is_settings(frame.frame_type()) {
-            return Err(ControlStreamError::SecondSettings);
-        }
-        Ok(frame)
-    }
-}
-
-impl<L: FrameSetOn<ControlStreamKind>, I: ReceiverAccess, M> ControlStream<L, I, M> {
-    /// The access, giving up the stream.
-    pub fn into_io(self) -> I {
-        self.frames.into_io().into_parts().0
-    }
-}
-
-impl<L: FrameSetOn<ControlStreamKind>, I, M> TypedStream for ControlStream<L, I, M> {
-    fn stream_type(&self) -> VarInt {
-        Http3StreamType::Control.value()
-    }
-}
-
 /// A push stream ([RFC 9114 §6.2.2]): its Push ID, and its frames.
 ///
 /// [RFC 9114 §6.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.2
 pub struct PushStream<L: FrameSetOn<PushStreamKind>, I, M = ()> {
-    push_id: ReadValue<VarIntField<PushId>, M>,
+    push_id: Value<VarIntField<PushId>, M>,
     frames: FrameStream<L, PushStreamKind, I, M>,
+}
+
+impl<L: FrameSetOn<PushStreamKind>, I, M> MapIo for PushStream<L, I, M> {
+    type Io = I;
+    type With<U> = PushStream<L, U, M>;
+
+    fn map_io<U>(self, f: impl FnOnce(I) -> U) -> Self::With<U> {
+        PushStream {
+            push_id: self.push_id,
+            frames: self.frames.map_io(f),
+        }
+    }
 }
 
 impl<L: FrameSetOn<PushStreamKind>, I, M: core::fmt::Debug> core::fmt::Debug for PushStream<L, I, M>
@@ -337,7 +218,7 @@ impl<L: FrameSetOn<PushStreamKind>, I, M> PushStream<L, I, M> {
     pub fn into_parts(
         self,
     ) -> (
-        ReadValue<VarIntField<PushId>, M>,
+        Value<VarIntField<PushId>, M>,
         FrameStream<L, PushStreamKind, I, M>,
     ) {
         (self.push_id, self.frames)
@@ -428,23 +309,23 @@ where
         Http3StreamType::Control => {
             // invariant: a critical stream reports its end as a failure.
             let frames: FrameStream<L, ControlStreamKind, _, M> =
-                FrameStream::read(Composed::new(io, CriticalStream), role)
+                FrameStream::read(CriticalStream::new(io), role)
                     .await
                     .context(ControlSnafu)?
                     .expect("a critical stream does not end");
             // The first frame is SETTINGS; a reserved or unknown one is not.
             let settings = Http3FrameType::Settings.value();
-            if !matches!(frames.r#type.value.get(), FrameType::Known(known) if known.value() == settings)
-            {
+            let frame_type = frames.frame_type();
+            if !matches!(frame_type, FrameType::Known(known) if known.value() == settings) {
                 return MissingSettingsSnafu {
-                    frame_type: frames.r#type.value.to_var_int(),
+                    frame_type: frame_type.value(),
                 }
                 .fail();
             }
             Http3UnidirectionalStream::Control(ControlStream { frames })
         }
         Http3StreamType::Push => {
-            let push_id = ReadValue::<VarIntField<PushId>, M>::decode_from(&mut io)
+            let push_id = Value::<VarIntField<PushId>, M>::decode_from(&mut io)
                 .await
                 .context(PushIdSnafu)?;
             Http3UnidirectionalStream::Push(PushStream {
@@ -520,6 +401,13 @@ macro_rules! unidirectional_part {
             type Stream<I, M> = Http3UnidirectionalStreamOf<L, I, M>;
             type ReadError<E> = Http3UnidirectionalStreamError<E>;
 
+            fn map_stream_io<I, U, M>(
+                stream: Self::Stream<I, M>,
+                map: impl FnOnce(I) -> U,
+            ) -> Self::Stream<U, M> {
+                stream.map_io(map)
+            }
+
             fn judge(value: VarInt, _skipped: bool) -> StreamVerdict<Http3StreamType, $rejection> {
                 let judge: fn(Http3StreamType) -> StreamVerdict<Http3StreamType, $rejection> =
                     $judge;
@@ -531,7 +419,7 @@ macro_rules! unidirectional_part {
                 M: Combine + Unpin + Clone,
             >(
                 claimed: Http3StreamType,
-                _field: ReadValue<VarIntField<VarInt>, M>,
+                _field: Value<VarIntField<VarInt>, M>,
                 io: I,
             ) -> Result<
                 Self::Stream<I, M>,
@@ -571,6 +459,13 @@ impl<L: FrameSetOn<RequestStreamKind>> StreamPart<ClientInitiatedBidirectional, 
     type Stream<I, M> = FrameStream<L, RequestStreamKind, I, M>;
     type ReadError<E> = ReadFrameHeadError<E>;
 
+    fn map_stream_io<I, U, M>(
+        stream: Self::Stream<I, M>,
+        map: impl FnOnce(I) -> U,
+    ) -> Self::Stream<U, M> {
+        stream.map_io(map)
+    }
+
     fn judge(value: VarInt, _skipped: bool) -> StreamVerdict<(), UnexpectedFrameTypeError> {
         let receiver = <ClientInitiatedBidirectional as StreamClass>::RECEIVER;
         match check_frame_type::<L, RequestStreamKind>(value, receiver) {
@@ -589,7 +484,7 @@ impl<L: FrameSetOn<RequestStreamKind>> StreamPart<ClientInitiatedBidirectional, 
 
     async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         (): (),
-        field: ReadValue<VarIntField<VarInt>, M>,
+        field: Value<VarIntField<VarInt>, M>,
         io: I,
     ) -> Result<
         FrameStream<L, RequestStreamKind, I, M>,
@@ -611,6 +506,10 @@ impl<L> StreamPart<ServerInitiatedBidirectional, L> for Part {
     type Stream<I, M> = CNil;
     type ReadError<E> = CNil;
 
+    fn map_stream_io<I, U, M>(stream: CNil, _map: impl FnOnce(I) -> U) -> CNil {
+        match stream {}
+    }
+
     fn judge(
         _value: VarInt,
         _skipped: bool,
@@ -620,7 +519,7 @@ impl<L> StreamPart<ServerInitiatedBidirectional, L> for Part {
 
     async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: CNil,
-        _field: ReadValue<VarIntField<VarInt>, M>,
+        _field: Value<VarIntField<VarInt>, M>,
         _io: I,
     ) -> Result<CNil, CNil> {
         match claimed {}

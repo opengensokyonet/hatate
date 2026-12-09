@@ -3,21 +3,25 @@
 mod common;
 
 use common::{Dribble, field_bytes, frame_bytes, read_some, run};
-use core::num::NonZeroUsize;
+use core::{
+    num::NonZeroUsize,
+    pin::pin,
+    task::{Context, Waker},
+};
 use frunk_core::HList;
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf as _},
     frame::{
         Frame, FrameWidths, Http3FrameType, PushId, PushPromiseFrameType,
-        payload::{FramePayload, PayloadError},
+        payload::PayloadError,
         push_promise::{DecodePushPromisePayloadError, PushPromisePayload},
     },
     stream::{FrameStream, kind::RequestStreamKind},
 };
-use nitori_call::{ConstructedAccess, ReceiverAccess, call};
-use nitori_codec::{DecodeFrom as _, payload::Chunks, prelude::*};
-use nitori_io::{Read, ReadChunk, Write, calls::ReadValue};
+use nitori_call::{OnReceiver, ReceiverAccess, call};
+use nitori_codec::{DecodeFrom, PoisonError, payload::Chunks, prelude::*};
+use nitori_io::{Read, ReadChunk, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
 type Parts = HList![hatate_wire::Part];
@@ -53,8 +57,7 @@ where
         Http3FrameType::PushPromise.value()
     );
     let widths = frame.widths();
-    let mut promise =
-        PushPromisePayload::<&mut FramePayload<_>, ()>::decode_from(&mut **frame.payload()).await?;
+    let mut promise = PushPromisePayload::decode_from(frame.payload()).await?;
     let remaining = promise.section.remaining();
     let section = read_some(&mut promise.section, 1000).await.unwrap();
     let push_id = promise.push_id.value;
@@ -109,12 +112,12 @@ fn the_push_id_of_every_width_is_read_and_the_section_stays_in_the_payload() {
 /// Reads the PUSH_PROMISE frame at the start of the stream and writes it
 /// back whole, as it was read.
 #[call(sync)]
-async fn write_frame_back<R: ReadChunk<Metadata = ()>, W: Write<Report = ()>>(
+async fn write_frame_back<R: ReadChunk<Metadata = ()>, W: Write<(), Report = ()>>(
     source: &mut impl ReceiverAccess<Family = R>,
     sink: &mut impl ReceiverAccess<Family = W>,
 ) where
     <R as Read>::Error: core::fmt::Debug,
-    <W as Write>::Error: core::fmt::Debug,
+    <W as Write<()>>::Error: core::fmt::Debug,
 {
     let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *source, Role::Client)
         .await
@@ -130,22 +133,21 @@ async fn write_frame_back<R: ReadChunk<Metadata = ()>, W: Write<Report = ()>>(
 /// Reads the PUSH_PROMISE frame at the start of the stream and writes its
 /// payload back as the Push ID and the section.
 #[call(sync)]
-async fn write_payload_back<R: ReadChunk<Metadata = ()>, W: Write<Report = ()>>(
+async fn write_payload_back<R: ReadChunk<Metadata = ()>, W: Write<(), Report = ()>>(
     source: &mut impl ReceiverAccess<Family = R>,
     sink: &mut impl ReceiverAccess<Family = W>,
 ) where
     <R as Read>::Error: core::fmt::Debug,
-    <W as Write>::Error: core::fmt::Debug,
+    <W as Write<()>>::Error: core::fmt::Debug,
 {
     let mut stream = FrameStream::<Parts, RequestStreamKind, _>::read(&mut *source, Role::Client)
         .await
         .unwrap()
         .unwrap();
     let mut frame = stream.frame();
-    let promise =
-        PushPromisePayload::<&mut FramePayload<_>, ()>::decode_from(&mut **frame.payload())
-            .await
-            .unwrap();
+    let promise = PushPromisePayload::decode_from(frame.payload())
+        .await
+        .unwrap();
     sink.encode(PushPromisePayload {
         push_id: promise.push_id,
         section: Chunks {
@@ -177,19 +179,16 @@ fn what_is_read_is_written_back_to_the_same_bytes() {
 fn a_promise_is_written_and_read_back() {
     for section in [&b""[..], b"field section"] {
         let id = push_id(55, VarIntWidth::One);
-        let frame = nitori_call::__private::run_sync(Frame::new(
+        let frame = Frame::new(
             PushPromiseFrameType,
             PushPromisePayload {
-                push_id: ReadValue {
+                push_id: Value {
                     value: id,
                     metadata: (),
                 },
-                section: Chunks {
-                    source: ConstructedAccess::new(section),
-                    chunk_maximum: NonZeroUsize::new(4).unwrap(),
-                },
+                section,
             },
-        ))
+        )
         .unwrap();
         // The Length is the Push ID and the section, in the shortest width.
         assert_eq!(frame.length().get().get(), 1 + section.len() as u64);
@@ -253,8 +252,52 @@ fn a_pending_between_every_byte_changes_nothing() {
     );
     let expected = (&bytes[..]).sync_read_promise_unpin().unwrap();
     let mut host = Dribble::new(&bytes, 1);
-    let (promise, pending) = run(host.read_promise_unpin());
+    let read = host.read_promise_unpin();
+    assert_send(&read);
+    let (promise, pending) = run(read);
     assert_eq!(promise.unwrap(), expected);
     assert!(pending >= bytes.len(), "{pending}");
     assert!(host.rest().is_empty());
+}
+
+fn assert_send<T: Send>(_: &T) {}
+
+#[test]
+fn dropping_a_partly_read_push_id_interrupts_the_payload_on_a_receiver() {
+    // PUSH_PROMISE, Length 3, a two-byte Push ID, then the field section.
+    let input = [0x05, 0x03, 0x41, 0x07, 0xaa];
+    let mut stream = run(FrameStream::<Parts, RequestStreamKind, _>::read(
+        Dribble::new(&input, 1),
+        Role::Client,
+    ))
+    .0
+    .unwrap()
+    .unwrap();
+    let mut frame = stream.frame();
+    assert_eq!(frame.payload().remaining(), 3);
+    {
+        let read =
+            <PushPromisePayload<_, ()> as DecodeFrom<_, OnReceiver>>::decode_from(frame.payload());
+        // The read on a receiver is Send when the receiver is.
+        assert_send(&read);
+        let mut read = pin!(read);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(frame.payload().remaining(), 2);
+
+    let (Err(error), _) =
+        run(<PushPromisePayload<_, ()> as DecodeFrom<_, OnReceiver>>::decode_from(frame.payload()))
+    else {
+        panic!("a partially read Push ID was decoded again");
+    };
+    assert!(matches!(
+        error.read_error().host_error(),
+        Some(PayloadError::Interrupted {
+            source: PoisonError::Midway
+        })
+    ));
+    assert_eq!(frame.payload().remaining(), 2);
+    assert_eq!(stream.into_io().rest(), &input[3..]);
 }

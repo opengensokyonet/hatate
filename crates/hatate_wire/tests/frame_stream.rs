@@ -14,7 +14,7 @@ use hatate_wire::{
     frame::{
         GoawayId, Http3FrameType, PushId,
         codec::{ReadFrameError, ReadFrameHeadError, UnexpectedFrameTypeError},
-        payload::FramePayload,
+        payload::PayloadError,
         push_promise::PushPromisePayload,
         set::FrameSetOn,
     },
@@ -30,8 +30,8 @@ use hatate_wire::{
     },
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom as _, payload::Buffered, prelude::*};
-use nitori_io::{Read, Skip, Write, calls::ReadValue};
+use nitori_codec::{DecodeFrom as _, Encode as _, payload::Buffered};
+use nitori_io::{Read, Skip, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
 fn var_int(value: u64, width: VarIntWidth) -> Vec<u8> {
@@ -606,7 +606,7 @@ async fn settings_and_goaway<
     assert_eq!(ty(frame.frame_type()), h3(Http3FrameType::Goaway));
     let goaway = frame
         .payload()
-        .decode_to_end::<ReadValue<VarIntField<GoawayId>, ()>, _>()
+        .decode_to_end::<Value<VarIntField<GoawayId>, ()>, _>()
         .await
         .unwrap();
     assert!(stream.next_frame().await.unwrap().is_none());
@@ -647,14 +647,14 @@ async fn cancel_push_and_max_push_id<
     assert_eq!(ty(frame.frame_type()), h3(Http3FrameType::CancelPush));
     let cancel = frame
         .payload()
-        .decode_to_end::<ReadValue<VarIntField<PushId>, ()>, _>()
+        .decode_to_end::<Value<VarIntField<PushId>, ()>, _>()
         .await
         .unwrap();
     let mut frame = stream.next_frame().await.unwrap().unwrap();
     assert_eq!(ty(frame.frame_type()), h3(Http3FrameType::MaxPushId));
     let max = frame
         .payload()
-        .decode_to_end::<ReadValue<VarIntField<PushId>, ()>, _>()
+        .decode_to_end::<Value<VarIntField<PushId>, ()>, _>()
         .await
         .unwrap();
     assert!(stream.next_frame().await.unwrap().is_none());
@@ -688,10 +688,9 @@ async fn push_promise<
         .unwrap();
     let mut frame = stream.frame();
     assert_eq!(ty(frame.frame_type()), h3(Http3FrameType::PushPromise));
-    let mut promise =
-        PushPromisePayload::<&mut FramePayload<_>, ()>::decode_from(&mut **frame.payload())
-            .await
-            .unwrap();
+    let mut promise = PushPromisePayload::decode_from(frame.payload())
+        .await
+        .unwrap();
     let section = read_some(&mut promise.section, 100).await.unwrap();
     let push_id = promise.push_id.value;
     let next = stream.next_frame().await.unwrap();
@@ -711,7 +710,7 @@ fn push_promise_reads_its_push_id_through_the_payload_of_the_current_frame() {
 async fn copy_frames<
     K: StreamKind,
     R: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
-    W: Write<Error = Infallible, Report = ()>,
+    W: Write<(), Error = Infallible, Report = ()>,
 >(
     input: &mut impl ReceiverAccess<Family = R>,
     output: &mut impl ReceiverAccess<Family = W>,
@@ -950,4 +949,44 @@ fn a_host_failure_after_the_first_byte_of_a_head_interrupts_the_stream() {
         outcomes,
         ["first [97]", "head", "interrupted", "interrupted"]
     );
+}
+
+#[test]
+fn a_failed_payload_skip_keeps_reporting_a_skip_failure() {
+    // The first payload has one byte left when the host fails its skip.
+    let input = [0x00, 0x02, b'a', b'b', 0x00, 0x01, b'c'];
+    let mut host = Flaky {
+        input: &input,
+        fail_after: 3,
+        given: 0,
+        failed: false,
+    };
+    let mut stream = run(FrameStream::<Parts, RequestStreamKind, _>::read(
+        &mut host,
+        Role::Server,
+    ))
+    .0
+    .unwrap()
+    .unwrap();
+
+    assert!(matches!(
+        run(stream.next_frame()).0,
+        Err(NextFrameError::Skip {
+            source: PayloadError::Host { source: Boom }
+        })
+    ));
+    assert!(matches!(
+        run(stream.next_frame()).0,
+        Err(NextFrameError::Skip {
+            source: PayloadError::Failed
+        })
+    ));
+    assert!(matches!(
+        run(stream.next_known_frame()).0,
+        Err(NextFrameError::Skip {
+            source: PayloadError::Failed
+        })
+    ));
+    assert_eq!(stream.frame().into_payload().remaining(), 1);
+    assert_eq!(stream.into_io().input, b"b\x00\x01c");
 }

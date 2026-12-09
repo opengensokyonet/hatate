@@ -16,7 +16,6 @@
 #![feature(impl_trait_in_assoc_type)]
 use bytes::BufMut;
 use core::{
-    convert::Infallible,
     future::Future,
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
@@ -26,7 +25,7 @@ use hatate_wire::{
     Role,
     frame::{
         Frame, FrameWidths, GoawayId, Http3FrameType, PushId, SettingsFrameType,
-        payload::FramePayload, push_promise::PushPromisePayload,
+        push_promise::PushPromisePayload,
     },
     settings::{
         codec::{SettingParameter, SettingsPayload, SettingsPayloadError},
@@ -38,9 +37,9 @@ use hatate_wire::{
     },
 };
 use libfuzzer_sys::fuzz_target;
-use nitori_call::{AsAccess, ConstructedAccess, ReceiverAccess, call};
-use nitori_codec::{DecodeFrom as _, payload::Chunks, prelude::*};
-use nitori_io::{Min, Read, Skip, Write, calls::ReadValue, prelude::*};
+use nitori_call::{ReceiverAccess, call};
+use nitori_codec::{DecodeFrom as _, Encode as _, host::EncodeHostExt as _, payload::Chunks};
+use nitori_io::{Min, Read, ReadChunk, Skip, Value, Write, prelude::*};
 use sakuya_var_int::VarIntField;
 
 type Parts = HList![
@@ -76,7 +75,7 @@ impl Arrival<'_> {
 nitori_call::family_receiver!(impl ['a] for Arrival<'a>);
 
 impl Read for Arrival<'_> {
-    type Error = Infallible;
+    type Error = !;
     type Metadata = ();
     fn poll_read<'visit, B: BufMut + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
@@ -138,16 +137,36 @@ fn complete<T>(future: impl Future<Output = T>) -> T {
 }
 
 /// The rest of `payload`, read to its end; `None` if reading failed.
-async fn collect<A: AsAccess<Family: Read<Metadata = ()>>>(payload: &mut A) -> Option<Vec<u8>> {
+async fn collect<A: ReceiverAccess<Family: Read<Metadata = ()>>>(
+    payload: &mut A,
+) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     loop {
         let mut buffer = [0; 64];
-        match payload.access().read(&mut &mut buffer[..]).await {
+        match payload.read(&mut &mut buffer[..]).await {
             Ok(None) => return Some(bytes),
             Ok(Some(segment)) => bytes.extend_from_slice(&buffer[..segment.count.get()]),
             Err(_) => return None,
         }
     }
+}
+
+/// Write the Push ID and the buffered section, offering each section byte separately.
+#[call(sync)]
+async fn write_push_promise<R: ReadChunk<Metadata = ()>, W: Write<(), Report = ()>>(
+    section: &mut impl ReceiverAccess<Family = R>,
+    out: &mut impl ReceiverAccess<Family = W>,
+    push_id: Value<VarIntField<PushId>, ()>,
+) -> bool {
+    out.encode(PushPromisePayload {
+        push_id,
+        section: Chunks {
+            source: section,
+            chunk_maximum: core::num::NonZeroUsize::MIN,
+        },
+    })
+    .await
+    .is_ok()
 }
 
 /// Walks the frames of a stream of this kind, writes each frame read whole to
@@ -189,17 +208,16 @@ macro_rules! walk {
                             // The frame is rebuilt with the shortest Type and
                             // Length; its identifiers and values keep their
                             // widths, so the payload is the bytes it was.
-                            let Ok(rebuilt) = Frame::new(SettingsFrameType, payload).await else {
+                            let Ok(rebuilt) = Frame::new(SettingsFrameType, payload) else {
                                 panic!("a SETTINGS frame that was read cannot be built");
                             };
                             assert_eq!(rebuilt.widths(), FrameWidths::SHORTEST);
                             assert_eq!(rebuilt.length().get().get(), length);
                             let head = 1 + rebuilt.length().encoded_len();
-                            let mut again = ConstructedAccess::new(Vec::<u8>::new());
-                            let Ok(_) = again.encode(rebuilt).await else {
+                            let mut again = Vec::<u8>::new();
+                            let Ok(_) = again.sync_encode_unpin(rebuilt) else {
                                 panic!("a SETTINGS frame was not written");
                             };
-                            let again = again.into_inner();
                             assert_eq!(again[0], Http3FrameType::Settings.value().get() as u8);
                             let read_head = type_field.encoded_len() + length_field.encoded_len();
                             assert_eq!(again[head..], wire[start + read_head..end]);
@@ -214,7 +232,7 @@ macro_rules! walk {
                 Some(Http3FrameType::CancelPush) => {
                     let Ok(read) = frame
                         .payload()
-                        .decode_to_end::<ReadValue<VarIntField<PushId>, ()>, _>()
+                        .decode_to_end::<Value<VarIntField<PushId>, ()>, _>()
                         .await
                     else {
                         return;
@@ -231,7 +249,7 @@ macro_rules! walk {
                 Some(Http3FrameType::Goaway) => {
                     let Ok(read) = frame
                         .payload()
-                        .decode_to_end::<ReadValue<VarIntField<GoawayId>, ()>, _>()
+                        .decode_to_end::<Value<VarIntField<GoawayId>, ()>, _>()
                         .await
                     else {
                         return;
@@ -248,7 +266,7 @@ macro_rules! walk {
                 Some(Http3FrameType::MaxPushId) => {
                     let Ok(read) = frame
                         .payload()
-                        .decode_to_end::<ReadValue<VarIntField<PushId>, ()>, _>()
+                        .decode_to_end::<Value<VarIntField<PushId>, ()>, _>()
                         .await
                     else {
                         return;
@@ -263,34 +281,23 @@ macro_rules! walk {
                     whole = true;
                 }
                 Some(Http3FrameType::PushPromise) => {
-                    let Ok(mut promise) =
-                        PushPromisePayload::<&mut FramePayload<_>, ()>::decode_from(
-                            &mut **frame.payload(),
-                        )
-                        .await
+                    let Ok(mut promise) = PushPromisePayload::decode_from(frame.payload()).await
                     else {
                         return;
                     };
                     let Some(section) = collect(&mut promise.section).await else {
                         return;
                     };
-                    let mut again = ConstructedAccess::new(Vec::<u8>::new());
-                    let (Ok(_), Ok(_), Ok(_)) = (
-                        again.encode(type_field).await,
-                        again.encode(length_field).await,
-                        again
-                            .encode(PushPromisePayload {
-                                push_id: promise.push_id,
-                                section: Chunks {
-                                    source: ConstructedAccess::new(&section[..]),
-                                    chunk_maximum: core::num::NonZeroUsize::MIN,
-                                },
-                            })
-                            .await,
+                    let mut again = Vec::<u8>::new();
+                    let (Ok(_), Ok(_), true) = (
+                        again.sync_encode_unpin(type_field),
+                        again.sync_encode_unpin(length_field),
+                        (section.as_slice(), &mut again)
+                            .sync_write_push_promise_unpin(promise.push_id),
                     ) else {
                         panic!("a PUSH_PROMISE frame was not written");
                     };
-                    assert_eq!(again.into_inner(), &wire[start..end]);
+                    assert_eq!(again, &wire[start..end]);
                 }
                 _ => {
                     // DATA, HEADERS and the frames of types no part claims.
@@ -298,15 +305,15 @@ macro_rules! walk {
                         return;
                     };
                     assert_eq!(bytes.len() as u64, length);
-                    let mut again = ConstructedAccess::new(Vec::<u8>::new());
+                    let mut again = Vec::<u8>::new();
                     let (Ok(_), Ok(_), Ok(_)) = (
-                        again.encode(type_field).await,
-                        again.encode(length_field).await,
-                        again.encode(&bytes[..]).await,
+                        again.sync_encode_unpin(type_field),
+                        again.sync_encode_unpin(length_field),
+                        again.sync_encode_unpin(&bytes[..]),
                     ) else {
                         panic!("a frame of the payload was not written");
                     };
-                    assert_eq!(again.into_inner(), &wire[start..end]);
+                    assert_eq!(again, &wire[start..end]);
                 }
             }
             if whole {
@@ -331,9 +338,9 @@ macro_rules! walk {
 /// `expected`.
 #[call(sync)]
 async fn walk<
-    F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = !, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
-    W: Write<Error = Infallible, Report = ()>,
+    W: Write<(), Error = !, Report = ()>,
     B: ReceiverAccess<Family = W>,
 >(
     io: &mut A,

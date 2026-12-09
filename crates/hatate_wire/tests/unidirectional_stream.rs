@@ -7,6 +7,7 @@ mod common;
 use common::{next_critical_decoder, next_critical_encoder};
 use core::convert::Infallible;
 use frunk_core::{HList, coproduct::Coproduct};
+use hatate_qpack::decoder_instruction::DecoderInstruction;
 use hatate_wire::{
     Part,
     error_code::{ErrorCode, ErrorCodeOf as _},
@@ -18,7 +19,7 @@ use hatate_wire::{
             ClientInitiatedBidirectional, ClientInitiatedUnidirectional,
             ServerInitiatedBidirectional, ServerInitiatedUnidirectional, StreamClass as _,
         },
-        codec::{ReadUnidirectionalStreamError, read_unidirectional_stream},
+        codec::{ReadUnidirectionalStreamError, ReceivedUnidirectionalStream},
         http3::Http3UnidirectionalStream,
     },
     stream_type::Http3StreamType,
@@ -27,7 +28,8 @@ use hatate_wire_qpack::{
     QpackStreamType,
     stream::{QpackDecoderStream, QpackEncoderStream},
 };
-use nitori_call::{AsAccess, ReceiverAccess, call};
+use nitori_call::{ReceiverAccess, call};
+use nitori_codec::DecodeFrom;
 use nitori_io::{Read, ReadChunk, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -72,6 +74,8 @@ enum Started {
 /// What went wrong.
 #[derive(Debug, PartialEq, Eq)]
 enum Failed {
+    /// The stream ended before any byte of its type.
+    EndedBeforeType,
     /// The stream ended inside the type; how many bytes were read.
     Type { completed: usize },
     /// A part rejected the type with a code, for this reason.
@@ -96,6 +100,10 @@ fn failed<
     error: &ReadUnidirectionalStreamError<E, P, R>,
 ) -> Failed {
     match error {
+        ReadUnidirectionalStreamError::EndedBeforeType => {
+            assert_eq!(error.error_code(), None);
+            Failed::EndedBeforeType
+        }
         ReadUnidirectionalStreamError::Type { source } => {
             assert!(source.is_incomplete());
             assert_eq!(error.error_code(), None);
@@ -124,7 +132,7 @@ fn field_bytes(field: VarIntField<VarInt>) -> Vec<u8> {
 }
 
 /// Reads at most `take` bytes from `io`, stopping at the end.
-async fn read_some<A: AsAccess<Family: Read<Metadata = ()>>>(
+async fn read_some<A: ReceiverAccess<Family: Read<Metadata = ()>>>(
     io: &mut A,
     take: usize,
 ) -> Result<Vec<u8>, <A::Family as Read>::Error> {
@@ -133,7 +141,6 @@ async fn read_some<A: AsAccess<Family: Read<Metadata = ()>>>(
     while bytes.len() < take {
         let want = (take - bytes.len()).min(buffer.len());
         let count = io
-            .access()
             .read(&mut &mut buffer[..want])
             .await?
             .map_or(0, |segment| segment.count.get());
@@ -145,7 +152,7 @@ async fn read_some<A: AsAccess<Family: Read<Metadata = ()>>>(
     Ok(bytes)
 }
 
-async fn seen<T: ClaimedValue + Copy, P: AsAccess<Family: Read<Metadata = ()>>>(
+async fn seen<T: ClaimedValue + Copy, P: ReceiverAccess<Family: Read<Metadata = ()>>>(
     mut frame: Frame<FrameType<T>, P>,
 ) -> Seen
 where
@@ -172,13 +179,12 @@ macro_rules! start {
         >(
             io: &mut A,
             discard: bool,
-        ) -> Result<Option<Started>, Failed> {
-            let stream = match read_unidirectional_stream::<Parts, $class, _, ()>(&mut *io).await {
-                Ok(Some(stream)) => stream,
-                Ok(None) => return Ok(None),
-                Err(error) => return Err(failed(&error)),
-            };
-            Ok(Some(match stream.transpose() {
+        ) -> Result<Started, Failed> {
+            let stream =
+                ReceivedUnidirectionalStream::<Parts, $class, _, ()>::decode_from(&mut *io)
+                    .await
+                    .map_err(|error| failed(&error))?;
+            Ok(match stream.transpose() {
                 ReceivedStream::Unknown(unknown) => {
                     let type_field = field_bytes(unknown.type_field());
                     let value = unknown.stream().stream_type().get();
@@ -216,7 +222,7 @@ macro_rules! start {
                         },
                     },
                 },
-            }))
+            })
         }
     };
 }
@@ -224,13 +230,13 @@ macro_rules! start {
 start!(start_from_client, ClientInitiatedUnidirectional);
 start!(start_from_server, ServerInitiatedUnidirectional);
 
-fn read_from_client(wire: &[u8], discard: bool) -> (Result<Option<Started>, Failed>, usize) {
+fn read_from_client(wire: &[u8], discard: bool) -> (Result<Started, Failed>, usize) {
     let mut input = wire;
     let started = input.sync_start_from_client_unpin(discard);
     (started, input.len())
 }
 
-fn read_from_server(wire: &[u8], discard: bool) -> (Result<Option<Started>, Failed>, usize) {
+fn read_from_server(wire: &[u8], discard: bool) -> (Result<Started, Failed>, usize) {
     let mut input = wire;
     let started = input.sync_start_from_server_unpin(discard);
     (started, input.len())
@@ -288,7 +294,7 @@ fn a_control_stream_comes_back_at_its_first_frame_from_either_side() {
     for read in [read_from_client, read_from_server] {
         let (started, rest) = read(&wire, false);
         assert_eq!(
-            started.unwrap().unwrap(),
+            started.unwrap(),
             Started::Control {
                 type_field: vec![0x00],
                 first: first(0x04, 0, &[]),
@@ -304,7 +310,7 @@ fn a_push_stream_has_its_push_id_and_first_frame_when_a_server_opens_it() {
     let wire = [0x01, 0x09, 0x01, 0x02, 0xaa, 0xbb, 0xcc];
     let (started, rest) = read_from_server(&wire, false);
     assert_eq!(
-        started.unwrap().unwrap(),
+        started.unwrap(),
         Started::Push {
             type_field: vec![0x01],
             push_id: 9,
@@ -339,7 +345,7 @@ fn the_two_qpack_streams_are_given_without_reading_an_instruction() {
     for read in [read_from_client, read_from_server] {
         let (started, rest) = read(&[0x02, 0x25, 0x01], false);
         assert_eq!(
-            started.unwrap().unwrap(),
+            started.unwrap(),
             Started::QpackEncoder {
                 type_field: vec![0x02]
             }
@@ -347,7 +353,7 @@ fn the_two_qpack_streams_are_given_without_reading_an_instruction() {
         assert_eq!(rest, 2);
         let (started, rest) = read(&[0x03, 0x05], false);
         assert_eq!(
-            started.unwrap().unwrap(),
+            started.unwrap(),
             Started::QpackDecoder {
                 type_field: vec![0x03]
             }
@@ -371,7 +377,7 @@ fn types_no_part_claims_come_back_unknown_and_are_discarded_to_the_end() {
         for read in [read_from_client, read_from_server] {
             let (started, rest) = read(&wire, false);
             assert_eq!(
-                started.unwrap().unwrap(),
+                started.unwrap(),
                 Started::Unknown {
                     type_field: type_field.to_vec(),
                     value
@@ -379,7 +385,7 @@ fn types_no_part_claims_come_back_unknown_and_are_discarded_to_the_end() {
             );
             assert_eq!(rest, 4, "nothing but the type is read");
             let (started, rest) = read(&wire, true);
-            assert!(matches!(started, Ok(Some(Started::Unknown { .. }))));
+            assert!(matches!(started, Ok(Started::Unknown { .. })));
             assert_eq!(rest, 0, "discarding reads to the end");
         }
     }
@@ -394,7 +400,7 @@ fn reserved_types_are_unknown_like_any_other() {
         for read in [read_from_client, read_from_server] {
             let (started, rest) = read(&bytes[..length], true);
             assert_eq!(
-                started.unwrap().unwrap(),
+                started.unwrap(),
                 Started::Unknown {
                     type_field: bytes[..length].to_vec(),
                     value: value.get()
@@ -409,7 +415,7 @@ fn reserved_types_are_unknown_like_any_other() {
 fn an_empty_stream_has_no_type_and_a_cut_type_is_an_error_without_a_code() {
     for read in [read_from_client, read_from_server] {
         let (started, _) = read(&[], false);
-        assert_eq!(started.unwrap(), None);
+        assert_eq!(started.unwrap_err(), Failed::EndedBeforeType);
         let cases: [(&[u8], usize); 4] = [
             (&[0x40], 1),
             (&[0x80, 0, 0], 3),
@@ -538,7 +544,7 @@ fn the_width_of_the_type_and_of_the_push_id_is_kept_and_written_back() {
             let type_field = encode(value);
             let wire = [&type_field[..], &after].concat();
             let (started, _) = read_from_server(&wire, false);
-            let started = started.unwrap().unwrap();
+            let started = started.unwrap();
             let written = match started {
                 Started::Control { type_field, .. }
                 | Started::QpackEncoder { type_field }
@@ -562,11 +568,11 @@ fn the_width_of_the_type_and_of_the_push_id_is_kept_and_written_back() {
         let push_id = encode(5);
         let wire = [&[0x01][..], &push_id, &[0x00, 0x00]].concat();
         let (started, _) = read_from_server(&wire, false);
-        let Some(Started::Push {
+        let Started::Push {
             push_id,
             push_id_width,
             ..
-        }) = started.unwrap()
+        } = started.unwrap()
         else {
             panic!("not a push stream");
         };
@@ -629,10 +635,11 @@ async fn control_frames<
     known: bool,
 ) -> (Vec<u64>, End) {
     let stream =
-        read_unidirectional_stream::<Parts, ServerInitiatedUnidirectional, _, ()>(&mut *io)
-            .await
-            .unwrap()
-            .unwrap();
+        ReceivedUnidirectionalStream::<Parts, ServerInitiatedUnidirectional, _, ()>::decode_from(
+            &mut *io,
+        )
+        .await
+        .unwrap();
     let ReceivedStream::Known(known_stream) = stream.transpose() else {
         panic!("not a stream of a part");
     };
@@ -699,18 +706,25 @@ fn a_control_stream_cut_inside_a_frame_is_a_closed_critical_stream() {
 
 /// The instructions of a QPACK stream the peer opened, as text, until the
 /// stream fails or ends.
+#[derive(Debug, PartialEq, Eq)]
+enum SeenInstruction {
+    Encoder,
+    Decoder(DecoderInstruction),
+}
+
 #[call(sync)]
 async fn qpack_instructions<
     F: Read<Error = !, Metadata = ()> + ReadChunk<Metadata = ()> + Skip<Count = usize, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
-) -> (Vec<String>, End) {
+) -> (Vec<SeenInstruction>, End) {
     let stream =
-        read_unidirectional_stream::<Parts, ServerInitiatedUnidirectional, _, ()>(&mut *io)
-            .await
-            .unwrap()
-            .unwrap();
+        ReceivedUnidirectionalStream::<Parts, ServerInitiatedUnidirectional, _, ()>::decode_from(
+            &mut *io,
+        )
+        .await
+        .unwrap();
     let ReceivedStream::Known(known_stream) = stream.transpose() else {
         panic!("not a stream of a part");
     };
@@ -723,11 +737,7 @@ async fn qpack_instructions<
             let mut stream: QpackEncoderStream<_> = stream.into_stream();
             loop {
                 match next_critical_encoder(&mut stream, 1032).await {
-                    Ok(started) => {
-                        // The variants of the instruction belong to hatate_qpack.
-                        drop(started);
-                        seen.push("instruction".to_string());
-                    }
+                    Ok(_) => seen.push(SeenInstruction::Encoder),
                     Err(error) => return (seen, ended(error.error_code())),
                 }
             }
@@ -736,7 +746,7 @@ async fn qpack_instructions<
             let mut stream: QpackDecoderStream<_> = stream.into_stream();
             loop {
                 match next_critical_decoder(&mut stream, 1000).await {
-                    Ok(instruction) => seen.push(format!("{instruction:?}")),
+                    Ok(instruction) => seen.push(SeenInstruction::Decoder(instruction)),
                     Err(error) => return (seen, ended(error.error_code())),
                 }
             }
@@ -757,15 +767,17 @@ fn the_two_qpack_streams_end_only_as_a_closed_critical_stream() {
     // Insert Count Increment 5, Stream Cancellation of stream 1.
     let mut input = &[0x03, 0x05, 0x41][..];
     let (seen, end) = input.sync_qpack_instructions_unpin();
-    assert_eq!(
-        seen,
-        [
-            "InsertCountIncrement { increment: PrefixedField { value: Increment(5), padding: 0 } }",
-            "StreamCancellation { stream_id: PrefixedField { value: StreamId(1), padding: 0 } }"
-        ]
-        .map(String::from)
-        .to_vec()
-    );
+    let [
+        SeenInstruction::Decoder(DecoderInstruction::InsertCountIncrement(increment)),
+        SeenInstruction::Decoder(DecoderInstruction::StreamCancellation(cancellation)),
+    ] = seen.as_slice()
+    else {
+        panic!("unexpected instructions: {seen:?}");
+    };
+    assert_eq!(increment.increment.value.value().get().get(), 5);
+    assert_eq!(increment.increment.value.padding(), 0);
+    assert_eq!(cancellation.stream_id.value.value().get(), 1);
+    assert_eq!(cancellation.stream_id.value.padding(), 0);
     assert_eq!(end, End::Closed);
     let mut input = &[0x03][..];
     assert_eq!(input.sync_qpack_instructions_unpin(), (vec![], End::Closed));

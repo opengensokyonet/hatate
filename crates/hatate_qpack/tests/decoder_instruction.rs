@@ -1,30 +1,26 @@
 #![feature(impl_trait_in_assoc_type)]
 mod common;
 
-use common::Flaky;
+use common::{Flaky, plain};
 use core::{fmt::Debug, num::NonZeroU64};
 use hatate_qpack::{
     decoder_instruction::{
         DecodeDecoderInstructionError as ReadError, DecoderInstruction as D, DecoderStream,
-        DecoderStreamLimits, EncodeDecoderInstructionError as WriteError, Increment, StreamId,
+        DecoderStreamLimits, EncodeDecoderInstructionError as WriteError, Increment,
+        InsertCountIncrement, SectionAcknowledgment, StreamCancellation, StreamId,
     },
     instruction::{NumberError, OctetError},
     integer::{PrefixedField, PrefixedInt},
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom, EncodeInto};
-use nitori_io::{
-    Read, Write,
-    calls::{ReadArrayError, ReadValue},
-};
+use nitori_io::{Read, Write, calls::ReadArrayError};
 
 async fn next_decoder<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     reader: &mut DecoderStream<A>,
     wire: usize,
 ) -> Result<Option<D>, ReadError<F::Error>> {
     reader.set_limits(DecoderStreamLimits { max_wire_len: wire });
-    let next = Option::<ReadValue<D, ()>>::decode_from(reader).await?;
-    Ok(next.map(|read| read.value))
+    reader.next_instruction::<(), _>().await
 }
 
 fn decoder_stream<A>(io: A) -> DecoderStream<A> {
@@ -32,21 +28,23 @@ fn decoder_stream<A>(io: A) -> DecoderStream<A> {
 }
 
 fn ack(id: u64) -> D {
-    D::SectionAcknowledgment {
-        stream_id: PrefixedField::shortest(StreamId::try_from(id).unwrap()),
-    }
+    D::SectionAcknowledgment(SectionAcknowledgment {
+        stream_id: plain(PrefixedField::shortest(StreamId::try_from(id).unwrap())),
+    })
 }
 
 fn cancel(id: u64) -> D {
-    D::StreamCancellation {
-        stream_id: PrefixedField::shortest(StreamId::try_from(id).unwrap()),
-    }
+    D::StreamCancellation(StreamCancellation {
+        stream_id: plain(PrefixedField::shortest(StreamId::try_from(id).unwrap())),
+    })
 }
 
 fn increment(n: u64) -> D {
-    D::InsertCountIncrement {
-        increment: PrefixedField::shortest(Increment::new(NonZeroU64::new(n).unwrap())),
-    }
+    D::InsertCountIncrement(InsertCountIncrement {
+        increment: plain(PrefixedField::shortest(Increment::new(
+            NonZeroU64::new(n).unwrap(),
+        ))),
+    })
 }
 
 /// One instruction from a fresh stream.
@@ -73,18 +71,20 @@ async fn sequence<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     results
 }
 
+type WriteResults<E> = Vec<Result<(), WriteError<E>>>;
+
 /// Writes each instruction within `max_wire_len` to one stream, whatever
 /// each returns.
 #[call(sync)]
-async fn put_each<G: Write<Report = ()>, A: ReceiverAccess<Family = G>>(
+async fn put_each<G: Write<(), Report = ()>, A: ReceiverAccess<Family = G>>(
     io: &mut A,
     instructions: Vec<D>,
     max_wire_len: usize,
-) -> Vec<Result<(), WriteError<<G as Write>::Error>>> {
+) -> WriteResults<<G as Write<()>>::Error> {
     let mut stream = DecoderStream::new(io, DecoderStreamLimits { max_wire_len });
     let mut results = Vec::new();
     for instruction in instructions {
-        results.push(instruction.encode_into(&mut stream).await);
+        results.push(stream.write_instruction(instruction).await);
     }
     results
 }
@@ -198,10 +198,13 @@ fn continuation_truncation_and_nonminimal_length() {
     ));
     let mut input = &[0xff, 0x80, 0, 0x48][..];
     let read = input.sync_one_unpin(3).unwrap().unwrap();
-    let D::SectionAcknowledgment { stream_id } = read else {
+    let D::SectionAcknowledgment(SectionAcknowledgment { stream_id }) = read else {
         panic!("{read:?}");
     };
-    assert_eq!((stream_id.value().get(), stream_id.padding()), (127, 1));
+    assert_eq!(
+        (stream_id.value.value().get(), stream_id.value.padding()),
+        (127, 1)
+    );
     assert_eq!(read.wire_len(), 3);
     assert_eq!(input, [0x48]);
 }
@@ -235,9 +238,13 @@ fn padded_integers_write_back_their_original_octets() {
     // writing in a position whose prefix cannot take the padding: 63 fits in
     // a seven-bit prefix, which leaves nothing to pad.
     let padded = PrefixedField::new::<6>(StreamId::try_from(63).unwrap(), 9).unwrap();
-    let cancellation = D::StreamCancellation { stream_id: padded };
+    let cancellation = D::StreamCancellation(StreamCancellation {
+        stream_id: plain(padded),
+    });
     assert_eq!(cancellation.wire_len(), 11);
-    let acknowledgment = D::SectionAcknowledgment { stream_id: padded };
+    let acknowledgment = D::SectionAcknowledgment(SectionAcknowledgment {
+        stream_id: plain(padded),
+    });
     let mut output = Vec::new();
     let results = output.sync_put_each_unpin(vec![cancellation, acknowledgment], 11);
     assert!(results[0].is_ok());
@@ -329,13 +336,14 @@ struct PausingSink {
 }
 nitori_call::family_receiver!(impl [] for PausingSink);
 
-impl nitori_io::Write for PausingSink {
+impl nitori_io::Write<()> for PausingSink {
     type Error = !;
     type Report = ();
     fn poll_write<'v, B: bytes::Buf + ?Sized>(
         view: core::pin::Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut core::task::Context<'_>,
         src: &mut B,
+        _: &(),
     ) -> core::task::Poll<Result<Option<nitori_io::WriteSegment<()>>, Self::Error>>
     where
         Self: 'v,
@@ -391,8 +399,8 @@ fn integer_state_and_budget_survive_pending_between_every_octet() {
         }
         assert!(matches!(
             call.as_mut().poll(&mut cx),
-            Poll::Ready(Ok(Some(D::SectionAcknowledgment { stream_id })))
-                if stream_id.value().get() == 127
+            Poll::Ready(Ok(Some(D::SectionAcknowledgment(SectionAcknowledgment { stream_id }))))
+                if stream_id.value.value().get() == 127
         ));
     }
     assert_eq!(host.input, [0x48]);
@@ -432,14 +440,14 @@ async fn dropped_read<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
 /// `second`: whether it was written, or refused as the stream was left
 /// interrupted.
 #[call(sync)]
-async fn dropped_write<G: Write<Report = ()>, A: ReceiverAccess<Family = G>>(
+async fn dropped_write<G: Write<(), Report = ()>, A: ReceiverAccess<Family = G>>(
     io: &mut A,
     first: D,
     second: D,
     polls: usize,
 ) -> bool
 where
-    <G as Write>::Error: Debug,
+    <G as Write<()>>::Error: Debug,
 {
     use core::{
         future::{Future, poll_fn},
@@ -448,7 +456,7 @@ where
     };
     let mut stream = DecoderStream::new(io, DecoderStreamLimits::default());
     {
-        let mut write = pin!(first.encode_into(&mut stream));
+        let mut write = pin!(stream.write_instruction(first));
         poll_fn(|cx| {
             for _ in 0..polls {
                 assert!(write.as_mut().poll(cx).is_pending());
@@ -457,7 +465,7 @@ where
         })
         .await;
     }
-    match second.encode_into(&mut stream).await {
+    match stream.write_instruction(second).await {
         Ok(()) => true,
         Err(WriteError::Interrupted) => false,
         Err(other) => panic!("{other:?}"),
@@ -495,9 +503,9 @@ fn dropped_read_before_the_first_octet_leaves_the_stream_at_the_boundary() {
             DroppedRead::new(polls),
         ))
     };
-    let section_127 = Some(D::SectionAcknowledgment {
-        stream_id: PrefixedField::new::<7>(StreamId::try_from(127).unwrap(), 1).unwrap(),
-    });
+    let section_127 = Some(D::SectionAcknowledgment(SectionAcknowledgment {
+        stream_id: plain(PrefixedField::new::<7>(StreamId::try_from(127).unwrap(), 1).unwrap()),
+    }));
     // No poll, or one in which the host has not produced the opcode yet:
     // nothing was read, so the next call reads the instruction as if the
     // first had not been made.
@@ -516,9 +524,9 @@ fn dropped_write_before_the_first_octet_leaves_the_stream_at_the_boundary() {
     use nitori_call::CallExecutor;
 
     // Section Acknowledgment of stream 127, in three octets.
-    let padded_127 = D::SectionAcknowledgment {
-        stream_id: PrefixedField::new::<7>(StreamId::try_from(127).unwrap(), 1).unwrap(),
-    };
+    let padded_127 = D::SectionAcknowledgment(SectionAcknowledgment {
+        stream_id: plain(PrefixedField::new::<7>(StreamId::try_from(127).unwrap(), 1).unwrap()),
+    });
     let write_after = |polls| {
         let mut sink = PausingSink::default();
         let written = finish(CallExecutor::execute(

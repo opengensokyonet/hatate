@@ -65,7 +65,7 @@ async fn below_read_skip<K: StreamKind, F: Read<Error = Infallible, Metadata = (
 where
     Parts: FrameSetOn<K>,
 {
-    let mut stream = io.compose(ReadSkip);
+    let mut stream = ReadSkip::new(io);
     stream.walk(kind, take).await
 }
 
@@ -79,7 +79,7 @@ async fn below_read_chunk_skip<K: StreamKind, F: ReadChunk<Error = Infallible, M
 where
     Parts: FrameSetOn<K>,
 {
-    let mut stream = io.compose(ReadChunkSkip);
+    let mut stream = ReadChunkSkip::new(io);
     stream.walk(kind, take).await
 }
 

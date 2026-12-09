@@ -2,12 +2,21 @@
 //! section, on a request stream.
 //!
 //! [RFC 9114 §7.2.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.5
-use super::{Frame, PushId, PushPromiseFrameType, payload::FramePayload};
+use super::{
+    Frame, PushId, PushPromiseFrameType,
+    payload::{PayloadError, PayloadSource},
+};
 use crate::error_code::{ErrorCode, ErrorCodeOf};
-use nitori_call::AsAccess;
-use nitori_codec::{DecodeFrom, EncodeInto, EncodedLen};
-use nitori_io::{Combine, Read, Write, calls::ReadValue};
-use sakuya_var_int::{VarIntField, stream::WriteVarIntError};
+use nitori_call::ReceiverAccess;
+use nitori_codec::{
+    DecodeFrom, DecodeOn, EncodeInto, EncodeOn, EncodedLen, KnownLen, Whole, Widen,
+    staged::{KeepsIo, MapIo},
+};
+use nitori_io::{Combine, Read, Value, Write};
+use sakuya_var_int::{
+    VarIntField,
+    stream::{ReadVarIntError, WriteVarIntError},
+};
 use snafu::{ResultExt, Snafu};
 
 /// A PUSH_PROMISE frame: the frame type PUSH_PROMISE with a
@@ -18,40 +27,40 @@ pub type PushPromiseFrame<P, M = ()> = Frame<PushPromiseFrameType, PushPromisePa
 /// with the metadata `M` of its bytes, and the encoded field section `P`,
 /// which takes the rest of the payload.
 ///
-/// Read, the section is the payload of the frame
-/// (`&mut` [`FramePayload`]) after the Push ID, for the caller to read to
-/// its end. Written, it is a value that encodes the section, such as a
+/// Decoded from a [`FramePayload`](super::payload::FramePayload), it reads
+/// the Push ID as a [`Whole`] value and keeps the rest of the payload as the
+/// section. Written, it is a value that encodes the section, such as a
 /// [`Chunks`](nitori_codec::payload::Chunks) of a source of its bytes.
 ///
 /// [RFC 9114 §7.2.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.5
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, MapIo)]
+#[map_io(P)]
 pub struct PushPromisePayload<P, M = ()> {
     /// The Push ID.
-    pub push_id: ReadValue<VarIntField<PushId>, M>,
+    pub push_id: Value<VarIntField<PushId>, M>,
     /// The encoded field section.
     pub section: P,
 }
 
-/// Reads the Push ID through [`FramePayload::decode`], which detects a read
-/// dropped inside it, and gives the rest of the payload as the section.
-impl<'a, S, M, E> DecodeFrom<&'a mut FramePayload<S>>
-    for PushPromisePayload<&'a mut FramePayload<S>, M>
+/// Reads the Push ID and gives the rest of the frame payload as the section.
+impl<S, F, M> DecodeOn<S> for PushPromisePayload<S, M>
 where
-    S: AsAccess<Family: Read<Metadata = M>>,
+    S: ReceiverAccess<Family = PayloadSource<F>>,
+    F: Read<Metadata = M>,
     M: Combine + Unpin,
-    ReadValue<VarIntField<PushId>, M>: for<'b> DecodeFrom<&'b mut FramePayload<S>, Error = E>,
 {
-    type Error = DecodePushPromisePayloadError<E>;
+    type Error = DecodePushPromisePayloadError<ReadVarIntError<PayloadError<F::Error>>>;
+    type Decoded = KeepsIo<Self>;
 
-    async fn decode_from(source: &'a mut FramePayload<S>) -> Result<Self, Self::Error> {
-        let push_id = source
-            .decode::<ReadValue<VarIntField<PushId>, M>, E>()
+    async fn decode_on(source: &mut S) -> Result<Self::Decoded, Self::Error> {
+        // A Push ID read midway leaves the rest of the payload out of line.
+        let Whole(push_id) = Whole::<Value<VarIntField<PushId>, M>>::decode_from(source)
             .await
             .context(DecodePushPromisePayloadSnafu)?;
-        Ok(Self {
+        Ok(KeepsIo::new(|section| PushPromisePayload {
             push_id,
-            section: source,
-        })
+            section,
+        }))
     }
 }
 
@@ -81,30 +90,38 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for DecodePushPromisePayl
 }
 
 /// The length of the Push ID and of the section.
-impl<P: EncodedLen, M> EncodedLen for PushPromisePayload<P, M> {
+impl<P: EncodedLen<Length: Widen<u64>>, M> EncodedLen for PushPromisePayload<P, M> {
+    type Length = u64;
     type LengthError = P::LengthError;
 
     async fn encoded_len(&mut self) -> Result<u64, P::LengthError> {
-        let Ok(push_id) = self.push_id.encoded_len().await;
+        let push_id: u64 = Widen::<u64>::widen(self.push_id.known_len());
         // A sum past u64::MAX is past 2^62 - 1 too, which building the frame
         // reports.
-        Ok(push_id.saturating_add(self.section.encoded_len().await?))
+        Ok(push_id.saturating_add(self.section.encoded_len().await?.widen()))
+    }
+}
+
+impl<P: KnownLen<Length: Widen<u64>>, M> KnownLen for PushPromisePayload<P, M> {
+    fn known_len(&self) -> u64 {
+        Widen::<u64>::widen(self.push_id.known_len())
+            .saturating_add(self.section.known_len().widen())
     }
 }
 
 /// Writes the Push ID and then the section.
-impl<S, P, M> EncodeInto<S> for PushPromisePayload<P, M>
+impl<S, P, M, O, E> EncodeOn<S> for PushPromisePayload<P, M>
 where
-    S: AsAccess<Family: Write<Report: Combine>>,
-    P: EncodeInto<S>,
+    S: ReceiverAccess<Family: Write<M, Report: Combine>>,
+    P: for<'a> EncodeInto<&'a mut S, Output = O, Error = E>,
 {
-    type Output = PushPromiseOutput<<S::Family as Write>::Report, P::Output>;
-    type Error = EncodePushPromiseError<<S::Family as Write>::Error, P::Error>;
+    type Output = PushPromiseOutput<<S::Family as Write<M>>::Report, O>;
+    type Error = EncodePushPromiseError<<S::Family as Write<M>>::Error, E>;
 
-    async fn encode_into(self, mut sink: S) -> Result<Self::Output, Self::Error> {
+    async fn encode_on(self, sink: &mut S) -> Result<Self::Output, Self::Error> {
         let push_id = self
             .push_id
-            .encode_into(sink.access())
+            .encode_into(&mut *sink)
             .await
             .context(encode_push_promise_error::PushIdSnafu)?;
         let section = self

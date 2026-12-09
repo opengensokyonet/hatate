@@ -2,8 +2,6 @@
 //! accepted line writes back to the octets it was read from.
 #![no_main]
 use bytes::{Bytes, BytesMut};
-use core::pin::pin;
-use core::task::{Context, Poll, Waker};
 use hatate_qpack::{
     field_line::{FieldLine, TableIndex, read_field_line, write_field_line},
     integer::{PrefixedField, PrefixedInt},
@@ -14,20 +12,13 @@ use libfuzzer_sys::fuzz_target;
 
 type Line<'a> = FieldLine<&'a [u8], &'a [u8]>;
 
-fn now<F: Future>(future: F) -> F::Output {
-    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!("the future waited"),
-    }
-}
-
 // A literal of `bytes`, padded by `padding` where the length prefix of `N`
 // bits allows it.
 fn literal<const N: u8>(bytes: &[u8], huffman: bool, padding: u8) -> StringLiteral<&[u8], &[u8]> {
     let literal = if huffman {
         StringLiteral::huffman(bytes).unwrap()
     } else {
-        now(StringLiteral::raw(bytes)).unwrap()
+        StringLiteral::raw(bytes).unwrap()
     };
     literal
         .clone()

@@ -15,25 +15,39 @@ use hatate_wire::{
     },
     stream::{FrameStream, kind::RequestStreamKind},
 };
-use nitori_call::{ConstructedAccess, ReceiverAccess, call};
+use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{payload::Chunks, prelude::*};
-use nitori_io::{Read, calls::ReadValue};
+use nitori_io::{ExactLen, Read, ReadChunk, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
-fn chunks<A>(source: A) -> Chunks<ConstructedAccess<A>> {
-    Chunks {
-        source: ConstructedAccess::new(source),
-        chunk_maximum: NonZeroUsize::new(7).unwrap(),
-    }
+#[call(sync)]
+async fn write_chunks<
+    R: ReadChunk<Metadata = (), Error = !> + ExactLen<Length = usize, RemainderError = !>,
+    W: Write<(), Report = (), Error = !>,
+>(
+    source: &mut impl ReceiverAccess<Family = R>,
+    sink: &mut impl ReceiverAccess<Family = W>,
+    r#type: VarInt,
+) -> Result<FrameWidths, NewFrameError<!>> {
+    let frame = Frame::new_async(
+        r#type,
+        Chunks {
+            source,
+            chunk_maximum: NonZeroUsize::new(7).unwrap(),
+        },
+    )
+    .await?;
+    let widths = frame.widths();
+    sink.encode(frame).await.unwrap();
+    Ok(widths)
 }
 
 /// The bytes of the frame of the type `r#type` whose payload is `payload`.
-fn written(r#type: u32, payload: &[u8]) -> Vec<u8> {
-    let frame =
-        nitori_call::__private::run_sync(Frame::new(VarInt::from_u32(r#type), chunks(payload)))
-            .unwrap();
+fn written(r#type: u32, mut payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.sync_encode_unpin(frame).unwrap();
+    (&mut payload, &mut out)
+        .sync_write_chunks_unpin(VarInt::from_u32(r#type))
+        .unwrap();
     out
 }
 
@@ -76,14 +90,12 @@ fn the_length_takes_the_shortest_width_and_reads_back() {
         (16384, VarIntWidth::Four),
     ] {
         let payload: Vec<u8> = payload.iter().copied().cycle().take(length).collect();
-        let frame = nitori_call::__private::run_sync(Frame::new(
-            VarInt::from_u32(0x01),
-            chunks(Bytes::from(payload.clone())),
-        ))
-        .unwrap();
-        assert_eq!(frame.widths(), FrameWidths::new(VarIntWidth::One, width));
+        let mut source = Bytes::copy_from_slice(&payload);
         let mut out = Vec::new();
-        out.sync_encode_unpin(frame).unwrap();
+        let widths = (&mut source, &mut out)
+            .sync_write_chunks_unpin(VarInt::from_u32(0x01))
+            .unwrap();
+        assert_eq!(widths, FrameWidths::new(VarIntWidth::One, width));
         let expected = [
             field_bytes(VarIntField::shortest(VarInt::from_u32(0x01))),
             field_bytes(VarIntField::shortest(VarInt::new(length as u64).unwrap())),
@@ -151,16 +163,16 @@ fn push_promise_writes_the_push_id_before_the_section() {
     let section = b"encoded field section";
     for push_id_width in [VarIntWidth::One, VarIntWidth::Four] {
         let push_id = VarIntField::new(PushId::new(VarInt::from_u32(7)), push_id_width).unwrap();
-        let frame = nitori_call::__private::run_sync(Frame::new(
+        let frame = Frame::new(
             PushPromiseFrameType,
             PushPromisePayload {
-                push_id: ReadValue {
+                push_id: Value {
                     value: push_id,
                     metadata: (),
                 },
-                section: chunks(&section[..]),
+                section: &section[..],
             },
-        ))
+        )
         .unwrap();
         let total = (push_id_width.encoded_len() + section.len()) as u64;
         assert_eq!(frame.length().get().get(), total);
@@ -189,7 +201,7 @@ fn push_promise_counts_the_push_id_in_the_length() {
     // 62 bytes of section and a one-byte push ID make 63, the largest
     // one-byte Length; one more byte takes the next width.
     let section = [0u8; 63];
-    let push_id = ReadValue {
+    let push_id = Value {
         value: VarIntField::shortest(PushId::new(VarInt::from_u32(1))),
         metadata: (),
     };
@@ -197,13 +209,10 @@ fn push_promise_counts_the_push_id_in_the_length() {
         (&section[..62], &[0x05, 63, 1][..]),
         (&section[..], &[0x05, 0x40, 64, 1][..]),
     ] {
-        let frame = nitori_call::__private::run_sync(Frame::new(
+        let frame = Frame::new(
             PushPromiseFrameType,
-            PushPromisePayload {
-                push_id,
-                section: chunks(section),
-            },
-        ))
+            PushPromisePayload { push_id, section },
+        )
         .unwrap();
         let mut out = Vec::new();
         out.sync_encode_unpin(frame).unwrap();
@@ -225,11 +234,11 @@ fn a_frame_of_a_type_of_http2_is_refused_before_any_byte() {
     for (value, frame_type) in HTTP2_TYPES {
         for payload in [&payload[..], &[]] {
             let mut source = payload;
-            let error = nitori_call::__private::run_sync(Frame::new(
-                VarInt::from_u32(value),
-                chunks(&mut source),
-            ))
-            .unwrap_err();
+            let mut out = Vec::new();
+            let error = (&mut source, &mut out)
+                .sync_write_chunks_unpin(VarInt::from_u32(value))
+                .unwrap_err();
+            assert!(out.is_empty());
             assert!(
                 matches!(&error, NewFrameError::Http2Type { source }
                     if source.frame_type() == frame_type),
@@ -245,7 +254,7 @@ fn a_frame_of_a_type_of_http2_is_refused_before_any_byte() {
     }
     // So is each type of RFC 9114.
     for frame_type in Http3FrameType::ALL {
-        let frame = nitori_call::__private::run_sync(Frame::new(frame_type, chunks(&b""[..])));
+        let frame = Frame::new(frame_type, &b""[..]);
         assert!(frame.is_ok());
     }
 }

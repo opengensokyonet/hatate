@@ -14,7 +14,7 @@ use hatate_wire::{
     stream::{FrameStream, kind::ControlStreamKind},
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_io::{Skip, calls::ReadValue};
+use nitori_io::{Skip, Value};
 use sakuya_var_int::VarIntField;
 
 type Parts = HList![hatate_wire::Part];
@@ -52,7 +52,7 @@ where
     assert_eq!(ty(frame.frame_type()), known(Http3FrameType::Goaway));
     let goaway = frame
         .payload()
-        .decode_to_end::<ReadValue<VarIntField<GoawayId>, ()>, _>()
+        .decode_to_end::<Value<VarIntField<GoawayId>, ()>, _>()
         .await
         .unwrap();
     assert!(stream.next_frame().await.unwrap().is_none());

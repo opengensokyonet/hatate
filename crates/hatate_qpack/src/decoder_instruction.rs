@@ -4,15 +4,22 @@
 //! written; its integers keep the padding of their encoding, so an
 //! instruction read and written back yields the octets it was read from.
 //! A [`DecoderStream`] reads them or writes them, one at a time.
-mod read;
-mod write;
+mod insert_count_increment;
+mod section_acknowledgment;
+mod stream;
+mod stream_cancellation;
 
-pub use read::DecodeDecoderInstructionError;
-pub use write::EncodeDecoderInstructionError;
+pub use insert_count_increment::InsertCountIncrement;
+pub use section_acknowledgment::SectionAcknowledgment;
+pub use stream::{
+    DecodeDecoderInstructionError, EncodeDecoderInstructionError, NextDecoderInstruction,
+    WriteDecoderInstruction,
+};
+pub use stream_cancellation::StreamCancellation;
 
 use crate::{
-    instruction::Position,
-    integer::{self, PrefixedField, PrefixedInt},
+    instruction::InstructionProgress,
+    integer::{self, PrefixedInt},
 };
 use core::num::NonZeroU64;
 use snafu::Snafu;
@@ -107,44 +114,23 @@ pub struct ZeroIncrementError;
 /// One decoder-stream instruction. Connection state determines whether a
 /// stream reference or the resulting known insert count is valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DecoderInstruction {
-    /// Section Acknowledgment (RFC 9204 §4.4.1): a field section on this
-    /// stream has been processed.
-    SectionAcknowledgment {
-        /// The stream of the field section.
-        stream_id: PrefixedField<StreamId>,
-    },
-    /// Stream Cancellation (RFC 9204 §4.4.2): the decoder abandoned
-    /// processing of this stream.
-    StreamCancellation {
-        /// The stream.
-        stream_id: PrefixedField<StreamId>,
-    },
-    /// Insert Count Increment (RFC 9204 §4.4.3): additional dynamic table
-    /// insertions received by the decoder.
-    InsertCountIncrement {
-        /// The number of insertions.
-        increment: PrefixedField<Increment>,
-    },
+pub enum DecoderInstruction<M = ()> {
+    /// The decoder processed a field section on this stream (RFC 9204 §4.4.1).
+    SectionAcknowledgment(SectionAcknowledgment<M>),
+    /// The decoder abandoned processing of this stream (RFC 9204 §4.4.2).
+    StreamCancellation(StreamCancellation<M>),
+    /// The decoder received additional dynamic table insertions (RFC 9204 §4.4.3).
+    InsertCountIncrement(InsertCountIncrement<M>),
 }
 
-/// The prefix widths of the three instructions' integers.
-const ACKNOWLEDGMENT_BITS: u8 = 7;
-const CANCELLATION_BITS: u8 = 6;
-const INCREMENT_BITS: u8 = 6;
-
-impl DecoderInstruction {
-    /// The octets of the instruction on the wire. Exact for an instruction
-    /// whose integer has an encoding in its position, as one read or
-    /// constructed for it has.
+impl<M> DecoderInstruction<M> {
+    /// The octets on the wire, including the integer prefix.
     pub fn wire_len(&self) -> u64 {
-        (match self {
-            Self::SectionAcknowledgment { stream_id } => {
-                stream_id.encoded_len::<ACKNOWLEDGMENT_BITS>()
-            }
-            Self::StreamCancellation { stream_id } => stream_id.encoded_len::<CANCELLATION_BITS>(),
-            Self::InsertCountIncrement { increment } => increment.encoded_len::<INCREMENT_BITS>(),
-        }) as u64
+        match self {
+            Self::SectionAcknowledgment(instruction) => instruction.wire_len(),
+            Self::StreamCancellation(instruction) => instruction.wire_len(),
+            Self::InsertCountIncrement(instruction) => instruction.wire_len(),
+        }
     }
 }
 
@@ -170,14 +156,12 @@ impl Default for DecoderStreamLimits {
     }
 }
 
-/// One decoder stream, read or written instruction by instruction from
-/// within a call.
+/// One decoder stream, read or written instruction by instruction.
 ///
 /// It is made at an instruction boundary and does nothing until asked for
-/// the next instruction. An instruction is decoded from the stream as an
-/// `Option<ReadValue<DecoderInstruction, M>>`, `M` being the metadata of the
-/// stream's octets, or encoded into it. Each instruction is read whole and
-/// handed over by value, or written whole.
+/// the next instruction. [`next_instruction`](Self::next_instruction) returns
+/// an `Option<DecoderInstruction<M>>`, with the metadata of each field. Each instruction is read whole and handed over by value,
+/// or written whole.
 ///
 /// A read dropped or failing before the first octet of an instruction has
 /// read nothing, and a write dropped before the stream accepted an octet, or
@@ -189,18 +173,18 @@ impl Default for DecoderStreamLimits {
 #[derive(Debug)]
 pub struct DecoderStream<A> {
     io: A,
-    position: Position,
+    progress: InstructionProgress,
     limits: DecoderStreamLimits,
 }
 
 impl<A> DecoderStream<A> {
-    /// The stream on `io`, an access or an exclusive borrow of one, at an
-    /// instruction boundary, with the instructions within `limits`. Nothing
+    /// The stream on `io`, a receiver or an access, at an instruction
+    /// boundary, with the instructions within `limits`. Nothing
     /// is read or written.
     pub fn new(io: A, limits: DecoderStreamLimits) -> Self {
         Self {
             io,
-            position: Position::new(),
+            progress: InstructionProgress::Boundary,
             limits,
         }
     }
@@ -215,8 +199,21 @@ impl<A> DecoderStream<A> {
         self.limits = limits;
     }
 
-    /// The access, giving up the stream.
+    /// The receiver or access, giving up the stream.
     pub fn into_io(self) -> A {
         self.io
+    }
+}
+
+impl<A> nitori_codec::staged::MapIo for DecoderStream<A> {
+    type Io = A;
+    type With<U> = DecoderStream<U>;
+
+    fn map_io<U>(self, f: impl FnOnce(A) -> U) -> Self::With<U> {
+        DecoderStream {
+            io: f(self.io),
+            progress: self.progress,
+            limits: self.limits,
+        }
     }
 }

@@ -18,7 +18,6 @@
 #![feature(impl_trait_in_assoc_type)]
 use bytes::BufMut;
 use core::{
-    convert::Infallible,
     future::Future,
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
@@ -34,8 +33,8 @@ use hatate_wire::{
             ServerInitiatedBidirectional, ServerInitiatedUnidirectional,
         },
         codec::{
-            ReadBidirectionalStreamError, ReadUnidirectionalStreamError, read_bidirectional_stream,
-            read_unidirectional_stream,
+            ReadBidirectionalStreamError, ReadUnidirectionalStreamError,
+            ReceivedBidirectionalStream, ReceivedUnidirectionalStream,
         },
         http3::Http3UnidirectionalStream,
     },
@@ -43,6 +42,7 @@ use hatate_wire::{
 use hatate_wire_datagram::{H3_DATAGRAM_ERROR, read_datagram, write_datagram};
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
+use nitori_codec::DecodeFrom as _;
 use nitori_io::{Min, Read, Skip};
 use sakuya_var_int::{VarInt, VarIntField};
 
@@ -79,7 +79,7 @@ impl Arrival<'_> {
 nitori_call::family_receiver!(impl ['a] for Arrival<'a>);
 
 impl Read for Arrival<'_> {
-    type Error = Infallible;
+    type Error = !;
     type Metadata = ();
     fn poll_read<'visit, B: BufMut + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
@@ -226,6 +226,9 @@ fn unidirectional_failed<
     error: &ReadUnidirectionalStreamError<E, P, R>,
 ) -> Failed {
     let kind = match error {
+        ReadUnidirectionalStreamError::EndedBeforeType => {
+            unreachable!("a stream with no type is no failure")
+        }
         ReadUnidirectionalStreamError::Type { source } => {
             assert!(source.is_incomplete());
             "type"
@@ -247,6 +250,9 @@ fn bidirectional_failed<
     error: &ReadBidirectionalStreamError<E, P, R>,
 ) -> Failed {
     let kind = match error {
+        ReadBidirectionalStreamError::EndedBeforeType => {
+            unreachable!("a stream with no type is no failure")
+        }
         ReadBidirectionalStreamError::Head { .. } => "head",
         ReadBidirectionalStreamError::ReservedPayload { .. } => "reserved payload",
         ReadBidirectionalStreamError::Rejected { .. } => "rejected",
@@ -262,17 +268,20 @@ macro_rules! unidirectional {
     ($name:ident, $class:ty) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = !, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
             discard: bool,
         ) -> Outcome {
-            let stream = match read_unidirectional_stream::<Parts, $class, _, ()>(&mut *io).await {
-                Ok(Some(stream)) => stream,
-                Ok(None) => return Ok(None),
-                Err(error) => return Err(unidirectional_failed(&error)),
-            };
+            let stream =
+                match ReceivedUnidirectionalStream::<Parts, $class, _, ()>::decode_from(&mut *io)
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(ReadUnidirectionalStreamError::EndedBeforeType) => return Ok(None),
+                    Err(error) => return Err(unidirectional_failed(&error)),
+                };
             // The field is written back as the bytes it was read from.
             let field = bytes_of(stream.type_field());
             assert_eq!(stream.type_field().get(), stream.stream().stream_type());
@@ -284,23 +293,27 @@ macro_rules! unidirectional {
                     }
                     Started::Unknown(field, value)
                 }
-                ReceivedStream::Known(Coproduct::Inl(known)) => match known {
-                    Http3UnidirectionalStream::Control(mut control) => {
-                        Started::Control(field, first_of(&control.frame()))
-                    }
-                    Http3UnidirectionalStream::Push(mut push) => {
-                        let id = push.push_id();
-                        let id_bytes =
-                            bytes_of(VarIntField::new(id.get().get(), id.width()).unwrap());
-                        let first = first_of(&push.frames().frame());
-                        Started::Push(field, id.get().get().get(), id_bytes, first)
-                    }
-                    Http3UnidirectionalStream::QpackEncoder(_)
-                    | Http3UnidirectionalStream::QpackDecoder(_) => Started::Qpack(field),
-                },
-                ReceivedStream::Known(Coproduct::Inr(none)) => match none {
-                    Coproduct::Inl(none) | Coproduct::Inr(Coproduct::Inl(none)) => match none {},
-                    Coproduct::Inr(Coproduct::Inr(none)) => match none {},
+                ReceivedStream::Known(known) => match known.into_stream() {
+                    Coproduct::Inl(known) => match known {
+                        Http3UnidirectionalStream::Control(mut control) => {
+                            Started::Control(field, first_of(&control.frame()))
+                        }
+                        Http3UnidirectionalStream::Push(mut push) => {
+                            let id = push.push_id();
+                            let id_bytes =
+                                bytes_of(VarIntField::new(id.get().get(), id.width()).unwrap());
+                            let first = first_of(&push.frames().frame());
+                            Started::Push(field, id.get().get().get(), id_bytes, first)
+                        }
+                        Http3UnidirectionalStream::QpackEncoder(_)
+                        | Http3UnidirectionalStream::QpackDecoder(_) => Started::Qpack(field),
+                    },
+                    Coproduct::Inr(none) => match none {
+                        Coproduct::Inl(none) | Coproduct::Inr(Coproduct::Inl(none)) => {
+                            match none {}
+                        }
+                        Coproduct::Inr(Coproduct::Inr(none)) => match none {},
+                    },
                 },
             }))
         }
@@ -311,17 +324,20 @@ macro_rules! bidirectional {
     ($name:ident, $class:ty, |$known:ident| $request:expr) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = Infallible, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = !, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
             discard: bool,
         ) -> Outcome {
-            let stream = match read_bidirectional_stream::<Parts, $class, _, ()>(&mut *io).await {
-                Ok(Some(stream)) => stream,
-                Ok(None) => return Ok(None),
-                Err(error) => return Err(bidirectional_failed(&error)),
-            };
+            let stream =
+                match ReceivedBidirectionalStream::<Parts, $class, _, ()>::decode_from(&mut *io)
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(ReadBidirectionalStreamError::EndedBeforeType) => return Ok(None),
+                    Err(error) => return Err(bidirectional_failed(&error)),
+                };
             Ok(Some(match stream {
                 ReceivedStream::Unknown(unknown) => {
                     let value = unknown.value().get();
@@ -330,7 +346,10 @@ macro_rules! bidirectional {
                     }
                     Started::UnknownFirst(value)
                 }
-                ReceivedStream::Known($known) => $request,
+                ReceivedStream::Known(known) => {
+                    let $known = known.into_stream();
+                    $request
+                }
             }))
         }
     };
@@ -352,7 +371,7 @@ bidirectional!(
 bidirectional!(
     read_server_bidirectional,
     ServerInitiatedBidirectional,
-    |known| match known {
+    |_known| match _known {
         Coproduct::Inl(none) => match none {},
         Coproduct::Inr(Coproduct::Inl(none) | Coproduct::Inr(Coproduct::Inl(none))) =>
             match none {},

@@ -8,7 +8,7 @@
 mod containers;
 
 use bytes::{Buf, Bytes};
-use nitori_codec::EncodedLen;
+use nitori_codec::{EncodedLen, KnownLen, Widen};
 use nitori_io::{SplitTo, SplitToError};
 use snafu::{ResultExt, Snafu};
 
@@ -80,23 +80,44 @@ pub enum LiteralLengthError<E> {
 
 impl<S, H> StringLiteral<S, H> {
     /// A raw literal of `bytes`, with the shortest length prefix. The length
-    /// is the [`EncodedLen`] of `bytes`.
+    /// is the [`KnownLen`] of `bytes`.
     ///
     /// # Errors
     ///
-    /// [`LiteralLengthError::Length`] if `bytes` cannot report its length.
-    pub async fn raw(mut bytes: S) -> Result<Self, LiteralLengthError<S::LengthError>>
+    /// [`LiteralLengthError::TooLong`] if the length exceeds the prefixed
+    /// integer range.
+    pub fn raw(bytes: S) -> Result<Self, LiteralLengthError<!>>
     where
-        S: EncodedLen,
+        S: KnownLen<Length: Widen<u128>>,
+    {
+        let length = bytes.known_len().widen();
+        Self::raw_with_length(bytes, length)
+    }
+
+    /// A raw literal of `bytes`, waiting for its [`EncodedLen`] if necessary.
+    /// Uses the shortest length prefix.
+    ///
+    /// # Errors
+    ///
+    /// [`LiteralLengthError::Length`] if `bytes` cannot report its length, or
+    /// [`LiteralLengthError::TooLong`] if it exceeds the prefixed integer range.
+    pub async fn raw_async(mut bytes: S) -> Result<Self, LiteralLengthError<S::LengthError>>
+    where
+        S: EncodedLen<Length: Widen<u128>>,
     {
         let length = bytes
             .encoded_len()
             .await
             .context(literal_length_error::LengthSnafu)?;
-        Ok(Self(Repr::Raw {
+        Self::raw_with_length(bytes, length.widen())
+    }
+
+    fn raw_with_length<E>(bytes: S, length: u128) -> Result<Self, LiteralLengthError<E>> {
+        let length = u64::try_from(length).map_err(|_| LiteralLengthError::TooLong { length })?;
+        Ok(Self::read_raw(
             bytes,
-            length: PrefixedField::shortest(PrefixedInt::from(length)),
-        }))
+            PrefixedField::shortest(PrefixedInt::from(length)),
+        ))
     }
 
     /// A Huffman literal of the decoded octets `decoded`, with the shortest
@@ -159,8 +180,12 @@ impl<S, H> StringLiteral<S, H> {
     /// The octets on the wire with a length prefix of `N` bits, including the
     /// prefix's first octet. Saturates at `u64::MAX`.
     pub fn wire_len<const N: u8>(&self) -> u64 {
+        u64::try_from(self.wire_len_exact::<N>()).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn wire_len_exact<const N: u8>(&self) -> u128 {
         let length = self.length();
-        (length.encoded_len::<N>() as u64).saturating_add(length.value().get())
+        length.encoded_len::<N>() as u128 + u128::from(length.value().get())
     }
 
     /// The octets, borrowed.

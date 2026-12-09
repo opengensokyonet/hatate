@@ -11,23 +11,23 @@
 //!
 //! [RFC 9114 §7.2.3, §7.2.6, §7.2.7]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.3
 use super::{CancelPushFrameType, Frame, GoawayFrameType, GoawayId, MaxPushIdFrameType, PushId};
-use nitori_io::calls::ReadValue;
+use nitori_io::Value;
 use sakuya_var_int::VarIntField;
 
 /// A CANCEL_PUSH frame (type 0x03, [RFC 9114 §7.2.3]): the push with this ID
 /// is cancelled.
 ///
 /// [RFC 9114 §7.2.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.3
-pub type CancelPushFrame<M = ()> = Frame<CancelPushFrameType, ReadValue<VarIntField<PushId>, M>, M>;
+pub type CancelPushFrame<M = ()> = Frame<CancelPushFrameType, Value<VarIntField<PushId>, M>, M>;
 
 /// A GOAWAY frame (type 0x07, [RFC 9114 §7.2.6]): the sender begins to shut
 /// the connection down, up to the [`GoawayId`].
 ///
 /// [RFC 9114 §7.2.6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.6
-pub type GoawayFrame<M = ()> = Frame<GoawayFrameType, ReadValue<VarIntField<GoawayId>, M>, M>;
+pub type GoawayFrame<M = ()> = Frame<GoawayFrameType, Value<VarIntField<GoawayId>, M>, M>;
 
 /// A MAX_PUSH_ID frame (type 0x0d, [RFC 9114 §7.2.7]): the largest push ID
 /// the client permits.
 ///
 /// [RFC 9114 §7.2.7]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.7
-pub type MaxPushIdFrame<M = ()> = Frame<MaxPushIdFrameType, ReadValue<VarIntField<PushId>, M>, M>;
+pub type MaxPushIdFrame<M = ()> = Frame<MaxPushIdFrameType, Value<VarIntField<PushId>, M>, M>;

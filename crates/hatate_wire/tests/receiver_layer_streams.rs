@@ -1,18 +1,18 @@
 #![feature(impl_trait_in_assoc_type)]
-//! The unidirectional and bidirectional streams that hold their access, on
-//! the two layers (see `receiver_layer_frames.rs`): the constructors, the
-//! critical streams, and whether the streams and their futures are Send.
+//! Stream classification on both access and receiver paths, plus Send
+//! checks for streams and their futures inside and outside a Call.
 #[macro_use]
 mod common;
 
 use common::{
-    Dribble, Instruction, Ty, next_critical_decoder, next_critical_encoder, read_some,
-    receiver_layer::Outcome, run,
+    Collected, Dribble, Ty, read_some,
+    receiver_layer::{Outcome, read_payload},
+    run, table_capacity,
 };
 use core::convert::Infallible;
 use frunk_core::{HList, coproduct::Coproduct};
 use hatate_qpack::{
-    decoder_instruction::DecoderInstruction,
+    decoder_instruction::DecoderStreamLimits,
     encoder_instruction::{EncoderInstruction, NameReference},
 };
 use hatate_wire::{
@@ -28,15 +28,18 @@ use hatate_wire::{
             ClientInitiatedBidirectional, ClientInitiatedUnidirectional,
             ServerInitiatedUnidirectional,
         },
-        codec::{read_bidirectional_stream, read_unidirectional_stream},
+        codec::{
+            ReadBidirectionalStreamError, ReadUnidirectionalStreamError,
+            ReceivedBidirectionalStream, ReceivedUnidirectionalStream,
+        },
         http3::Http3UnidirectionalStream,
         kind::RequestStreamKind,
     },
 };
 use hatate_wire_qpack::stream::{QpackDecoderStream, QpackEncoderStream};
-use nitori_call::{ConstructedAccess, ReceiverAccess, call};
-use nitori_codec::{DecodeFrom as _, EncodeInto as _, payload::Chunks};
-use nitori_io::{Read, ReadChunk, Skip, calls::ReadValue};
+use nitori_call::{OnAccess, OnReceiver, Receiver, ReceiverAccess, call};
+use nitori_codec::{DecodeFrom, EncodeInto as _, payload::Chunks};
+use nitori_io::{Read, ReadChunk, Skip, Value};
 use sakuya_var_int::VarIntField;
 
 type Parts = HList![Part];
@@ -46,10 +49,14 @@ type Parts = HList![Part];
 /// The start of a unidirectional stream of `$class`, then what its kind of
 /// stream reads to its end or failure.
 macro_rules! start_log {
-    ($io:expr, $w:ident, $class:ty, $discard:expr) => {{
+    ($io:expr, $w:ident, $class:ty, $how:ty, $discard:expr) => {{
         let mut log: Vec<String> = Vec::new();
-        match $w!(read_unidirectional_stream::<Parts, $class, _, ()>($io)) {
-            Ok(None) => {
+        match $w!(<ReceivedUnidirectionalStream<Parts, $class, _, ()> as DecodeFrom<
+            _,
+            $how,
+        >>::decode_from($io)) {
+            Err(error @ ReadUnidirectionalStreamError::EndedBeforeType) => {
+                assert_eq!(error.error_code(), None);
                 log.push("no stream".to_string());
                 (log, None)
             }
@@ -57,7 +64,7 @@ macro_rules! start_log {
                 log.push(format!("start error {:?}", error.error_code()));
                 (log, None)
             }
-            Ok(Some(stream)) => match stream.transpose() {
+            Ok(stream) => match stream.transpose() {
                 ReceivedStream::Unknown(unknown) => {
                     log.push(format!("unknown {}", unknown.stream().stream_type().get()));
                     if $discard {
@@ -73,7 +80,7 @@ macro_rules! start_log {
                             let mut control = stream.into_stream();
                             {
                                 let mut frame = control.frame();
-                                let payload = $w!(read_some(frame.payload(), 100))
+                                let payload = $w!(read_payload(frame.payload(), 100))
                                     .map_err(|error| error.error_code());
                                 log.push(format!(
                                     "control {} {:?}",
@@ -106,9 +113,14 @@ macro_rules! start_log {
                         }
                         Http3UnidirectionalStream::QpackEncoder(stream) => {
                             let mut encoder = stream.into_stream();
+                            encoder.set_max_table_capacity(table_capacity(64));
                             loop {
-                                let instruction = match $w!(next_critical_encoder(&mut encoder, 64))
-                                {
+                                let instruction = match $w!(encoder.next_instruction::<
+                                    Collected,
+                                    Vec<u8>,
+                                    (),
+                                    $how,
+                                >()) {
                                     Ok(instruction) => instruction,
                                     Err(error) => {
                                         log.push(format!("error {:?}", error.error_code()));
@@ -116,25 +128,32 @@ macro_rules! start_log {
                                     }
                                 };
                                 log.push(match instruction {
-                                    EncoderInstruction::SetDynamicTableCapacity { capacity } => {
-                                        format!("capacity {}", capacity.value())
+                                    EncoderInstruction::SetDynamicTableCapacity(instruction) => {
+                                        format!("capacity {}", instruction.capacity.value.value())
                                     }
-                                    EncoderInstruction::Duplicate { index } => {
-                                        format!("duplicate {}", index.value())
+                                    EncoderInstruction::Duplicate(instruction) => {
+                                        format!("duplicate {}", instruction.index.value.value())
                                     }
-                                    EncoderInstruction::InsertWithNameReference { name, value } => {
-                                        let name = match name {
+                                    EncoderInstruction::InsertWithNameReference(instruction) => {
+                                        let name = match instruction.name {
                                             NameReference::Static { index } => {
-                                                index.value().entry().0.to_vec()
+                                                index.value.value().entry().0.to_vec()
                                             }
                                             NameReference::Relative { index } => {
-                                                vec![index.value().get() as u8]
+                                                vec![index.value.value().get() as u8]
                                             }
                                         };
-                                        format!("insert {name:?} = {:?}", value.as_ref())
+                                        format!(
+                                            "insert {name:?} = {:?}",
+                                            instruction.value.value.as_ref()
+                                        )
                                     }
-                                    EncoderInstruction::InsertWithLiteralName { name, value } => {
-                                        format!("insert {:?} = {:?}", name.as_ref(), value.as_ref())
+                                    EncoderInstruction::InsertWithLiteralName(instruction) => {
+                                        format!(
+                                            "insert {:?} = {:?}",
+                                            instruction.name.value.as_ref(),
+                                            instruction.value.value.as_ref()
+                                        )
                                     }
                                 });
                             }
@@ -142,8 +161,9 @@ macro_rules! start_log {
                         }
                         Http3UnidirectionalStream::QpackDecoder(stream) => {
                             let mut decoder = stream.into_stream();
+                            decoder.set_limits(DecoderStreamLimits { max_wire_len: 16 });
                             loop {
-                                match $w!(next_critical_decoder(&mut decoder, 16)) {
+                                match $w!(decoder.next_instruction::<(), $how>()) {
                                     Ok(instruction) => log.push(format!("{instruction:?}")),
                                     Err(error) => {
                                         log.push(format!("error {:?}", error.error_code()));
@@ -170,7 +190,7 @@ macro_rules! start_pair {
                 + Read<Error = Infallible, Metadata = ()>
                 + ReadChunk<Metadata = ()>,
         {
-            let (log, back) = start_log!(&mut *io, aw, $class, discard);
+            let (log, back) = start_log!(&mut *io, aw, $class, OnAccess, discard);
             match back {
                 Some(mut back) => (log, Some(read_some(&mut back, 1000).await.unwrap())),
                 None => (log, None),
@@ -178,13 +198,16 @@ macro_rules! start_pair {
         }
 
         #[allow(unreachable_code)]
-        fn $recv<F, I: ReceiverAccess<Family = F>>(io: I, discard: bool) -> (Vec<String>, Option<I>)
+        fn $recv<F, I: Receiver<Family = F> + Unpin>(
+            io: I,
+            discard: bool,
+        ) -> (Vec<String>, Option<I>)
         where
             F: Skip<Count = usize, Metadata = ()>
                 + Read<Error = Infallible, Metadata = ()>
                 + ReadChunk<Metadata = ()>,
         {
-            start_log!(io, ru, $class, discard)
+            start_log!(io, ru, $class, OnReceiver, discard)
         }
     };
 }
@@ -200,11 +223,27 @@ start_pair!(
     ClientInitiatedUnidirectional
 );
 
+macro_rules! agree_start {
+    ($sync:ident, $suspended:ident, $pinned:ident, $recv:ident, $input:expr, $discard:expr) => {{
+        let input: &[u8] = $input;
+        let discard = $discard;
+        let expected = agree!($sync, $suspended, $recv, input, discard);
+        let mut dribble = Dribble::new(input, 1);
+        let actual = run(core::pin::Pin::new(&mut dribble).$pinned(discard)).0;
+        assert_eq!(actual, expected, "suspended receiver");
+        let mut pinned = core::pin::pin!(common::receiver_layer::Fixed::new(input));
+        let actual = run(pinned.as_mut().$pinned(discard)).0;
+        assert_eq!(actual, expected, "pinned receiver");
+        expected
+    }};
+}
+
 macro_rules! server {
     ($input:expr, $discard:expr) => {
-        agree!(
+        agree_start!(
             sync_start_server_in_call_unpin,
             start_server_in_call_unpin,
+            start_server_in_call,
             start_server_on_receiver,
             $input,
             $discard
@@ -218,7 +257,7 @@ fn closed(line: &str) -> bool {
 }
 
 #[test]
-fn unidirectional_streams_are_the_same_on_both_layers() {
+fn unidirectional_streams_agree_across_receivers() {
     // Control: SETTINGS, a reserved frame, GOAWAY; the end is a failure.
     let (log, _) = server!(
         &[0x00, 0x04, 0x00, 0x21, 0x01, 0xaa, 0x07, 0x01, 0x04],
@@ -256,7 +295,7 @@ fn unidirectional_streams_are_the_same_on_both_layers() {
 }
 
 #[test]
-fn critical_streams_cut_anywhere_are_closed_on_the_receiver_layer() {
+fn critical_streams_cut_anywhere_are_closed() {
     for wire in [
         // Control: in the payload being skipped, in the next head.
         &[0x00, 0x04, 0x02, 0xaa][..],
@@ -275,7 +314,7 @@ fn critical_streams_cut_anywhere_are_closed_on_the_receiver_layer() {
 }
 
 #[test]
-fn unknown_and_rejected_streams_are_the_same_on_both_layers() {
+fn unknown_and_rejected_streams_agree_across_receivers() {
     for discard in [false, true] {
         let (log, _) = server!(&[0x21, 0xde, 0xad], discard);
         assert_eq!(log[0], "unknown 33");
@@ -292,9 +331,10 @@ fn unknown_and_rejected_streams_are_the_same_on_both_layers() {
     let (log, _) = server!(&[0x00], false);
     assert!(closed(&log[0]), "{log:?}");
     // A client may not open a push stream.
-    let (log, _) = agree!(
+    let (log, _) = agree_start!(
         sync_start_client_in_call_unpin,
         start_client_in_call_unpin,
+        start_client_in_call,
         start_client_on_receiver,
         &[0x01, 0x00, 0x00],
         false
@@ -305,16 +345,17 @@ fn unknown_and_rejected_streams_are_the_same_on_both_layers() {
 /// The start of a bidirectional stream a client opened, and, for a request
 /// stream, its frames to the end.
 macro_rules! bidi_log {
-    ($io:expr, $w:ident, $discard:expr) => {{
+    ($io:expr, $w:ident, $how:ty, $discard:expr) => {{
         let mut log: Vec<String> = Vec::new();
-        match $w!(read_bidirectional_stream::<
+        match $w!(<ReceivedBidirectionalStream<
             Parts,
             ClientInitiatedBidirectional,
             _,
             (),
-        >($io))
+        > as DecodeFrom<_, $how>>::decode_from($io))
         {
-            Ok(None) => {
+            Err(error @ ReadBidirectionalStreamError::EndedBeforeType) => {
+                assert_eq!(error.error_code(), None);
                 log.push("no stream".to_string());
                 (log, None)
             }
@@ -322,7 +363,7 @@ macro_rules! bidi_log {
                 log.push(format!("start error {:?}", error.error_code()));
                 (log, None)
             }
-            Ok(Some(ReceivedStream::Unknown(unknown))) => {
+            Ok(ReceivedStream::Unknown(unknown)) => {
                 log.push(format!("unknown {}", unknown.value().get()));
                 if $discard {
                     $w!(unknown.discard()).unwrap();
@@ -330,11 +371,13 @@ macro_rules! bidi_log {
                 }
                 (log, None)
             }
-            Ok(Some(ReceivedStream::Known(Coproduct::Inr(none)))) => match none {},
-            Ok(Some(ReceivedStream::Known(Coproduct::Inl(mut request)))) => {
-                walk_stream!($w, request, log, 100, false, usize::MAX);
-                (log, Some(request.into_io()))
-            }
+            Ok(ReceivedStream::Known(known)) => match known.into_stream() {
+                Coproduct::Inr(none) => match none {},
+                Coproduct::Inl(mut request) => {
+                    walk_stream!($w, request, log, 100, false, usize::MAX);
+                    (log, Some(request.into_io()))
+                }
+            },
         }
     }};
 }
@@ -344,30 +387,31 @@ async fn bidi_in_call<F, A: ReceiverAccess<Family = F>>(io: &mut A, discard: boo
 where
     F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
 {
-    let (log, back) = bidi_log!(&mut *io, aw, discard);
+    let (log, back) = bidi_log!(&mut *io, aw, OnAccess, discard);
     match back {
         Some(mut back) => (log, Some(read_some(&mut back, 1000).await.unwrap())),
         None => (log, None),
     }
 }
 
-fn bidi_on_receiver<F, I: ReceiverAccess<Family = F>>(
+fn bidi_on_receiver<F, I: Receiver<Family = F> + Unpin>(
     io: I,
     discard: bool,
 ) -> (Vec<String>, Option<I>)
 where
     F: Skip<Count = usize, Metadata = ()> + Read<Error = Infallible, Metadata = ()>,
 {
-    bidi_log!(io, ru, discard)
+    bidi_log!(io, ru, OnReceiver, discard)
 }
 
 #[test]
-fn bidirectional_streams_are_the_same_on_both_layers() {
+fn bidirectional_streams_agree_across_receivers() {
     for discard in [false, true] {
         // A reserved frame, then a request stream of two frames.
-        let (log, rest) = agree!(
+        let (log, rest) = agree_start!(
             sync_bidi_in_call_unpin,
             bidi_in_call_unpin,
+            bidi_in_call,
             bidi_on_receiver,
             &[0x21, 0x01, 0xaa, 0x01, 0x02, 0xab, 0xcd, 0x00, 0x01, 0xee],
             discard
@@ -375,9 +419,10 @@ fn bidirectional_streams_are_the_same_on_both_layers() {
         assert_eq!(log.last().unwrap(), "again: end");
         assert_eq!(rest, Some(vec![]));
         // An unknown stream.
-        let (log, _) = agree!(
+        let (log, _) = agree_start!(
             sync_bidi_in_call_unpin,
             bidi_in_call_unpin,
+            bidi_in_call,
             bidi_on_receiver,
             &[0x0a, 0x00, 0xaa],
             discard
@@ -385,9 +430,10 @@ fn bidirectional_streams_are_the_same_on_both_layers() {
         assert_eq!(log[0], "unknown 10");
         // Cut starts, and an empty stream.
         for wire in [&[0x40][..], &[0x21, 0x02, 0xaa], &[0x01], &[]] {
-            agree!(
+            agree_start!(
                 sync_bidi_in_call_unpin,
                 bidi_in_call_unpin,
+                bidi_in_call,
                 bidi_on_receiver,
                 wire,
                 discard
@@ -403,10 +449,8 @@ fn assert_send<T: Send>(_: &T) {}
 #[test]
 fn the_streams_and_their_futures_are_send_when_the_receiver_is() {
     let input = [0x01, 0x01, b'a', 0x00, 0x00];
-    let read = FrameStream::<Parts, RequestStreamKind, _>::read(
-        ConstructedAccess::new(Dribble::new(&input, 1)),
-        Role::Server,
-    );
+    let read =
+        FrameStream::<Parts, RequestStreamKind, _>::read(Dribble::new(&input, 1), Role::Server);
     assert_send(&read);
     let mut stream = run(read).0.unwrap().unwrap();
     assert_send(&stream);
@@ -418,94 +462,132 @@ fn the_streams_and_their_futures_are_send_when_the_receiver_is() {
         let next = stream.next_known_frame();
         assert_send(&next);
     }
-    let start = read_unidirectional_stream::<Parts, ServerInitiatedUnidirectional, _, ()>(
-        ConstructedAccess::new(Dribble::new(&input, 1)),
-    );
+    let mut host = Dribble::new(&input, 1);
+    let start = host.start_server_in_call_unpin(false);
     assert_send(&start);
-    let bidirectional = read_bidirectional_stream::<Parts, ClientInitiatedBidirectional, _, ()>(
-        ConstructedAccess::new(Dribble::new(&input, 1)),
-    );
+    drop(start);
+    let bidirectional = host.bidi_in_call_unpin(false);
+    assert_send(&bidirectional);
+    let bidirectional =
+        <ReceivedBidirectionalStream<Parts, ClientInitiatedBidirectional, _, ()> as DecodeFrom<
+            _,
+            OnReceiver,
+        >>::decode_from(Dribble::new(&input, 1));
     assert_send(&bidirectional);
 }
-
-type Host<'a> = ConstructedAccess<Dribble<'a>>;
 
 #[test]
 fn the_qpack_streams_and_their_reads_are_send_when_the_receiver_is() {
     let input = [0x20];
     // The access held by value.
-    let mut encoder = QpackEncoderStream::new(Host::new(Dribble::new(&input, 1)));
+    let mut encoder = QpackEncoderStream::new(Dribble::new(&input, 1));
     assert_send(&encoder);
     {
-        let read = ReadValue::<Instruction, ()>::decode_from(&mut encoder);
+        let read = encoder.next_instruction::<common::Collected, Vec<u8>, (), _>();
         assert_send(&read);
     }
     // The access held by `&mut`.
-    let mut host = Host::new(Dribble::new(&input, 1));
+    let mut host = Dribble::new(&input, 1);
     let mut encoder = QpackEncoderStream::new(&mut host);
     assert_send(&encoder);
     {
-        let read = ReadValue::<Instruction, ()>::decode_from(&mut encoder);
+        let read = encoder.next_instruction::<common::Collected, Vec<u8>, (), _>();
         assert_send(&read);
     }
-    let mut decoder = QpackDecoderStream::new(Host::new(Dribble::new(&input, 1)));
+    let mut decoder = QpackDecoderStream::new(Dribble::new(&input, 1));
     assert_send(&decoder);
     {
-        let read = ReadValue::<DecoderInstruction, ()>::decode_from(&mut decoder);
+        let read = decoder.next_instruction::<(), _>();
         assert_send(&read);
     }
-    let mut host = Host::new(Dribble::new(&input, 1));
+    let mut host = Dribble::new(&input, 1);
     let mut decoder = QpackDecoderStream::new(&mut host);
     assert_send(&decoder);
     {
-        let read = ReadValue::<DecoderInstruction, ()>::decode_from(&mut decoder);
+        let read = decoder.next_instruction::<(), _>();
         assert_send(&read);
     }
 }
 
 #[test]
-fn the_frame_reads_and_writes_are_send_when_the_access_is() {
-    let input = [0x07, 0x01, 0x04];
+fn the_frame_reads_and_writes_are_send_when_the_io_is() {
+    let input = [0x07, 0x01, 0x04, b'a', b'b'];
     // The stages of a frame.
-    let staged = Frame::<GoawayFrameType, FramePayload<_>, ()>::decode_from(Host::new(
-        Dribble::new(&input, 1),
-    ));
+    let staged =
+        Frame::<GoawayFrameType, FramePayload<_>, ()>::decode_from(Dribble::new(&input, 1));
     assert_send(&staged);
     let mut frame = run(staged).0.unwrap();
     assert_send(&frame);
     {
         let read = frame
             .payload()
-            .decode::<ReadValue<VarIntField<GoawayId>, ()>, _>();
+            .decode::<Value<VarIntField<GoawayId>, ()>, _>();
         assert_send(&read);
     }
-    // A whole frame.
-    let whole = GoawayFrame::<()>::decode_from(Host::new(Dribble::new(&input, 1)));
-    assert_send(&whole);
-    // Writing a frame.
-    let data = [1u8, 2, 3];
-    let frame = run(Frame::new(
-        DataFrameType,
-        Chunks {
-            source: ConstructedAccess::new(&data[..]),
-            chunk_maximum: core::num::NonZeroUsize::new(2).unwrap(),
-        },
-    ))
-    .0
-    .unwrap();
-    let write = frame.encode_into(ConstructedAccess::new(Vec::<u8>::new()));
-    assert_send(&write);
+    let mut hosts = (&input[..], Vec::new());
+    let call = hosts.frame_futures_unpin();
+    assert_send(&call);
+    run(call);
+    assert_eq!(hosts.1, [0x00, 0x01, 0x04, 0x00, 0x02, b'a', b'b']);
+}
+
+#[call(sync)]
+async fn frame_futures<R, W, A: ReceiverAccess<Family = R>, B: ReceiverAccess<Family = W>>(
+    source: &mut A,
+    sink: &mut B,
+) where
+    R: ReadChunk<Metadata = ()> + nitori_io::ExactLen<Length = usize>,
+    W: nitori_io::Write<(), Report: nitori_io::Combine>,
+{
+    let frame = GoawayFrame::<()>::decode_from(&mut *source)
+        .await
+        .unwrap_or_else(|_| panic!("a complete frame"));
+    let frame = Frame::new_async(DataFrameType, frame.into_payload())
+        .await
+        .unwrap_or_else(|_| panic!("the payload has a length"));
+    frame
+        .encode_into(&mut *sink)
+        .await
+        .unwrap_or_else(|_| panic!("the frame is written"));
+    // A frame whose payload is the rest of the source, copied in chunks.
+    let chunks = Chunks {
+        source: &mut *source,
+        chunk_maximum: core::num::NonZeroUsize::MIN,
+    };
+    let frame = Frame::new_async(DataFrameType, chunks)
+        .await
+        .unwrap_or_else(|_| panic!("the source has a length"));
+    frame
+        .encode_into(sink)
+        .await
+        .unwrap_or_else(|_| panic!("the frame of chunks is written"));
+}
+
+#[test]
+fn the_control_and_push_streams_and_their_reads_are_send_in_a_call() {
+    let mut control = &[0x00, 0x04, 0x00, 0x07, 0x01, 0x04][..];
+    let call = control.start_client_in_call_unpin(false);
+    assert_send(&call);
+    let (log, _) = run(call).0;
+    assert!(closed(log.last().unwrap()));
+    let mut push = &[0x01, 0x01, 0x00, 0x01, b'a'][..];
+    let call = push.start_server_in_call_unpin(false);
+    assert_send(&call);
+    let (log, _) = run(call).0;
+    assert_eq!(log.last().unwrap(), "again: end");
 }
 
 #[test]
 fn the_control_and_push_streams_and_their_reads_are_send_when_the_receiver_is() {
     // A control stream: SETTINGS, then a GOAWAY.
     let control = [0x00, 0x04, 0x00, 0x07, 0x01, 0x04];
-    let start = read_unidirectional_stream::<Parts, ClientInitiatedUnidirectional, _, ()>(
-        Host::new(Dribble::new(&control, 1)),
-    );
+    let start =
+        <ReceivedUnidirectionalStream<Parts, ClientInitiatedUnidirectional, _, ()> as DecodeFrom<
+            _,
+            OnReceiver,
+        >>::decode_from(Dribble::new(&control, 1));
     assert_send(&start);
-    let ReceivedStream::Known(known) = run(start).0.unwrap().unwrap().transpose() else {
+    let ReceivedStream::Known(known) = run(start).0.unwrap().transpose() else {
         panic!("a known stream");
     };
     let Coproduct::Inl(http3) = known.transpose() else {
@@ -516,16 +598,18 @@ fn the_control_and_push_streams_and_their_reads_are_send_when_the_receiver_is() 
     };
     let mut stream = stream.into_stream();
     assert_send(&stream);
-    {
-        let next = stream.next_frame();
-        assert_send(&next);
-    }
+    let next = stream.next_frame::<OnReceiver, _>();
+    assert_send(&next);
+
     // A push stream: Push ID 1, then a DATA frame.
     let push = [0x01, 0x01, 0x00, 0x01, b'a'];
-    let start = read_unidirectional_stream::<Parts, ServerInitiatedUnidirectional, _, ()>(
-        Host::new(Dribble::new(&push, 1)),
-    );
-    let ReceivedStream::Known(known) = run(start).0.unwrap().unwrap().transpose() else {
+    let start =
+        <ReceivedUnidirectionalStream<Parts, ServerInitiatedUnidirectional, _, ()> as DecodeFrom<
+            _,
+            OnReceiver,
+        >>::decode_from(Dribble::new(&push, 1));
+    assert_send(&start);
+    let ReceivedStream::Known(known) = run(start).0.unwrap().transpose() else {
         panic!("a known stream");
     };
     let Coproduct::Inl(http3) = known.transpose() else {
@@ -536,8 +620,6 @@ fn the_control_and_push_streams_and_their_reads_are_send_when_the_receiver_is() 
     };
     let mut stream = stream.into_stream();
     assert_send(&stream);
-    {
-        let next = stream.frames().next_frame();
-        assert_send(&next);
-    }
+    let next = stream.frames().next_frame::<OnReceiver, _>();
+    assert_send(&next);
 }
