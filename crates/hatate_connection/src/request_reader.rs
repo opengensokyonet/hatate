@@ -117,8 +117,10 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// - the order of the frames: the head first, the DATA frames after it, the
 ///   trailers last; only DATA frames in the tunnel of a CONNECT request that
 ///   was accepted ([RFC 9114 §4.4]); a violation fails the connection with
-///   H3_FRAME_UNEXPECTED. A PUSH_PROMISE frame fails it with H3_ID_ERROR,
-///   since this endpoint allows no push ([RFC 9114 §4.6]);
+///   H3_FRAME_UNEXPECTED. A PUSH_PROMISE frame fails it with
+///   H3_FRAME_UNEXPECTED on a server, which receives none ([RFC 9114
+///   §7.2.5]), and with H3_ID_ERROR on a client, since this endpoint allows
+///   no push ([RFC 9114 §4.6]);
 /// - a head or the trailers that break a rule of HTTP/3 ([RFC 9114 §4.2],
 ///   [RFC 9114 §4.3]), a `:protocol` that this endpoint did not enable
 ///   ([RFC 9220 §3]), a section over the size this endpoint takes
@@ -178,6 +180,7 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
 /// [RFC 9114 §4.6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.6
+/// [RFC 9114 §7.2.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.5
 /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 /// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
 /// [RFC 9204 §2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.1
