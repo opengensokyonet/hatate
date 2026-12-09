@@ -15,7 +15,7 @@ use std::{
 };
 
 use common::{
-    Played, Seen, counting, field, played, poll_once,
+    Played, ReadError, Seen, counting, field, played, poll_once,
     qpack::{
         CAPACITY_220, Peer, Reading, accepted, authority_and_path, blocked_request, decoder_stream,
         dynamic_get, failure_chain, headers_frame, insert_with_literal_name, opened_request,
@@ -47,7 +47,7 @@ fn path_of(headers: hatate_connection::Headers) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// The headers that a read gave.
-fn headers_of(read: Poll<Result<Seen, ReadRequestStreamError>>) -> hatate_connection::Headers {
+fn headers_of(read: Poll<Result<Seen, ReadError>>) -> hatate_connection::Headers {
     match read {
         Poll::Ready(Ok(Seen::Headers(headers))) => headers,
         other => panic!("expected a HEADERS frame, got {other:?}"),

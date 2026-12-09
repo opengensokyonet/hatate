@@ -7,38 +7,42 @@ use core::future::poll_fn;
 
 use bytes::Bytes;
 use hatate_qpack::section::{DecodeSectionPrefixError, SectionPrefix};
-use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
+use hatate_wire::frame::{codec::DecodeToEndError, payload::PayloadError};
 use nitori_call::OnReceiver;
-use nitori_io::calls::ReadArrayError;
+use nitori_io::calls::{ReadArrayError, ReadToEndError};
 
+use super::fault::{Breach, Fault};
 use crate::{
     SharedConnection,
-    error::ConnectionError,
+    error::{FieldSectionDecompressionError, StreamReadError},
     head::{DecodeHeadError, Decoded, MalformedMessageError},
-    message::{FieldSectionBytes, decode_section, maximum_payload_length},
+    message::{FieldSectionBytes, FieldSectionBytesError, decode_section, maximum_payload_length},
     qpack_table::{DecodeFailure, DecoderTable},
-    quic::StreamId,
+    quic::{ReceiveError, StreamId},
     state::RequestFrames,
 };
 
 /// Why a field section was not read.
-pub(super) enum SectionFault {
+pub(super) enum SectionFault<H> {
     /// The stream failed or ended inside the frame, or it carries a frame
-    /// that is not valid: the code of the failure, if it has one; the
-    /// failure of the connection if it does.
-    Read(Option<ErrorCode>),
-    /// The failure of the connection that the section calls for.
-    Connection(ConnectionError),
+    /// that is not valid; or the section calls for the failure of the
+    /// connection.
+    Read(Fault<H>),
     /// The message is malformed, and its stream is stopped.
     Malformed(MalformedMessageError),
     /// The connection ended while the section waited for the table.
     Ended,
 }
 
-impl From<DecodeFailure> for SectionFault {
+impl<H> From<DecodeFailure> for SectionFault<H> {
     fn from(failure: DecodeFailure) -> Self {
         match failure {
-            DecodeFailure::Connection(error) => Self::Connection(error),
+            DecodeFailure::Decompression(error) => {
+                Self::Read(Fault::Breach(Breach::Decompression(error)))
+            }
+            DecodeFailure::TooManyBlockedStreams { maximum } => {
+                Self::Read(Fault::Breach(Breach::TooManyBlockedStreams { maximum }))
+            }
             DecodeFailure::Malformed(source) => Self::Malformed(source),
             DecodeFailure::TooLarge => Self::Malformed(MalformedMessageError::FieldSectionTooLarge),
         }
@@ -74,6 +78,23 @@ fn without_source<E>(error: DecodeSectionPrefixError<E>) -> Result<DecodeSection
     })
 }
 
+/// How reading the rest of a payload as the bytes of a field section failed.
+fn bytes_fault<H>(error: DecodeToEndError<FieldSectionBytesError<PayloadError<H>>>) -> Fault<H> {
+    match error {
+        DecodeToEndError::Value {
+            source: FieldSectionBytesError(ReadToEndError::Receiver { source, .. }),
+        } => source.into(),
+        DecodeToEndError::Value {
+            source: FieldSectionBytesError(ReadToEndError::DestinationFull { .. }),
+        }
+        | DecodeToEndError::Unread { .. } => {
+            // invariant: the bytes are read into a buffer that grows without a
+            // limit, until the payload ends, and take all of it.
+            unreachable!("the bytes of a payload are read to its end")
+        }
+    }
+}
+
 /// Reads the field section that is the payload of the HEADERS frame `frames`
 /// is at, and decodes it with `decode` against the dynamic table.
 ///
@@ -97,7 +118,7 @@ pub(super) async fn read_section<S: SharedConnection, T>(
     stream: StreamId,
     frames: &mut RequestFrames<S::Layer>,
     decode: impl Fn(SectionPrefix, Bytes, &DecoderTable) -> Result<Decoded<T>, DecodeHeadError>,
-) -> Result<T, SectionFault> {
+) -> Result<T, SectionFault<StreamReadError<ReceiveError<S::Layer>>>> {
     let mut payload = frames.frame().into_payload();
     // A payload longer than the limit holds a section over the size limit
     // whatever it holds, and is not read ([RFC 9114 §4.2.2]).
@@ -114,14 +135,10 @@ pub(super) async fn read_section<S: SharedConnection, T>(
         Ok(prefix) => prefix,
         Err(error) => {
             return Err(match without_source(error) {
-                Ok(source) => {
-                    SectionFault::Connection(ConnectionError::FieldSectionDecompression {
-                        source: crate::error::FieldSectionDecompressionError::new(
-                            DecodeHeadError::PrefixRead { source },
-                        ),
-                    })
-                }
-                Err(failure) => SectionFault::Read(failure.error_code()),
+                Ok(source) => SectionFault::Read(Fault::Breach(Breach::Decompression(
+                    FieldSectionDecompressionError::new(DecodeHeadError::PrefixRead { source }),
+                ))),
+                Err(failure) => SectionFault::Read(failure.into()),
             });
         }
     };
@@ -137,7 +154,7 @@ pub(super) async fn read_section<S: SharedConnection, T>(
         .await
     {
         Ok(FieldSectionBytes(lines)) => lines.freeze(),
-        Err(error) => return Err(SectionFault::Read(error.error_code())),
+        Err(error) => return Err(SectionFault::Read(bytes_fault(error))),
     };
     match decode_section(shared, stream, |table| decode(prefix, lines.clone(), table)).await {
         Ok(Ok(value)) => Ok(value),

@@ -35,6 +35,8 @@ use hatate_wire::{
 };
 use nitori_call::{Receiver, ReceiverSlot};
 use nitori_codec::{EncodeInto, EncodedLen, Widen, host::EncodeHostExt as _};
+use nitori_io::calls::WriteAllError;
+use sakuya_var_int::stream::WriteVarIntError;
 
 use checks::{Checks, Stage, method_class};
 pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequestStreamError};
@@ -44,8 +46,42 @@ use crate::{
     headers::encode_headers,
     message::{SendEnd, SendFailure},
     method_slot::MethodSlot,
-    quic::{QuicLayer, SendStream, StreamId},
+    quic::{QuicLayer, SendError, SendStream, StreamId},
 };
+
+/// Why encoding a frame whose payload is bytes in memory failed, as a failure
+/// of writing to the sending end: the failure of the layer is kept.
+fn send_failure<W>(error: EncodeFrameError<W, WriteAllError<W>>) -> SendFailure<W> {
+    match error {
+        EncodeFrameError::Type { source } | EncodeFrameError::Length { source } => {
+            var_int_failure(source)
+        }
+        EncodeFrameError::Payload {
+            source: WriteAllError::Receiver { source, .. },
+        } => SendFailure::Stream(source),
+        // The sending end accepted nothing from a nonempty remainder, which a
+        // sending end does not do: the frame is cut short, and nothing is
+        // known of the stream.
+        EncodeFrameError::Payload {
+            source: WriteAllError::WriteZero { .. },
+        } => SendFailure::Abandoned,
+        // invariant: the bytes in memory are as long as the length they told.
+        EncodeFrameError::ShortPayload { .. } => {
+            unreachable!("bytes in memory write as many bytes as they are long")
+        }
+    }
+}
+
+/// Why writing an integer failed, as a failure of writing to the sending end.
+fn var_int_failure<W>(error: WriteVarIntError<W>) -> SendFailure<W> {
+    match error {
+        WriteVarIntError::Receiver { source, .. } => SendFailure::Stream(source),
+        // The sending end accepted nothing from a nonempty remainder, which a
+        // sending end does not do: the frame is cut short, and nothing is
+        // known of the stream.
+        WriteVarIntError::WriteZero { .. } => SendFailure::Abandoned,
+    }
+}
 
 /// What the payload of a DATA frame is written into: the sending end of the
 /// stream of a writer, held to the length of the frame.
@@ -198,7 +234,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     pub async fn write_headers(
         &mut self,
         headers: &Headers,
-    ) -> Result<(), WriteRequestStreamError> {
+    ) -> Result<(), WriteRequestStreamError<SendError<S::Layer>>> {
         if self.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
         }
@@ -220,14 +256,14 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         let stream = self
             .send
             .begin()
-            .map_err(|failure| failure.into_error::<_, WriteRequestStreamError>(&self.shared))?;
+            .map_err(|failure| failure.into_error::<_, WriteRequestStreamError<_>>(&self.shared))?;
         let written = stream.encode_unpin(frame).await;
         // A section is written whole or not at all, as far as the writer is
         // concerned: a write that fails leaves the stream unwritable, not
         // the writer inside a frame.
         self.send.complete();
-        written.map_err(|_| {
-            SendFailure::Stream.into_error::<_, WriteRequestStreamError>(&self.shared)
+        written.map_err(|error| {
+            send_failure(error).into_error::<_, WriteRequestStreamError<_>>(&self.shared)
         })?;
         self.stage = next;
         Ok(())
@@ -248,7 +284,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     pub async fn write_data<P, O, E>(
         &mut self,
         payload: P,
-    ) -> Result<(), WriteRequestStreamError<P::LengthError, E>>
+    ) -> Result<(), WriteRequestStreamError<SendError<S::Layer>, P::LengthError, E>>
     where
         P: EncodedLen<Length: Widen<u64>>,
         for<'s, 'a> P: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
@@ -272,18 +308,18 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
                 }
             })?;
         let stream = self.send.begin().map_err(|failure| {
-            failure.into_error::<_, WriteRequestStreamError<_, E>>(&self.shared)
+            failure.into_error::<_, WriteRequestStreamError<_, _, E>>(&self.shared)
         })?;
         match stream.encode_unpin(frame).await {
             Ok(_) => {
                 self.send.complete();
                 Ok(())
             }
-            Err(EncodeFrameError::Type { .. } | EncodeFrameError::Length { .. }) => {
+            Err(EncodeFrameError::Type { source } | EncodeFrameError::Length { source }) => {
                 // The stream cannot be written any more.
                 self.send.complete();
-                Err(SendFailure::Stream
-                    .into_error::<_, WriteRequestStreamError<_, E>>(&self.shared))
+                Err(var_int_failure(source)
+                    .into_error::<_, WriteRequestStreamError<_, _, E>>(&self.shared))
             }
             Err(EncodeFrameError::ShortPayload { source }) => {
                 Err(WriteRequestStreamError::PayloadLength { source })
@@ -310,7 +346,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// H3_REQUEST_CANCELLED.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-    pub fn finish(self) -> Result<(), FinishRequestStreamError> {
+    pub fn finish(self) -> Result<(), FinishRequestStreamError<SendError<S::Layer>>> {
         let Self {
             shared,
             send,

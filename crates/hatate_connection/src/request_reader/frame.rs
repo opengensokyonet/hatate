@@ -60,6 +60,15 @@ type Payload<'a, S> = FramePayload<
 /// borrows the reader, so the next frame is read once it is dropped, which
 /// skips what is left of the payload.
 ///
+/// A read fails with a [`PayloadError`](hatate_wire::frame::payload::PayloadError)
+/// whose failure of the stream is a
+/// [`StreamReadError`](crate::error::StreamReadError), the one failure of the
+/// receiving end of a request stream that
+/// [`ReadRequestStreamError::Stream`](crate::ReadRequestStreamError::Stream)
+/// has as well: its source is the failure of the layer
+/// ([`ReceiveError`](crate::quic::ReceiveError)), with the code of the peer's
+/// RESET_STREAM in it.
+///
 /// A stream that ends inside the payload is a frame cut short
 /// ([RFC 9114 §7.1]): the error of the payload says so, and has the code of
 /// the failure of the connection, H3_FRAME_ERROR

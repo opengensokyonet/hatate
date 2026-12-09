@@ -1,10 +1,13 @@
 //! Why a frame of a request stream could not be read.
-use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
+use hatate_wire::{
+    error_code::{ErrorCode, ErrorCodeOf},
+    frame::codec::UnexpectedFrameTypeError,
+};
 use hatate_wire_qpack::QpackErrorCode;
 use snafu::Snafu;
 
 use crate::error::{
-    ConnectionEndedError, ConnectionError, FieldSectionDecompressionError, MalformedMessageError,
+    ConnectionEndedError, FieldSectionDecompressionError, FrameOrderError, MalformedMessageError,
     StreamReadError,
 };
 
@@ -13,7 +16,9 @@ use crate::error::{
 /// What is wrong with the message or with the connection is that of the peer;
 /// the read that found it has told the peer: the connection failed with a
 /// code ([`UnexpectedFrame`](Self::UnexpectedFrame),
-/// [`Frame`](Self::Frame), [`PushNotAllowed`](Self::PushNotAllowed),
+/// [`Truncated`](Self::Truncated),
+/// [`UnexpectedFrameType`](Self::UnexpectedFrameType),
+/// [`PushNotAllowed`](Self::PushNotAllowed),
 /// [`Decompression`](Self::Decompression),
 /// [`TooManyBlockedStreams`](Self::TooManyBlockedStreams)), or the receiving
 /// end of the stream was stopped with H3_MESSAGE_ERROR
@@ -26,30 +31,42 @@ use crate::error::{
 /// [`ErrorCodeOf::error_code`] gives the code of the failure of the
 /// connection or of the stream the error stands for, if it has one.
 ///
+/// `E` is the failure of the layer's receiving end of the stream
+/// ([`ReceiveError`](crate::quic::ReceiveError)): it is the source of
+/// [`Stream`](Self::Stream), with the code of the peer's RESET_STREAM in it.
+///
 /// [`RequestStreamReader::next_frame`]: crate::RequestStreamReader::next_frame
 #[derive(Debug, Snafu)]
 #[snafu(module)]
-pub enum ReadRequestStreamError {
+pub enum ReadRequestStreamError<E> {
     /// The receiving end of the stream failed: the peer reset it
     /// ([RFC 9000 §3.2]), or the transport failed it, and the connection has
-    /// not ended.
+    /// not ended. The source has the failure of the layer, and with it the
+    /// code of the peer's RESET_STREAM.
     ///
     /// [RFC 9000 §3.2]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2
     #[snafu(transparent)]
     Stream {
         /// What failed.
-        source: StreamReadError,
+        source: StreamReadError<E>,
     },
-    /// A frame is cut short by the end of the stream, or the head of a frame
-    /// is not valid or not allowed on this stream ([RFC 9114 §7.1],
-    /// [RFC 9114 §7.2]): the connection fails with the code.
+    /// A frame is cut short by the end of the stream: it ended inside the
+    /// head of a frame, or before the payload was complete ([RFC 9114
+    /// §7.1]). The connection fails with H3_FRAME_ERROR.
     ///
     /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
+    #[snafu(display("a frame of the stream is cut short by the end of the stream"))]
+    Truncated,
+    /// A frame is of a type that may not arrive on this stream: a type of
+    /// HTTP/2, one that another kind of stream carries, or one that this
+    /// role does not receive ([RFC 9114 §7.2]). The connection fails with the
+    /// code of the source, which is H3_FRAME_UNEXPECTED.
+    ///
     /// [RFC 9114 §7.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2
-    #[snafu(display("a frame of the stream is not valid ({code})"))]
-    Frame {
-        /// The code of the failure.
-        code: ErrorCode,
+    #[snafu(display("a frame of the stream is of a type that is not allowed on it"))]
+    UnexpectedFrameType {
+        /// Why the type may not arrive.
+        source: UnexpectedFrameTypeError,
     },
     /// A frame comes where the order of the frames of a message does not
     /// allow it ([RFC 9114 §4.1]): DATA before the head, or a frame after the
@@ -62,7 +79,7 @@ pub enum ReadRequestStreamError {
     UnexpectedFrame {
         /// The rule of the order of frames that the peer broke, which is the
         /// failure of the connection.
-        source: ConnectionError,
+        source: FrameOrderError,
     },
     /// A PUSH_PROMISE frame comes, and this endpoint allows no push
     /// ([RFC 9114 §4.6], [RFC 9114 §7.2.5]): the connection fails with
@@ -135,11 +152,12 @@ pub enum ReadRequestStreamError {
 /// stream with ([`Incomplete`](ReadRequestStreamError::Incomplete)); none for
 /// a failure of the stream itself, a connection that ended, and a reader that
 /// reads no more.
-impl ErrorCodeOf<ErrorCode> for ReadRequestStreamError {
+impl<E> ErrorCodeOf<ErrorCode> for ReadRequestStreamError<E> {
     fn error_code(&self) -> Option<ErrorCode> {
         match self {
-            Self::Frame { code } => Some(*code),
-            Self::UnexpectedFrame { source } => Some(source.code()),
+            Self::Truncated => Some(ErrorCode::H3_FRAME_ERROR),
+            Self::UnexpectedFrameType { source } => source.error_code(),
+            Self::UnexpectedFrame { .. } => Some(ErrorCode::H3_FRAME_UNEXPECTED),
             Self::PushNotAllowed => Some(ErrorCode::H3_ID_ERROR),
             Self::Incomplete => Some(ErrorCode::H3_REQUEST_INCOMPLETE),
             Self::Malformed { .. } => Some(ErrorCode::H3_MESSAGE_ERROR),

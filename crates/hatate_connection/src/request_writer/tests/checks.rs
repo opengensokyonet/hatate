@@ -122,7 +122,7 @@ fn no_headers_follow_the_head_of_a_connect_request_or_its_successful_response() 
 fn pseudo_header_fields_must_be_those_of_the_position() {
     let mut rig = Rig::new();
     let mismatch = |expected, found| {
-        move |error: &WriteRequestStreamError| {
+        move |error: &WriteError| {
             matches!(
                 error,
                 WriteRequestStreamError::MisplacedPseudoHeaders { source }
@@ -189,7 +189,7 @@ fn pseudo_header_fields_must_be_those_of_the_position() {
 #[test]
 fn a_field_that_http3_does_not_carry_is_refused_not_removed() {
     let mut rig = Rig::new();
-    let names = |error: &WriteRequestStreamError| match error {
+    let names = |error: &WriteError| match error {
         WriteRequestStreamError::ConnectionSpecificField { name } => {
             name.name().as_bytes().to_vec()
         }

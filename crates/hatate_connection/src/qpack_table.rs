@@ -51,13 +51,18 @@ use crate::{
 pub(crate) enum DecodeFailure {
     /// The connection fails: QPACK could not decompress the section, so the
     /// state that both sides keep for the connection cannot be trusted any
-    /// more ([RFC 9204 §2.2.3]); or the stream blocks on the table, and more
-    /// streams do than the peer's encoder may leave blocked ([RFC 9204
-    /// §2.1.2]).
+    /// more ([RFC 9204 §2.2.3]).
+    ///
+    /// [RFC 9204 §2.2.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.3
+    Decompression(FieldSectionDecompressionError),
+    /// The connection fails: the stream blocks on the table, and more streams
+    /// do than the peer's encoder may leave blocked ([RFC 9204 §2.1.2]).
     ///
     /// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
-    /// [RFC 9204 §2.2.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.3
-    Connection(ConnectionError),
+    TooManyBlockedStreams {
+        /// The number of blocked streams the setting allows.
+        maximum: usize,
+    },
     /// The section was read, and it is a message that is not valid HTTP. The
     /// decoder has acknowledged it, if it required insertions.
     Malformed(MalformedMessageError),
@@ -73,9 +78,7 @@ impl From<DecodeHeadError> for DecodeFailure {
             | DecodeHeadError::Prefix { .. }
             | DecodeHeadError::FieldLine { .. }
             | DecodeHeadError::InvalidReference { .. }) => {
-                Self::Connection(ConnectionError::FieldSectionDecompression {
-                    source: FieldSectionDecompressionError::new(error),
-                })
+                Self::Decompression(FieldSectionDecompressionError::new(error))
             }
         }
     }
@@ -170,9 +173,9 @@ impl QpackTables {
                 .block(stream, required_insert_count, cx.waker())
             {
                 Ok(()) => Poll::Pending,
-                Err(TooManyBlockedStreamsError { maximum }) => Poll::Ready(Err(
-                    DecodeFailure::Connection(ConnectionError::TooManyBlockedStreams { maximum }),
-                )),
+                Err(TooManyBlockedStreamsError { maximum }) => {
+                    Poll::Ready(Err(DecodeFailure::TooManyBlockedStreams { maximum }))
+                }
             },
             Err(error) => {
                 self.blocked.unblock(stream);
@@ -210,9 +213,9 @@ impl QpackTables {
                 .block(stream, required_insert_count, cx.waker())
             {
                 Ok(()) => Poll::Pending,
-                Err(TooManyBlockedStreamsError { maximum }) => Poll::Ready(Err(
-                    DecodeFailure::Connection(ConnectionError::TooManyBlockedStreams { maximum }),
-                )),
+                Err(TooManyBlockedStreamsError { maximum }) => {
+                    Poll::Ready(Err(DecodeFailure::TooManyBlockedStreams { maximum }))
+                }
             },
             Err(source) => {
                 self.blocked.unblock(stream);
@@ -386,13 +389,9 @@ mod tests {
                 })
             },
         );
-        let Poll::Ready(Err(DecodeFailure::Connection(error))) = read else {
+        let Poll::Ready(Err(DecodeFailure::Decompression(error))) = read else {
             panic!("the connection fails");
         };
-        assert!(matches!(
-            error,
-            ConnectionError::FieldSectionDecompression { .. }
-        ));
         assert_eq!(error.clone(), error);
         let read = tables.poll_decode(
             &mut closing,
@@ -475,12 +474,9 @@ mod tests {
         let cx = Context::from_waker(Waker::noop());
         // Over twice the number of entries the maximum capacity holds.
         let read = tables.poll_section_ready(&cx, stream(1), prefix(300));
-        let Poll::Ready(Err(DecodeFailure::Connection(error))) = read else {
-            panic!("the connection fails");
-        };
         assert!(matches!(
-            error,
-            ConnectionError::FieldSectionDecompression { .. }
+            read,
+            Poll::Ready(Err(DecodeFailure::Decompression(_)))
         ));
         assert_eq!(tables.blocked_streams(), 0);
     }
@@ -498,12 +494,9 @@ mod tests {
             );
         }
         let read = tables.poll_section_ready(&cx, stream(maximum), prefix(2));
-        let Poll::Ready(Err(DecodeFailure::Connection(error))) = read else {
-            panic!("the connection fails");
-        };
         assert!(matches!(
-            error,
-            ConnectionError::TooManyBlockedStreams { .. }
+            read,
+            Poll::Ready(Err(DecodeFailure::TooManyBlockedStreams { .. }))
         ));
     }
 

@@ -24,19 +24,21 @@ use super::*;
 use crate::{
     ConnectionDriver, PseudoHeaders, RequestPseudoHeaders, SharedConnectionDriver,
     codeless::CodelessReceiveStream,
-    error::{ConnectionEnd, ConnectionError},
+    error::{ConnectionEnd, ConnectionError, FrameOrderError},
     head::test_support::section,
     peer::Parts,
     quic::ReceiveStream as _,
     test_support::{
-        MemoryBidirectionalStream, MemoryLayer, MemoryReceiveStream, MemorySendStream,
-        memory_layers,
+        MemoryBidirectionalStream, MemoryLayer, MemoryReadError, MemoryReceiveStream,
+        MemorySendStream, memory_layers,
     },
 };
 use crate::{codeless::StoppedOnDrop, method_slot::MethodSlot};
 
 pub(crate) type Shared = Rc<RefCell<ConnectionDriver<MemoryLayer>>>;
 pub(crate) type Reader = RequestStreamReader<Shared>;
+/// The failure of a read of a request stream on the in-memory layer.
+pub(crate) type ReadError = ReadRequestStreamError<MemoryReadError>;
 
 /// The streams the peer has opened to the connection, which are read for as
 /// long as the test lasts.
@@ -254,7 +256,7 @@ pub(crate) enum Seen {
 }
 
 /// Reads the next frame, a DATA frame to its end.
-pub(crate) async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadRequestStreamError> {
+pub(crate) async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadError> {
     match reader.next_frame().await? {
         Some(RequestStreamFrame::Headers(headers)) => Ok(Seen::Headers(headers)),
         Some(RequestStreamFrame::Data(Data(mut payload))) => {

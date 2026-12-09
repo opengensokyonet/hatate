@@ -55,6 +55,20 @@ pub enum LayerEnd {
 /// The chunks the receiving ends of the layer `Y` give ([`ReadChunk`]).
 pub type Chunk<Y> = <<<Y as QuicLayer>::ReceiveStream as Receiver>::Family as ReadChunk>::Chunk;
 
+/// The failure of a read from a receiving end of the layer `Y`: the peer
+/// reset the stream, or the transport failed it ([`ReceiveStream`], "Read
+/// failures"). The failures of the streams the connection reads for the
+/// application carry it as their source, so the application finds the code
+/// of the peer's RESET_STREAM in it.
+pub type ReceiveError<Y> = <<<Y as QuicLayer>::ReceiveStream as Receiver>::Family as Read>::Error;
+
+/// The failure of a write to, or of finishing, a sending end of the layer
+/// `Y`: the peer stopped the stream, or the layer ended ([`SendStream`],
+/// "Write failures"). The failures of the streams the connection writes for
+/// the application carry it as their source, so the application finds the
+/// code of the peer's STOP_SENDING in it.
+pub type SendError<Y> = <<<Y as QuicLayer>::SendStream as Receiver>::Family as Write<()>>::Error;
+
 /// A bidirectional stream ([RFC 9000 §2.1]): the ends of its two
 /// directions, which the connection reads and writes on their own.
 ///
@@ -70,7 +84,10 @@ pub struct BidirectionalStream<R, W> {
 /// An established layer of a QUIC connection, as an HTTP/3 connection uses it.
 ///
 /// A layer is a handle: a clone is the same layer, so the connection's calls
-/// each hold one and wait on it without borrowing the connection's state.
+/// each hold one and wait on it without borrowing the connection's state. It
+/// is `'static`, as is what it gives: the failures of its streams are the
+/// sources of the failures the connection reports ([`ReceiveError`],
+/// [`SendError`]), and a source is `'static`.
 /// What waits is a future of its own, with its own waker, so any number of
 /// them may wait at once, on the same method or on different ones.
 ///
@@ -93,7 +110,7 @@ pub struct BidirectionalStream<R, W> {
 /// well as the layer and the streams.
 ///
 /// [RFC 9000 §4.6]: https://www.rfc-editor.org/rfc/rfc9000.html#section-4.6
-pub trait QuicLayer: Clone {
+pub trait QuicLayer: Clone + 'static {
     /// Why the layer can accept or open no more streams: it ended.
     type Error: fmt::Debug;
     /// The receiving end of a stream the peer opened, unidirectional or
@@ -217,12 +234,21 @@ pub trait QuicLayer: Clone {
 /// and one of a stream whose type it has not read yet is no failure of the
 /// connection.
 ///
+/// A read error is a [`core::error::Error`]: a read of a request stream that
+/// fails gives it to the application as the source of the failure
+/// ([`ReceiveError`]), with the code of the peer's RESET_STREAM in it, which
+/// the application needs to tell a request the server rejected from other
+/// resets ([RFC 9114 §4.1.1]).
+///
+/// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 /// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 pub trait ReceiveStream:
     Receiver<
-        Family: Read<Metadata = (), Error: ErrorCodeOf<ErrorCode> + fmt::Debug>
-                    + ReadChunk
+        Family: Read<
+            Metadata = (),
+            Error: ErrorCodeOf<ErrorCode> + core::error::Error + 'static,
+        > + ReadChunk
                     + Skip<Count = usize>,
     > + Unpin
 {
@@ -272,13 +298,17 @@ pub trait ReceiveStream:
 /// write to one of its critical streams as a failure of the connection
 /// ([RFC 9114 §6.2.1], [RFC 9204 §4.2]), unless the layer has ended.
 ///
+/// A write error is a [`core::error::Error`]: a write of a request stream
+/// that fails gives it to the application as the source of the failure
+/// ([`SendError`]), with the code of the peer's STOP_SENDING in it.
+///
 /// Wakers are registered as for the capabilities of `nitori_io`.
 ///
 /// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 /// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 pub trait SendStream:
-    Receiver<Family: Write<(), Report: Combine, Error: fmt::Debug>> + Unpin
+    Receiver<Family: Write<(), Report: Combine, Error: core::error::Error + 'static>> + Unpin
 {
     /// The identifier of the stream ([RFC 9000 §2.1]).
     ///

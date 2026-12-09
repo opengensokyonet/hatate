@@ -3,7 +3,7 @@ use super::*;
 
 /// A reader on `bytes`, which ends there, and the error of reading frames
 /// until one fails.
-fn error_of(role: Role, bytes: &[u8]) -> (Rig, ReadRequestStreamError, MemorySendStream) {
+fn error_of(role: Role, bytes: &[u8]) -> (Rig, ReadError, MemorySendStream) {
     let mut rig = Rig::new();
     let (mut reader, raw) = rig.reader_on(role, bytes);
     raw.end();
@@ -22,28 +22,28 @@ fn error_of(role: Role, bytes: &[u8]) -> (Rig, ReadRequestStreamError, MemorySen
 fn a_frame_out_of_order_fails_the_connection_with_h3_frame_unexpected() {
     let end_of_head = [get(), data_frame(b"x")].concat();
     let after_trailers = [get(), trailers(&[("x-t", "v")])];
-    let cases: [(Role, Vec<u8>, ConnectionError); 6] = [
+    let cases: [(Role, Vec<u8>, FrameOrderError); 6] = [
         // DATA before the head.
         (
             Role::Server,
             [data_frame(b"x"), get()].concat(),
-            ConnectionError::RequestWithoutHeaders,
+            FrameOrderError::RequestWithoutHeaders,
         ),
         (
             Role::Client,
             [data_frame(b"x"), response("200", &[])].concat(),
-            ConnectionError::ResponseWithoutHeaders,
+            FrameOrderError::ResponseWithoutHeaders,
         ),
         // DATA or HEADERS after the trailers.
         (
             Role::Server,
             [after_trailers.concat(), data_frame(b"x")].concat(),
-            ConnectionError::FrameAfterTrailers,
+            FrameOrderError::FrameAfterTrailers,
         ),
         (
             Role::Server,
             [after_trailers.concat(), trailers(&[("x-u", "v")])].concat(),
-            ConnectionError::FrameAfterTrailers,
+            FrameOrderError::FrameAfterTrailers,
         ),
         (
             Role::Client,
@@ -53,7 +53,7 @@ fn a_frame_out_of_order_fails_the_connection_with_h3_frame_unexpected() {
                 data_frame(b"x"),
             ]
             .concat(),
-            ConnectionError::FrameAfterTrailers,
+            FrameOrderError::FrameAfterTrailers,
         ),
         // HEADERS in the tunnel of a CONNECT.
         (
@@ -67,7 +67,7 @@ fn a_frame_out_of_order_fails_the_connection_with_h3_frame_unexpected() {
                 trailers(&[("x-t", "v")]),
             ]
             .concat(),
-            ConnectionError::FrameInTunnel,
+            FrameOrderError::FrameInTunnel,
         ),
     ];
     let _ = end_of_head;
@@ -83,7 +83,37 @@ fn a_frame_out_of_order_fails_the_connection_with_h3_frame_unexpected() {
             Some(ErrorCode::H3_FRAME_UNEXPECTED),
             "{expected:?}"
         );
+        // The failure of the connection says which rule it is as well.
+        assert_eq!(
+            rig.end,
+            Some(ConnectionEnd::Failed {
+                error: ConnectionError::FrameOrder { source: expected }
+            }),
+            "{expected:?}"
+        );
     }
+}
+
+#[test]
+fn a_frame_of_a_type_a_request_stream_may_not_have_fails_the_connection_with_its_code() {
+    // SETTINGS, which only the control stream has, after the head.
+    let bytes = [get(), frame(0x04, &[])].concat();
+    let (rig, error, _raw) = error_of(Role::Server, &bytes);
+    assert!(
+        matches!(error, ReadRequestStreamError::UnexpectedFrameType { .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_UNEXPECTED));
+    assert_eq!(rig.closed_with(), Some(ErrorCode::H3_FRAME_UNEXPECTED));
+    // The connection records the code, and not a rule of the order of frames.
+    assert_eq!(
+        rig.end,
+        Some(ConnectionEnd::Failed {
+            error: ConnectionError::RequestStream {
+                code: ErrorCode::H3_FRAME_UNEXPECTED
+            }
+        })
+    );
 }
 
 #[test]

@@ -17,10 +17,14 @@ use crate::{
     HeadersKind, ReadRequestStreamError, RequestPseudoHeaders, ResponsePseudoHeaders,
     method_slot::MethodSlot,
     request_reader::tests::{Rig, Seen, Shared, read_frame},
-    test_support::{MemoryBidirectionalStream, MemoryReceiveStream, MemorySendStream},
+    test_support::{
+        MemoryBidirectionalStream, MemoryReceiveStream, MemorySendStream, MemoryWriteError,
+    },
 };
 
 pub(crate) type Writer = RequestStreamWriter<Shared>;
+/// The failure of a write of a request stream on the in-memory layer.
+pub(crate) type WriteError = WriteRequestStreamError<MemoryWriteError>;
 
 /// A writer of `role` on a stream the test opened, and the ends of the stream
 /// the peer holds: it reads what the writer wrote, and writes the other

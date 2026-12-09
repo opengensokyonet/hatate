@@ -4,19 +4,18 @@
 use bytes::Bytes;
 use hatate_wire::{
     Role,
-    error_code::{ErrorCode, ErrorCodeOf},
     stream::{FrameStream, FrameStreamParts, ReadFirstFrameError},
 };
 use iku_semantics::{head::ResponseHead, method::Method, status::StatusClass};
 use nitori_call::OnReceiver;
 
 use super::{
-    Content, Head, HeadFailure, Input, RequestStreamReader, Stage, Step, next_head, read_section,
-    request_content, response_content,
+    Breach, Content, Head, Input, ReaderError, RequestStreamReader, Stage, Step, next_head,
+    read_section, request_content, response_content,
 };
 use crate::{
     ReadRequestStreamError, SharedConnection,
-    error::ConnectionError,
+    error::FrameOrderError,
     head::{self, MalformedMessageError},
     headers::{request_headers, response_headers, trailer_headers},
     message::maximum_section_size,
@@ -25,16 +24,14 @@ use crate::{
 };
 
 impl<S: SharedConnection> RequestStreamReader<S> {
-    pub(super) async fn step(&mut self) -> Result<Step, ReadRequestStreamError> {
+    pub(super) async fn step(&mut self) -> Result<Step, ReaderError<S>> {
         match self.stage {
             Stage::Ended => return Ok(Step::End),
             Stage::Failed => return Err(ReadRequestStreamError::Failed),
             _ => {}
         }
         if self.payload_truncated() {
-            return Err(self.fail_connection(ConnectionError::RequestStream {
-                code: ErrorCode::H3_FRAME_ERROR,
-            }));
+            return Err(self.fail_connection(Breach::Truncated));
         }
         if self.reading_section {
             // A read was dropped in the middle of a field section.
@@ -52,13 +49,9 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         match head {
             Ok(Head::Data { length }) => self.data(length),
             Ok(Head::Headers) => self.headers().await,
-            Ok(Head::PushPromise) => Err(self.fail_connection(ConnectionError::PushNotAllowed)),
+            Ok(Head::PushPromise) => Err(self.fail_connection(Breach::PushNotAllowed)),
             Ok(Head::End) => self.end(),
-            Err(HeadFailure::Code(code)) => {
-                Err(self.fail_connection(ConnectionError::RequestStream { code }))
-            }
-            Err(HeadFailure::Stream) => Err(self.stream_failed()),
-            Err(HeadFailure::Interrupted) => Err(self.interrupted()),
+            Err(fault) => Err(self.read_failed(fault)),
         }
     }
 
@@ -68,7 +61,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// The receiving end is borrowed by the read, as it is by the reads that
     /// follow: one dropped before the first byte of the frame leaves it as it
     /// was, and one dropped after it leaves the stream refusing the next read.
-    async fn read_first_frame(&mut self) -> Result<bool, ReadRequestStreamError> {
+    async fn read_first_frame(&mut self) -> Result<bool, ReaderError<S>> {
         let Input::Unread(io) = &mut self.input else {
             return Ok(true);
         };
@@ -83,18 +76,13 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             // The stream ended: `end` gives the stream up as one that is done.
             Ok(None) => Ok(false),
             Err(ReadFirstFrameError::Refused { .. }) => Err(self.interrupted()),
-            Err(error) => {
-                // The receiving end stays with the reader until the failure
-                // is handled, which gives it up as done: it is not dropped
-                // here, which would stop a peer that may have reset the
-                // stream ([RFC 9000 §3.5]).
-                //
-                // [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
-                Err(match error.error_code() {
-                    Some(code) => self.fail_connection(ConnectionError::RequestStream { code }),
-                    None => self.stream_failed(),
-                })
-            }
+            // The receiving end stays with the reader until the failure is
+            // handled, which gives it up as done: it is not dropped here,
+            // which would stop a peer that may have reset the stream
+            // ([RFC 9000 §3.5]).
+            //
+            // [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
+            Err(error) => Err(self.read_failed(error.into())),
         }
     }
 
@@ -112,7 +100,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     }
 
     /// A DATA frame of `length` octets came.
-    fn data(&mut self, length: u64) -> Result<Step, ReadRequestStreamError> {
+    fn data(&mut self, length: u64) -> Result<Step, ReaderError<S>> {
         match self.stage {
             // A server's reader is not at a DATA frame first when the stream
             // came from the dispatch, which fails the connection for one
@@ -120,11 +108,13 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             // does for a response, and as one that did not come from it needs.
             //
             // [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-            Stage::Head => Err(self.fail_connection(match self.role {
-                Role::Server => ConnectionError::RequestWithoutHeaders,
-                Role::Client => ConnectionError::ResponseWithoutHeaders,
-            })),
-            Stage::Trailers => Err(self.fail_connection(ConnectionError::FrameAfterTrailers)),
+            Stage::Head => Err(self.fail_connection(Breach::FrameOrder(match self.role {
+                Role::Server => FrameOrderError::RequestWithoutHeaders,
+                Role::Client => FrameOrderError::ResponseWithoutHeaders,
+            }))),
+            Stage::Trailers => {
+                Err(self.fail_connection(Breach::FrameOrder(FrameOrderError::FrameAfterTrailers)))
+            }
             _ => {
                 let received = self.received.saturating_add(length);
                 if let Content::Message {
@@ -147,11 +137,13 @@ impl<S: SharedConnection> RequestStreamReader<S> {
 
     /// A HEADERS frame came: the head of the request or of a response, or
     /// trailers.
-    async fn headers(&mut self) -> Result<Step, ReadRequestStreamError> {
+    async fn headers(&mut self) -> Result<Step, ReaderError<S>> {
         match self.stage {
-            Stage::Trailers => Err(self.fail_connection(ConnectionError::FrameAfterTrailers)),
+            Stage::Trailers => {
+                Err(self.fail_connection(Breach::FrameOrder(FrameOrderError::FrameAfterTrailers)))
+            }
             Stage::Content if self.content == Content::Tunnel => {
-                Err(self.fail_connection(ConnectionError::FrameInTunnel))
+                Err(self.fail_connection(Breach::FrameOrder(FrameOrderError::FrameInTunnel)))
             }
             Stage::Content => self.trailers().await,
             _ => match self.role {
@@ -170,7 +162,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             Bytes,
             &crate::qpack_table::DecoderTable,
         ) -> Result<crate::head::Decoded<T>, crate::head::DecodeHeadError>,
-    ) -> Result<T, ReadRequestStreamError> {
+    ) -> Result<T, ReaderError<S>> {
         let Some(frames) = self.input.frames_mut() else {
             return Err(ReadRequestStreamError::Failed);
         };
@@ -180,7 +172,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         read.map_err(|fault| self.section_failed(fault))
     }
 
-    async fn request_head(&mut self) -> Result<Step, ReadRequestStreamError> {
+    async fn request_head(&mut self) -> Result<Step, ReaderError<S>> {
         let received = self
             .read_section(|prefix, lines, table| {
                 head::decode_request_head_after_prefix(prefix, lines, maximum_section_size(), table)
@@ -204,7 +196,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         Ok(Step::Headers(request_headers(received)))
     }
 
-    async fn response_head(&mut self) -> Result<Step, ReadRequestStreamError> {
+    async fn response_head(&mut self) -> Result<Step, ReaderError<S>> {
         let head: ResponseHead = self
             .read_section(|prefix, lines, table| {
                 head::decode_response_head_after_prefix(
@@ -239,7 +231,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         Ok(Step::Headers(response_headers(head)))
     }
 
-    async fn trailers(&mut self) -> Result<Step, ReadRequestStreamError> {
+    async fn trailers(&mut self) -> Result<Step, ReaderError<S>> {
         let fields = self
             .read_section(|prefix, lines, table| {
                 head::decode_trailers_after_prefix(prefix, lines, maximum_section_size(), table)
@@ -251,7 +243,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
 
     /// The stream ended at a frame boundary: all was well after the head of
     /// the message, and the message is incomplete before it.
-    fn end(&mut self) -> Result<Step, ReadRequestStreamError> {
+    fn end(&mut self) -> Result<Step, ReaderError<S>> {
         self.cancellation.disarm();
         if let Some(io) = self.input.take_io() {
             io.done();

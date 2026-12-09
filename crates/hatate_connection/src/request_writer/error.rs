@@ -36,6 +36,9 @@ impl ConnectionSpecificFieldName {
 /// Why [`write_headers`] or [`write_data`] wrote no frame, or wrote it
 /// incompletely.
 ///
+/// `W` is the failure of the layer's sending end of the stream
+/// ([`SendError`](crate::quic::SendError)): the source of
+/// [`Stream`](Self::Stream), with the code of the peer's STOP_SENDING in it.
 /// `L` is why the payload of a DATA frame cannot tell its length, and `E`
 /// why writing it fails; both are `!` for the frames that have no
 /// payload to write ([`write_headers`]).
@@ -59,14 +62,15 @@ impl ConnectionSpecificFieldName {
 /// [`write_headers`]: crate::RequestStreamWriter::write_headers
 #[derive(Debug, Snafu)]
 #[snafu(module)]
-pub enum WriteRequestStreamError<L = !, E = !> {
+pub enum WriteRequestStreamError<W, L = !, E = !> {
     /// The sending end of the stream cannot be written any more: the peer
     /// stopped it, or the transport failed it, and the connection has not
-    /// ended.
+    /// ended. The source has the failure of the layer, and with it the code
+    /// of the peer's STOP_SENDING.
     #[snafu(transparent)]
     Stream {
         /// What failed.
-        source: StreamWriteError,
+        source: StreamWriteError<W>,
     },
     /// The connection has ended.
     #[snafu(transparent)]
@@ -178,7 +182,7 @@ pub enum WriteRequestStreamError<L = !, E = !> {
     },
 }
 
-impl<L, E> Interrupted for WriteRequestStreamError<L, E> {
+impl<W, L, E> Interrupted for WriteRequestStreamError<W, L, E> {
     fn interrupted() -> Self {
         Self::Interrupted
     }
@@ -186,10 +190,14 @@ impl<L, E> Interrupted for WriteRequestStreamError<L, E> {
 
 /// Why [`RequestStreamWriter::finish`] did not end the message.
 ///
+/// `W` is the failure of the layer's sending end of the stream
+/// ([`SendError`](crate::quic::SendError)), the source of
+/// [`Stream`](Self::Stream).
+///
 /// [`RequestStreamWriter::finish`]: crate::RequestStreamWriter::finish
 #[derive(Debug, Snafu)]
 #[snafu(module)]
-pub enum FinishRequestStreamError {
+pub enum FinishRequestStreamError<W> {
     /// The message is not complete: the client wrote no request head, or the
     /// server wrote no final response ([RFC 9114 §4.1]). The stream is reset
     /// with H3_REQUEST_CANCELLED, as for a writer that is dropped.
@@ -203,7 +211,7 @@ pub enum FinishRequestStreamError {
     #[snafu(transparent)]
     Stream {
         /// What failed.
-        source: StreamWriteError,
+        source: StreamWriteError<W>,
     },
     /// The connection has ended.
     #[snafu(transparent)]
@@ -218,7 +226,7 @@ pub enum FinishRequestStreamError {
     Interrupted,
 }
 
-impl Interrupted for FinishRequestStreamError {
+impl<W> Interrupted for FinishRequestStreamError<W> {
     fn interrupted() -> Self {
         Self::Interrupted
     }

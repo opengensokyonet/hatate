@@ -4,15 +4,14 @@
 use std::{future::Future, pin::Pin, task::Poll};
 
 use hatate_connection::{
-    ReadRequestStreamError,
     error::ConnectionEnd,
     test_support::{MemoryBidirectionalStream, MemoryReceiveStream, MemorySendStream},
 };
 use iku_semantics::method::Method;
 
 use super::{
-    CONTROL_WITH_SETTINGS, Played, Reader, Seen, Writer, accept, open, poll_once, read_frame,
-    request_headers, run,
+    CONTROL_WITH_SETTINGS, Played, ReadError, Reader, Seen, Writer, accept, open, poll_once,
+    read_frame, request_headers, run,
 };
 
 /// Set Dynamic Table Capacity 220 (RFC 9204 Appendix B.2).
@@ -168,16 +167,13 @@ pub fn accepted(played: &mut Played) -> Option<(Reader, Writer)> {
 
 /// The next frame of `reader`, while the connection is polled: the read is
 /// dropped if it is pending.
-pub fn read_step(
-    played: &mut Played,
-    reader: &mut Reader,
-) -> Poll<Result<Seen, ReadRequestStreamError>> {
+pub fn read_step(played: &mut Played, reader: &mut Reader) -> Poll<Result<Seen, ReadError>> {
     let mut reading = Box::pin(read_frame(reader));
     step(played, &mut reading)
 }
 
 /// What a read that is kept gives: the frame, and the reader it read from.
-pub type Reading = Pin<Box<dyn Future<Output = (Result<Seen, ReadRequestStreamError>, Reader)>>>;
+pub type Reading = Pin<Box<dyn Future<Output = (Result<Seen, ReadError>, Reader)>>>;
 
 /// A read of the next frame that owns `reader`, for a read that waits and is
 /// polled again: dropped in the middle of a field section, it abandons the

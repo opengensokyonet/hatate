@@ -12,6 +12,7 @@ use bytes::{BufMut, Bytes};
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use nitori_call::family_receiver;
 use nitori_io::{ChunkSegment, Read, ReadChunk, ReadSegment, Skip, Write, WriteSegment};
+use snafu::Snafu;
 
 use crate::quic::{ReceiveStream, SendStream, StreamId};
 
@@ -62,19 +63,23 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// A reset by the peer is not a failure of the transport, so it has no code
 /// of the kind [`ErrorCodeOf`] gives; the peer's own code is in the variant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
 pub enum MemoryReadError {
     /// The peer reset the stream (RESET_STREAM) with its application code.
+    #[snafu(display("the peer reset the stream ({code})"))]
     Reset {
         /// The code of the peer.
         code: ErrorCode,
     },
     /// The transport failed the stream with the code it names.
+    #[snafu(display("the transport failed the stream ({code})"))]
     TransportFailed {
         /// The code of the failure.
         code: ErrorCode,
     },
     /// The connection was closed, and the stream with it.
+    #[snafu(display("the connection was closed"))]
     LayerClosed,
 }
 
@@ -88,14 +93,17 @@ impl ErrorCodeOf<ErrorCode> for MemoryReadError {
 }
 
 /// Why a [`MemorySendStream`] writes no more.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
 pub enum MemoryWriteError {
     /// The peer stopped the stream (STOP_SENDING) with its application code.
+    #[snafu(display("the peer stopped the stream ({code})"))]
     Stopped {
         /// The code of the peer.
         code: ErrorCode,
     },
     /// The connection was closed, and the stream with it.
+    #[snafu(display("the connection was closed"))]
     LayerClosed,
 }
 

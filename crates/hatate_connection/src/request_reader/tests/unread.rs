@@ -249,7 +249,7 @@ fn a_first_frame_of_a_type_a_response_may_not_start_with_fails_the_connection() 
     let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[0x04, 0x00]);
     let error = rig.run(read_frame(&mut reader)).unwrap_err();
     assert!(
-        matches!(error, ReadRequestStreamError::Frame { .. }),
+        matches!(error, ReadRequestStreamError::UnexpectedFrameType { .. }),
         "{error:?}"
     );
     rig.settle();

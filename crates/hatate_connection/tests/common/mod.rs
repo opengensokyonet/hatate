@@ -22,10 +22,13 @@ use hatate_connection::{
     RequestStreamReader, RequestStreamWriter, SharedConnectionDriver,
     error::ConnectionEnd,
     quic::BidirectionalStream,
-    test_support::{MemoryLayer, MemorySendStream, memory_layers},
+    test_support::{MemoryLayer, MemoryReadError, MemorySendStream, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_io::ReadChunkHostExt as _;
+
+/// The failure of a read of a request stream on the in-memory layer.
+pub type ReadError = ReadRequestStreamError<MemoryReadError>;
 
 /// Polls a future once with a waker that does nothing: the connections
 /// are woken by the streams they wait on, and the tests poll again.
@@ -301,7 +304,7 @@ pub enum Seen {
 }
 
 /// Reads the next frame, a DATA frame to its end.
-pub async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadRequestStreamError> {
+pub async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadError> {
     match reader.next_frame().await? {
         Some(RequestStreamFrame::Headers(headers)) => Ok(Seen::Headers(headers)),
         Some(RequestStreamFrame::Data(Data(mut payload))) => {
@@ -323,7 +326,7 @@ pub async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadRequestStreamEr
 
 /// Reads the frames to the end of the stream, or to the first error, which
 /// is given with what was read before it.
-pub async fn read_all(reader: &mut Reader) -> (Vec<Seen>, Result<(), ReadRequestStreamError>) {
+pub async fn read_all(reader: &mut Reader) -> (Vec<Seen>, Result<(), ReadError>) {
     let mut seen = Vec::new();
     loop {
         match read_frame(reader).await {

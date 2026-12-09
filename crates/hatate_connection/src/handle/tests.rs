@@ -17,7 +17,7 @@ use crate::{
     AcceptRequestError, ConnectionDriver, ConnectionHandle, Headers, OpenRequestError,
     PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame, ResponsePseudoHeaders,
     SharedConnectionDriver,
-    error::{ConnectionEnd, ConnectionEndedError, ConnectionError},
+    error::{ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError},
     test_support::{MemoryLayer, memory_layers},
 };
 
@@ -260,7 +260,9 @@ fn a_request_stream_that_starts_with_data_fails_the_connection_and_is_not_accept
         Some(Err(AcceptRequestError::ConnectionEnded {
             source: ConnectionEndedError {
                 end: ConnectionEnd::Failed {
-                    error: ConnectionError::RequestWithoutHeaders
+                    error: ConnectionError::FrameOrder {
+                        source: FrameOrderError::RequestWithoutHeaders
+                    }
                 }
             }
         }))

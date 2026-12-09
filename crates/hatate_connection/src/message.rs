@@ -21,10 +21,10 @@ use nitori_io::{
 
 use crate::{
     SharedConnection,
-    error::{ConnectionEnd, ConnectionEndedError, StreamReadError, StreamWriteError},
+    error::{ConnectionEnd, ConnectionEndedError, StreamWriteError},
     head::{DecodeHeadError, Decoded},
     qpack_table::{DecodeFailure, DecoderTable},
-    quic::{QuicLayer, SendStream, StreamId},
+    quic::{QuicLayer, SendError, SendStream, StreamId},
 };
 
 /// Removes from the fields of a message the ones HTTP/3 does not carry, the
@@ -63,15 +63,16 @@ pub(crate) fn remove_host_for_authority(head: &mut RequestHead) {
     }
 }
 
-/// Why writing to a sending end failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SendFailure {
+/// Why writing to a sending end failed: `W` is the failure of the layer's
+/// sending end ([`SendError`]).
+#[derive(Debug)]
+pub(crate) enum SendFailure<W> {
     /// An earlier write was dropped before it completed: the end is in the
     /// middle of a frame and is abandoned.
     Abandoned,
     /// The stream cannot be written any more: the peer stopped it, or the
     /// layer ended.
-    Stream,
+    Stream(W),
 }
 
 /// The sending end of a request stream, until it is finished or reset: what
@@ -89,17 +90,12 @@ pub(crate) struct SendEnd<Y: QuicLayer> {
     busy: bool,
 }
 
-/// The error of an operation that read a stream that failed, which says the
-/// connection ended if it did: the stream failed because of that.
-pub(crate) fn stream_read_failure<S, E>(shared: &S) -> E
-where
-    S: SharedConnection,
-    E: From<ConnectionEndedError> + From<StreamReadError>,
-{
-    match shared.with(|driver| driver.end().cloned()) {
-        Some(end) => ConnectionEndedError { end }.into(),
-        None => StreamReadError.into(),
-    }
+/// How the connection ended, if it did, as the error of an operation that
+/// read or wrote a stream that failed: the stream failed because of that.
+pub(crate) fn connection_ended<S: SharedConnection>(shared: &S) -> Option<ConnectionEndedError> {
+    shared
+        .with(|driver| driver.end().cloned())
+        .map(|end| ConnectionEndedError { end })
 }
 
 /// An error of an operation on a writer that has the variant for a write that
@@ -109,19 +105,20 @@ pub(crate) trait Interrupted {
     fn interrupted() -> Self;
 }
 
-impl SendFailure {
+impl<W> SendFailure<W> {
     /// The error of an operation that wrote, which says the connection ended
-    /// if it did: the stream could not be written because of that.
+    /// if it did: the stream could not be written because of that. If it did
+    /// not, the failure of the layer is the source.
     pub(crate) fn into_error<S, E>(self, shared: &S) -> E
     where
         S: SharedConnection,
-        E: From<ConnectionEndedError> + From<StreamWriteError> + Interrupted,
+        E: From<ConnectionEndedError> + From<StreamWriteError<W>> + Interrupted,
     {
         match self {
             Self::Abandoned => E::interrupted(),
-            Self::Stream => match shared.with(|driver| driver.end().cloned()) {
-                Some(end) => ConnectionEndedError { end }.into(),
-                None => StreamWriteError.into(),
+            Self::Stream(source) => match connection_ended(shared) {
+                Some(ended) => ended.into(),
+                None => StreamWriteError { source }.into(),
             },
         }
     }
@@ -138,13 +135,16 @@ impl<Y: QuicLayer> SendEnd<Y> {
     /// Begins a write: the end is busy until [`complete`](Self::complete) says
     /// the write left no frame half written. A write that is dropped, or that fails inside a frame,
     /// leaves it busy, which abandons the end.
-    pub(crate) fn begin(&mut self) -> Result<&mut Y::SendStream, SendFailure> {
+    pub(crate) fn begin(&mut self) -> Result<&mut Y::SendStream, SendFailure<SendError<Y>>> {
         if self.busy {
             return Err(SendFailure::Abandoned);
         }
-        let Some(stream) = self.stream.as_mut() else {
-            return Err(SendFailure::Stream);
-        };
+        let stream = self
+            .stream
+            .as_mut()
+            // invariant: the stream is taken by the methods that consume the
+            // end, and this is another one.
+            .expect("an end that is not consumed has its stream");
         self.busy = true;
         Ok(stream)
     }
@@ -168,17 +168,23 @@ impl<Y: QuicLayer> SendEnd<Y> {
     }
 
     /// Ends what is written: the message is complete.
-    pub(crate) fn finish(mut self) -> Result<(), SendFailure> {
+    pub(crate) fn finish(mut self) -> Result<(), SendFailure<SendError<Y>>> {
         if self.busy {
             return Err(SendFailure::Abandoned);
         }
-        match self.stream.as_mut().map(SendStream::finish) {
-            Some(Ok(())) => {
+        let stream = self
+            .stream
+            .as_mut()
+            // invariant: the stream is taken by the methods that consume the
+            // end, and this is one of them.
+            .expect("an end that is not consumed has its stream");
+        match stream.finish() {
+            Ok(()) => {
                 self.stream = None;
                 Ok(())
             }
             // The stream is dropped reset.
-            Some(Err(_)) | None => Err(SendFailure::Stream),
+            Err(source) => Err(SendFailure::Stream(source)),
         }
     }
 

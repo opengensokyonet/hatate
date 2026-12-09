@@ -24,7 +24,7 @@ use nitori_driver::{
 
 use crate::{
     codeless::{CodelessReceiveStream, StoppedOnDrop},
-    error::ConnectionError,
+    error::{ConnectionError, FrameOrderError},
     peer::Parts,
     qpack_table::QpackTables,
     quic::{QuicLayer, ReceiveStream, SendStream},
@@ -118,7 +118,9 @@ async fn read_stream_start<Y: QuicLayer>(
                 {
                     // The connection closes, and with it the stream.
                     frames.into_io().done();
-                    return Err(Refusal::Connection(ConnectionError::RequestWithoutHeaders));
+                    return Err(Refusal::Connection(ConnectionError::FrameOrder {
+                        source: FrameOrderError::RequestWithoutHeaders,
+                    }));
                 }
                 Ok(frames)
             }
@@ -247,7 +249,7 @@ mod tests {
 
     use crate::{
         ConnectionDriver,
-        error::{ConnectionEnd, ConnectionError, SendGoawayError},
+        error::{ConnectionEnd, ConnectionError, FrameOrderError, SendGoawayError},
         quic::{BidirectionalStream, SendStream, StreamId},
         test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
     };
@@ -421,7 +423,9 @@ mod tests {
         assert_eq!(
             played.end,
             Some(ConnectionEnd::Failed {
-                error: ConnectionError::RequestWithoutHeaders
+                error: ConnectionError::FrameOrder {
+                    source: FrameOrderError::RequestWithoutHeaders
+                }
             })
         );
         assert_eq!(played.closed_with(), Some(ErrorCode::H3_FRAME_UNEXPECTED));

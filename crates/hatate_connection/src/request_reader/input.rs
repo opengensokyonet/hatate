@@ -2,13 +2,12 @@
 //! the next frame from it.
 use frunk_core::coproduct::Coproduct;
 use hatate_wire::{
-    error_code::{ErrorCode, ErrorCodeOf},
     frame::{FrameType, RequestFrameType},
     poisonable::Poisonable,
-    stream::NextFrameError,
 };
 use nitori_call::OnReceiver;
 
+use super::fault::StreamFault;
 use crate::{codeless::StoppedOnDrop, quic::QuicLayer, state::RequestFrames};
 
 /// What a reader has of its stream.
@@ -69,24 +68,18 @@ pub(super) enum Head {
     End,
 }
 
-/// Why the head of the next frame could not be read.
-pub(super) enum HeadFailure {
-    /// The stream ended inside a frame, or the head of a frame is not valid:
-    /// the code of the failure, which fails the connection.
-    Code(ErrorCode),
-    /// The stream failed.
-    Stream,
-    /// An earlier read began the head of a frame and did not complete it.
-    Interrupted,
-}
-
 /// Reads the head of the next frame of a type this endpoint knows, skipping
 /// the reserved and unknown frames. With `current`, the frame the stream is
 /// at is the one if it is of a type this endpoint knows.
+///
+/// # Errors
+///
+/// A [`Fault`](super::fault::Fault): the stream ended inside a frame, the head
+/// of a frame is not of a type allowed, or the stream failed.
 pub(super) async fn next_head<Y: QuicLayer>(
     frames: &mut RequestFrames<Y>,
     current: bool,
-) -> Result<Head, HeadFailure> {
+) -> Result<Head, StreamFault<Y>> {
     let current = if current {
         let frame = frames.frame();
         match frame.frame_type() {
@@ -107,15 +100,7 @@ pub(super) async fn next_head<Y: QuicLayer>(
                 }
             },
             Ok(None) => return Ok(Head::End),
-            Err(NextFrameError::Rejected | NextFrameError::Refused { .. }) => {
-                return Err(HeadFailure::Interrupted);
-            }
-            Err(error) => {
-                return Err(match error.error_code() {
-                    Some(code) => HeadFailure::Code(code),
-                    None => HeadFailure::Stream,
-                });
-            }
+            Err(error) => return Err(error.into()),
         },
     };
     Ok(match frame_type {

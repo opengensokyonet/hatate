@@ -61,7 +61,10 @@ impl Checks {
     }
 
     /// Whether a DATA frame may be written at `stage`.
-    pub(super) fn data<L, E>(self, stage: Stage) -> Result<(), WriteRequestStreamError<L, E>> {
+    pub(super) fn data<W, L, E>(
+        self,
+        stage: Stage,
+    ) -> Result<(), WriteRequestStreamError<W, L, E>> {
         match stage {
             Stage::Head => Err(WriteRequestStreamError::DataBeforeHead),
             Stage::Trailers => Err(WriteRequestStreamError::FrameAfterTrailers),
@@ -72,12 +75,12 @@ impl Checks {
     /// Whether a HEADERS frame of `headers` may be written at `stage`, and
     /// the stage after it. `request` is the class of the method of the
     /// request a server answers, if it is known.
-    pub(super) fn headers<L, E>(
+    pub(super) fn headers<W, L, E>(
         self,
         stage: Stage,
         headers: &Headers,
         request: Option<MethodClass>,
-    ) -> Result<Stage, WriteRequestStreamError<L, E>> {
+    ) -> Result<Stage, WriteRequestStreamError<W, L, E>> {
         match stage {
             Stage::Trailers => Err(WriteRequestStreamError::FrameAfterTrailers),
             Stage::Tunnel => Err(WriteRequestStreamError::HeadersInTunnel),
@@ -98,11 +101,11 @@ impl Checks {
     }
 
     /// The head of a request, which a client writes.
-    fn request<L, E>(
+    fn request<W, L, E>(
         self,
         pseudo: &RequestPseudoHeaders,
         headers: &Headers,
-    ) -> Result<Stage, WriteRequestStreamError<L, E>> {
+    ) -> Result<Stage, WriteRequestStreamError<W, L, E>> {
         fields(&headers.fields, true)?;
         match pseudo {
             RequestPseudoHeaders::Standard { method, .. } if *method == Method::CONNECT => {
@@ -121,11 +124,11 @@ impl Checks {
     }
 
     /// The head of a response, which a server writes.
-    fn response<L, E>(
+    fn response<W, L, E>(
         response: ResponsePseudoHeaders,
         headers: &Headers,
         request: Option<MethodClass>,
-    ) -> Result<Stage, WriteRequestStreamError<L, E>> {
+    ) -> Result<Stage, WriteRequestStreamError<W, L, E>> {
         fields(&headers.fields, false)?;
         let status = response.status;
         if status.get() == 101 {
@@ -151,7 +154,10 @@ pub(super) fn method_class(pseudo: &RequestPseudoHeaders) -> MethodClass {
     }
 }
 
-fn misplaced<L, E>(headers: &Headers, expected: HeadersKind) -> WriteRequestStreamError<L, E> {
+fn misplaced<W, L, E>(
+    headers: &Headers,
+    expected: HeadersKind,
+) -> WriteRequestStreamError<W, L, E> {
     WriteRequestStreamError::MisplacedPseudoHeaders {
         source: WrongPseudoHeadersError {
             expected,
@@ -160,10 +166,10 @@ fn misplaced<L, E>(headers: &Headers, expected: HeadersKind) -> WriteRequestStre
     }
 }
 
-fn expect_kind<L, E>(
+fn expect_kind<W, L, E>(
     headers: &Headers,
     expected: HeadersKind,
-) -> Result<(), WriteRequestStreamError<L, E>> {
+) -> Result<(), WriteRequestStreamError<W, L, E>> {
     if headers.pseudo.kind() == expected {
         Ok(())
     } else {
@@ -176,7 +182,10 @@ fn expect_kind<L, E>(
 /// but `trailers` ([RFC 9114 §4.2]).
 ///
 /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
-fn fields<L, E>(fields: &FieldSection, request: bool) -> Result<(), WriteRequestStreamError<L, E>> {
+fn fields<W, L, E>(
+    fields: &FieldSection,
+    request: bool,
+) -> Result<(), WriteRequestStreamError<W, L, E>> {
     for (name, _) in fields.iter() {
         let allowed = request && *name == FieldName::TE && !has_member_other_than_trailers(fields);
         if is_connection_specific(name) && !allowed {

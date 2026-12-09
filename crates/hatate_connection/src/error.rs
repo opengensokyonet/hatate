@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use core::fmt;
 
 use hatate_wire::{
-    error_code::ErrorCode,
+    error_code::{ErrorCode, ErrorCodeOf},
     frame::{GoawayId, PushId},
 };
 use hatate_wire_qpack::QpackErrorCode;
@@ -132,12 +132,17 @@ pub enum ConnectionError {
         /// The code of the failure.
         code: ErrorCode,
     },
-    /// The first frame of a request stream is not HEADERS ([RFC 9114
-    /// §4.1]).
+    /// A frame of a request stream of the peer comes where the order of the
+    /// frames of a message does not allow it ([RFC 9114 §4.1],
+    /// [RFC 9114 §4.4]).
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-    #[snafu(display("a request stream of the peer does not start with a HEADERS frame"))]
-    RequestWithoutHeaders,
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+    #[snafu(display("a frame of a request stream of the peer comes out of order"))]
+    FrameOrder {
+        /// The rule of the order that the peer broke.
+        source: FrameOrderError,
+    },
     /// The field section of a message, a head or trailers, does not decode
     /// with the QPACK state of this endpoint ([RFC 9204 §2.2.3],
     /// [RFC 9204 §4.5.1], [RFC 9204 §4.5.2]).
@@ -160,26 +165,6 @@ pub enum ConnectionError {
         /// The number of blocked streams the setting allows.
         maximum: usize,
     },
-    /// A response stream of the peer does not carry a HEADERS frame where
-    /// one is due: the first frame, or the one after an informational
-    /// response, is another frame ([RFC 9114 §4.1]).
-    ///
-    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-    #[snafu(display("a response stream of the peer has a frame where HEADERS is due"))]
-    ResponseWithoutHeaders,
-    /// A DATA or HEADERS frame follows the trailers of a message
-    /// ([RFC 9114 §4.1]).
-    ///
-    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-    #[snafu(display("a DATA or HEADERS frame follows the trailers of a message"))]
-    FrameAfterTrailers,
-    /// A HEADERS frame comes on a stream that carries a CONNECT tunnel, after
-    /// the head: once the method has completed, only DATA frames are
-    /// permitted ([RFC 9114 §4.4]).
-    ///
-    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
-    #[snafu(display("a HEADERS frame comes in a CONNECT tunnel"))]
-    FrameInTunnel,
     /// The QPACK encoder stream of the peer failed.
     #[snafu(display("the QPACK encoder stream of the peer failed ({code})"))]
     QpackEncoderStream {
@@ -235,10 +220,7 @@ impl ConnectionError {
             | Self::QpackDecoderStream { code }
             | Self::RequestStream { code } => *code,
             Self::ServerBidirectionalStream => ErrorCode::H3_STREAM_CREATION_ERROR,
-            Self::RequestWithoutHeaders
-            | Self::ResponseWithoutHeaders
-            | Self::FrameAfterTrailers
-            | Self::FrameInTunnel => ErrorCode::H3_FRAME_UNEXPECTED,
+            Self::FrameOrder { .. } => ErrorCode::H3_FRAME_UNEXPECTED,
             Self::FieldSectionDecompression { .. } | Self::TooManyBlockedStreams { .. } => {
                 QpackErrorCode::DecompressionFailed.into()
             }
@@ -253,6 +235,43 @@ impl ConnectionError {
             Self::QpackDecoderBacklog { .. } => ErrorCode::H3_EXCESSIVE_LOAD,
         }
     }
+}
+
+/// A frame comes where the order of the frames of a message does not allow
+/// it ([RFC 9114 §4.1], [RFC 9114 §4.4]): the connection fails with
+/// H3_FRAME_UNEXPECTED. The rules are those of the RFC, a closed set.
+///
+/// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+/// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum FrameOrderError {
+    /// The first frame of a request stream is not HEADERS ([RFC 9114
+    /// §4.1]).
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    #[snafu(display("a request stream of the peer does not start with a HEADERS frame"))]
+    RequestWithoutHeaders,
+    /// A response stream of the peer does not carry a HEADERS frame where
+    /// one is due: the first frame, or the one after an informational
+    /// response, is another frame ([RFC 9114 §4.1]).
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    #[snafu(display("a response stream of the peer has a frame where HEADERS is due"))]
+    ResponseWithoutHeaders,
+    /// A DATA or HEADERS frame follows the trailers of a message
+    /// ([RFC 9114 §4.1]).
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    #[snafu(display("a DATA or HEADERS frame follows the trailers of a message"))]
+    FrameAfterTrailers,
+    /// A HEADERS frame comes on a stream that carries a CONNECT tunnel, after
+    /// the head: once the method has completed, only DATA frames are
+    /// permitted ([RFC 9114 §4.4]).
+    ///
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+    #[snafu(display("a HEADERS frame comes in a CONNECT tunnel"))]
+    FrameInTunnel,
 }
 
 /// How a connection ended, which is what a [`ConnectionDriver`] completes
@@ -311,20 +330,50 @@ pub struct ConnectionEndedError {
 /// not ended. It is the one definition of this failure; the errors of the
 /// operations that write wrap it as their source.
 ///
+/// `E` is the failure of the layer's sending end ([`SendError`]), which is
+/// the source: the code of the peer's STOP_SENDING is in it. The failure of a
+/// stream is not a failure of the connection, so it has no code of its own
+/// ([`ErrorCodeOf`]).
+///
+/// [`SendError`]: crate::quic::SendError
 /// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Snafu)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(display("the stream cannot be written any more"))]
-pub struct StreamWriteError;
+pub struct StreamWriteError<E> {
+    /// The failure of the layer's sending end.
+    pub source: E,
+}
+
+impl<E> ErrorCodeOf<ErrorCode> for StreamWriteError<E> {
+    fn error_code(&self) -> Option<ErrorCode> {
+        None
+    }
+}
 
 /// The receiving end of a stream failed: the peer reset the stream
 /// ([RFC 9000 §3.2]), or the transport failed it, and the connection has not
 /// ended. It is the one definition of this failure; the errors of the
 /// operations that read wrap it as their source.
 ///
+/// `E` is the failure of the layer's receiving end ([`ReceiveError`]), which
+/// is the source: the code of the peer's RESET_STREAM is in it. The failure
+/// of a stream is not a failure of the connection, so it has no code of its
+/// own ([`ErrorCodeOf`]).
+///
+/// [`ReceiveError`]: crate::quic::ReceiveError
 /// [RFC 9000 §3.2]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Snafu)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(display("the stream was reset or failed"))]
-pub struct StreamReadError;
+pub struct StreamReadError<E> {
+    /// The failure of the layer's receiving end.
+    pub source: E,
+}
+
+impl<E> ErrorCodeOf<ErrorCode> for StreamReadError<E> {
+    fn error_code(&self) -> Option<ErrorCode> {
+        None
+    }
+}
 
 /// Why a GOAWAY frame cannot be sent ([RFC 9114 §5.2]).
 ///

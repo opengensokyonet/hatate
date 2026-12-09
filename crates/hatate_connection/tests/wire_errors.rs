@@ -4,12 +4,12 @@
 mod common;
 
 use common::{
-    Played, Reader, Seen, Writer, accept, content, open, played, poll_once, read_all, read_frame,
-    read_head, request_headers, run, settle, status_of,
+    Played, ReadError, Reader, Seen, Writer, accept, content, open, played, poll_once, read_all,
+    read_frame, read_head, request_headers, run, settle, status_of,
 };
 use hatate_connection::{
     AcceptRequestError, ReadRequestStreamError,
-    error::{ConnectionEnd, ConnectionEndedError, ConnectionError},
+    error::{ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError},
     test_support::MemoryBidirectionalStream,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
@@ -117,10 +117,7 @@ fn get() -> hatate_connection::Headers {
 
 /// Reads the frames of `reader` as the connection is polled, to the end or
 /// to the first error.
-fn read_through(
-    played: &mut Played,
-    reader: &mut Reader,
-) -> (Vec<Seen>, Result<(), ReadRequestStreamError>) {
+fn read_through(played: &mut Played, reader: &mut Reader) -> (Vec<Seen>, Result<(), ReadError>) {
     let mut outcome = None;
     run(
         &mut [&mut played.driver],
@@ -146,7 +143,7 @@ fn a_frame_after_the_trailers_fails_the_connection_with_h3_frame_unexpected() {
             matches!(
                 end,
                 Err(ReadRequestStreamError::UnexpectedFrame {
-                    source: ConnectionError::FrameAfterTrailers
+                    source: FrameOrderError::FrameAfterTrailers
                 })
             ),
             "{end:?}"
@@ -183,10 +180,7 @@ fn a_push_promise_on_the_request_stream_of_a_server_fails_the_connection() {
     // (RFC 9114 §7.2.5); a client, which may receive a push, would fail it
     // with H3_ID_ERROR as no push is allowed.
     assert!(
-        matches!(
-            end,
-            Err(ReadRequestStreamError::Frame { code }) if code == ErrorCode::H3_FRAME_UNEXPECTED
-        ),
+        matches!(end, Err(ReadRequestStreamError::UnexpectedFrameType { .. })),
         "{end:?}"
     );
     settle(&mut [&mut played.driver]);
@@ -252,7 +246,7 @@ fn a_headers_frame_in_the_tunnel_of_a_connect_request_fails_the_connection() {
         matches!(
             end,
             Err(ReadRequestStreamError::UnexpectedFrame {
-                source: ConnectionError::FrameInTunnel
+                source: FrameOrderError::FrameInTunnel
             })
         ),
         "{end:?}"
@@ -278,7 +272,7 @@ fn a_headers_frame_in_the_tunnel_of_a_connect_response_fails_the_connection() {
         matches!(
             end,
             Err(ReadRequestStreamError::UnexpectedFrame {
-                source: ConnectionError::FrameInTunnel
+                source: FrameOrderError::FrameInTunnel
             })
         ),
         "{end:?}"
@@ -355,7 +349,7 @@ fn data_before_the_final_response_fails_the_connection_with_h3_frame_unexpected(
         matches!(
             end,
             Err(ReadRequestStreamError::UnexpectedFrame {
-                source: ConnectionError::ResponseWithoutHeaders
+                source: FrameOrderError::ResponseWithoutHeaders
             })
         ),
         "{end:?}"
@@ -414,7 +408,9 @@ fn a_request_that_starts_with_data_fails_the_connection_before_it_is_accepted() 
         AcceptRequestError::ConnectionEnded {
             source: ConnectionEndedError {
                 end: ConnectionEnd::Failed {
-                    error: ConnectionError::RequestWithoutHeaders
+                    error: ConnectionError::FrameOrder {
+                        source: FrameOrderError::RequestWithoutHeaders
+                    }
                 }
             }
         }

@@ -146,7 +146,7 @@ fn a_stream_that_ends_inside_a_frame_fails_the_connection() {
             }
         });
         assert!(
-            matches!(error, ReadRequestStreamError::Frame { code } if code == ErrorCode::H3_FRAME_ERROR),
+            matches!(error, ReadRequestStreamError::Truncated),
             "{error:?}"
         );
         rig.settle();
@@ -200,7 +200,7 @@ fn a_payload_the_application_read_to_its_truncation_fails_the_connection_at_the_
         .run(reader.next_frame())
         .expect_err("the connection failed");
     assert!(
-        matches!(error, ReadRequestStreamError::Frame { code } if code == ErrorCode::H3_FRAME_ERROR),
+        matches!(error, ReadRequestStreamError::Truncated),
         "{error:?}"
     );
     rig.settle();
@@ -269,4 +269,118 @@ fn a_stream_the_peer_reset_is_a_failure_of_the_stream_and_no_more_is_read() {
     ));
     rig.settle();
     assert_eq!(rig.closed_with(), None);
+}
+
+#[test]
+fn a_stream_the_peer_reset_gives_the_code_of_the_peer_through_the_source() {
+    use crate::{error::StreamReadError, quic::SendStream as _};
+
+    let mut rig = Rig::new();
+    let (mut reader, mut peer) = rig.reader_on(Role::Client, &response("200", &[]));
+    rig.run(read_frame(&mut reader)).unwrap();
+    // A server that turns the request away resets the stream with the code
+    // that says it may be tried again (RFC 9114 §4.1.1).
+    peer.reset(ErrorCode::H3_REQUEST_REJECTED);
+    let error = rig.run(read_frame(&mut reader)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ReadRequestStreamError::Stream {
+                source: StreamReadError {
+                    source: MemoryReadError::Reset { code }
+                }
+            } if code == ErrorCode::H3_REQUEST_REJECTED
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.error_code(), None);
+    rig.settle();
+    assert_eq!(rig.closed_with(), None);
+}
+
+#[test]
+fn a_stream_the_peer_reset_inside_a_payload_gives_the_code_of_the_peer_through_the_source() {
+    use hatate_wire::frame::payload::PayloadError;
+
+    use crate::{error::StreamReadError, quic::SendStream as _};
+
+    let mut rig = Rig::new();
+    let (mut reader, mut peer) = rig.reader_on(
+        Role::Server,
+        &[get(), vec![0x00, 0x05, b'h', b'e']].concat(),
+    );
+    rig.run(read_frame(&mut reader)).unwrap();
+    rig.run(async {
+        let Some(RequestStreamFrame::Data(Data(mut payload))) = reader.next_frame().await.unwrap()
+        else {
+            panic!("a DATA frame");
+        };
+        peer.reset(ErrorCode::H3_REQUEST_CANCELLED);
+        let failure = loop {
+            match payload
+                .read_chunk_unpin(NonZeroUsize::new(64).unwrap())
+                .await
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the payload ended without a failure"),
+                Err(failure) => break failure,
+            }
+        };
+        // The same failure of the stream as the one the frames give, whole,
+        // and not the code of a failure of the connection.
+        assert!(
+            matches!(
+                failure,
+                PayloadError::Host {
+                    source: StreamReadError {
+                        source: MemoryReadError::Reset { code }
+                    }
+                } if code == ErrorCode::H3_REQUEST_CANCELLED
+            ),
+            "{failure:?}"
+        );
+        assert_eq!(failure.error_code(), None);
+    });
+    rig.settle();
+    assert_eq!(rig.closed_with(), None);
+}
+
+#[test]
+fn the_failures_of_the_streams_are_errors_that_have_the_failure_of_the_layer_as_a_source() {
+    use hatate_wire::frame::payload::PayloadError;
+
+    use crate::{
+        FinishRequestStreamError, WriteRequestStreamError,
+        error::{StreamReadError, StreamWriteError},
+        test_support::MemoryWriteError,
+    };
+
+    fn is_error<E: core::error::Error + 'static>() {}
+    /// The failures in the chain of sources of `error`, from the error on.
+    fn chain<'e>(
+        error: &'e (dyn core::error::Error + 'static),
+    ) -> impl Iterator<Item = &'e (dyn core::error::Error + 'static)> {
+        core::iter::successors(Some(error), |error| error.source())
+    }
+
+    is_error::<ReadError>();
+    is_error::<PayloadError<StreamReadError<MemoryReadError>>>();
+    is_error::<WriteRequestStreamError<MemoryWriteError>>();
+    is_error::<FinishRequestStreamError<MemoryWriteError>>();
+
+    let reset = MemoryReadError::Reset {
+        code: ErrorCode::H3_REQUEST_REJECTED,
+    };
+    let error = ReadError::from(StreamReadError { source: reset });
+    assert!(chain(&error).any(|error| error.downcast_ref::<MemoryReadError>() == Some(&reset)));
+    let failure = PayloadError::Host {
+        source: StreamReadError { source: reset },
+    };
+    assert!(chain(&failure).any(|error| error.downcast_ref::<MemoryReadError>() == Some(&reset)));
+    let stopped = MemoryWriteError::Stopped {
+        code: ErrorCode::H3_NO_ERROR,
+    };
+    let error =
+        WriteRequestStreamError::<MemoryWriteError>::from(StreamWriteError { source: stopped });
+    assert!(chain(&error).any(|error| error.downcast_ref::<MemoryWriteError>() == Some(&stopped)));
 }

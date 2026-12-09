@@ -10,7 +10,10 @@ use nitori_io::{
 };
 
 use super::*;
-use crate::quic::{QuicLayer as _, ReceiveStream as _, SendStream as _};
+use crate::{
+    error::StreamWriteError,
+    quic::{QuicLayer as _, ReceiveStream as _, SendStream as _},
+};
 
 /// A payload that tells a length of 10 and writes `first` and then waits for
 /// ever.
@@ -286,22 +289,60 @@ fn a_stream_the_peer_stopped_fails_the_write_and_the_finish() {
     let mut open = rig.writer(Role::Server);
     rig.run(open.writer.write_headers(&response(200, &[])))
         .unwrap();
-    open.peer_receive.stop_sending(ErrorCode::H3_NO_ERROR);
+    open.peer_receive
+        .stop_sending(ErrorCode::H3_REQUEST_REJECTED);
+    // The code of the peer's STOP_SENDING is in the source.
+    let stopped = MemoryWriteError::Stopped {
+        code: ErrorCode::H3_REQUEST_REJECTED,
+    };
     let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
     assert!(
-        matches!(error, WriteRequestStreamError::Stream { .. }),
+        matches!(
+            error,
+            WriteRequestStreamError::Stream { source: StreamWriteError { source } }
+                if source == stopped
+        ),
         "{error:?}"
     );
     let error = rig
         .run(open.writer.write_headers(&trailers(&[])))
         .unwrap_err();
     assert!(
-        matches!(error, WriteRequestStreamError::Stream { .. }),
+        matches!(
+            error,
+            WriteRequestStreamError::Stream { source: StreamWriteError { source } }
+                if source == stopped
+        ),
         "{error:?}"
     );
     let error = open.writer.finish().unwrap_err();
     assert!(
-        matches!(error, FinishRequestStreamError::Stream { .. }),
+        matches!(
+            error,
+            FinishRequestStreamError::Stream { source: StreamWriteError { source } }
+                if source == stopped
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_head_written_to_a_stream_the_peer_stopped_fails_with_the_code_of_the_peer() {
+    let mut rig = Rig::new();
+    let mut open = rig.writer(Role::Server);
+    open.peer_receive.stop_sending(ErrorCode::H3_NO_ERROR);
+    let error = rig
+        .run(open.writer.write_headers(&response(200, &[])))
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WriteRequestStreamError::Stream {
+                source: StreamWriteError {
+                    source: MemoryWriteError::Stopped { code }
+                }
+            } if code == ErrorCode::H3_NO_ERROR
+        ),
         "{error:?}"
     );
 }

@@ -9,6 +9,7 @@
 //! a critical stream ([RFC 9114 §6.2.1], [RFC 9204 §4.2]), and ignores the
 //! failure of a stream that is none.
 //!
+//! [`ErrorCodeOf`]: hatate_wire::error_code::ErrorCodeOf
 //! [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 //! [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 use core::{
@@ -19,24 +20,11 @@ use core::{
 };
 
 use bytes::BufMut;
-use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
+use hatate_wire::error_code::ErrorCode;
 use nitori_call::{Receiver, ReceiverFamily};
 use nitori_io::{ChunkResult, Min, Read, ReadChunk, ReadResult, Skip};
 
-use crate::quic::ReceiveStream;
-
-/// The failure of reading a stream, which has no code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CodelessReadError<E>(
-    // Kept for the `Debug` output, which is what shows it.
-    #[allow(dead_code, reason = "read through Debug")] E,
-);
-
-impl<E> ErrorCodeOf<ErrorCode> for CodelessReadError<E> {
-    fn error_code(&self) -> Option<ErrorCode> {
-        None
-    }
-}
+use crate::{error::StreamReadError, quic::ReceiveStream};
 
 /// A receive stream read through [`Codeless`].
 pub(crate) struct CodelessReceiveStream<S>(S);
@@ -63,7 +51,9 @@ impl<S: ReceiveStream> CodelessReceiveStream<S> {
 }
 
 /// The family of the views of a [`CodelessReceiveStream`]: those of `F`,
-/// whose reads fail with a [`CodelessReadError`].
+/// whose reads fail with a [`StreamReadError`] that has the failure of `F` as
+/// its source, and no code
+/// ([`ErrorCodeOf`](hatate_wire::error_code::ErrorCodeOf)).
 pub struct Codeless<F>(PhantomData<fn(F) -> F>);
 
 impl<F: ReceiverFamily> ReceiverFamily for Codeless<F> {
@@ -85,7 +75,7 @@ impl<S: Receiver + Unpin> Receiver for CodelessReceiveStream<S> {
 }
 
 impl<F: Read> Read for Codeless<F> {
-    type Error = CodelessReadError<F::Error>;
+    type Error = StreamReadError<F::Error>;
     type Metadata = F::Metadata;
 
     fn poll_read<'visit, B: BufMut + ?Sized>(
@@ -96,7 +86,7 @@ impl<F: Read> Read for Codeless<F> {
     where
         Self: 'visit,
     {
-        F::poll_read(host, cx, destination).map_err(CodelessReadError)
+        F::poll_read(host, cx, destination).map_err(|source| StreamReadError { source })
     }
 }
 
@@ -111,7 +101,7 @@ impl<F: ReadChunk> ReadChunk for Codeless<F> {
     where
         Self: 'visit,
     {
-        F::poll_read_chunk(host, cx, maximum).map_err(CodelessReadError)
+        F::poll_read_chunk(host, cx, maximum).map_err(|source| StreamReadError { source })
     }
 }
 
@@ -127,7 +117,7 @@ impl<F: Skip> Skip for Codeless<F> {
         Self: 'visit,
         M: Min<Self::Count, Output = Self::Count> + Clone,
     {
-        F::poll_skip(host, cx, maximum).map_err(CodelessReadError)
+        F::poll_skip(host, cx, maximum).map_err(|source| StreamReadError { source })
     }
 }
 

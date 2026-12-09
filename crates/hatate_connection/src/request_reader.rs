@@ -11,6 +11,7 @@
 //! the application reads is a valid message or an error.
 //!
 //! - [`error`]: why a frame could not be read.
+//! - `fault`: what a read of the stream found wrong, before the reader decides.
 //! - [`frame`]: the frames, and the payload of a DATA frame.
 //! - `content`: what the content of a message is, as its head says.
 //! - `input`: what a reader has of its stream, and the heads of its frames.
@@ -25,6 +26,7 @@
 //! [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
 mod content;
 mod error;
+mod fault;
 mod frame;
 mod input;
 mod released;
@@ -49,17 +51,21 @@ pub use released::ReleasedReceiveStream;
 use crate::{
     SharedConnection,
     codeless::{CodelessReceiveStream, StoppedOnDrop},
-    error::ConnectionError,
+    error::StreamReadError,
     head::MalformedMessageError,
     headers::Headers,
-    message::{CancelOnDrop, stream_read_failure},
+    message::{CancelOnDrop, connection_ended},
     method_slot::MethodSlot,
-    quic::{QuicLayer, StreamId},
+    quic::{QuicLayer, ReceiveError, StreamId},
     state::RequestFrames,
 };
 use content::{Content, request_content, response_content};
-use input::{Head, HeadFailure, Input, next_head};
+use fault::{Breach, Fault, StreamFault};
+use input::{Head, Input, next_head};
 use section::{SectionFault, read_section};
+
+/// The error of a reader of the connection `S`.
+type ReaderError<S> = ReadRequestStreamError<ReceiveError<<S as SharedConnection>::Layer>>;
 
 /// Where a reader is in the frames of the message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,9 +236,7 @@ pub struct RequestStreamReader<S: SharedConnection> {
 impl<S: SharedConnection> Drop for RequestStreamReader<S> {
     fn drop(&mut self) {
         if self.payload_truncated() {
-            drop(self.fail_connection(ConnectionError::RequestStream {
-                code: ErrorCode::H3_FRAME_ERROR,
-            }));
+            drop(self.fail_connection(Breach::Truncated));
         }
     }
 }
@@ -315,7 +319,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     pub async fn next_frame(
         &mut self,
-    ) -> Result<Option<ReceivedRequestFrame<'_, S>>, ReadRequestStreamError> {
+    ) -> Result<Option<ReceivedRequestFrame<'_, S>>, ReadRequestStreamError<ReceiveError<S::Layer>>>
+    {
         match self.step().await? {
             Step::Headers(headers) => Ok(Some(RequestStreamFrame::Headers(headers))),
             Step::Data { length } => {
@@ -369,9 +374,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         if self.payload_truncated() {
             // The frame was cut short: the connection fails, and the stream
             // is not given.
-            drop(self.fail_connection(ConnectionError::RequestStream {
-                code: ErrorCode::H3_FRAME_ERROR,
-            }));
+            drop(self.fail_connection(Breach::Truncated));
             return None;
         }
         self.cancellation.cancel_now();
@@ -408,41 +411,42 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     }
 
     /// What reading a field section failed with.
-    fn section_failed(&mut self, fault: SectionFault) -> ReadRequestStreamError {
+    fn section_failed(
+        &mut self,
+        fault: SectionFault<StreamReadError<ReceiveError<S::Layer>>>,
+    ) -> ReaderError<S> {
         match fault {
-            SectionFault::Read(Some(code)) => {
-                self.fail_connection(ConnectionError::RequestStream { code })
-            }
-            SectionFault::Read(None) | SectionFault::Ended => self.stream_failed(),
-            SectionFault::Connection(error) => self.fail_connection(error),
+            SectionFault::Read(fault) => self.read_failed(fault),
+            SectionFault::Ended => self.stream_failed(None),
             SectionFault::Malformed(malformed) => self.stop_stream(malformed),
         }
     }
 
+    /// What a read of the frames of the stream failed with.
+    fn read_failed(&mut self, fault: StreamFault<S::Layer>) -> ReaderError<S> {
+        match fault {
+            Fault::Breach(breach) => self.fail_connection(breach),
+            Fault::Stream(source) => self.stream_failed(Some(source)),
+            Fault::Interrupted => self.interrupted(),
+            Fault::Failed => self.stream_failed(None),
+        }
+    }
+
     /// The peer broke a rule that ends the connection: fails it.
-    fn fail_connection(&mut self, error: ConnectionError) -> ReadRequestStreamError {
+    fn fail_connection(&mut self, breach: Breach) -> ReaderError<S> {
         self.stage = Stage::Failed;
         self.cancellation.disarm();
         // The connection closes, and with it the stream.
         if let Some(io) = self.input.take_io() {
             io.done();
         }
-        self.shared.with(|driver| driver.fail(error.clone()));
-        match error {
-            ConnectionError::RequestStream { code } => ReadRequestStreamError::Frame { code },
-            ConnectionError::PushNotAllowed => ReadRequestStreamError::PushNotAllowed,
-            ConnectionError::FieldSectionDecompression { source } => {
-                ReadRequestStreamError::Decompression { source }
-            }
-            ConnectionError::TooManyBlockedStreams { .. } => {
-                ReadRequestStreamError::TooManyBlockedStreams
-            }
-            other => ReadRequestStreamError::UnexpectedFrame { source: other },
-        }
+        let error = breach.connection_error();
+        self.shared.with(|driver| driver.fail(error));
+        breach.into_error()
     }
 
     /// The message is not valid: stops the peer with H3_MESSAGE_ERROR.
-    fn stop_stream(&mut self, malformed: MalformedMessageError) -> ReadRequestStreamError {
+    fn stop_stream(&mut self, malformed: MalformedMessageError) -> ReaderError<S> {
         self.stage = Stage::Failed;
         if let Some(io) = self.input.take_io() {
             io.stop(ErrorCode::H3_MESSAGE_ERROR);
@@ -453,8 +457,13 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         ReadRequestStreamError::Malformed { source: malformed }
     }
 
-    /// The stream itself failed, or the connection ended.
-    fn stream_failed(&mut self) -> ReadRequestStreamError {
+    /// The stream itself failed, or the connection ended: `source` is the
+    /// failure of the stream, if the read that met it has one. The connection
+    /// having ended is what the stream failed because of, if it has.
+    fn stream_failed(
+        &mut self,
+        source: Option<StreamReadError<ReceiveError<S::Layer>>>,
+    ) -> ReaderError<S> {
         self.stage = Stage::Failed;
         if let Some(io) = self.input.take_io() {
             io.done();
@@ -464,12 +473,17 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         //
         // [RFC 9204 §2.2.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2
         self.cancellation.cancel_now();
-        stream_read_failure(&self.shared)
+        match (connection_ended(&self.shared), source) {
+            (Some(ended), _) => ended.into(),
+            (None, Some(source)) => source.into(),
+            // The failure was reported by an earlier read.
+            (None, None) => ReadRequestStreamError::Failed,
+        }
     }
 
     /// An earlier read was dropped before it completed: the stream is given
     /// up, as a reader that is dropped gives it up.
-    fn interrupted(&mut self) -> ReadRequestStreamError {
+    fn interrupted(&mut self) -> ReaderError<S> {
         self.stage = Stage::Failed;
         self.reading_section = false;
         // Dropped, the receiving end stops the peer with the code of its
