@@ -58,7 +58,7 @@ pub(crate) struct TableEntry {
 }
 
 impl TableEntry {
-    const fn new(name: Bytes, value: Bytes) -> Self {
+    pub(super) const fn new(name: Bytes, value: Bytes) -> Self {
         Self { name, value }
     }
 
@@ -161,7 +161,7 @@ impl DecoderTable {
     /// [`EncoderInstructionError::EntryAboveCapacity`].
     ///
     /// [RFC 9204 §3.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.2
-    fn insert(&mut self, entry: TableEntry) -> Result<(), EncoderInstructionError> {
+    pub(super) fn insert(&mut self, entry: TableEntry) -> Result<(), EncoderInstructionError> {
         let size = entry.size();
         if size > self.capacity {
             return Err(EncoderInstructionError::EntryAboveCapacity {

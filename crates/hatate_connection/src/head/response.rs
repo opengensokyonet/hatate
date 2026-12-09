@@ -1,12 +1,14 @@
 //! The head of a response: RFC 9114 §4.3.2.
 
-use super::section::{Lines, MessageKind, PseudoHeaders, Section, read_section};
+use super::section::{
+    Lines, MessageKind, PseudoFields, Section, read_prefix, read_section_after_prefix,
+};
 use super::{
     DecodeHeadError, Decoded, InvalidContentLengthSnafu, InvalidStatusSnafu, MalformedError,
     MissingStatusSnafu,
 };
 use bytes::{Bytes, BytesMut};
-use hatate_qpack::section::DynamicTable;
+use hatate_qpack::section::{DynamicTable, SectionPrefix};
 use iku_semantics::content_length::ContentLength;
 use iku_semantics::field::FieldSection;
 use iku_semantics::head::ResponseHead;
@@ -19,18 +21,30 @@ use snafu::{OptionExt, ResultExt};
 /// `maximum_size` limits the section as RFC 9114 §4.2.2 counts it, and the
 /// length of each literal in it.
 pub(crate) fn decode_response_head(
-    payload: Bytes,
+    mut payload: Bytes,
+    maximum_size: usize,
+    table: &impl DynamicTable<Bytes = Bytes>,
+) -> Result<Decoded<ResponseHead>, DecodeHeadError> {
+    let prefix = read_prefix(&mut payload)?;
+    decode_response_head_after_prefix(prefix, payload, maximum_size, table)
+}
+
+/// As [`decode_response_head`], for a section whose `prefix` was read
+/// already: `lines` is what follows it in the payload.
+pub(crate) fn decode_response_head_after_prefix(
+    prefix: SectionPrefix,
+    lines: Bytes,
     maximum_size: usize,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<ResponseHead>, DecodeHeadError> {
     Ok(
-        read_section(payload, maximum_size, MessageKind::Response, table)?
+        read_section_after_prefix(prefix, lines, maximum_size, MessageKind::Response, table)?
             .try_map(|Section { pseudo, fields }| response_head(pseudo, fields)),
     )
 }
 
 fn response_head(
-    pseudo: PseudoHeaders,
+    pseudo: PseudoFields,
     fields: FieldSection,
 ) -> Result<ResponseHead, MalformedError> {
     ContentLength::from_fields(&fields).context(InvalidContentLengthSnafu)?;

@@ -1,7 +1,9 @@
 //! The head of a request: RFC 9114 §4.3.1, the CONNECT method of §4.4, and
 //! the extended CONNECT of RFC 9220 §3 (RFC 8441 §4).
 
-use super::section::{Lines, MessageKind, PseudoHeaders, Section, read_section};
+use super::section::{
+    Lines, MessageKind, PseudoFields, Section, read_prefix, read_section_after_prefix,
+};
 use super::{
     AuthorityHostMismatchSnafu, ConnectWithPathSnafu, ConnectWithSchemeSnafu,
     ConnectWithoutAuthoritySnafu, DecodeHeadError, Decoded, EmptyPathSnafu,
@@ -11,7 +13,7 @@ use super::{
     TeOtherThanTrailersSnafu,
 };
 use bytes::{Bytes, BytesMut};
-use hatate_qpack::section::DynamicTable;
+use hatate_qpack::section::{DynamicTable, SectionPrefix};
 use iku_semantics::content_length::ContentLength;
 use iku_semantics::field::FieldSection;
 use iku_semantics::head::RequestHead;
@@ -36,20 +38,29 @@ use snafu::{OptionExt, ResultExt};
 /// The Cookie fields stay as the lines that the peer sent, which RFC 9114
 /// §4.2.1 allows it to split.
 pub(crate) fn decode_request_head(
-    payload: Bytes,
+    mut payload: Bytes,
+    maximum_size: usize,
+    table: &impl DynamicTable<Bytes = Bytes>,
+) -> Result<Decoded<RequestHead>, DecodeHeadError> {
+    let prefix = read_prefix(&mut payload)?;
+    decode_request_head_after_prefix(prefix, payload, maximum_size, table)
+}
+
+/// As [`decode_request_head`], for a section whose `prefix` was read
+/// already: `lines` is what follows it in the payload.
+pub(crate) fn decode_request_head_after_prefix(
+    prefix: SectionPrefix,
+    lines: Bytes,
     maximum_size: usize,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<RequestHead>, DecodeHeadError> {
     Ok(
-        read_section(payload, maximum_size, MessageKind::Request, table)?
+        read_section_after_prefix(prefix, lines, maximum_size, MessageKind::Request, table)?
             .try_map(|Section { pseudo, fields }| request_head(pseudo, fields)),
     )
 }
 
-fn request_head(
-    pseudo: PseudoHeaders,
-    fields: FieldSection,
-) -> Result<RequestHead, MalformedError> {
+fn request_head(pseudo: PseudoFields, fields: FieldSection) -> Result<RequestHead, MalformedError> {
     if te::has_member_other_than_trailers(&fields) {
         return TeOtherThanTrailersSnafu.fail();
     }

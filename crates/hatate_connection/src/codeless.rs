@@ -29,7 +29,7 @@ use crate::quic::ReceiveStream;
 
 /// The failure of reading a stream, which has no code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CodelessReadError<E>(
+pub struct CodelessReadError<E>(
     // Kept for the `Debug` output, which is what shows it.
     #[allow(dead_code, reason = "read through Debug")] E,
 );
@@ -49,6 +49,13 @@ impl<S> CodelessReceiveStream<S> {
     }
 }
 
+impl<S> CodelessReceiveStream<S> {
+    /// The stream.
+    pub(crate) fn into_inner(self) -> S {
+        self.0
+    }
+}
+
 impl<S: ReceiveStream> CodelessReceiveStream<S> {
     /// Stops the peer from sending on the stream: see
     /// [`ReceiveStream::stop_sending`].
@@ -59,7 +66,7 @@ impl<S: ReceiveStream> CodelessReceiveStream<S> {
 
 /// The family of the views of a [`CodelessReceiveStream`]: those of `F`,
 /// whose reads fail with a [`CodelessReadError`].
-pub(crate) struct Codeless<F>(PhantomData<fn(F) -> F>);
+pub struct Codeless<F>(PhantomData<fn(F) -> F>);
 
 impl<F: ReceiverFamily> ReceiverFamily for Codeless<F> {
     type ReceiverView<'v>
@@ -178,14 +185,16 @@ impl StopOnDrop {
 /// It is given up with [`stop`](Self::stop) for another code, or
 /// [`done`](Self::done) when nothing is left to stop.
 pub(crate) struct StoppedOnDrop<S: ReceiveStream> {
-    stream: CodelessReceiveStream<S>,
+    /// The stream, until it is given up with
+    /// [`into_stream`](Self::into_stream).
+    stream: Option<CodelessReceiveStream<S>>,
     on_drop: Option<StopOnDrop>,
 }
 
 impl<S: ReceiveStream> StoppedOnDrop<S> {
     pub(crate) const fn new(stream: CodelessReceiveStream<S>, on_drop: StopOnDrop) -> Self {
         Self {
-            stream,
+            stream: Some(stream),
             on_drop: Some(on_drop),
         }
     }
@@ -200,12 +209,23 @@ impl<S: ReceiveStream> StoppedOnDrop<S> {
     pub(crate) fn done(mut self) {
         self.on_drop = None;
     }
+
+    /// The stream, which the peer is not stopped on: the one who takes it
+    /// reads it.
+    pub(crate) fn into_stream(mut self) -> S {
+        self.on_drop = None;
+        self.stream
+            .take()
+            .map(CodelessReceiveStream::into_inner)
+            // invariant: the stream is taken here only, which consumes `self`.
+            .expect("the stream is present until it is given up")
+    }
 }
 
 impl<S: ReceiveStream> Drop for StoppedOnDrop<S> {
     fn drop(&mut self) {
-        if let Some(on_drop) = &self.on_drop {
-            self.stream.stop_sending(on_drop.code());
+        if let (Some(on_drop), Some(stream)) = (&self.on_drop, self.stream.as_mut()) {
+            stream.stop_sending(on_drop.code());
         }
     }
 }
@@ -217,6 +237,11 @@ impl<S: ReceiveStream> Receiver for StoppedOnDrop<S> {
     where
         Self::Family: 'v,
     {
-        Pin::new(&mut self.get_mut().stream).view()
+        match self.get_mut().stream.as_mut() {
+            Some(stream) => Pin::new(stream).view(),
+            // invariant: the stream is absent only in `into_stream`, which
+            // consumes the value.
+            None => unreachable!("the stream is present until it is given up"),
+        }
     }
 }

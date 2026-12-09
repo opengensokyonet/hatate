@@ -1,9 +1,9 @@
 //! A trailer section: RFC 9114 §4.1, §4.3.
 
-use super::section::{Lines, MessageKind, Section, read_section};
+use super::section::{Lines, MessageKind, Section, read_prefix, read_section_after_prefix};
 use super::{DecodeHeadError, Decoded};
 use bytes::{Bytes, BytesMut};
-use hatate_qpack::section::DynamicTable;
+use hatate_qpack::section::{DynamicTable, SectionPrefix};
 use iku_semantics::field::FieldSection;
 
 /// Reads a trailer section from the payload of a HEADERS frame that follows
@@ -13,12 +13,24 @@ use iku_semantics::field::FieldSection;
 /// section, no connection-specific field (§4.2). `maximum_size` limits the
 /// section as RFC 9114 §4.2.2 counts it, and the length of each literal in it.
 pub(crate) fn decode_trailers(
-    payload: Bytes,
+    mut payload: Bytes,
+    maximum_size: usize,
+    table: &impl DynamicTable<Bytes = Bytes>,
+) -> Result<Decoded<FieldSection>, DecodeHeadError> {
+    let prefix = read_prefix(&mut payload)?;
+    decode_trailers_after_prefix(prefix, payload, maximum_size, table)
+}
+
+/// As [`decode_trailers`], for a section whose `prefix` was read already:
+/// `lines` is what follows it in the payload.
+pub(crate) fn decode_trailers_after_prefix(
+    prefix: SectionPrefix,
+    lines: Bytes,
     maximum_size: usize,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<FieldSection>, DecodeHeadError> {
     Ok(
-        read_section(payload, maximum_size, MessageKind::Trailers, table)?
+        read_section_after_prefix(prefix, lines, maximum_size, MessageKind::Trailers, table)?
             .try_map(|Section { fields, .. }| Ok(fields)),
     )
 }

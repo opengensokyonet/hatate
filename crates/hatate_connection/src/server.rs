@@ -45,6 +45,24 @@ pub struct ReceivedRequest<S: SharedConnection> {
     pub response: ResponseSender<S>,
 }
 
+/// What the content of the request is: the tunnel of a CONNECT, which is not
+/// a message with a length ([RFC 9114 §4.4]), else a message, with the length
+/// its head announces.
+///
+/// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+pub(crate) fn request_content(head: &RequestHead) -> Content {
+    if *head.method() == Method::CONNECT {
+        Content::Tunnel
+    } else {
+        Content::Message {
+            announced: ContentLength::from_fields(head.fields())
+                .ok()
+                .flatten()
+                .map(ContentLength::get),
+        }
+    }
+}
+
 impl<S: SharedConnection> ReceivedRequest<S> {
     /// The request of a stream whose head was read.
     pub(crate) fn new(shared: S, parts: ReceivedRequestParts<S::Layer>) -> Self {
@@ -55,18 +73,7 @@ impl<S: SharedConnection> ReceivedRequest<S> {
             send,
             answered,
         } = parts;
-        // The content of a CONNECT is a tunnel, not a message with a length
-        // (RFC 9114 §4.4).
-        let content = if *head.method() == Method::CONNECT {
-            Content::Tunnel
-        } else {
-            Content::Message {
-                announced: ContentLength::from_fields(head.fields())
-                    .ok()
-                    .flatten()
-                    .map(ContentLength::get),
-            }
-        };
+        let content = request_content(&head);
         Self {
             id,
             head,

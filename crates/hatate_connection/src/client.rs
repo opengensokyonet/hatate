@@ -238,7 +238,7 @@ impl<S: SharedConnection> ResponseReceiver<S> {
 ///
 /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
-fn response_content(method: &Method, head: &ResponseHead) -> Content {
+pub(crate) fn response_content(method: &Method, head: &ResponseHead) -> Content {
     let status = head.status();
     if *method == Method::CONNECT && status.class() == StatusClass::Successful {
         return Content::Tunnel;

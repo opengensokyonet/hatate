@@ -21,11 +21,13 @@ mod composition;
 pub mod error;
 mod handle;
 mod head;
+mod headers;
 mod message;
 mod peer;
 mod qpack_table;
 pub mod quic;
 mod request;
+mod request_reader;
 mod response_head;
 mod server;
 mod session;
@@ -39,6 +41,14 @@ pub use body::{BodyReadError, BodyReader, BodyWriteError, BodyWriter};
 pub use client::{ReceiveResponseError, ReceivedResponse, ResponseReceiver, SentRequest};
 pub use composition::ConnectionDriver;
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, SendRequestError};
+pub use headers::{
+    Headers, HeadersKind, PseudoHeaders, RequestHeadFromHeadersError, RequestPseudoHeaders,
+    ResponsePseudoHeaders, WrongPseudoHeadersError,
+};
+pub use request_reader::{
+    Data, DataPayload, ReadRequestStreamError, ReceivedRequestFrame, RequestStreamFrame,
+    RequestStreamReader,
+};
 pub use response_head::{
     FinalResponseHead, FinalResponseHeadError, FinalStatus, InformationalStatus,
     InterimResponseHead, InterimResponseHeadError,

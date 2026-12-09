@@ -1,0 +1,368 @@
+//! The head of a message as a request stream's wrapper gives and takes it:
+//! the pseudo-header fields, typed by where they stand, and the other fields
+//! ([RFC 9114 §4.3]).
+//!
+//! A [`Headers`] is what one HEADERS frame holds: the head of a request, an
+//! informational or the final response, or the trailers of a message. What
+//! [`RequestStreamReader`](crate::RequestStreamReader) gives has been checked
+//! against the rules of [RFC 9114 §4.2], [RFC 9114 §4.3] and [RFC 9114
+//! §4.1.2] that a single field section can break, so converting it into the
+//! head of `iku_semantics` only moves its parts. A `Headers` that is made by
+//! hand can break them, and the conversions into the heads report the rules
+//! that the types of `iku_semantics` check.
+//!
+//! [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
+//! [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
+//! [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
+use iku_semantics::{
+    field::FieldSection,
+    head::{RequestHead, RequestHeadError, ResponseHead},
+    host::{HostField, HostFieldError},
+    method::Method,
+    protocol::Protocol,
+    status::StatusCode,
+    target::{AsteriskTarget, MissingAuthorityError, RequestTarget, TargetUri},
+};
+use iku_uri::{Authority, PathAndQuery, Scheme};
+use snafu::Snafu;
+
+/// The content of one HEADERS frame: its pseudo-header fields, and the fields
+/// after them ([RFC 9114 §4.1], [RFC 9114 §4.3]).
+///
+/// The names of the fields are lowercase ([RFC 9114 §4.2]), and a field that
+/// is connection-specific is not among them, except `te` with the only value
+/// `trailers` in a request.
+///
+/// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+/// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
+/// [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Headers {
+    /// The pseudo-header fields, by the kind of message the frame is the
+    /// head or the trailers of.
+    pub pseudo: PseudoHeaders,
+    /// The fields after the pseudo-header fields.
+    pub fields: FieldSection,
+}
+
+/// The pseudo-header fields of a HEADERS frame, which the frame has by the
+/// kind of message it belongs to ([RFC 9114 §4.3]).
+///
+/// [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PseudoHeaders {
+    /// The head of a request ([RFC 9114 §4.3.1]).
+    ///
+    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+    Request(RequestPseudoHeaders),
+    /// The head of a response, an informational one or the final one
+    /// ([RFC 9114 §4.3.2]).
+    ///
+    /// [RFC 9114 §4.3.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2
+    Response(ResponsePseudoHeaders),
+    /// Trailers, which have no pseudo-header field ([RFC 9114 §4.1],
+    /// [RFC 9114 §4.3]).
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    /// [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
+    Trailers,
+}
+
+/// The pseudo-header fields of the head of a request ([RFC 9114 §4.3.1]),
+/// by the form of the request.
+///
+/// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestPseudoHeaders {
+    /// A request for a resource: `:method`, `:scheme`, `:authority` and
+    /// `:path` ([RFC 9114 §4.3.1]). The method is not CONNECT, and not
+    /// OPTIONS with the path `*`.
+    ///
+    /// Without `:authority` the fields have a Host field, which gives the
+    /// authority ([RFC 9114 §4.3.1]).
+    ///
+    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+    Standard {
+        /// `:method`.
+        method: Method,
+        /// `:scheme`.
+        scheme: Scheme,
+        /// `:authority`.
+        authority: Option<Authority>,
+        /// `:path`, which holds the query.
+        path: PathAndQuery,
+    },
+    /// An OPTIONS request for the server as a whole, whose `:path` is `*`
+    /// ([RFC 9114 §4.3.1]); `PathAndQuery` cannot hold `*`, so this form has
+    /// no path. `:method` is OPTIONS.
+    ///
+    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+    Asterisk {
+        /// `:scheme`.
+        scheme: Scheme,
+        /// `:authority`.
+        authority: Option<Authority>,
+    },
+    /// A CONNECT request, which has only `:method` (CONNECT) and
+    /// `:authority`, the host and the port of the tunnel ([RFC 9114 §4.4]).
+    ///
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+    Connect {
+        /// `:authority`, which has a port.
+        authority: Authority,
+    },
+    /// A CONNECT request with `:protocol`: an extended CONNECT, whose
+    /// `:method` is CONNECT ([RFC 9220 §3], [RFC 8441 §4]).
+    ///
+    /// [RFC 8441 §4]: https://www.rfc-editor.org/rfc/rfc8441.html#section-4
+    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+    ExtendedConnect {
+        /// `:protocol`.
+        protocol: Protocol,
+        /// `:scheme`.
+        scheme: Scheme,
+        /// `:authority`.
+        authority: Option<Authority>,
+        /// `:path`, which holds the query.
+        path: PathAndQuery,
+    },
+}
+
+/// The pseudo-header fields of the head of a response ([RFC 9114 §4.3.2]).
+///
+/// [RFC 9114 §4.3.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponsePseudoHeaders {
+    /// `:status`.
+    pub status: StatusCode,
+}
+
+/// What a HEADERS frame is the head or the trailers of, by its pseudo-header
+/// fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeadersKind {
+    /// The head of a request.
+    Request,
+    /// The head of a response.
+    Response,
+    /// The trailers of a message.
+    Trailers,
+}
+
+impl PseudoHeaders {
+    /// What the frame these are the pseudo-header fields of is.
+    pub const fn kind(&self) -> HeadersKind {
+        match self {
+            Self::Request(_) => HeadersKind::Request,
+            Self::Response(_) => HeadersKind::Response,
+            Self::Trailers => HeadersKind::Trailers,
+        }
+    }
+}
+
+/// Headers of one kind cannot be the head of another: a response head from
+/// headers of a request, say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("the headers are those of {found:?}, not of {expected:?}"))]
+pub struct WrongPseudoHeadersError {
+    /// What the conversion makes the head of.
+    pub expected: HeadersKind,
+    /// What the headers are.
+    pub found: HeadersKind,
+}
+
+/// Headers cannot be made into the head of a request.
+#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum RequestHeadFromHeadersError {
+    /// The headers are not those of a request.
+    #[snafu(transparent)]
+    WrongPseudoHeaders {
+        /// What they are.
+        source: WrongPseudoHeadersError,
+    },
+    /// The headers have no `:authority`, and the Host field is repeated or is
+    /// not an authority ([RFC 9114 §4.3.1], [RFC 9110 §7.2]).
+    ///
+    /// [RFC 9110 §7.2]: https://www.rfc-editor.org/rfc/rfc9110.html#section-7.2
+    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+    #[snafu(display("the Host field is not valid"))]
+    InvalidHost {
+        /// What is wrong with it.
+        source: HostFieldError,
+    },
+    /// The scheme requires an authority, and the headers have neither
+    /// `:authority` nor a Host field with one ([RFC 9114 §4.3.1]).
+    ///
+    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+    #[snafu(display("the request has no authority, and its scheme needs one"))]
+    SchemeWithoutAuthority {
+        /// The rule of the target.
+        source: MissingAuthorityError,
+    },
+    /// The method, the target and the protocol of the request do not agree
+    /// ([RFC 9110 §7.1], [RFC 8441 §4]).
+    ///
+    /// [RFC 8441 §4]: https://www.rfc-editor.org/rfc/rfc8441.html#section-4
+    /// [RFC 9110 §7.1]: https://www.rfc-editor.org/rfc/rfc9110.html#section-7.1
+    #[snafu(display("the method, target and protocol of the request do not agree"))]
+    InconsistentRequest {
+        /// The rule that they break.
+        source: RequestHeadError,
+    },
+}
+
+/// The authority of a request that has `:authority`, or else the one its Host
+/// field gives.
+fn authority_of(
+    authority: Option<Authority>,
+    fields: &FieldSection,
+) -> Result<Option<Authority>, RequestHeadFromHeadersError> {
+    if authority.is_some() {
+        return Ok(authority);
+    }
+    let host = HostField::from_fields(fields)
+        .map_err(|source| RequestHeadFromHeadersError::InvalidHost { source })?;
+    Ok(host.and_then(|host| host.authority().cloned()))
+}
+
+impl TryFrom<Headers> for RequestHead {
+    type Error = RequestHeadFromHeadersError;
+
+    /// The head of a request from the headers of one: its pseudo-header
+    /// fields become the method, the target and the protocol, and its fields
+    /// stay as they are. The rules of §4.2 and §4.3 are not checked again;
+    /// what the types of `iku_semantics` check is.
+    ///
+    /// # Errors
+    ///
+    /// [`RequestHeadFromHeadersError`].
+    fn try_from(headers: Headers) -> Result<Self, Self::Error> {
+        let Headers { pseudo, fields } = headers;
+        let PseudoHeaders::Request(request) = pseudo else {
+            return Err(WrongPseudoHeadersError {
+                expected: HeadersKind::Request,
+                found: pseudo.kind(),
+            }
+            .into());
+        };
+        let (method, target, protocol) = match request {
+            RequestPseudoHeaders::Standard {
+                method,
+                scheme,
+                authority,
+                path,
+            } => {
+                let authority = authority_of(authority, &fields)?;
+                let target = TargetUri::new(scheme, authority, path).map_err(|source| {
+                    RequestHeadFromHeadersError::SchemeWithoutAuthority { source }
+                })?;
+                (method, RequestTarget::Uri(target), None)
+            }
+            RequestPseudoHeaders::Asterisk { scheme, authority } => {
+                let authority = authority_of(authority, &fields)?;
+                let target = AsteriskTarget::new(scheme, authority).map_err(|source| {
+                    RequestHeadFromHeadersError::SchemeWithoutAuthority { source }
+                })?;
+                (Method::OPTIONS, RequestTarget::Asterisk(target), None)
+            }
+            RequestPseudoHeaders::Connect { authority } => {
+                (Method::CONNECT, RequestTarget::Authority(authority), None)
+            }
+            RequestPseudoHeaders::ExtendedConnect {
+                protocol,
+                scheme,
+                authority,
+                path,
+            } => {
+                let authority = authority_of(authority, &fields)?;
+                let target = TargetUri::new(scheme, authority, path).map_err(|source| {
+                    RequestHeadFromHeadersError::SchemeWithoutAuthority { source }
+                })?;
+                (Method::CONNECT, RequestTarget::Uri(target), Some(protocol))
+            }
+        };
+        RequestHead::new(method, target, protocol, fields)
+            .map_err(|source| RequestHeadFromHeadersError::InconsistentRequest { source })
+    }
+}
+
+impl TryFrom<Headers> for ResponseHead {
+    type Error = WrongPseudoHeadersError;
+
+    /// The head of a response from the headers of one: `:status` and the
+    /// fields.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongPseudoHeadersError`] for headers that are not those of a
+    /// response.
+    fn try_from(headers: Headers) -> Result<Self, Self::Error> {
+        match headers.pseudo {
+            PseudoHeaders::Response(ResponsePseudoHeaders { status }) => {
+                Ok(Self::new(status, headers.fields))
+            }
+            other => Err(WrongPseudoHeadersError {
+                expected: HeadersKind::Response,
+                found: other.kind(),
+            }),
+        }
+    }
+}
+
+/// The headers of a request head that was read: the checks of its rules are
+/// those that made the head.
+pub(crate) fn request_headers(head: RequestHead) -> Headers {
+    let (method, target, protocol, fields) = head.into_parts();
+    let request = match (target, protocol) {
+        (RequestTarget::Authority(authority), _) => RequestPseudoHeaders::Connect { authority },
+        (RequestTarget::Asterisk(target), _) => {
+            let (scheme, authority) = target.into_parts();
+            RequestPseudoHeaders::Asterisk { scheme, authority }
+        }
+        (RequestTarget::Uri(target), Some(protocol)) => {
+            let (scheme, authority, path) = target.into_parts();
+            RequestPseudoHeaders::ExtendedConnect {
+                protocol,
+                scheme,
+                authority,
+                path,
+            }
+        }
+        (RequestTarget::Uri(target), None) => {
+            let (scheme, authority, path) = target.into_parts();
+            RequestPseudoHeaders::Standard {
+                method,
+                scheme,
+                authority,
+                path,
+            }
+        }
+    };
+    Headers {
+        pseudo: PseudoHeaders::Request(request),
+        fields,
+    }
+}
+
+/// The headers of a response head that was read.
+pub(crate) fn response_headers(head: ResponseHead) -> Headers {
+    let (status, fields) = head.into_parts();
+    Headers {
+        pseudo: PseudoHeaders::Response(ResponsePseudoHeaders { status }),
+        fields,
+    }
+}
+
+/// The headers of a trailer section that was read.
+pub(crate) const fn trailer_headers(fields: FieldSection) -> Headers {
+    Headers {
+        pseudo: PseudoHeaders::Trailers,
+        fields,
+    }
+}
+
+#[cfg(test)]
+mod tests;

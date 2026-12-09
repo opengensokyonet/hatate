@@ -43,9 +43,13 @@ use iku_semantics::target::MissingAuthorityError;
 use iku_uri::{AuthorityError, PathAndQueryError, SchemeError};
 use snafu::Snafu;
 
-pub(crate) use request::{decode_request_head, encode_request_head};
-pub(crate) use response::{decode_response_head, encode_response_head};
-pub(crate) use trailers::{decode_trailers, encode_trailers};
+pub(crate) use request::{
+    decode_request_head, decode_request_head_after_prefix, encode_request_head,
+};
+pub(crate) use response::{
+    decode_response_head, decode_response_head_after_prefix, encode_response_head,
+};
+pub(crate) use trailers::{decode_trailers, decode_trailers_after_prefix, encode_trailers};
 
 /// A field section read against the dynamic table, as the head or the
 /// trailers of a message: its value if the table has the entries the section
@@ -361,5 +365,29 @@ pub(crate) enum MalformedError {
     InvalidStatus {
         /// What is wrong with it.
         source: ParseStatusCodeError,
+    },
+    /// A response has the status 101, which HTTP/3 does not have
+    /// (RFC 9114 §4.5).
+    #[snafu(display("HTTP/3 has no 101 response"))]
+    SwitchingProtocols,
+    /// A request has `:protocol`, and this endpoint did not send
+    /// SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441 §3, §4, RFC 9220 §3).
+    #[snafu(display("the request has :protocol, and extended CONNECT is not enabled"))]
+    ProtocolNotEnabled,
+    /// The field section is larger than this endpoint takes, counting 32
+    /// octets for each field line, or its payload is longer than the
+    /// payloads this endpoint reads (RFC 9114 §4.2.2, §10.5.1).
+    #[snafu(display("the field section is larger than allowed"))]
+    FieldSectionTooLarge,
+    /// The DATA frames carry another number of octets than the Content-Length
+    /// field of the message says (RFC 9114 §4.1.2). `received` counts, when
+    /// the frames carry more than announced, the whole of the frame that went
+    /// over.
+    #[snafu(display("the content has {received} octets, and its Content-Length says {announced}"))]
+    ContentLengthMismatch {
+        /// The length the field gives.
+        announced: u64,
+        /// The octets the DATA frames carry.
+        received: u64,
     },
 }

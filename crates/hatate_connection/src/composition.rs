@@ -8,6 +8,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
+use hatate_qpack::section::SectionPrefix;
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 
 use nitori_driver::{
@@ -390,6 +391,39 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             tables.poll_decode(closing, cx, stream, decode)
         })
         .map(Ok)
+    }
+
+    /// Whether the dynamic table has the insertions that the section of the
+    /// request stream `stream` with the prefix `prefix` requires: see
+    /// [`QpackTables::poll_section_ready`]. A task waits for it without the
+    /// rest of the section.
+    ///
+    /// # Errors
+    ///
+    /// How the connection ended, if it did.
+    pub(crate) fn poll_section_ready(
+        &mut self,
+        cx: &Context<'_>,
+        stream: StreamId,
+        prefix: SectionPrefix,
+    ) -> Poll<Result<Result<(), DecodeFailure>, ConnectionEnd>> {
+        if let Some(end) = &self.end {
+            return Poll::Ready(Err(end.clone()));
+        }
+        self.enter(|view| {
+            let list_pat![tables, _] = view.into_fields::<List![QpackTables, Closing]>();
+            tables.poll_section_ready(cx, stream, prefix)
+        })
+        .map(Ok)
+    }
+
+    /// How many streams are blocked on the dynamic table now.
+    #[cfg(test)]
+    pub(crate) fn blocked_streams(&mut self) -> usize {
+        self.enter(|view| {
+            let list_pat![tables, _] = view.into_fields::<List![QpackTables, Closing]>();
+            tables.blocked_streams()
+        })
     }
 
     /// Tells the peer's encoder that the application stopped reading the

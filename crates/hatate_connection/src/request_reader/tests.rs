@@ -1,0 +1,325 @@
+//! The reader of a request stream on in-memory streams of a real
+//! connection: the peer is played by the test.
+use alloc::{boxed::Box, rc::Rc, vec, vec::Vec};
+use core::{
+    cell::RefCell,
+    future::Future,
+    num::NonZeroUsize,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
+
+use bytes::{Buf, Bytes};
+use hatate_wire::{
+    Role,
+    error_code::{ErrorCode, ErrorCodeOf},
+};
+use iku_semantics::{field::FieldName, method::Method, protocol::Protocol, status::StatusCode};
+use nitori_call::OnReceiver;
+use nitori_io::ReadChunkHostExt as _;
+use sakuya_var_int::VarInt;
+
+use super::*;
+use crate::codeless::StoppedOnDrop;
+use crate::{
+    ConnectionDriver, PseudoHeaders, RequestPseudoHeaders, SharedConnectionDriver,
+    codeless::CodelessReceiveStream,
+    error::{ConnectionEnd, ConnectionError},
+    head::test_support::section,
+    peer::Parts,
+    quic::ReceiveStream as _,
+    test_support::{
+        MemoryBidirectionalStream, MemoryLayer, MemoryReceiveStream, MemorySendStream,
+        memory_layers,
+    },
+};
+
+type Shared = Rc<RefCell<ConnectionDriver<MemoryLayer>>>;
+type Reader = RequestStreamReader<Shared>;
+
+/// The streams the peer has opened to the connection, which are read for as
+/// long as the test lasts.
+struct Peer {
+    encoder: MemorySendStream,
+    _control: MemorySendStream,
+}
+
+/// A server connection whose peer is played by the test, and the readers
+/// on the request streams the peer opens.
+struct Rig {
+    shared: Shared,
+    driver: SharedConnectionDriver<Shared>,
+    end: Option<ConnectionEnd>,
+    own: MemoryLayer,
+    peer: MemoryLayer,
+}
+
+/// A request stream the peer opened: its sending end, which the test writes,
+/// and its receiving end, which the reader reads.
+struct Opened {
+    peer_send: MemorySendStream,
+    receive: MemoryReceiveStream,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let (client, server) = memory_layers();
+        let shared = Rc::new(RefCell::new(ConnectionDriver::new(
+            server.clone(),
+            Role::Server,
+        )));
+        Self {
+            driver: SharedConnectionDriver::new(shared.clone()),
+            shared,
+            end: None,
+            own: server,
+            peer: client,
+        }
+    }
+
+    /// Polls the connection until nothing changes any more.
+    fn settle(&mut self) {
+        for _ in 0..30 {
+            if self.end.is_some() {
+                return;
+            }
+            if let Poll::Ready(end) =
+                Pin::new(&mut self.driver).poll(&mut Context::from_waker(Waker::noop()))
+            {
+                self.end = Some(end);
+            }
+        }
+    }
+
+    /// The code the connection closed its layer with, if it did.
+    fn closed_with(&self) -> Option<ErrorCode> {
+        self.own.closed().map(|(by_this_end, code)| {
+            assert!(by_this_end, "the connection closed it, not the peer");
+            code
+        })
+    }
+
+    /// Opens the control stream and the QPACK encoder stream as the peer.
+    fn open_peer(&self) -> Peer {
+        let control = self.peer.open_unidirectional();
+        control.write(&[0x00, 0x04, 0x00]);
+        let encoder = self.peer.open_unidirectional();
+        encoder.write(&[0x02]);
+        Peer {
+            encoder,
+            _control: control,
+        }
+    }
+
+    /// The QPACK decoder stream of the connection, which the peer reads.
+    fn decoder_stream(&mut self) -> MemoryReceiveStream {
+        self.settle();
+        let control = self.peer.accept_unidirectional().expect("control");
+        let encoder = self.peer.accept_unidirectional().expect("encoder");
+        let decoder = self.peer.accept_unidirectional().expect("decoder");
+        // They are read for as long as the test lasts.
+        core::mem::forget((control, encoder));
+        decoder
+    }
+
+    /// Opens a request stream as the peer, with `bytes` written to it, and
+    /// takes the receiving end: it is not for the connection to dispatch.
+    fn open(&self, bytes: &[u8]) -> Opened {
+        let stream = self.peer.open_bidirectional();
+        stream.send.write(bytes);
+        let MemoryBidirectionalStream { receive, .. } = self
+            .own
+            .accept_bidirectional()
+            .expect("the stream is opened");
+        Opened {
+            peer_send: stream.send,
+            receive,
+        }
+    }
+
+    /// A reader of an endpoint in `role` on a request stream the peer
+    /// opened.
+    fn reader(&mut self, role: Role, opened: Opened) -> (Reader, MemorySendStream) {
+        let Opened { peer_send, receive } = opened;
+        let id = receive.stream_id();
+        let on_drop = Reader::stop_on_drop(role);
+        let io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), on_drop);
+        let mut start = Box::pin(RequestFrames::<MemoryLayer>::read::<OnReceiver, _>(
+            io, role,
+        ));
+        let frames = loop {
+            self.settle();
+            if let Poll::Ready(read) = poll(&mut start) {
+                break read.expect("the head is read").expect("a first frame");
+            }
+        };
+        drop(start);
+        (
+            Reader::new(self.shared.clone(), id, role, frames, None),
+            peer_send,
+        )
+    }
+
+    /// A reader of `role` on a stream with `bytes` written to it.
+    fn reader_on(&mut self, role: Role, bytes: &[u8]) -> (Reader, MemorySendStream) {
+        let opened = self.open(bytes);
+        self.reader(role, opened)
+    }
+
+    /// Runs `future` until it completes, with the connection polled in
+    /// between.
+    fn run<F: Future>(&mut self, future: F) -> F::Output {
+        let mut future = Box::pin(future);
+        for _ in 0..20 {
+            self.settle();
+            if let Poll::Ready(output) = poll(&mut future) {
+                return output;
+            }
+        }
+        panic!("the future is stuck");
+    }
+
+    /// Whether `future` is still waiting after the connection and it were
+    /// polled a few times.
+    fn waits<F: Future + Unpin>(&mut self, future: &mut F) -> bool {
+        for _ in 0..5 {
+            self.settle();
+            if poll(future).is_ready() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn blocked_streams(&self) -> usize {
+        self.shared.borrow_mut().blocked_streams()
+    }
+}
+
+fn poll<F: Future + Unpin + ?Sized>(future: &mut F) -> Poll<F::Output> {
+    Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// What a frame is, with the payload of a DATA frame read.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    Headers(Headers),
+    Data(Vec<u8>),
+    End,
+}
+
+/// Reads the next frame, a DATA frame to its end.
+async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadRequestStreamError> {
+    match reader.next_frame().await? {
+        Some(RequestStreamFrame::Headers(headers)) => Ok(Seen::Headers(headers)),
+        Some(RequestStreamFrame::Data(Data(mut payload))) => {
+            let mut data = Vec::new();
+            while let Some(segment) = payload
+                .read_chunk_unpin(NonZeroUsize::new(64).unwrap())
+                .await
+                .expect("the payload is read")
+            {
+                let mut chunk = segment.chunk;
+                data.extend(chunk.copy_to_bytes(chunk.remaining()));
+            }
+            Ok(Seen::Data(data))
+        }
+        None => Ok(Seen::End),
+    }
+}
+
+/// A frame of type `ty` whose payload is `payload`, shorter than 16384
+/// octets.
+fn frame(ty: u8, payload: &[u8]) -> Vec<u8> {
+    let length = u16::try_from(payload.len()).unwrap();
+    let mut bytes = vec![ty];
+    if length < 64 {
+        bytes.push(u8::try_from(length).unwrap());
+    } else {
+        bytes.push(0x40 | u8::try_from(length >> 8).unwrap());
+        bytes.push(u8::try_from(length & 0xff).unwrap());
+    }
+    bytes.extend(payload);
+    bytes
+}
+
+fn headers_frame(payload: &[u8]) -> Vec<u8> {
+    frame(0x01, payload)
+}
+
+fn data_frame(payload: &[u8]) -> Vec<u8> {
+    frame(0x00, payload)
+}
+
+/// The head of `GET https://example.com/` in a HEADERS frame, with a prefix
+/// that needs no dynamic table.
+fn get() -> Vec<u8> {
+    let mut payload = vec![0x00, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x0b];
+    payload.extend(b"example.com");
+    headers_frame(&payload)
+}
+
+/// A request head of the literal lines `lines`, in a HEADERS frame.
+fn request_with(lines: &[(&str, &str)]) -> Vec<u8> {
+    let mut all = vec![
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/"),
+    ];
+    all.extend_from_slice(lines);
+    headers_frame(&section(&all))
+}
+
+/// A response head with the status `status`, and the fields `lines`.
+fn response(status: &str, lines: &[(&str, &str)]) -> Vec<u8> {
+    let mut all = vec![(":status", status)];
+    all.extend_from_slice(lines);
+    headers_frame(&section(&all))
+}
+
+/// The trailers `lines`.
+fn trailers(lines: &[(&str, &str)]) -> Vec<u8> {
+    headers_frame(&section(lines))
+}
+
+fn expect_request(seen: Seen) -> (Method, Vec<u8>) {
+    let Seen::Headers(Headers {
+        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard { method, path, .. }),
+        ..
+    }) = seen
+    else {
+        panic!("not a request head: {seen:?}");
+    };
+    (method, path.as_bytes().to_vec())
+}
+
+const CAPACITY_220: [u8; 3] = [0x3f, 0xbd, 0x01];
+
+/// Insert With Name Reference to the static name of index `index`.
+fn insert_with_static_name(index: u8, value: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0xc0 | index, u8::try_from(value.len()).unwrap()];
+    bytes.extend(value);
+    bytes
+}
+
+/// The capacity 220 and the entries `:authority: www.example.com` and `:path:
+/// /sample/path` (RFC 9204 Appendix B.2).
+fn authority_and_path() -> Vec<u8> {
+    [
+        CAPACITY_220.to_vec(),
+        insert_with_static_name(0, b"www.example.com"),
+        insert_with_static_name(1, b"/sample/path"),
+    ]
+    .concat()
+}
+
+/// The payload of `GET https://www.example.com/sample/path` as the entries
+/// of [`authority_and_path`] give two of its lines: the Required Insert
+/// Count is 2.
+const DYNAMIC_GET: [u8; 6] = [0x03, 0x00, 0xd1, 0xd7, 0x81, 0x80];
+
+mod checks;
+mod frames;
+mod table;
+mod waiting;

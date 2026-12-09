@@ -280,7 +280,7 @@ pub(crate) fn maximum_section_size() -> usize {
 
 /// The longest payload of a HEADERS frame this endpoint reads, as the
 /// payloads of frames count it.
-fn maximum_payload_length() -> u64 {
+pub(crate) fn maximum_payload_length() -> u64 {
     u64::from(crate::MAXIMUM_FIELD_SECTION_PAYLOAD)
 }
 

@@ -25,7 +25,11 @@ mod instructions;
 use alloc::vec::Vec;
 use core::task::{Context, Poll};
 
-use hatate_qpack::{encoder_instruction::EncoderInstruction, section::DynamicTable as _};
+use bytes::Bytes;
+use hatate_qpack::{
+    encoder_instruction::EncoderInstruction,
+    section::{DynamicTable as _, SectionPrefix, SectionStatus, read_section},
+};
 use nitori_driver::id::Numbered;
 
 use blocked::{BlockedStreams, TooManyBlockedStreamsError};
@@ -177,6 +181,46 @@ impl QpackTables {
         }
     }
 
+    /// Whether the table has received the insertions the section of `stream`
+    /// whose prefix is `prefix` requires, which is learned from the prefix
+    /// alone ([RFC 9204 §2.1.2], [RFC 9204 §4.5.1.1]).
+    ///
+    /// If it has not, the stream is registered as blocked with the waker of
+    /// `cx`, and the result is `Pending`; it is called again when the waker
+    /// is woken. The section is not read, and so not acknowledged: that is
+    /// [`poll_decode`](Self::poll_decode).
+    ///
+    /// [RFC 9204 §2.1.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2
+    /// [RFC 9204 §4.5.1.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1.1
+    pub(crate) fn poll_section_ready(
+        &mut self,
+        cx: &Context<'_>,
+        stream: StreamId,
+        prefix: SectionPrefix,
+    ) -> Poll<Result<(), DecodeFailure>> {
+        match read_section::<_, Vec<u8>, _>(prefix, Bytes::new(), &self.decoder, 0, 0) {
+            Ok(SectionStatus::Ready(_)) => {
+                self.blocked.unblock(stream);
+                Poll::Ready(Ok(()))
+            }
+            Ok(SectionStatus::Blocked {
+                required_insert_count,
+            }) => match self
+                .blocked
+                .block(stream, required_insert_count, cx.waker())
+            {
+                Ok(()) => Poll::Pending,
+                Err(TooManyBlockedStreamsError { maximum }) => Poll::Ready(Err(
+                    DecodeFailure::Connection(ConnectionError::TooManyBlockedStreams { maximum }),
+                )),
+            },
+            Err(source) => {
+                self.blocked.unblock(stream);
+                Poll::Ready(Err(DecodeHeadError::Prefix { source }.into()))
+            }
+        }
+    }
+
     /// The section of `stream` was read: it is not blocked, and it is
     /// acknowledged if it required insertions. That the instruction queue is
     /// full fails the connection, in `closing`.
@@ -224,6 +268,12 @@ impl QpackTables {
         self.instructions.finish_write();
     }
 
+    /// How many streams are blocked now.
+    #[cfg(test)]
+    pub(crate) fn blocked_streams(&self) -> usize {
+        self.blocked.len()
+    }
+
     /// Wakes the streams that wait for the table, for the connection ended.
     pub(crate) fn wake_blocked(&mut self) {
         self.blocked.wake_all();
@@ -235,10 +285,11 @@ mod tests {
     use alloc::vec;
     use core::task::Waker;
 
+    use hatate_qpack::integer::{PrefixedField, PrefixedInt};
     use hatate_wire::error_code::ErrorCode;
     use sakuya_var_int::VarInt;
 
-    use super::*;
+    use super::{decoder::TableEntry, *};
     use crate::{head::MalformedError, state::CloseReason};
 
     fn stream(number: u32) -> StreamId {
@@ -348,6 +399,110 @@ mod tests {
             |_| -> Result<Decoded<()>, _> { Err(DecodeHeadError::TooLarge) },
         );
         assert!(matches!(read, Poll::Ready(Err(DecodeFailure::TooLarge))));
+    }
+
+    /// The prefix of a section that needs `required` insertions, with a Base
+    /// at its Required Insert Count: the Encoded Insert Count is 0 for none,
+    /// else `required` + 1 while the table holds at most `required` entries
+    /// of those the capacity gives.
+    fn prefix(encoded_insert_count: u16) -> SectionPrefix {
+        SectionPrefix::new(
+            PrefixedField::shortest(PrefixedInt::from(encoded_insert_count)),
+            false,
+            PrefixedField::shortest(PrefixedInt::from(0_u8)),
+        )
+        .unwrap()
+    }
+
+    fn insert_entry(tables: &mut QpackTables) {
+        tables.decoder.set_capacity(220).unwrap();
+        tables
+            .decoder
+            .insert(TableEntry::new(
+                Bytes::from_static(b"x-t"),
+                Bytes::from_static(b"v"),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_section_that_needs_no_insertions_is_ready_and_leaves_no_instruction() {
+        let mut tables = QpackTables::new();
+        let cx = Context::from_waker(Waker::noop());
+        let stream = stream(1);
+        assert!(matches!(
+            tables.poll_section_ready(&cx, stream, prefix(0)),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(tables.blocked_streams(), 0);
+        // Nothing is acknowledged: the section is not read yet.
+        assert_eq!(tables.poll_instruction_octets(&cx), Poll::Pending);
+    }
+
+    #[test]
+    fn a_section_that_needs_insertions_the_table_lacks_waits_until_they_arrive() {
+        let mut tables = QpackTables::new();
+        let cx = Context::from_waker(Waker::noop());
+        // Encoded Insert Count 2: a Required Insert Count of 1.
+        assert!(
+            tables
+                .poll_section_ready(&cx, stream(1), prefix(2))
+                .is_pending()
+        );
+        assert_eq!(tables.blocked_streams(), 1);
+        // The same stream, polled again, is the same blocked stream.
+        assert!(
+            tables
+                .poll_section_ready(&cx, stream(1), prefix(2))
+                .is_pending()
+        );
+        assert_eq!(tables.blocked_streams(), 1);
+        insert_entry(&mut tables);
+        assert!(matches!(
+            tables.poll_section_ready(&cx, stream(1), prefix(2)),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(tables.blocked_streams(), 0, "it is not blocked any more");
+        // Being ready is no acknowledgment: that is for the section read.
+        assert_eq!(tables.poll_instruction_octets(&cx), Poll::Ready(vec![0x01]));
+    }
+
+    #[test]
+    fn a_prefix_that_no_table_gives_fails_the_connection_and_blocks_nothing() {
+        let mut tables = QpackTables::new();
+        let cx = Context::from_waker(Waker::noop());
+        // Over twice the number of entries the maximum capacity holds.
+        let read = tables.poll_section_ready(&cx, stream(1), prefix(300));
+        let Poll::Ready(Err(DecodeFailure::Connection(error))) = read else {
+            panic!("the connection fails");
+        };
+        assert!(matches!(
+            error,
+            ConnectionError::FieldSectionDecompression { .. }
+        ));
+        assert_eq!(tables.blocked_streams(), 0);
+    }
+
+    #[test]
+    fn a_prefix_beyond_the_blocked_streams_the_setting_allows_fails_the_connection() {
+        let mut tables = QpackTables::new();
+        let cx = Context::from_waker(Waker::noop());
+        let maximum = u32::try_from(crate::MAXIMUM_BLOCKED_STREAMS.get()).unwrap();
+        for number in 0..maximum {
+            assert!(
+                tables
+                    .poll_section_ready(&cx, stream(number), prefix(2))
+                    .is_pending()
+            );
+        }
+        let read = tables.poll_section_ready(&cx, stream(maximum), prefix(2));
+        let Poll::Ready(Err(DecodeFailure::Connection(error))) = read else {
+            panic!("the connection fails");
+        };
+        assert!(matches!(
+            error,
+            ConnectionError::TooManyBlockedStreams { .. }
+        ));
     }
 
     #[test]

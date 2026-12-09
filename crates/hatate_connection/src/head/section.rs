@@ -69,7 +69,7 @@ impl Pseudo {
 /// The values of the pseudo-header fields of a section, as the octets of the
 /// lines, not yet checked as the values that they are.
 #[derive(Debug, Default)]
-pub(super) struct PseudoHeaders {
+pub(super) struct PseudoFields {
     pub(super) method: Option<Bytes>,
     pub(super) scheme: Option<Bytes>,
     pub(super) authority: Option<Bytes>,
@@ -78,7 +78,7 @@ pub(super) struct PseudoHeaders {
     pub(super) status: Option<Bytes>,
 }
 
-impl PseudoHeaders {
+impl PseudoFields {
     fn slot(&mut self, pseudo: Pseudo) -> &mut Option<Bytes> {
         match pseudo {
             Pseudo::Method => &mut self.method,
@@ -95,12 +95,22 @@ impl PseudoHeaders {
 /// in its order.
 #[derive(Debug)]
 pub(super) struct Section {
-    pub(super) pseudo: PseudoHeaders,
+    pub(super) pseudo: PseudoFields,
     pub(super) fields: FieldSection,
 }
 
-/// Reads the field section `payload`, which is a whole HEADERS frame
-/// payload, against `table`, and sorts its lines.
+/// Reads the prefix of the field section `payload`, which is a whole HEADERS
+/// frame payload, and leaves the lines in it.
+pub(super) fn read_prefix(payload: &mut Bytes) -> Result<SectionPrefix, DecodeHeadError> {
+    payload
+        .sync_decode_unpin::<SectionPrefix>()
+        .context(PrefixReadSnafu)
+}
+
+/// Reads the field section whose `prefix` was read already, as a reader of a
+/// stream does to learn what the section waits for before it reads more, and
+/// whose lines are `lines`, which is the rest of a HEADERS frame payload,
+/// against `table`; and sorts its lines.
 ///
 /// The whole section is read, also after a line breaks a rule of HTTP, so
 /// that a failure of QPACK further on is the failure that is reported: it is
@@ -109,35 +119,28 @@ pub(super) struct Section {
 /// Required Insert Count that the decoder acknowledges. A section that needs
 /// entries the table has not received is [blocked](Decoded::Blocked), and no
 /// line of it is read.
-pub(super) fn read_section(
-    mut payload: Bytes,
+pub(super) fn read_section_after_prefix(
+    prefix: SectionPrefix,
+    lines: Bytes,
     maximum_size: usize,
     kind: MessageKind,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<Section>, DecodeHeadError> {
-    let prefix = payload
-        .sync_decode_unpin::<SectionPrefix>()
-        .context(PrefixReadSnafu)?;
-    let section = match read_qpack_section::<_, Vec<u8>, _>(
-        prefix,
-        payload,
-        table,
-        maximum_size,
-        maximum_size,
-    )
-    .context(PrefixSnafu)?
-    {
-        SectionStatus::Ready(section) => section,
-        SectionStatus::Blocked {
-            required_insert_count,
-        } => {
-            return Ok(Decoded::Blocked {
+    let section =
+        match read_qpack_section::<_, Vec<u8>, _>(prefix, lines, table, maximum_size, maximum_size)
+            .context(PrefixSnafu)?
+        {
+            SectionStatus::Ready(section) => section,
+            SectionStatus::Blocked {
                 required_insert_count,
-            });
-        }
-    };
+            } => {
+                return Ok(Decoded::Blocked {
+                    required_insert_count,
+                });
+            }
+        };
     let required_insert_count = section.required_insert_count;
-    let mut pseudo = PseudoHeaders::default();
+    let mut pseudo = PseudoFields::default();
     let mut fields = FieldSection::new();
     let mut malformed = None;
     let mut seen_field = false;
@@ -186,7 +189,7 @@ fn accept_line(
     field: Field<Bytes, Vec<u8>, Bytes>,
     kind: MessageKind,
     seen_field: &mut bool,
-    pseudo: &mut PseudoHeaders,
+    pseudo: &mut PseudoFields,
     fields: &mut FieldSection,
 ) -> Result<(), MalformedError> {
     let Field { name, value, .. } = field;
