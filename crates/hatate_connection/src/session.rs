@@ -1,7 +1,11 @@
 //! The calls of the connection node: accepting the peer's streams, opening
 //! this endpoint's own, and closing.
 use alloc::vec::Vec;
-use core::{future::poll_fn, task::Poll};
+use core::{
+    future::{Future, poll_fn},
+    pin::pin,
+    task::Poll,
+};
 
 use bytes::Bytes;
 use frunk_core::coproduct::CoprodInjector;
@@ -176,7 +180,11 @@ async fn run_local_streams<
         let list_pat![_, _, table, _] = view.needs();
         table.decoder.maximum_capacity()
     });
-    let mut control = open(host, SingleStreamKind::Control).await?;
+    let layer = host.with(|mut view| {
+        let list_pat![quic, _, _, _] = view.needs();
+        quic.layer.clone()
+    });
+    let mut control = open(&layer, SingleStreamKind::Control).await?;
     write_to(
         &mut control,
         SingleStreamKind::Control,
@@ -186,7 +194,7 @@ async fn run_local_streams<
         ),
     )
     .await?;
-    let mut encoder = open(host, SingleStreamKind::QpackEncoder).await?;
+    let mut encoder = open(&layer, SingleStreamKind::QpackEncoder).await?;
     write_to(
         &mut encoder,
         SingleStreamKind::QpackEncoder,
@@ -211,21 +219,14 @@ async fn run_local_streams<
 
 /// Opens the unidirectional stream of `kind`, or fails if the layer cannot:
 /// it has ended.
-async fn open<Y: QuicLayer + 'static, W>(
-    host: &mut impl LentAccess<Family = W>,
+async fn open<Y: QuicLayer>(
+    layer: &Y,
     kind: SingleStreamKind,
-) -> Result<Y::SendStream, ConnectionError>
-where
-    W: CallFamily<C = LocalStreams<Y>, K = Connection<Y>, Q: Composition<Priority = WakePriority>>,
-{
-    poll_fn(|cx| {
-        host.with(|mut view| {
-            let list_pat![quic, _, _, _] = view.needs();
-            quic.layer.poll_open_unidirectional(cx)
-        })
-    })
-    .await
-    .map_err(|_| ConnectionError::LocalStreamClosed { kind })
+) -> Result<Y::SendStream, ConnectionError> {
+    layer
+        .open_unidirectional()
+        .await
+        .map_err(|_| ConnectionError::LocalStreamClosed { kind })
 }
 
 #[export_needs]
@@ -297,14 +298,11 @@ async fn run_send_decoder_instructions<
     })
     .await;
     let kind = SingleStreamKind::QpackDecoder;
-    let mut stream = poll_fn(|cx| {
-        host.with(|mut view| {
-            let list_pat![quic, _, _, _] = view.needs();
-            quic.layer.poll_open_unidirectional(cx)
-        })
-    })
-    .await
-    .map_err(|_| ConnectionError::LocalStreamClosed { kind })?;
+    let layer = host.with(|mut view| {
+        let list_pat![quic, _, _, _] = view.needs();
+        quic.layer.clone()
+    });
+    let mut stream = open(&layer, kind).await?;
     write_to(
         &mut stream,
         kind,
@@ -352,28 +350,20 @@ pub(crate) async fn accept<
     host: &mut impl LentAccess<Family = W>,
 ) {
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
-    loop {
-        let accepted = poll_fn(|cx| {
-            host.with(|mut view| {
-                let list_pat![quic, requests] = view.needs();
-                match quic.layer.poll_accept_unidirectional(cx) {
-                    Poll::Ready(Ok(stream)) => {
-                        let id = crate::quic::ReceiveStream::stream_id(&stream);
-                        requests.push(NodeRequest::new(
-                            KeyAddress::here(),
-                            ConnectionAsk::PeerUnidirectional { id, stream },
-                        ));
-                        Poll::Ready(true)
-                    }
-                    Poll::Ready(Err(_)) => Poll::Ready(false),
-                    Poll::Pending => Poll::Pending,
-                }
-            })
-        })
-        .await;
-        if !accepted {
-            return;
-        }
+    let layer = host.with(|mut view| {
+        let list_pat![quic, _] = view.needs();
+        quic.layer.clone()
+    });
+    // A stream the future did not give stays for the next accept.
+    while let Ok(stream) = layer.accept_unidirectional().await {
+        host.with(|mut view| {
+            let list_pat![_, requests] = view.needs();
+            let id = crate::quic::ReceiveStream::stream_id(&stream);
+            requests.push(NodeRequest::new(
+                KeyAddress::here(),
+                ConnectionAsk::PeerUnidirectional { id, stream },
+            ));
+        });
     }
 }
 
@@ -417,26 +407,15 @@ pub(crate) async fn accept_requests<
     host: &mut impl LentAccess<Family = W>,
 ) {
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
-    loop {
-        let accepted = poll_fn(|cx| {
-            host.with(|mut view| {
-                let list_pat![quic, local, closing, tables, requests] = view.needs();
-                match quic.layer.poll_accept_bidirectional(cx) {
-                    Poll::Ready(Ok(BidirectionalStream { receive, send })) => {
-                        accepted_bidirectional(
-                            quic.role, local, closing, tables, *requests, receive, send,
-                        );
-                        Poll::Ready(true)
-                    }
-                    Poll::Ready(Err(_)) => Poll::Ready(false),
-                    Poll::Pending => Poll::Pending,
-                }
-            })
-        })
-        .await;
-        if !accepted {
-            return;
-        }
+    let layer = host.with(|mut view| {
+        let list_pat![quic, _, _, _, _] = view.needs();
+        quic.layer.clone()
+    });
+    while let Ok(BidirectionalStream { receive, send }) = layer.accept_bidirectional().await {
+        host.with(|mut view| {
+            let list_pat![quic, local, closing, tables, requests] = view.needs();
+            accepted_bidirectional(quic.role, local, closing, tables, *requests, receive, send);
+        });
     }
 }
 
@@ -493,10 +472,15 @@ pub(crate) async fn closer<
     host: &mut impl LentAccess<Family = W>,
 ) {
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
+    let layer = host.with(|mut view| {
+        let list_pat![quic, _] = view.needs();
+        quic.layer.clone()
+    });
+    let mut ended = pin!(layer.ended());
     poll_fn(|cx| {
         host.with(|mut view| {
             let list_pat![quic, closing] = view.needs();
-            let end = match quic.layer.poll_ended(cx) {
+            let end = match ended.as_mut().poll(cx) {
                 Poll::Ready(end) => ConnectionEnd::LayerEnded { end },
                 Poll::Pending => match closing.poll_reason(cx) {
                     Poll::Pending => return Poll::Pending,

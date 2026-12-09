@@ -18,7 +18,7 @@ use crate::{
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, StreamWriteError},
     head,
     message::{CancelOnDrop, SendEnd, remove_host_for_authority, remove_what_http3_does_not_carry},
-    quic::{BidirectionalStream, SendStream},
+    quic::{BidirectionalStream, QuicLayer as _, ReceiveStream as _, SendStream},
     server::ReceivedRequest,
 };
 
@@ -94,18 +94,6 @@ pub enum CloseError {
     },
 }
 
-/// Wakes the tasks that wait to open a stream when dropped: the one that was
-/// the last to wait on the layer, and whom it wakes, may be this one.
-struct OpenWaiter<S: SharedConnection>(Option<S>);
-
-impl<S: SharedConnection> Drop for OpenWaiter<S> {
-    fn drop(&mut self) {
-        if let Some(shared) = self.0.take() {
-            shared.with(|driver| driver.wake_openers());
-        }
-    }
-}
-
 /// The application's handle on an HTTP/3 connection whose
 /// [`ConnectionDriver`](crate::ConnectionDriver) is in the wrapper `S`, which
 /// the host spawns a [`SharedConnectionDriver`](crate::SharedConnectionDriver)
@@ -120,9 +108,10 @@ impl<S: SharedConnection> Drop for OpenWaiter<S> {
 /// Each operation borrows the connection for as long as it runs, not while
 /// it waits. What waits is woken by the connection, so the handle needs the
 /// future that drives it to be polled. Each wake of a task that waits to
-/// accept a request, or to open a stream, wakes every such task, for each to
-/// look again: it costs as much as there are tasks that wait, which the
-/// application bounds.
+/// accept a request wakes every such task, for each to look again: it costs
+/// as much as there are tasks that wait, which the application bounds. A
+/// task that waits to open a stream waits on the layer of QUIC, with a waker
+/// of its own.
 ///
 /// # Panics
 ///
@@ -223,16 +212,32 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         if head.protocol().is_some() {
             return Err(SendRequestError::ExtendedConnect);
         }
-        let mut waiter = OpenWaiter(Some(self.shared.clone()));
-        let opened = poll_fn(|cx| self.shared.with(|driver| driver.poll_open_request(cx)))
-            .await
-            .map_err(|error| match error {
-                OpenRequestError::Ended { end } => ConnectionEndedError { end }.into(),
-                OpenRequestError::Goaway { goaway } => SendRequestError::Goaway { goaway },
-            })?;
-        // Opening woke the other tasks that wait to open a stream.
-        waiter.0 = None;
-        let BidirectionalStream { receive, send } = opened;
+        let to_error = |error| match error {
+            OpenRequestError::Ended { end } => ConnectionEndedError { end }.into(),
+            OpenRequestError::Goaway { goaway } => SendRequestError::Goaway { goaway },
+        };
+        let layer = self
+            .shared
+            .with(|driver| driver.request_layer())
+            .map_err(to_error)?;
+        let BidirectionalStream {
+            mut receive,
+            mut send,
+        } = match layer.open_bidirectional().await {
+            Ok(opened) => opened,
+            Err(_) => {
+                // The layer ended: the connection completes soon.
+                let end = poll_fn(|cx| self.shared.with(|driver| driver.poll_end(cx))).await;
+                return Err(ConnectionEndedError { end }.into());
+            }
+        };
+        // A GOAWAY frame may have arrived while the stream was waited for:
+        // the stream is not used.
+        if let Err(error) = self.shared.with(|driver| driver.request_layer()) {
+            receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
+            send.reset(ErrorCode::H3_REQUEST_CANCELLED);
+            return Err(to_error(error));
+        }
         let id = send.stream_id();
         remove_what_http3_does_not_carry(head.fields_mut(), true);
         remove_host_for_authority(&mut head);

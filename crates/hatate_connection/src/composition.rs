@@ -28,7 +28,7 @@ use crate::{
     head::{DecodeHeadError, Decoded},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     qpack_table::{DecodeFailure, DecoderTable, QpackTables},
-    quic::{BidirectionalStream, QuicLayer, StreamId},
+    quic::{QuicLayer, StreamId},
     request::{__nitori_CallKind_ReadRequest, ReadRequest},
     session::{
         __nitori_CallKind_Accept, __nitori_CallKind_AcceptRequests, __nitori_CallKind_Closer,
@@ -183,8 +183,8 @@ pub struct ConnectionDriver<Y: QuicLayer + 'static> {
     role: Role,
     /// How the connection ended, once the future completed.
     end: Option<ConnectionEnd>,
-    /// The wakers of the tasks of the application waiting to open a request
-    /// stream.
+    /// The wakers of the tasks of the application waiting for the connection
+    /// to end, after the layer ended while they opened a request stream.
     opening: Vec<Waker>,
 }
 
@@ -434,57 +434,43 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             .map(Ok)
     }
 
-    /// Opens a bidirectional stream for a request, for a task of the
-    /// application: the waker of `cx` is woken when the peer allows another
-    /// stream, or when another task that waited to open one is done, or the
-    /// connection ended.
+    /// The layer to open a bidirectional stream for a request on, for a task
+    /// of the application, which waits for the stream outside the
+    /// connection ([`QuicLayer::open_bidirectional`]).
     ///
     /// # Errors
     ///
     /// [`OpenRequestError`]: the connection ended, or the peer sent GOAWAY.
-    pub(crate) fn poll_open_request(&mut self, cx: &mut Context<'_>) -> Poll<OpenedRequest<Y>> {
+    pub(crate) fn request_layer(&mut self) -> Result<Y, OpenRequestError> {
         if let Some(end) = &self.end {
-            return Poll::Ready(Err(OpenRequestError::Ended { end: end.clone() }));
+            return Err(OpenRequestError::Ended { end: end.clone() });
         }
-        let polled = self.enter(|view| {
+        self.enter(|view| {
             let list_pat![quic, peer] = view.into_fields::<List![Quic<Y>, PeerSide]>();
             if let Some(goaway) = peer.goaway {
-                return Poll::Ready(Err(OpenRequestError::Goaway { goaway }));
+                return Err(OpenRequestError::Goaway { goaway });
             }
-            match quic.layer.poll_open_bidirectional(cx) {
-                Poll::Ready(Ok(stream)) => Poll::Ready(Ok(Some(stream))),
-                // The layer ended: the connection completes soon, and
-                // wakes the task.
-                Poll::Ready(Err(_)) => Poll::Ready(Ok(None)),
-                Poll::Pending => Poll::Pending,
-            }
-        });
-        match polled {
-            Poll::Ready(Ok(Some(stream))) => {
-                self.wake_openers();
-                Poll::Ready(Ok(stream))
-            }
-            Poll::Ready(Ok(None)) | Poll::Pending => {
-                self.wait_to_open(cx);
-                Poll::Pending
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-        }
+            Ok(quic.layer.clone())
+        })
     }
 
-    /// Remembers the waker of a task waiting to open a stream. The layer
-    /// keeps the waker of the last poll only, so the tasks wake each other.
-    fn wait_to_open(&mut self, cx: &Context<'_>) {
+    /// How the connection ended, for a task of the application whose layer
+    /// ended: the connection completes soon, and the waker of `cx` is woken
+    /// then.
+    pub(crate) fn poll_end(&mut self, cx: &Context<'_>) -> Poll<ConnectionEnd> {
+        if let Some(end) = &self.end {
+            return Poll::Ready(end.clone());
+        }
         if !self.opening.iter().any(|waker| waker.will_wake(cx.waker())) {
             self.opening.push(cx.waker().clone());
         }
+        Poll::Pending
     }
 
-    /// Wakes the tasks waiting to open a stream, to look again: one of them
-    /// opened a stream, or gave up waiting. Each wake costs as much as there
-    /// are tasks waiting, which no more than the tasks of the application
-    /// are; a task that gave up leaves its waker until the next wake.
-    pub(crate) fn wake_openers(&mut self) {
+    /// Wakes the tasks waiting for the end of the connection ([`poll_end`]).
+    ///
+    /// [`poll_end`]: Self::poll_end
+    pub(crate) fn wake_enders(&mut self) {
         for waker in self.opening.drain(..) {
             waker.wake();
         }
@@ -496,11 +482,11 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     }
 
     /// Wakes the tasks of the application that wait for the connection: for
-    /// a request, to open a stream, or for the table of QPACK.
+    /// a request, for the end of the layer, or for the table of QPACK.
     fn wake_applications(&mut self) {
         self.enter(|view| ViewField::<Incoming<Y>>::into_field(view).wake_all());
         self.enter(|view| ViewField::<QpackTables>::into_field(view).wake_blocked());
-        self.wake_openers();
+        self.wake_enders();
     }
 
     /// Ends the connection, which nothing drives any more:
@@ -524,12 +510,6 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
         }
     }
 }
-
-/// A request stream a task of the application opened, or why it could not.
-pub(crate) type OpenedRequest<Y> = Result<
-    BidirectionalStream<<Y as QuicLayer>::ReceiveStream, <Y as QuicLayer>::SendStream>,
-    OpenRequestError,
->;
 
 /// Why a task of the application cannot open a request stream.
 #[derive(Debug)]

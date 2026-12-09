@@ -1,6 +1,7 @@
 //! The in-memory pair of QUIC layers.
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
+    future::Future,
     num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll, Waker},
@@ -66,27 +67,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct World {
     /// The streams each end opened and the other has not accepted yet.
     opened: [VecDeque<MemoryReceiveStream>; ENDS],
-    /// The waker of the call accepting at each end.
-    accepting: [Option<Waker>; ENDS],
+    /// The wakers of the futures accepting at each end.
+    accepting: [Vec<Waker>; ENDS],
     /// How many unidirectional streams each end opened.
     opened_count: [u64; ENDS],
     /// The code the connection was closed with, and by which end.
     closed: Option<(usize, ErrorCode)>,
     /// How the layer of each end ended, other than by a close.
     rejected: [bool; ENDS],
-    /// The waker of the call waiting for the end of each end's layer.
-    ending: [Option<Waker>; ENDS],
+    /// The wakers of the futures waiting for the end of each end's layer.
+    ending: [Vec<Waker>; ENDS],
     /// From which stream on each end opened, counting from 0, the peer
     /// stops the streams that end opens, and with which code.
     stopping: [Option<(u64, ErrorCode)>; ENDS],
     /// The bidirectional streams each end opened and the other has not
     /// accepted yet, in the ends the accepting end holds.
     opened_bidirectional: [VecDeque<MemoryBidirectionalStream>; ENDS],
-    /// The waker of the call accepting bidirectional streams at each end.
-    accepting_bidirectional: [Option<Waker>; ENDS],
-    /// The waker of the call waiting to open a bidirectional stream at each
-    /// end.
-    opening_bidirectional: [Option<Waker>; ENDS],
+    /// The wakers of the futures accepting bidirectional streams at each end.
+    accepting_bidirectional: [Vec<Waker>; ENDS],
+    /// The wakers of the futures waiting to open a bidirectional stream at
+    /// each end.
+    opening_bidirectional: [Vec<Waker>; ENDS],
     /// How many bidirectional streams each end opened.
     opened_bidirectional_count: [u64; ENDS],
     /// How many bidirectional streams in all each end may open, if there is
@@ -98,6 +99,13 @@ struct World {
 
 /// A bidirectional stream of the in-memory layer.
 pub type MemoryBidirectionalStream = BidirectionalStream<MemoryReceiveStream, MemorySendStream>;
+
+/// Wakes every waker of the list, and empties it.
+fn wake(wakers: &mut Vec<Waker>) {
+    for waker in wakers.drain(..) {
+        waker.wake();
+    }
+}
 
 impl World {
     /// A pipe of a new stream, which fails with the layer when it is closed.
@@ -118,16 +126,14 @@ impl World {
     }
 
     fn wake_all(&mut self) {
-        for waker in self
+        for wakers in self
             .accepting
             .iter_mut()
             .chain(&mut self.ending)
             .chain(&mut self.accepting_bidirectional)
             .chain(&mut self.opening_bidirectional)
         {
-            if let Some(waker) = waker.take() {
-                waker.wake();
-            }
+            wake(wakers);
         }
     }
 }
@@ -224,28 +230,7 @@ impl MemoryLayer {
     /// Opens a unidirectional stream for the peer to accept, without
     /// waiting, as the peer plays it in a test.
     pub fn open_unidirectional(&self) -> MemorySendStream {
-        let mut world = lock(&self.world);
-        let count = world.opened_count[self.end];
-        world.opened_count[self.end] += 1;
-        // RFC 9000 §2.1: bit 0 is the initiator (0 client), bit 1 the
-        // direction (1 unidirectional); the rest counts.
-        let id = StreamId::new(
-            VarInt::new(count * 4 + 2 + self.end as u64).expect("a test opens few streams"),
-        );
-        let pipe = world.new_pipe();
-        if let Some((from, code)) = world.stopping[self.end]
-            && count >= from
-        {
-            lock(&pipe).stopped = Some(code);
-        }
-        world.opened[self.end].push_back(MemoryReceiveStream {
-            id,
-            pipe: pipe.clone(),
-        });
-        if let Some(waker) = world.accepting[1 - self.end].take() {
-            waker.wake();
-        }
-        MemorySendStream { id, pipe }
+        open_unidirectional(&mut lock(&self.world), self.end)
     }
 
     /// Accepts a unidirectional stream the peer opened, without waiting.
@@ -274,10 +259,31 @@ impl MemoryLayer {
     pub fn limit_bidirectional_streams(&self, total: u64) {
         let mut world = lock(&self.world);
         world.bidirectional_limit[self.end] = Some(total);
-        if let Some(waker) = world.opening_bidirectional[self.end].take() {
-            waker.wake();
-        }
+        wake(&mut world.opening_bidirectional[self.end]);
     }
+}
+
+/// Opens a unidirectional stream of `end`, and queues its receiving end for
+/// the peer to accept.
+fn open_unidirectional(world: &mut World, end: usize) -> MemorySendStream {
+    let count = world.opened_count[end];
+    world.opened_count[end] += 1;
+    // RFC 9000 §2.1: bit 0 is the initiator (0 client), bit 1 the
+    // direction (1 unidirectional); the rest counts.
+    let id =
+        StreamId::new(VarInt::new(count * 4 + 2 + end as u64).expect("a test opens few streams"));
+    let pipe = world.new_pipe();
+    if let Some((from, code)) = world.stopping[end]
+        && count >= from
+    {
+        lock(&pipe).stopped = Some(code);
+    }
+    world.opened[end].push_back(MemoryReceiveStream {
+        id,
+        pipe: pipe.clone(),
+    });
+    wake(&mut world.accepting[1 - end]);
+    MemorySendStream { id, pipe }
 }
 
 /// Opens a bidirectional stream of `end`, and queues the other end's ends for
@@ -300,9 +306,7 @@ fn open_bidirectional(world: &mut World, end: usize) -> MemoryBidirectionalStrea
             pipe: from_peer.clone(),
         },
     });
-    if let Some(waker) = world.accepting_bidirectional[1 - end].take() {
-        waker.wake();
-    }
+    wake(&mut world.accepting_bidirectional[1 - end]);
     BidirectionalStream {
         receive: MemoryReceiveStream {
             id,
@@ -312,72 +316,135 @@ fn open_bidirectional(world: &mut World, end: usize) -> MemoryBidirectionalStrea
     }
 }
 
+/// What a [`MemoryLayer`] future does when polled: it takes the layer's state
+/// and the number of its end, and gives what it waits for.
+type Step<T> = fn(&mut World, usize) -> Poll<T>;
+
+/// The list of wakers a [`MemoryLayer`] future waits on.
+type Waiting = fn(&mut World, usize) -> &mut Vec<Waker>;
+
+/// The future of a [`MemoryLayer`] that accepts or opens a stream, or waits
+/// for its end.
+///
+/// It takes what it waits for in the poll that returns it, and nothing before
+/// that, so dropping it loses nothing. Each future has its own waker in the
+/// list of the event it waits for, and an event wakes every waker on the
+/// list, so a future that was woken and is dropped before it was polled
+/// leaves no other waiting.
+pub struct MemoryLayerFuture<'a, T> {
+    layer: &'a MemoryLayer,
+    step: Step<T>,
+    waiting: Waiting,
+}
+
+impl<T> Future for MemoryLayerFuture<'_, T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let this = &mut *self;
+        let mut world = lock(&this.layer.world);
+        let end = this.layer.end;
+        let polled = (this.step)(&mut world, end);
+        if polled.is_pending() {
+            let wakers = (this.waiting)(&mut world, end);
+            if !wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
+                wakers.push(cx.waker().clone());
+            }
+        }
+        polled
+    }
+}
+
+impl MemoryLayer {
+    fn future<T>(&self, step: Step<T>, waiting: Waiting) -> MemoryLayerFuture<'_, T> {
+        MemoryLayerFuture {
+            layer: self,
+            step,
+            waiting,
+        }
+    }
+
+    /// Whether the layer of `end` accepts and opens no more.
+    fn over(world: &World, end: usize) -> bool {
+        world.closed.is_some() || world.rejected[end]
+    }
+}
+
 impl QuicLayer for MemoryLayer {
     type Error = MemoryLayerError;
     type ReceiveStream = MemoryReceiveStream;
     type SendStream = MemorySendStream;
 
-    fn poll_accept_unidirectional(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<MemoryReceiveStream, MemoryLayerError>> {
-        let mut world = lock(&self.world);
-        if let Some(stream) = world.opened[1 - self.end].pop_front() {
-            return Poll::Ready(Ok(stream));
-        }
-        if world.closed.is_some() || world.rejected[self.end] {
-            return Poll::Ready(Err(MemoryLayerError));
-        }
-        world.accepting[self.end] = Some(cx.waker().clone());
-        Poll::Pending
+    type AcceptUnidirectional<'a> =
+        MemoryLayerFuture<'a, Result<MemoryReceiveStream, MemoryLayerError>>;
+    type OpenUnidirectional<'a> = MemoryLayerFuture<'a, Result<MemorySendStream, MemoryLayerError>>;
+    type AcceptBidirectional<'a> =
+        MemoryLayerFuture<'a, Result<MemoryBidirectionalStream, MemoryLayerError>>;
+    type OpenBidirectional<'a> =
+        MemoryLayerFuture<'a, Result<MemoryBidirectionalStream, MemoryLayerError>>;
+    type Ended<'a> = MemoryLayerFuture<'a, LayerEnd>;
+
+    fn accept_unidirectional(&self) -> Self::AcceptUnidirectional<'_> {
+        self.future(
+            |world, end| {
+                if let Some(stream) = world.opened[1 - end].pop_front() {
+                    return Poll::Ready(Ok(stream));
+                }
+                if Self::over(world, end) {
+                    return Poll::Ready(Err(MemoryLayerError));
+                }
+                Poll::Pending
+            },
+            |world, end| &mut world.accepting[end],
+        )
     }
 
-    fn poll_open_unidirectional(
-        &mut self,
-        _: &mut Context<'_>,
-    ) -> Poll<Result<MemorySendStream, MemoryLayerError>> {
-        {
-            let world = lock(&self.world);
-            if world.closed.is_some() || world.rejected[self.end] {
-                return Poll::Ready(Err(MemoryLayerError));
-            }
-        }
-        Poll::Ready(Ok(self.open_unidirectional()))
+    fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
+        // Opening does not wait: the in-memory layer has no limit on these.
+        self.future(
+            |world, end| {
+                if Self::over(world, end) {
+                    return Poll::Ready(Err(MemoryLayerError));
+                }
+                Poll::Ready(Ok(open_unidirectional(world, end)))
+            },
+            |world, end| &mut world.accepting[end],
+        )
     }
 
-    fn poll_accept_bidirectional(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<MemoryBidirectionalStream, MemoryLayerError>> {
-        let mut world = lock(&self.world);
-        if let Some(stream) = world.opened_bidirectional[1 - self.end].pop_front() {
-            return Poll::Ready(Ok(stream));
-        }
-        if world.closed.is_some() || world.rejected[self.end] {
-            return Poll::Ready(Err(MemoryLayerError));
-        }
-        world.accepting_bidirectional[self.end] = Some(cx.waker().clone());
-        Poll::Pending
+    fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_> {
+        self.future(
+            |world, end| {
+                if let Some(stream) = world.opened_bidirectional[1 - end].pop_front() {
+                    return Poll::Ready(Ok(stream));
+                }
+                if Self::over(world, end) {
+                    return Poll::Ready(Err(MemoryLayerError));
+                }
+                Poll::Pending
+            },
+            |world, end| &mut world.accepting_bidirectional[end],
+        )
     }
 
-    fn poll_open_bidirectional(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<MemoryBidirectionalStream, MemoryLayerError>> {
-        let mut world = lock(&self.world);
-        if world.closed.is_some() || world.rejected[self.end] {
-            return Poll::Ready(Err(MemoryLayerError));
-        }
-        if let Some(limit) = world.bidirectional_limit[self.end]
-            && world.opened_bidirectional_count[self.end] >= limit
-        {
-            world.opening_bidirectional[self.end] = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
-        Poll::Ready(Ok(open_bidirectional(&mut world, self.end)))
+    fn open_bidirectional(&self) -> Self::OpenBidirectional<'_> {
+        self.future(
+            |world, end| {
+                if Self::over(world, end) {
+                    return Poll::Ready(Err(MemoryLayerError));
+                }
+                if let Some(limit) = world.bidirectional_limit[end]
+                    && world.opened_bidirectional_count[end] >= limit
+                {
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(open_bidirectional(world, end)))
+            },
+            |world, end| &mut world.opening_bidirectional[end],
+        )
     }
 
-    fn close(&mut self, code: ErrorCode) {
+    fn close(&self, code: ErrorCode) {
         let mut world = lock(&self.world);
         if world.closed.is_none() {
             world.closed = Some((self.end, code));
@@ -386,16 +453,19 @@ impl QuicLayer for MemoryLayer {
         world.wake_all();
     }
 
-    fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<LayerEnd> {
-        let mut world = lock(&self.world);
-        if world.rejected[self.end] {
-            return Poll::Ready(LayerEnd::ZeroRttRejected);
-        }
-        if world.closed.is_some() {
-            return Poll::Ready(LayerEnd::ConnectionClosed);
-        }
-        world.ending[self.end] = Some(cx.waker().clone());
-        Poll::Pending
+    fn ended(&self) -> Self::Ended<'_> {
+        self.future(
+            |world, end| {
+                if world.rejected[end] {
+                    return Poll::Ready(LayerEnd::ZeroRttRejected);
+                }
+                if world.closed.is_some() {
+                    return Poll::Ready(LayerEnd::ConnectionClosed);
+                }
+                Poll::Pending
+            },
+            |world, end| &mut world.ending[end],
+        )
     }
 }
 
@@ -662,9 +732,10 @@ impl MemorySendStream {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{sync::Arc, task::Wake};
+    use alloc::{boxed::Box, sync::Arc, task::Wake};
     use core::{
-        pin::Pin,
+        future::Future,
+        pin::{Pin, pin},
         sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Poll, Waker},
     };
@@ -687,6 +758,11 @@ mod tests {
     fn counting() -> (Arc<Counter>, Waker) {
         let counter = Arc::new(Counter::default());
         (counter.clone(), Waker::from(counter))
+    }
+
+    /// Polls `future` once, with `waker`.
+    fn poll<F: Future>(future: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(waker))
     }
 
     fn id(value: u64) -> StreamId {
@@ -716,13 +792,16 @@ mod tests {
 
     #[test]
     fn a_bidirectional_stream_carries_bytes_both_ways_and_has_the_id_of_its_opener() {
-        let (client, mut server) = memory_layers();
-        let mut client_layer = client.clone();
-        let cx = &mut Context::from_waker(Waker::noop());
-        let Poll::Ready(Ok(mut opened)) = client_layer.poll_open_bidirectional(cx) else {
+        let (client, server) = memory_layers();
+        let Poll::Ready(Ok(mut opened)) =
+            poll(pin!(QuicLayer::open_bidirectional(&client)), Waker::noop())
+        else {
             panic!("a stream opens at once");
         };
-        let Poll::Ready(Ok(mut accepted)) = server.poll_accept_bidirectional(cx) else {
+        let Poll::Ready(Ok(mut accepted)) = poll(
+            pin!(QuicLayer::accept_bidirectional(&server)),
+            Waker::noop(),
+        ) else {
             panic!("the stream is there to accept");
         };
         assert_eq!(opened.send.stream_id(), id(0));
@@ -783,46 +862,117 @@ mod tests {
 
     #[test]
     fn opening_a_stream_waits_for_the_limit_the_peer_gives() {
-        let (mut client, _server) = memory_layers();
+        let (client, _server) = memory_layers();
         client.limit_bidirectional_streams(2);
         let (counter, waker) = counting();
-        let cx = &mut Context::from_waker(&waker);
-        assert!(client.poll_open_bidirectional(cx).is_ready());
-        assert!(client.poll_open_bidirectional(cx).is_ready());
-        assert!(client.poll_open_bidirectional(cx).is_pending());
+        assert!(poll(pin!(QuicLayer::open_bidirectional(&client)), &waker).is_ready());
+        assert!(poll(pin!(QuicLayer::open_bidirectional(&client)), &waker).is_ready());
+        let mut third = pin!(QuicLayer::open_bidirectional(&client));
+        assert!(poll(third.as_mut(), &waker).is_pending());
         assert_eq!(counter.0.load(Ordering::SeqCst), 0);
-        // A larger limit wakes the call that waits.
+        // A larger limit wakes the future that waits.
         client.limit_bidirectional_streams(3);
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
-        let Poll::Ready(Ok(third)) = client.poll_open_bidirectional(cx) else {
+        let Poll::Ready(Ok(third)) = poll(third.as_mut(), &waker) else {
             panic!("the third stream is allowed");
         };
         assert_eq!(third.send.stream_id(), id(8));
-        assert!(client.poll_open_bidirectional(cx).is_pending());
+        assert!(poll(pin!(QuicLayer::open_bidirectional(&client)), &waker).is_pending());
+    }
+
+    #[test]
+    fn two_futures_that_wait_to_open_a_stream_are_both_woken_when_the_limit_rises() {
+        let (client, _server) = memory_layers();
+        client.limit_bidirectional_streams(0);
+        let (first_counter, first_waker) = counting();
+        let (second_counter, second_waker) = counting();
+        let mut first = pin!(QuicLayer::open_bidirectional(&client));
+        let mut second = pin!(QuicLayer::open_bidirectional(&client));
+        assert!(poll(first.as_mut(), &first_waker).is_pending());
+        assert!(poll(second.as_mut(), &second_waker).is_pending());
+        client.limit_bidirectional_streams(2);
+        assert_eq!(first_counter.0.load(Ordering::SeqCst), 1);
+        assert_eq!(second_counter.0.load(Ordering::SeqCst), 1);
+        let Poll::Ready(Ok(first)) = poll(first.as_mut(), &first_waker) else {
+            panic!("the first stream is allowed");
+        };
+        let Poll::Ready(Ok(second)) = poll(second.as_mut(), &second_waker) else {
+            panic!("the second stream is allowed");
+        };
+        assert_eq!(first.send.stream_id(), id(0));
+        assert_eq!(second.send.stream_id(), id(4));
+    }
+
+    #[test]
+    fn a_future_woken_and_dropped_leaves_the_slot_to_the_other() {
+        let (client, _server) = memory_layers();
+        client.limit_bidirectional_streams(0);
+        let (_, first_waker) = counting();
+        let (second_counter, second_waker) = counting();
+        let mut first = Box::pin(QuicLayer::open_bidirectional(&client));
+        let mut second = pin!(QuicLayer::open_bidirectional(&client));
+        assert!(poll(first.as_mut(), &first_waker).is_pending());
+        assert!(poll(second.as_mut(), &second_waker).is_pending());
+        client.limit_bidirectional_streams(1);
+        assert_eq!(second_counter.0.load(Ordering::SeqCst), 1);
+        // The one that was woken first gives up; the slot is not taken.
+        drop(first);
+        let Poll::Ready(Ok(second)) = poll(second.as_mut(), &second_waker) else {
+            panic!("the slot is the second one's");
+        };
+        assert_eq!(second.send.stream_id(), id(0));
+        assert!(poll(pin!(QuicLayer::open_bidirectional(&client)), &second_waker).is_pending());
+    }
+
+    #[test]
+    fn dropping_an_accept_future_loses_no_stream() {
+        let (client, server) = memory_layers();
+        let (counter, waker) = counting();
+        let mut accept = Box::pin(QuicLayer::accept_bidirectional(&server));
+        assert!(poll(accept.as_mut(), &waker).is_pending());
+        let opened = client.open_bidirectional();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        // The future was woken, and is dropped before it took the stream.
+        drop(accept);
+        let Poll::Ready(Ok(accepted)) =
+            poll(pin!(QuicLayer::accept_bidirectional(&server)), &waker)
+        else {
+            panic!("the stream is there for the next accept");
+        };
+        assert_eq!(accepted.send.stream_id(), opened.send.stream_id());
+        assert!(poll(pin!(QuicLayer::accept_bidirectional(&server)), &waker).is_pending());
+
+        let mut accept = Box::pin(QuicLayer::accept_unidirectional(&server));
+        assert!(poll(accept.as_mut(), &waker).is_pending());
+        let sent = client.open_unidirectional();
+        drop(accept);
+        let Poll::Ready(Ok(received)) =
+            poll(pin!(QuicLayer::accept_unidirectional(&server)), &waker)
+        else {
+            panic!("the stream is there for the next accept");
+        };
+        assert_eq!(received.stream_id(), sent.stream_id());
     }
 
     #[test]
     fn accepting_waits_for_a_stream_and_ends_with_the_layer() {
-        let (client, mut server) = memory_layers();
+        let (client, server) = memory_layers();
         let (counter, waker) = counting();
-        let cx = &mut Context::from_waker(&waker);
-        assert!(server.poll_accept_bidirectional(cx).is_pending());
+        let mut accept = pin!(QuicLayer::accept_bidirectional(&server));
+        assert!(poll(accept.as_mut(), &waker).is_pending());
         let _stream = client.open_bidirectional();
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            server.poll_accept_bidirectional(cx),
-            Poll::Ready(Ok(_))
-        ));
-        assert!(server.poll_accept_bidirectional(cx).is_pending());
-        server.close(ErrorCode::H3_NO_ERROR);
+        assert!(matches!(poll(accept.as_mut(), &waker), Poll::Ready(Ok(_))));
+        let mut accept = pin!(QuicLayer::accept_bidirectional(&server));
+        assert!(poll(accept.as_mut(), &waker).is_pending());
+        QuicLayer::close(&server, ErrorCode::H3_NO_ERROR);
         assert_eq!(counter.0.load(Ordering::SeqCst), 2);
         assert!(matches!(
-            server.poll_accept_bidirectional(cx),
+            poll(accept.as_mut(), &waker),
             Poll::Ready(Err(MemoryLayerError))
         ));
-        let mut client = client;
         assert!(matches!(
-            client.poll_open_bidirectional(cx),
+            poll(pin!(QuicLayer::open_bidirectional(&client)), &waker),
             Poll::Ready(Err(MemoryLayerError))
         ));
     }

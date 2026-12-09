@@ -1223,7 +1223,7 @@ fn every_task_that_waits_to_accept_is_woken_by_a_request() {
 }
 
 #[test]
-fn a_task_that_waits_to_open_a_stream_is_woken_when_the_last_waiter_is_dropped() {
+fn every_task_that_waits_to_open_a_stream_is_woken_when_the_peer_allows_more() {
     let mut pair = pair();
     let client = pair.client.handle();
     pair.client_layer.limit_bidirectional_streams(1);
@@ -1236,8 +1236,39 @@ fn a_task_that_waits_to_open_a_stream_is_woken_when_the_last_waiter_is_dropped()
                 .unwrap(),
         );
     })]);
-    // Two tasks wait for the limit: the layer remembers the waker of the
-    // one that polled last only.
+    // Two tasks wait for the limit, each with the layer's wake of its own.
+    let (earlier_counter, earlier_waker) = counting();
+    let (later_counter, later_waker) = counting();
+    let mut earlier_cx = std::task::Context::from_waker(&earlier_waker);
+    let mut later_cx = std::task::Context::from_waker(&later_waker);
+    let mut earlier = std::pin::pin!(client.send_request(request(Method::GET, "/a", &[])));
+    let mut later = std::pin::pin!(client.send_request(request(Method::GET, "/b", &[])));
+    assert!(earlier.as_mut().poll(&mut earlier_cx).is_pending());
+    assert!(later.as_mut().poll(&mut later_cx).is_pending());
+    assert_eq!(woken(&earlier_counter), 0);
+    assert_eq!(woken(&later_counter), 0);
+    pair.client_layer.limit_bidirectional_streams(3);
+    assert!(woken(&earlier_counter) > 0, "the earlier task is woken");
+    assert!(woken(&later_counter) > 0, "the later task is woken");
+    assert!(earlier.as_mut().poll(&mut earlier_cx).is_ready());
+    assert!(later.as_mut().poll(&mut later_cx).is_ready());
+    drop(first);
+}
+
+#[test]
+fn a_task_that_gives_up_waiting_to_open_a_stream_leaves_the_stream_to_the_other() {
+    let mut pair = pair();
+    let client = pair.client.handle();
+    pair.client_layer.limit_bidirectional_streams(1);
+    let mut first = None;
+    pair.run(vec![Box::pin(async {
+        first = Some(
+            client
+                .send_request(request(Method::GET, "/", &[]))
+                .await
+                .unwrap(),
+        );
+    })]);
     let (earlier_counter, earlier_waker) = counting();
     let (_later_counter, later_waker) = counting();
     let mut earlier_cx = std::task::Context::from_waker(&earlier_waker);
@@ -1246,15 +1277,11 @@ fn a_task_that_waits_to_open_a_stream_is_woken_when_the_last_waiter_is_dropped()
     let mut later = Box::pin(client.send_request(request(Method::GET, "/b", &[])));
     assert!(earlier.as_mut().poll(&mut earlier_cx).is_pending());
     assert!(later.as_mut().poll(&mut later_cx).is_pending());
-    assert_eq!(woken(&earlier_counter), 0);
-    // The later task gives up waiting, which wakes the earlier one to wait
-    // on the layer again.
+    // The later task gives up waiting; the earlier is woken by the limit and
+    // takes the stream.
     drop(later);
-    assert!(
-        woken(&earlier_counter) > 0,
-        "the task that waited first is woken"
-    );
     pair.client_layer.limit_bidirectional_streams(2);
+    assert!(woken(&earlier_counter) > 0, "the earlier task is woken");
     assert!(earlier.as_mut().poll(&mut earlier_cx).is_ready());
     drop(first);
 }

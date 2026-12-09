@@ -13,10 +13,7 @@
 //!
 //! [RFC 9114 §3.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3.2
 //! [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2
-use core::{
-    fmt,
-    task::{Context, Poll},
-};
+use core::{fmt, future::Future};
 
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use nitori_call::Receiver;
@@ -72,10 +69,24 @@ pub struct BidirectionalStream<R, W> {
 
 /// An established layer of a QUIC connection, as an HTTP/3 connection uses it.
 ///
-/// Every capability that waits is in the `poll` form, like the capabilities
-/// of `nitori_io`, so that a call of the connection's driver can wait on
-/// it with `poll_fn`, and the waker it registers is the call's own.
-pub trait QuicLayer {
+/// A layer is a handle: a clone is the same layer, so the connection's calls
+/// each hold one and wait on it without borrowing the connection's state.
+/// What waits is a future of its own, with its own waker, so any number of
+/// them may wait at once, on the same method or on different ones.
+///
+/// # Cancellation
+///
+/// A future that accepts or opens a stream and is dropped before it gave the
+/// stream loses nothing. A stream the peer opened and the future did not give
+/// is left for the next accept, in the order they were opened. A stream the
+/// future was about to open is not counted against the peer's stream limit,
+/// or the count is given back ([RFC 9000 §4.6]): the next open takes the
+/// place. The futures are woken when they can go on, and a future that was
+/// woken and is dropped before it was polled does not leave another waiting
+/// future unwoken.
+///
+/// [RFC 9000 §4.6]: https://www.rfc-editor.org/rfc/rfc9000.html#section-4.6
+pub trait QuicLayer: Clone {
     /// Why the layer can accept or open no more streams: it ended.
     type Error: fmt::Debug;
     /// The receiving end of a stream the peer opened, unidirectional or
@@ -85,12 +96,38 @@ pub trait QuicLayer {
     /// bidirectional, and of a bidirectional stream the peer opened.
     type SendStream: SendStream;
 
+    /// The future of [`accept_unidirectional`](Self::accept_unidirectional).
+    type AcceptUnidirectional<'a>: Future<Output = Result<Self::ReceiveStream, Self::Error>>
+    where
+        Self: 'a;
+    /// The future of [`open_unidirectional`](Self::open_unidirectional).
+    type OpenUnidirectional<'a>: Future<Output = Result<Self::SendStream, Self::Error>>
+    where
+        Self: 'a;
+    /// The future of [`accept_bidirectional`](Self::accept_bidirectional).
+    type AcceptBidirectional<'a>: Future<
+        Output = Result<BidirectionalStream<Self::ReceiveStream, Self::SendStream>, Self::Error>,
+    >
+    where
+        Self: 'a;
+    /// The future of [`open_bidirectional`](Self::open_bidirectional).
+    type OpenBidirectional<'a>: Future<
+        Output = Result<BidirectionalStream<Self::ReceiveStream, Self::SendStream>, Self::Error>,
+    >
+    where
+        Self: 'a;
+    /// The future of [`ended`](Self::ended).
+    type Ended<'a>: Future<Output = LayerEnd>
+    where
+        Self: 'a;
+
     /// Accepts a unidirectional stream the peer opened ([RFC 9114 §6.2]).
     ///
-    /// `Pending` registers the waker of `cx`. A stream is given once it is
-    /// opened: no sooner than the first QUIC STREAM frame of it arrives
-    /// ([RFC 9000 §3.2]), which may carry no byte yet, so the stream may
-    /// have nothing to read, or only its end.
+    /// A stream is given once it is opened: no sooner than the first QUIC
+    /// STREAM frame of it arrives ([RFC 9000 §3.2]), which may carry no byte
+    /// yet, so the stream may have nothing to read, or only its end.
+    ///
+    /// The future is cancel safe, see the [trait](QuicLayer#cancellation).
     ///
     /// # Errors
     ///
@@ -98,55 +135,39 @@ pub trait QuicLayer {
     ///
     /// [RFC 9000 §3.2]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2
     /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
-    fn poll_accept_unidirectional(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Self::ReceiveStream, Self::Error>>;
+    fn accept_unidirectional(&self) -> Self::AcceptUnidirectional<'_>;
 
     /// Opens a unidirectional stream ([RFC 9114 §6.2]), waiting while the
     /// peer's stream limit allows no more.
+    ///
+    /// The future is cancel safe, see the [trait](QuicLayer#cancellation).
     ///
     /// # Errors
     ///
     /// `Self::Error` once the layer has ended.
     ///
     /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
-    fn poll_open_unidirectional(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Self::SendStream, Self::Error>>;
+    fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_>;
 
     /// Accepts a bidirectional stream the peer opened ([RFC 9114 §6.1]).
     ///
-    /// `Pending` registers the waker of `cx`. As for
-    /// [`poll_accept_unidirectional`](Self::poll_accept_unidirectional), the
+    /// As for [`accept_unidirectional`](Self::accept_unidirectional), the
     /// stream is given once it is opened, which is no sooner than the first
     /// QUIC STREAM frame of it arrives, and may be before any byte of it.
     ///
-    /// Only the waker of the latest `Pending` poll needs to be woken: the
-    /// connection polls from one place, and takes a stream when it wakes.
+    /// The future is cancel safe, see the [trait](QuicLayer#cancellation).
     ///
     /// # Errors
     ///
     /// `Self::Error` once the layer has ended.
     ///
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
-    #[allow(
-        clippy::type_complexity,
-        reason = "the stream with its two ends, over the associated types of the layer"
-    )]
-    fn poll_accept_bidirectional(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<BidirectionalStream<Self::ReceiveStream, Self::SendStream>, Self::Error>>;
+    fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_>;
 
     /// Opens a bidirectional stream ([RFC 9114 §6.1]), waiting while the
     /// peer's stream limit allows no more ([RFC 9000 §4.6]).
     ///
-    /// Only the waker of the latest `Pending` poll needs to be woken, even
-    /// when several tasks of the application wait to open a stream: the
-    /// connection wakes the others itself, when the one that was woken
-    /// opened a stream or gave up waiting.
+    /// The future is cancel safe, see the [trait](QuicLayer#cancellation).
     ///
     /// # Errors
     ///
@@ -154,25 +175,18 @@ pub trait QuicLayer {
     ///
     /// [RFC 9000 §4.6]: https://www.rfc-editor.org/rfc/rfc9000.html#section-4.6
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
-    #[allow(
-        clippy::type_complexity,
-        reason = "the stream with its two ends, over the associated types of the layer"
-    )]
-    fn poll_open_bidirectional(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<BidirectionalStream<Self::ReceiveStream, Self::SendStream>, Self::Error>>;
+    fn open_bidirectional(&self) -> Self::OpenBidirectional<'_>;
 
     /// Closes the connection with the application error `code`
     /// ([RFC 9114 §8]): a CONNECTION_CLOSE frame of the application kind.
     ///
     /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
-    fn close(&mut self, code: ErrorCode);
+    fn close(&self, code: ErrorCode);
 
     /// Waits until the layer ends ([RFC 9001 §4.6.2]), and says how.
     ///
     /// [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2
-    fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<LayerEnd>;
+    fn ended(&self) -> Self::Ended<'_>;
 }
 
 /// The receiving end of a stream, of a unidirectional stream the peer opened

@@ -13,6 +13,6 @@ mod memory;
 
 pub use head::{HeadFailure, HeadKind, HeadOutcome, MessageHead, decode_head, encode_head};
 pub use memory::{
-    MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryReadError, MemoryReceiveStream,
-    MemorySendStream, MemoryWriteError, memory_layers,
+    MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture, MemoryReadError,
+    MemoryReceiveStream, MemorySendStream, MemoryWriteError, memory_layers,
 };
