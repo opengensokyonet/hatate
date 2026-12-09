@@ -5,15 +5,14 @@ use super::section::{Lines, MessageKind, PseudoFields, Section, read_section_aft
 use super::{
     AuthorityHostMismatchSnafu, ConnectWithPathSnafu, ConnectWithSchemeSnafu,
     ConnectWithoutAuthoritySnafu, DecodeHeadError, Decoded, EmptyPathSnafu,
-    InconsistentRequestSnafu, InvalidAuthoritySnafu, InvalidContentLengthSnafu, InvalidHostSnafu,
-    InvalidMethodSnafu, InvalidPathSnafu, InvalidProtocolSnafu, InvalidSchemeSnafu,
-    MalformedMessageError, MissingMethodSnafu, MissingPathSnafu, MissingSchemeSnafu,
-    SchemeWithoutAuthoritySnafu, TeOtherThanTrailersSnafu,
+    InconsistentRequestSnafu, InvalidAuthoritySnafu, InvalidHostSnafu, InvalidMethodSnafu,
+    InvalidPathSnafu, InvalidProtocolSnafu, InvalidSchemeSnafu, MalformedMessageError,
+    MissingMethodSnafu, MissingPathSnafu, MissingSchemeSnafu, SchemeWithoutAuthoritySnafu,
+    TeOtherThanTrailersSnafu, check_content_length,
 };
 use crate::headers::RequestPseudoHeaders;
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::section::{DynamicTable, SectionPrefix};
-use iku_semantics::content_length::ContentLength;
 use iku_semantics::field::FieldSection;
 use iku_semantics::head::RequestHead;
 use iku_semantics::host::HostField;
@@ -82,7 +81,7 @@ fn request_head(
     if te::has_member_other_than_trailers(&fields) {
         return TeOtherThanTrailersSnafu.fail();
     }
-    ContentLength::from_fields(&fields).context(InvalidContentLengthSnafu)?;
+    check_content_length(&fields)?;
     let method = pseudo.method.context(MissingMethodSnafu)?;
     let method = Method::new(method).context(InvalidMethodSnafu)?;
     let protocol = pseudo
@@ -110,28 +109,123 @@ fn request_head(
         let scheme = pseudo.scheme.context(MissingSchemeSnafu)?;
         let scheme = Scheme::new(scheme).context(InvalidSchemeSnafu)?;
         let path = pseudo.path.context(MissingPathSnafu)?;
-        let authority = check_host(&fields, authority.as_ref())?.or(authority);
+        let authority = effective_authority(&fields, authority)?;
         if path.is_empty() {
             return EmptyPathSnafu.fail();
         }
         if path.as_ref() == b"*" {
             // An OPTIONS request for the server, not for a resource (§4.3.1).
-            RequestTarget::Asterisk(
-                AsteriskTarget::new(scheme, authority).context(SchemeWithoutAuthoritySnafu)?,
-            )
+            RequestTarget::Asterisk(asterisk_target(scheme, authority)?)
         } else {
             let path = PathAndQuery::new(path).context(InvalidPathSnafu)?;
-            RequestTarget::Uri(
-                TargetUri::new(scheme, authority, path).context(SchemeWithoutAuthoritySnafu)?,
-            )
+            RequestTarget::Uri(uri_target(scheme, authority, path)?)
         }
     };
-    let head =
-        RequestHead::new(method, target, protocol, fields).context(InconsistentRequestSnafu)?;
+    let head = request_head_of(method, target, protocol, fields)?;
     Ok(ReceivedRequestHead {
         head,
         with_authority,
     })
+}
+
+/// The authority of a request that has `authority` as `:authority`, if it has
+/// one, or else the one the Host field gives (§4.3.1), after checking the
+/// Host field against `:authority` with [`check_host`].
+fn effective_authority(
+    fields: &FieldSection,
+    authority: Option<Authority>,
+) -> Result<Option<Authority>, MalformedMessageError> {
+    Ok(check_host(fields, authority.as_ref())?.or(authority))
+}
+
+/// The target of a request of the URI form: `http` and `https` have an
+/// authority, from `:authority` or the Host field (§4.3.1).
+fn uri_target(
+    scheme: Scheme,
+    authority: Option<Authority>,
+    path: PathAndQuery,
+) -> Result<TargetUri, MalformedMessageError> {
+    TargetUri::new(scheme, authority, path).context(SchemeWithoutAuthoritySnafu)
+}
+
+/// The target of an `OPTIONS *` request, with the rule of [`uri_target`].
+fn asterisk_target(
+    scheme: Scheme,
+    authority: Option<Authority>,
+) -> Result<AsteriskTarget, MalformedMessageError> {
+    AsteriskTarget::new(scheme, authority).context(SchemeWithoutAuthoritySnafu)
+}
+
+/// The head that the method, the target, the protocol and the fields make:
+/// the method, the target and the protocol agree, and the authority of a
+/// CONNECT has a port (§4.4, RFC 9110 §7.1, §9.3.6).
+fn request_head_of(
+    method: Method,
+    target: RequestTarget,
+    protocol: Option<Protocol>,
+    fields: FieldSection,
+) -> Result<RequestHead, MalformedMessageError> {
+    RequestHead::new(method, target, protocol, fields).context(InconsistentRequestSnafu)
+}
+
+/// Checks the pseudo-header fields and the fields of a request that is
+/// written against the rules that the reader of a request applies to what
+/// it reads: the Content-Length fields have a valid length, the Host field
+/// is valid and has the value of `:authority` if there is one, an `http` or
+/// `https` request has an authority, and the authority of a CONNECT has a
+/// port.
+///
+/// The functions that the reader calls for each rule are those called here;
+/// the rest of what the reader checks (the syntax of the pseudo-header fields,
+/// their order, the connection-specific fields) the types of `pseudo` or the
+/// checks of the writer already hold.
+pub(crate) fn check_request_headers(
+    pseudo: &RequestPseudoHeaders,
+    fields: &FieldSection,
+) -> Result<(), MalformedMessageError> {
+    check_content_length(fields)?;
+    let (method, target, protocol) = match pseudo {
+        RequestPseudoHeaders::Standard {
+            method,
+            scheme,
+            authority,
+            path,
+        } => {
+            let authority = effective_authority(fields, authority.clone())?;
+            let target = uri_target(scheme.clone(), authority, path.clone())?;
+            (method.clone(), RequestTarget::Uri(target), None)
+        }
+        RequestPseudoHeaders::Asterisk { scheme, authority } => {
+            let authority = effective_authority(fields, authority.clone())?;
+            let target = asterisk_target(scheme.clone(), authority)?;
+            (Method::OPTIONS, RequestTarget::Asterisk(target), None)
+        }
+        RequestPseudoHeaders::Connect { authority } => {
+            check_host(fields, Some(authority))?;
+            (
+                Method::CONNECT,
+                RequestTarget::Authority(authority.clone()),
+                None,
+            )
+        }
+        RequestPseudoHeaders::ExtendedConnect {
+            protocol,
+            scheme,
+            authority,
+            path,
+        } => {
+            let authority = effective_authority(fields, authority.clone())?;
+            let target = uri_target(scheme.clone(), authority, path.clone())?;
+            (
+                Method::CONNECT,
+                RequestTarget::Uri(target),
+                Some(protocol.clone()),
+            )
+        }
+    };
+    // The fields are not part of the rules of the head.
+    request_head_of(method, target, protocol, FieldSection::new())?;
+    Ok(())
 }
 
 /// Checks the Host field against `:authority` (§4.3.1): if both are there they

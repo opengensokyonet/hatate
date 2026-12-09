@@ -2,12 +2,11 @@
 
 use super::section::{Lines, MessageKind, PseudoFields, Section, read_section_after_prefix};
 use super::{
-    DecodeHeadError, Decoded, InvalidContentLengthSnafu, InvalidStatusSnafu, MalformedMessageError,
-    MissingStatusSnafu,
+    DecodeHeadError, Decoded, InvalidStatusSnafu, MalformedMessageError, MissingStatusSnafu,
+    check_content_length,
 };
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::section::{DynamicTable, SectionPrefix};
-use iku_semantics::content_length::ContentLength;
 use iku_semantics::field::FieldSection;
 use iku_semantics::head::ResponseHead;
 use iku_semantics::status::StatusCode;
@@ -46,7 +45,7 @@ fn response_head(
     pseudo: PseudoFields,
     fields: FieldSection,
 ) -> Result<ResponseHead, MalformedMessageError> {
-    ContentLength::from_fields(&fields).context(InvalidContentLengthSnafu)?;
+    check_content_length(&fields)?;
     let status = pseudo.status.context(MissingStatusSnafu)?;
     let status = StatusCode::parse(&status).context(InvalidStatusSnafu)?;
     Ok(ResponseHead::new(status, fields))

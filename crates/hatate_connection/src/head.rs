@@ -32,8 +32,8 @@ use hatate_qpack::field_line;
 use hatate_qpack::section::{DecodeSectionPrefixError, PrefixError, ReferenceError};
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use hatate_wire_qpack::QpackErrorCode;
-use iku_semantics::content_length::ContentLengthError;
-use iku_semantics::field::{FieldNameError, FieldValueError};
+use iku_semantics::content_length::{ContentLength, ContentLengthError};
+use iku_semantics::field::{FieldNameError, FieldSection, FieldValueError};
 use iku_semantics::head::RequestHeadError;
 use iku_semantics::host::HostFieldError;
 use iku_semantics::method::MethodError;
@@ -41,14 +41,15 @@ use iku_semantics::protocol::ProtocolError;
 use iku_semantics::status::ParseStatusCodeError;
 use iku_semantics::target::MissingAuthorityError;
 use iku_uri::{AuthorityError, PathAndQueryError, SchemeError};
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 
 // The readers of the request streams read the prefix of a section on its own
 // ([`decode_request_head_after_prefix`] and the like), and the writers encode
 // the parts of a head ([`encode_request_headers`] and the like). What takes a
 // whole payload, or a whole head, is for the tests of this module.
 pub(crate) use request::{
-    ReceivedRequestHead, decode_request_head_after_prefix, encode_request_headers,
+    ReceivedRequestHead, check_request_headers, decode_request_head_after_prefix,
+    encode_request_headers,
 };
 #[cfg(test)]
 pub(crate) use request::{decode_request_head, encode_request_head};
@@ -202,6 +203,14 @@ impl ErrorCodeOf<ErrorCode> for DecodeHeadError {
             Self::TooLarge => None,
         }
     }
+}
+
+/// Checks that the Content-Length fields of a head have a valid length
+/// (RFC 9110 §8.6): the rule of a request and of a response that is read, and
+/// of those that are written. The trailers do not have it checked.
+pub(crate) fn check_content_length(fields: &FieldSection) -> Result<(), MalformedMessageError> {
+    ContentLength::from_fields(fields).context(InvalidContentLengthSnafu)?;
+    Ok(())
 }
 
 /// A message that breaks a rule of HTTP/3 ([RFC 9114 §4.1.2]): one variant

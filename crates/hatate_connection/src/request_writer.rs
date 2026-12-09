@@ -8,7 +8,10 @@
 //! application cannot: it encodes the field section of a HEADERS frame with
 //! QPACK, and holds what is written to the rules of HTTP/3 that its end of the
 //! stream shows ([RFC 9114 §4.1], [RFC 9114 §4.2], [RFC 9114 §4.3]), so that
-//! what it writes is a valid message or it writes nothing.
+//! what it writes does not break those rules, or it writes nothing. The
+//! rules that need more than the frames of the stream, the sizes that the
+//! peer allows and the lengths of the content, are listed in
+//! [`RequestStreamWriter`].
 //!
 //! - [`error`]: why a frame could not be written.
 //! - `checks`: the rules a writer holds what it writes to.
@@ -125,13 +128,26 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 ///   removed;
 /// - no `:protocol` in a request, unless the peer enabled the extended
 ///   CONNECT ([RFC 8441 §3], [RFC 9220 §3]);
-/// - no 101 response, which HTTP/3 does not have ([RFC 9114 §4.5]).
+/// - no 101 response, which HTTP/3 does not have ([RFC 9114 §4.5]);
+/// - the head makes a message that is not malformed by the rules that the
+///   reader of the peer holds a head to, which are the rules that
+///   [`RequestStreamReader`](crate::RequestStreamReader) applies to what it
+///   reads, so far as they can be broken by the headers that [`Headers`]
+///   holds: a Host field that is not valid, or that differs from
+///   `:authority`; no `:authority` and no Host field in a request with the
+///   scheme `http` or `https`; an authority without a port in a CONNECT
+///   request ([RFC 9114 §4.3.1], [RFC 9114 §4.4]); a Content-Length field
+///   that is not valid, in a request or a response ([RFC 9110 §8.6]); the
+///   trailers do not have it checked, as the reader does not
+///   ([`WriteRequestStreamError::Malformed`]).
 ///
 /// The head is not checked against the size the peer allows with
 /// SETTINGS_MAX_FIELD_SECTION_SIZE, which an endpoint SHOULD NOT exceed
-/// ([RFC 9114 §4.2.2]), and the octets of the DATA frames are not counted
-/// against a Content-Length field of the head: what does not fit it is
-/// malformed to the peer ([RFC 9114 §4.1.2]).
+/// ([RFC 9114 §4.2.2]); the octets of the DATA frames are not counted
+/// against a Content-Length field of the head, and a response that has no
+/// content (to a HEAD request, 204, 304) may be written with DATA frames:
+/// what does not fit the Content-Length is malformed to the peer ([RFC 9114
+/// §4.1.2]), and the rest is semantics of HTTP that the application keeps.
 ///
 /// # Malformed messages
 ///
@@ -157,12 +173,14 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 /// when it is dropped.
 ///
 /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
+/// [RFC 9110 §8.6]: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
 /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
 /// [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
+/// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
 /// [RFC 9114 §4.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5
 /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
@@ -273,12 +291,20 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// length the payload tells, and the payload is written as it is ([RFC
     /// 9114 §7.2.1]).
     ///
+    /// The writer does not count the octets against a Content-Length field
+    /// of the head, nor refuse DATA in a response that has no content (to a
+    /// HEAD request, 204, 304): keeping to both is the application's
+    /// ([RFC 9114 §4.1.2], [RFC 9110 §9.3.2]).
+    ///
     /// # Errors
     ///
     /// [`WriteRequestStreamError`], as for
-    /// [`write_headers`](Self::write_headers); the payload may fail to tell its length, which nothing was written
-    /// for, or to write, which leaves the frame cut short and the writer
-    /// abandoned.
+    /// [`write_headers`](Self::write_headers); the payload may fail to tell
+    /// its length, which nothing was written for, or to write, which leaves
+    /// the frame cut short and the writer abandoned.
+    ///
+    /// [RFC 9110 §9.3.2]: https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.2
+    /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
     ///
     /// [RFC 9114 §7.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.1
     pub async fn write_data<P, O, E>(

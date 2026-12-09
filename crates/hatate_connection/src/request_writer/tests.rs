@@ -6,6 +6,7 @@ use bytes::{Bytes, BytesMut};
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::{
     field::{FieldName, FieldSection, FieldValue},
+    head::RequestHeadError,
     method::Method,
     protocol::Protocol,
     status::StatusCode,

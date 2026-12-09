@@ -1,6 +1,8 @@
 //! The rules a writer holds what it writes to: the order of the frames of the
 //! message of its end of the stream, and what the headers of a frame may
-//! hold ([RFC 9114 §4.1], [RFC 9114 §4.2], [RFC 9114 §4.3]).
+//! hold ([RFC 9114 §4.1], [RFC 9114 §4.2], [RFC 9114 §4.3]). The rules of a
+//! head that a reader of a request stream also holds what it reads to are
+//! those of `head`, called here.
 //!
 //! [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 //! [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
@@ -17,7 +19,9 @@ use iku_semantics::{
 use super::error::{ConnectionSpecificFieldName, WriteRequestStreamError};
 use crate::{
     Headers, HeadersKind, PseudoHeaders, RequestPseudoHeaders, ResponsePseudoHeaders,
-    WrongPseudoHeadersError, method_slot::MethodClass,
+    WrongPseudoHeadersError,
+    head::{check_content_length, check_request_headers},
+    method_slot::MethodClass,
 };
 
 /// Where the writer is in the frames of the message it writes.
@@ -107,20 +111,23 @@ impl Checks {
         headers: &Headers,
     ) -> Result<Stage, WriteRequestStreamError<W, L, E>> {
         fields(&headers.fields, true)?;
-        match pseudo {
+        let stage = match pseudo {
             RequestPseudoHeaders::Standard { method, .. } if *method == Method::CONNECT => {
-                Err(WriteRequestStreamError::ConnectInStandardRequest)
+                return Err(WriteRequestStreamError::ConnectInStandardRequest);
             }
             RequestPseudoHeaders::ExtendedConnect { .. } if !self.extended_connect => {
-                Err(WriteRequestStreamError::ExtendedConnectNotEnabled)
+                return Err(WriteRequestStreamError::ExtendedConnectNotEnabled);
             }
             RequestPseudoHeaders::Connect { .. } | RequestPseudoHeaders::ExtendedConnect { .. } => {
-                Ok(Stage::Tunnel)
+                Stage::Tunnel
             }
             RequestPseudoHeaders::Standard { .. } | RequestPseudoHeaders::Asterisk { .. } => {
-                Ok(Stage::Content)
+                Stage::Content
             }
-        }
+        };
+        check_request_headers(pseudo, &headers.fields)
+            .map_err(|source| WriteRequestStreamError::Malformed { source })?;
+        Ok(stage)
     }
 
     /// The head of a response, which a server writes.
@@ -134,6 +141,8 @@ impl Checks {
         if status.get() == 101 {
             return Err(WriteRequestStreamError::SwitchingProtocols);
         }
+        check_content_length(&headers.fields)
+            .map_err(|source| WriteRequestStreamError::Malformed { source })?;
         Ok(match status.class() {
             StatusClass::Informational => Stage::Head,
             StatusClass::Successful if request == Some(MethodClass::Connect) => Stage::Tunnel,

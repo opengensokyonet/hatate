@@ -1,7 +1,9 @@
 //! What a writer refuses to write: the frame is not written, and the writer
 //! is as it was.
 use super::*;
-use crate::{head::test_support::section, request_reader::tests::headers_frame};
+use crate::{
+    error::MalformedMessageError, head::test_support::section, request_reader::tests::headers_frame,
+};
 
 /// Writes `head` and expects the error `matches`, nothing written, and the
 /// writer able to write the frames that follow.
@@ -308,4 +310,204 @@ fn a_101_response_is_refused_and_the_other_informational_ones_are_not() {
     );
     rig.run(open.writer.write_headers(&response(204, &[])))
         .unwrap();
+}
+
+/// A request head of the standard form with `scheme` and `authority`.
+fn request_to(
+    scheme: Scheme,
+    authority: Option<Authority>,
+    extra: &[(&'static str, &'static str)],
+) -> Headers {
+    Headers {
+        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
+            method: Method::GET,
+            scheme,
+            authority,
+            path: PathAndQuery::from_static("/").unwrap(),
+        }),
+        fields: fields(extra),
+    }
+}
+
+#[test]
+fn a_host_field_that_differs_from_the_authority_is_refused() {
+    let mut rig = Rig::new();
+    let mut open = rig.writer(Role::Client);
+    refused!(
+        rig,
+        open,
+        get(&[("host", "other.example")]),
+        WriteRequestStreamError::Malformed {
+            source: MalformedMessageError::AuthorityHostMismatch
+        }
+    );
+    refused!(
+        rig,
+        open,
+        get(&[("host", "example.com:8443")]),
+        WriteRequestStreamError::Malformed {
+            source: MalformedMessageError::AuthorityHostMismatch
+        }
+    );
+    // A tunnel and an asterisk request have the same rule.
+    refused!(
+        rig,
+        open,
+        Headers {
+            pseudo: connect().pseudo,
+            fields: fields(&[("host", "example.com:444")]),
+        },
+        WriteRequestStreamError::Malformed {
+            source: MalformedMessageError::AuthorityHostMismatch
+        }
+    );
+    refused!(
+        rig,
+        open,
+        Headers {
+            pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Asterisk {
+                scheme: Scheme::HTTPS,
+                authority: Some(authority("example.com")),
+            }),
+            fields: fields(&[("host", "other.example")]),
+        },
+        WriteRequestStreamError::Malformed {
+            source: MalformedMessageError::AuthorityHostMismatch
+        }
+    );
+    // A Host field that is not valid is refused as the reader does.
+    refused!(
+        rig,
+        open,
+        get(&[("host", "example.com"), ("host", "example.com")]),
+        WriteRequestStreamError::Malformed {
+            source: MalformedMessageError::InvalidHost { .. }
+        }
+    );
+    // The same value, in whatever case, is not a difference; and the writer
+    // still writes a correct head.
+    rig.run(open.writer.write_headers(&get(&[("host", "Example.COM")])))
+        .unwrap();
+}
+
+#[test]
+fn an_http_request_without_an_authority_and_a_host_field_is_refused() {
+    let mut rig = Rig::new();
+    let mut open = rig.writer(Role::Client);
+    for scheme in [Scheme::HTTP, Scheme::HTTPS] {
+        refused!(
+            rig,
+            open,
+            request_to(scheme, None, &[]),
+            WriteRequestStreamError::Malformed {
+                source: MalformedMessageError::SchemeWithoutAuthority { .. }
+            }
+        );
+    }
+    refused!(
+        rig,
+        open,
+        Headers {
+            pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Asterisk {
+                scheme: Scheme::HTTPS,
+                authority: None,
+            }),
+            fields: fields(&[]),
+        },
+        WriteRequestStreamError::Malformed {
+            source: MalformedMessageError::SchemeWithoutAuthority { .. }
+        }
+    );
+    // The Host field gives the authority; another scheme needs none.
+    rig.run(open.writer.write_headers(&request_to(
+        Scheme::HTTPS,
+        None,
+        &[("host", "example.com")],
+    )))
+    .unwrap();
+    let mut open = rig.writer(Role::Client);
+    rig.run(open.writer.write_headers(&request_to(
+        Scheme::new(Bytes::from_static(b"ftp")).unwrap(),
+        None,
+        &[],
+    )))
+    .unwrap();
+}
+
+#[test]
+fn the_authority_of_a_connect_request_has_a_port() {
+    let mut rig = Rig::new();
+    let mut open = rig.writer(Role::Client);
+    refused!(
+        rig,
+        open,
+        Headers {
+            pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Connect {
+                authority: authority("example.com"),
+            }),
+            fields: fields(&[]),
+        },
+        WriteRequestStreamError::Malformed {
+            source: MalformedMessageError::InconsistentRequest {
+                source: RequestHeadError::ConnectWithoutPort
+            }
+        }
+    );
+    rig.run(open.writer.write_headers(&connect())).unwrap();
+}
+
+#[test]
+fn a_content_length_that_is_not_valid_is_refused_in_a_request_and_in_a_response() {
+    let mut rig = Rig::new();
+    let invalid = |lines: &[(&'static str, &'static str)]| fields(lines);
+    let mut open = rig.writer(Role::Client);
+    for lines in [
+        &[("content-length", "abc")][..],
+        &[("content-length", "-1")],
+        &[("content-length", "")],
+        &[("content-length", "1"), ("content-length", "2")],
+    ] {
+        let head = Headers {
+            fields: invalid(lines),
+            ..get(&[])
+        };
+        refused!(
+            rig,
+            open,
+            head,
+            WriteRequestStreamError::Malformed {
+                source: MalformedMessageError::InvalidContentLength { .. }
+            }
+        );
+    }
+    // The same number twice is one length, as the reader takes it.
+    rig.run(
+        open.writer
+            .write_headers(&get(&[("content-length", "7"), ("content-length", "7")])),
+    )
+    .unwrap();
+    open.written();
+    // The trailers are not held to it, as the reader does not.
+    rig.run(
+        open.writer
+            .write_headers(&trailers(&[("content-length", "abc")])),
+    )
+    .unwrap();
+
+    let mut open = rig.writer(Role::Server);
+    for status in [103, 200] {
+        refused!(
+            rig,
+            open,
+            response(status, &[("content-length", "abc")]),
+            WriteRequestStreamError::Malformed {
+                source: MalformedMessageError::InvalidContentLength { .. }
+            }
+        );
+    }
+    rig.run(
+        open.writer
+            .write_headers(&response(200, &[("content-length", "5")])),
+    )
+    .unwrap();
 }

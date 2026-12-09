@@ -6,7 +6,7 @@ use snafu::Snafu;
 
 use crate::{
     WrongPseudoHeadersError,
-    error::{ConnectionEndedError, StreamWriteError},
+    error::{ConnectionEndedError, MalformedMessageError, StreamWriteError},
     message::Interrupted,
 };
 
@@ -51,7 +51,8 @@ impl ConnectionSpecificFieldName {
 /// [`ConnectionSpecificField`](Self::ConnectionSpecificField),
 /// [`ConnectInStandardRequest`](Self::ConnectInStandardRequest),
 /// [`ExtendedConnectNotEnabled`](Self::ExtendedConnectNotEnabled),
-/// [`SwitchingProtocols`](Self::SwitchingProtocols)) are found before
+/// [`SwitchingProtocols`](Self::SwitchingProtocols),
+/// [`Malformed`](Self::Malformed)) are found before
 /// anything is written: the writer is as it was, and the frame may be
 /// written again, corrected. A failure after something was written
 /// ([`PayloadLength`](Self::PayloadLength), [`Payload`](Self::Payload),
@@ -147,6 +148,22 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     /// [RFC 9114 §4.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5
     #[snafu(display("HTTP/3 has no 101 response"))]
     SwitchingProtocols,
+    /// The head would make a message that the peer takes for malformed
+    /// ([RFC 9114 §4.1.2]): a rule of the head that the reader of a request
+    /// stream holds what it reads to, which the source names. They are the
+    /// rules of `:authority` and the Host field, of the authority of an
+    /// `http` or `https` request and of a CONNECT, and of the Content-Length
+    /// fields ([RFC 9114 §4.3.1], [RFC 9114 §4.4], [RFC 9110 §8.6]).
+    ///
+    /// [RFC 9110 §8.6]: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
+    /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
+    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+    #[snafu(display("the head would make a malformed message"))]
+    Malformed {
+        /// The rule it breaks.
+        source: MalformedMessageError,
+    },
     /// The payload of a DATA frame cannot tell its length, which the frame
     /// states before the payload ([RFC 9114 §7.1]).
     ///
