@@ -112,7 +112,7 @@ fn next_failure<E: ErrorCodeOf<ErrorCode>>(error: &NextFrameError<E>) -> Failure
             Failure::Payload
         }
         NextFrameError::Head { source } => head_failure(source),
-        NextFrameError::Interrupted => panic!("a stream was interrupted without a failure"),
+        NextFrameError::Rejected => panic!("a stream was interrupted without a failure"),
     }
 }
 

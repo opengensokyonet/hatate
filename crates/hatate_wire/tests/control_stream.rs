@@ -227,7 +227,7 @@ async fn drop_next<
     let step = match control.next_frame().await {
         Ok(frame) => Step::Frame(frame.frame_type().value().get()),
         Err(ControlStreamError::Next {
-            source: NextFrameError::Interrupted,
+            source: NextFrameError::Rejected,
         }) => Step::Interrupted,
         Err(error) if refused(&error) => Step::Refused,
         Err(error) => {

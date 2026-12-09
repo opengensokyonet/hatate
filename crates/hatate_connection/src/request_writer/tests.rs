@@ -136,8 +136,8 @@ pub(crate) fn trailers(lines: &[(&'static str, &'static str)]) -> Headers {
 }
 
 /// A payload of the bytes `bytes`.
-pub(crate) fn data(bytes: &'static [u8]) -> RequestStreamFrame<Bytes> {
-    RequestStreamFrame::Data(Data(Bytes::from_static(bytes)))
+pub(crate) fn data(bytes: &'static [u8]) -> Bytes {
+    Bytes::from_static(bytes)
 }
 
 /// The frames of `bytes`, read by a reader of `role`, to the end of the

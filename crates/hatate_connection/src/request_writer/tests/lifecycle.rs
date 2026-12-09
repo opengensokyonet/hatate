@@ -199,7 +199,7 @@ fn a_write_dropped_in_the_middle_abandons_the_writer() {
     }
     // The frame head and a part of the payload were written.
     assert_eq!(open.written(), [0x00, 10, b'a', b'b', b'c']);
-    let error = rig.run(open.writer.write_frame(data(b"x"))).unwrap_err();
+    let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
     assert!(
         matches!(error, WriteRequestStreamError::Interrupted),
         "{error:?}"
@@ -235,7 +235,7 @@ fn a_payload_that_ends_short_or_fails_leaves_the_frame_cut_and_the_writer_abando
     };
     assert_eq!((source.length(), source.missing().get()), (10, 7));
     assert_eq!(open.written(), [0x00, 10, b'a', b'b', b'c']);
-    let error = rig.run(open.writer.write_frame(data(b"x"))).unwrap_err();
+    let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
     assert!(
         matches!(error, WriteRequestStreamError::Interrupted),
         "{error:?}"
@@ -255,7 +255,7 @@ fn a_payload_that_ends_short_or_fails_leaves_the_frame_cut_and_the_writer_abando
         ),
         "{error:?}"
     );
-    let error = rig.run(open.writer.write_frame(data(b"x"))).unwrap_err();
+    let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
     assert!(
         matches!(error, WriteRequestStreamError::Interrupted),
         "{error:?}"
@@ -277,7 +277,7 @@ fn a_payload_that_cannot_tell_its_length_writes_nothing() {
         "{error:?}"
     );
     assert_eq!(open.written(), Vec::<u8>::new());
-    rig.run(open.writer.write_frame(data(b"x"))).unwrap();
+    rig.run(open.writer.write_data(data(b"x"))).unwrap();
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn a_stream_the_peer_stopped_fails_the_write_and_the_finish() {
     rig.run(open.writer.write_headers(&response(200, &[])))
         .unwrap();
     open.peer_receive.stop_sending(ErrorCode::H3_NO_ERROR);
-    let error = rig.run(open.writer.write_frame(data(b"x"))).unwrap_err();
+    let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
     assert!(
         matches!(error, WriteRequestStreamError::Stream { .. }),
         "{error:?}"
@@ -314,7 +314,7 @@ fn a_connection_that_ended_is_what_fails_the_write() {
         .unwrap();
     rig.own.close(ErrorCode::H3_NO_ERROR);
     rig.settle();
-    let error = rig.run(open.writer.write_frame(data(b"x"))).unwrap_err();
+    let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
     assert!(
         matches!(error, WriteRequestStreamError::ConnectionEnded { .. }),
         "{error:?}"

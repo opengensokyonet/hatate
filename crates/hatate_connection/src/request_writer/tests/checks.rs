@@ -18,7 +18,7 @@ fn data_before_the_head_is_refused_for_a_client_and_for_a_server() {
     let mut rig = Rig::new();
     for role in [Role::Client, Role::Server] {
         let mut open = rig.writer(role);
-        let error = rig.run(open.writer.write_frame(data(b"x"))).unwrap_err();
+        let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
         assert!(
             matches!(error, WriteRequestStreamError::DataBeforeHead),
             "{error:?}"
@@ -30,7 +30,7 @@ fn data_before_the_head_is_refused_for_a_client_and_for_a_server() {
     rig.run(open.writer.write_headers(&response(103, &[])))
         .unwrap();
     open.written();
-    let error = rig.run(open.writer.write_frame(data(b"x"))).unwrap_err();
+    let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
     assert!(
         matches!(error, WriteRequestStreamError::DataBeforeHead),
         "{error:?}"
@@ -39,7 +39,7 @@ fn data_before_the_head_is_refused_for_a_client_and_for_a_server() {
     // The writer still writes what is in order.
     rig.run(open.writer.write_headers(&response(200, &[])))
         .unwrap();
-    rig.run(open.writer.write_frame(data(b"x"))).unwrap();
+    rig.run(open.writer.write_data(data(b"x"))).unwrap();
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn no_frame_follows_the_trailers() {
             .unwrap();
     });
     open.written();
-    let error = rig.run(open.writer.write_frame(data(b"x"))).unwrap_err();
+    let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
     assert!(
         matches!(error, WriteRequestStreamError::FrameAfterTrailers),
         "{error:?}"
@@ -81,7 +81,7 @@ fn no_headers_follow_the_head_of_a_connect_request_or_its_successful_response() 
         trailers(&[]),
         WriteRequestStreamError::HeadersInTunnel
     );
-    rig.run(open.writer.write_frame(data(b"x"))).unwrap();
+    rig.run(open.writer.write_data(data(b"x"))).unwrap();
 
     // The server learns the method of the request from the reader.
     let slot = MethodSlot::new();
@@ -101,7 +101,7 @@ fn no_headers_follow_the_head_of_a_connect_request_or_its_successful_response() 
         trailers(&[]),
         WriteRequestStreamError::HeadersInTunnel
     );
-    rig.run(open.writer.write_frame(data(b"x"))).unwrap();
+    rig.run(open.writer.write_data(data(b"x"))).unwrap();
     // An unsuccessful response is a message, with trailers.
     let slot = MethodSlot::new();
     slot.set(&Method::CONNECT);
@@ -295,7 +295,7 @@ fn a_101_response_is_refused_and_the_other_informational_ones_are_not() {
     }
     open.written();
     // Still before the final response.
-    let error = rig.run(open.writer.write_frame(data(b"x"))).unwrap_err();
+    let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
     assert!(
         matches!(error, WriteRequestStreamError::DataBeforeHead),
         "{error:?}"

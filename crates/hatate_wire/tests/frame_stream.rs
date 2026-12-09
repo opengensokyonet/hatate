@@ -97,7 +97,7 @@ fn next_failure<E: hatate_wire::error_code::ErrorCodeOf<ErrorCode>>(
     match error {
         NextFrameError::Skip { source } => End::Failed(source.error_code(), Failure::Payload),
         NextFrameError::Head { source } => End::Failed(source.error_code(), head_failure(source)),
-        NextFrameError::Interrupted => End::Failed(error.error_code(), Failure::Interrupted),
+        NextFrameError::Rejected => End::Failed(error.error_code(), Failure::Interrupted),
     }
 }
 
@@ -849,7 +849,7 @@ where
             }
             Err(NextFrameError::Head { .. }) => "head".to_owned(),
             Err(NextFrameError::Skip { .. }) => "skip".to_owned(),
-            Err(NextFrameError::Interrupted) => "interrupted".to_owned(),
+            Err(NextFrameError::Rejected) => "interrupted".to_owned(),
         });
     }
     outcomes
@@ -943,11 +943,11 @@ fn a_rejected_type_leaves_the_stream_abandoned() {
     );
     assert!(matches!(
         run(stream.next_frame()).0,
-        Err(NextFrameError::Interrupted)
+        Err(NextFrameError::Rejected)
     ));
     assert!(matches!(
         run(stream.next_known_frame()).0,
-        Err(NextFrameError::Interrupted)
+        Err(NextFrameError::Rejected)
     ));
 }
 

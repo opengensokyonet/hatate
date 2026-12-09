@@ -3,7 +3,8 @@
 //! ([`RequestStreamWriter`]).
 //!
 //! A writer takes HEADERS and DATA frames one at a time
-//! ([`write_frame`](RequestStreamWriter::write_frame)). It writes what the
+//! ([`write_headers`](RequestStreamWriter::write_headers),
+//! [`write_data`](RequestStreamWriter::write_data)). It writes what the
 //! application cannot: it encodes the field section of a HEADERS frame with
 //! QPACK, and holds what is written to the rules of HTTP/3 that its end of the
 //! stream shows ([RFC 9114 §4.1], [RFC 9114 §4.2], [RFC 9114 §4.3]), so that
@@ -39,7 +40,7 @@ use checks::{Checks, Stage, method_class};
 pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequestStreamError};
 
 use crate::{
-    Data, Headers, PseudoHeaders, RequestStreamFrame, SharedConnection,
+    Headers, PseudoHeaders, SharedConnection,
     headers::encode_headers,
     message::{SendEnd, SendFailure, headers_frame},
     method_slot::MethodSlot,
@@ -60,10 +61,11 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 /// frames ([RFC 9114 §4.1]).
 ///
 /// It is the writing end of a client's request and of a server's response.
-/// [`write_frame`](Self::write_frame) writes the frames of the message in
-/// order, as [`RequestStreamFrame`]s: the HEADERS frames, whose field
-/// sections are encoded from [`Headers`], and the DATA frames, whose payloads
-/// are written as they are. A client writes the head of the request, the DATA
+/// It writes the frames of the message in order, each an encoding of one
+/// frame made convenient: [`write_headers`](Self::write_headers) encodes a
+/// HEADERS frame, whose field section is encoded from [`Headers`], and
+/// [`write_data`](Self::write_data) a DATA frame, whose payload is written
+/// as it is. A client writes the head of the request, the DATA
 /// frames, and the trailers; a server writes the informational responses, the
 /// final response, the DATA frames and the trailers. [`finish`](Self::finish)
 /// ends the message.
@@ -112,7 +114,8 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 ///
 /// # Cancellation
 ///
-/// A [`write_frame`](Self::write_frame) dropped before it completed may have
+/// A [`write_headers`](Self::write_headers) or
+/// [`write_data`](Self::write_data) dropped before it completed may have
 /// written part of a frame: the writer is abandoned, and its later writes
 /// fail with [`WriteRequestStreamError::Interrupted`]. It resets the stream
 /// when it is dropped.
@@ -183,27 +186,6 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         self.id
     }
 
-    /// Writes a frame of the message: the HEADERS frame of `headers`, or a
-    /// DATA frame with the payload.
-    ///
-    /// # Errors
-    ///
-    /// [`WriteRequestStreamError`]: the frame breaks a rule and is not
-    /// written, or the stream cannot be written, or the writer was abandoned.
-    pub async fn write_frame<P, O, E>(
-        &mut self,
-        frame: RequestStreamFrame<P>,
-    ) -> Result<(), WriteRequestStreamError<P::LengthError, E>>
-    where
-        P: EncodedLen<Length: Widen<u64>>,
-        for<'s, 'a> P: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
-    {
-        match frame {
-            RequestStreamFrame::Headers(headers) => self.write_headers_as(&headers).await,
-            RequestStreamFrame::Data(Data(payload)) => self.write_data(payload).await,
-        }
-    }
-
     /// Writes a HEADERS frame: the head of the message, an informational
     /// response before it, or its trailers. The field section is encoded
     /// with QPACK in the static table only, which needs no instruction on the
@@ -211,18 +193,12 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     ///
     /// # Errors
     ///
-    /// [`WriteRequestStreamError`], as for [`write_frame`](Self::write_frame).
+    /// [`WriteRequestStreamError`]: the frame breaks a rule and is not
+    /// written, or the stream cannot be written, or the writer was abandoned.
     pub async fn write_headers(
         &mut self,
         headers: &Headers,
     ) -> Result<(), WriteRequestStreamError> {
-        self.write_headers_as(headers).await
-    }
-
-    async fn write_headers_as<L, E>(
-        &mut self,
-        headers: &Headers,
-    ) -> Result<(), WriteRequestStreamError<L, E>> {
         if self.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
         }
@@ -240,9 +216,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         self.send
             .write(headers_frame(section))
             .await
-            .map_err(|failure| {
-                failure.into_error::<_, WriteRequestStreamError<L, E>>(&self.shared)
-            })?;
+            .map_err(|failure| failure.into_error::<_, WriteRequestStreamError>(&self.shared))?;
         self.stage = next;
         Ok(())
     }
@@ -253,8 +227,8 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     ///
     /// # Errors
     ///
-    /// [`WriteRequestStreamError`], as for [`write_frame`](Self::write_frame);
-    /// the payload may fail to tell its length, which nothing was written
+    /// [`WriteRequestStreamError`], as for
+    /// [`write_headers`](Self::write_headers); the payload may fail to tell its length, which nothing was written
     /// for, or to write, which leaves the frame cut short and the writer
     /// abandoned.
     ///

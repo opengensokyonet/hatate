@@ -32,7 +32,7 @@ impl ConnectionSpecificFieldName {
     }
 }
 
-/// Why [`RequestStreamWriter::write_frame`] wrote no frame, or wrote it
+/// Why [`write_headers`] or [`write_data`] wrote no frame, or wrote it
 /// incompletely.
 ///
 /// `L` is why the payload of a DATA frame cannot tell its length, and `E`
@@ -54,7 +54,7 @@ impl ConnectionSpecificFieldName {
 /// [`Interrupted`](Self::Interrupted)) leaves the stream inside a frame, so
 /// the writer is abandoned: it writes no more.
 ///
-/// [`RequestStreamWriter::write_frame`]: crate::RequestStreamWriter::write_frame
+/// [`write_data`]: crate::RequestStreamWriter::write_data
 /// [`write_headers`]: crate::RequestStreamWriter::write_headers
 #[derive(Debug, Snafu)]
 #[snafu(module)]

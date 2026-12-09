@@ -151,7 +151,7 @@ pub(super) async fn next_head<Y: QuicLayer>(
                 }
             },
             Ok(None) => return Ok(Head::End),
-            Err(NextFrameError::Interrupted) => {
+            Err(NextFrameError::Rejected) => {
                 return Err(HeadFailure::Interrupted);
             }
             Err(error) if refused(&error) => return Err(HeadFailure::Interrupted),

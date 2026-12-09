@@ -9,7 +9,7 @@ fn a_client_writes_a_request_and_a_server_reads_the_same_frames_back() {
     let tail = trailers(&[("x-trailer", "done")]);
     rig.run(async {
         open.writer.write_headers(&head).await.unwrap();
-        open.writer.write_frame(data(b"hello")).await.unwrap();
+        open.writer.write_data(data(b"hello")).await.unwrap();
         open.writer
             .write_data(Bytes::from_static(b", world"))
             .await
@@ -42,7 +42,7 @@ fn a_server_writes_responses_and_a_client_reads_the_same_frames_back() {
         for head in &frames {
             open.writer.write_headers(head).await.unwrap();
         }
-        open.writer.write_frame(data(b"body")).await.unwrap();
+        open.writer.write_data(data(b"body")).await.unwrap();
         open.writer.write_headers(&tail).await.unwrap();
     });
     let bytes = open.written();
@@ -70,8 +70,8 @@ fn the_bytes_on_the_wire_are_a_frame_head_and_a_static_field_section() {
             .write_headers(&response(200, &[]))
             .await
             .unwrap();
-        open.writer.write_frame(data(b"hello")).await.unwrap();
-        open.writer.write_frame(data(b"")).await.unwrap();
+        open.writer.write_data(data(b"hello")).await.unwrap();
+        open.writer.write_data(data(b"")).await.unwrap();
     });
     // HEADERS of 3 octets: a zero prefix and `:status: 200`, which is the
     // static entry 25.
@@ -204,8 +204,8 @@ fn only_data_frames_follow_the_head_of_a_connect_request() {
     let mut open = rig.writer(Role::Client);
     rig.run(async {
         open.writer.write_headers(&connect()).await.unwrap();
-        open.writer.write_frame(data(b"tunnel")).await.unwrap();
-        open.writer.write_frame(data(b" bytes")).await.unwrap();
+        open.writer.write_data(data(b"tunnel")).await.unwrap();
+        open.writer.write_data(data(b" bytes")).await.unwrap();
     });
     let bytes = open.written();
     open.writer.finish().unwrap();

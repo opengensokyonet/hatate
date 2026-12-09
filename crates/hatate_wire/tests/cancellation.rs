@@ -403,7 +403,7 @@ async fn drop_next<
                 Step::Frame(ty(frame.frame_type()), frame.into_payload().remaining())
             }
             Ok(None) => Step::End,
-            Err(NextFrameError::Interrupted) => Step::Interrupted,
+            Err(NextFrameError::Rejected) => Step::Interrupted,
             Err(error) => match refusal(&error) {
                 Some(refused) => Step::Refused(refused),
                 None => Step::Failed(error.error_code()),
@@ -660,12 +660,12 @@ async fn after_a_rejected_head<
     // The head was read whole and its type rejected: the stream is
     // abandoned, without a code of its own, and stays so.
     let second = match stream.next_frame().await {
-        Err(error @ NextFrameError::Interrupted) => error.error_code(),
+        Err(error @ NextFrameError::Rejected) => error.error_code(),
         other => panic!("{:?}", other.map(|frame| frame.is_some())),
     };
     let interrupted_again = matches!(
         stream.next_known_frame().await,
-        Err(NextFrameError::Interrupted)
+        Err(NextFrameError::Rejected)
     );
     let mut io = stream.into_io();
     let rest = read_some(&mut io, 100).await.unwrap();

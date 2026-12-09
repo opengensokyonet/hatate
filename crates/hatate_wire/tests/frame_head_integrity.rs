@@ -230,7 +230,7 @@ fn a_head_whose_type_is_rejected_is_read_whole_and_abandons_the_stream() {
     for _ in 0..2 {
         assert!(matches!(
             complete(frames.next_frame::<OnReceiver, _>()),
-            Err(NextFrameError::Interrupted)
+            Err(NextFrameError::Rejected)
         ));
     }
     // The source did not refuse: what it has left is read by the stream's

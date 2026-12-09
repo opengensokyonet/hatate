@@ -39,7 +39,7 @@ use snafu::Snafu;
 /// a byte leaves the IO refusing every read, and the failure of the read after
 /// it is the IO's refusal. A head whose type was rejected was read whole, so
 /// the IO does not refuse; the stream remembers the rejection and is
-/// abandoned ([`NextFrameError::Interrupted`]). [`into_io`](Self::into_io)
+/// abandoned ([`NextFrameError::Rejected`]). [`into_io`](Self::into_io)
 /// gives the IO back.
 ///
 /// [`into_parts`](Self::into_parts) splits the stream into the IO and its
@@ -521,7 +521,7 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
     /// failing before it read any byte of the next head. A head begun and not
     /// read whole leaves `io` refusing every read ([`Whole`]); one that was
     /// read whole and rejected interrupts the state
-    /// ([`NextFrameError::Interrupted`]).
+    /// ([`NextFrameError::Rejected`]).
     ///
     /// # Errors
     ///
@@ -540,7 +540,7 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
     {
         match self.next_head {
             NextHead::Ended => return Ok(false),
-            NextHead::Rejected => return Err(NextFrameError::Interrupted),
+            NextHead::Rejected => return Err(NextFrameError::Rejected),
             NextHead::Unread => {}
         }
         if self.limit.remaining() != 0 {
@@ -639,17 +639,17 @@ pub enum NextFrameError<E> {
     /// the reads that follow it, and that failure is a
     /// [`Head`](Self::Head) one.
     #[snafu(display("frame stream is at a frame head that was rejected"))]
-    Interrupted,
+    Rejected,
 }
 
-/// The code of the failure of skipping or reading; `None` for an
-/// interrupted stream, whose failure was reported before.
+/// The code of the failure of skipping or reading; `None` for a stream at a
+/// rejected head, whose failure was reported before.
 impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for NextFrameError<E> {
     fn error_code(&self) -> Option<ErrorCode> {
         match self {
             Self::Skip { source } => source.error_code(),
             Self::Head { source } => source.error_code(),
-            Self::Interrupted => None,
+            Self::Rejected => None,
         }
     }
 }
