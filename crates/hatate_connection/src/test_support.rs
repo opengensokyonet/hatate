@@ -6,12 +6,13 @@
 //! driver on each end, or runs one on one end and plays the peer on the
 //! other through the methods of [`MemoryLayer`] and its streams.
 //!
-//! [`decode_head`] and [`encode_head`] read and write the field section of a
-//! message head against a table that the caller gives.
+//! [`decode_headers`] and [`encode_headers`] read and write the field section
+//! of a HEADERS frame as the reader and the writer of a request stream do,
+//! against a table that the caller gives.
 mod head;
 mod memory;
 
-pub use head::{HeadFailure, HeadKind, HeadOutcome, MessageHead, decode_head, encode_head};
+pub use head::{HeadersFailure, HeadersOutcome, decode_headers, encode_headers};
 pub use memory::{
     MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture, MemoryReadError,
     MemoryReceiveStream, MemorySendStream, MemoryWriteError, memory_layers,

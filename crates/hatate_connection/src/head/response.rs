@@ -18,7 +18,7 @@ use snafu::{OptionExt, ResultExt};
 ///
 /// `maximum_size` limits the section as RFC 9114 §4.2.2 counts it, and the
 /// length of each literal in it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) fn decode_response_head(
     mut payload: Bytes,
     maximum_size: usize,
@@ -55,7 +55,7 @@ fn response_head(
 /// Writes the head of a response as the payload of a HEADERS frame: `:status`,
 /// then the fields as they are, which are the fields that the head has (the
 /// sender removes the connection-specific fields first, as for a request).
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) fn encode_response_head(head: &ResponseHead, output: &mut BytesMut) {
     encode_response_headers(head.status(), head.fields(), output);
 }

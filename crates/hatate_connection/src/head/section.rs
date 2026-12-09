@@ -100,7 +100,7 @@ pub(super) struct Section {
 
 /// Reads the prefix of the field section `payload`, which is a whole HEADERS
 /// frame payload, and leaves the lines in it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(super) fn read_prefix(payload: &mut Bytes) -> Result<SectionPrefix, DecodeHeadError> {
     use nitori_codec::host::DecodeHostExt as _;
     payload

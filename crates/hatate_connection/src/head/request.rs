@@ -36,7 +36,7 @@ use snafu::{OptionExt, ResultExt};
 ///
 /// The Cookie fields stay as the lines that the peer sent, which RFC 9114
 /// §4.2.1 allows it to split.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) fn decode_request_head(
     mut payload: Bytes,
     maximum_size: usize,
@@ -142,7 +142,7 @@ fn check_host(
 /// written as they are, which are the fields that the head has: it is the
 /// task of the sender to remove the connection-specific fields first
 /// (§4.2, `iku_semantics::connection::remove_connection_specific`).
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) fn encode_request_head(head: &RequestHead, output: &mut BytesMut) {
     let (scheme, authority, path) = match head.target() {
         RequestTarget::Authority(authority) => (None, Some(authority), None),

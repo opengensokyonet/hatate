@@ -1,8 +1,12 @@
-//! Read arbitrary field sections as request heads, response heads and
-//! trailers, and check what comes of them: no panic; a head that was read
-//! writes back to a section that reads as the same head against the empty
-//! table; a head that was read, or whose message is malformed, has a section
-//! no larger than the limit, by an independent count of the decoded lines.
+//! Read arbitrary field sections as the `Headers` of a request, a response
+//! and trailers, as the reader of a request stream reads a HEADERS frame (the
+//! prefix, then the lines of the kind of section, then the `Headers`), and
+//! check what comes of them: no panic; headers that were read have the
+//! pseudo-header fields of the kind they were read as, and write back, as the
+//! writer of a request stream writes a HEADERS frame, to a section that reads
+//! as the same headers against the empty table; headers that were read, or
+//! whose message is malformed, have a section no larger than the limit, by an
+//! independent count of the decoded lines.
 //!
 //! The input is `[kind, limit (2 octets), mode, ...]`. The kind is taken
 //! modulo 3: request, response, trailers. Mode 0 reads the rest as a section
@@ -13,9 +17,8 @@
 #![no_main]
 
 use bytes::{Bytes, BytesMut};
-use hatate_connection::test_support::{
-    HeadKind, HeadOutcome, decode_head, encode_head,
-};
+use hatate_connection::HeadersKind;
+use hatate_connection::test_support::{HeadersOutcome, decode_headers, encode_headers};
 use hatate_qpack::section::{
     DynamicEntry, DynamicTable, EmptyTable, SectionPrefix, SectionStatus, read_section,
 };
@@ -90,30 +93,37 @@ fn independent_size<T: DynamicTable<Bytes = Bytes>>(payload: &[u8], table: &T) -
     Some(size)
 }
 
-fn check(kind: HeadKind, limit: usize, payload: &[u8], table: &(impl DynamicTable<Bytes = Bytes> + Sized)) {
-    let outcome = decode_head(kind, Bytes::copy_from_slice(payload), limit, table);
-    let head = match outcome {
-        HeadOutcome::Ready { head, .. } => Some(head),
+fn check(
+    kind: HeadersKind,
+    limit: usize,
+    payload: &[u8],
+    table: &(impl DynamicTable<Bytes = Bytes> + Sized),
+) {
+    let outcome = decode_headers(kind, Bytes::copy_from_slice(payload), limit, table);
+    let headers = match outcome {
+        HeadersOutcome::Ready { headers, .. } => Some(headers),
         // A section whose message is malformed was read all the same: it
         // decodes, and within the limit.
-        HeadOutcome::Malformed { .. } => None,
+        HeadersOutcome::Malformed { .. } => None,
         _ => return,
     };
-    let size = independent_size(payload, table).expect("a head was read from a section that does not decode");
+    let size = independent_size(payload, table)
+        .expect("headers were read from a section that does not decode");
     assert!(size <= limit as u128, "size {size} over limit {limit}");
-    let Some(head) = head else {
+    let Some(headers) = headers else {
         return;
     };
+    assert_eq!(headers.pseudo.kind(), kind);
 
     let mut written = BytesMut::new();
-    encode_head(&head, &mut written);
+    encode_headers(&headers, &mut written);
     let written = written.freeze();
-    match decode_head(kind, written.clone(), usize::MAX, &EmptyTable) {
-        HeadOutcome::Ready {
-            head: again,
+    match decode_headers(kind, written.clone(), usize::MAX, &EmptyTable) {
+        HeadersOutcome::Ready {
+            headers: again,
             required_insert_count: 0,
-        } => assert_eq!(again, head),
-        other => panic!("written head {head:?} reads as {other:?} from {written:?}"),
+        } => assert_eq!(again, headers),
+        other => panic!("written headers {headers:?} read as {other:?} from {written:?}"),
     }
 }
 
@@ -122,9 +132,9 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let kind = match kind % 3 {
-        0 => HeadKind::Request,
-        1 => HeadKind::Response,
-        _ => HeadKind::Trailers,
+        0 => HeadersKind::Request,
+        1 => HeadersKind::Response,
+        _ => HeadersKind::Trailers,
     };
     let limit = usize::from(u16::from_be_bytes([*high, *low]));
     if *mode == 0 {

@@ -12,7 +12,7 @@ use iku_semantics::field::FieldSection;
 /// A trailer section has no pseudo-header field (§4.3) and, like any other
 /// section, no connection-specific field (§4.2). `maximum_size` limits the
 /// section as RFC 9114 §4.2.2 counts it, and the length of each literal in it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) fn decode_trailers(
     mut payload: Bytes,
     maximum_size: usize,

@@ -46,14 +46,14 @@ use snafu::Snafu;
 // The readers of the request streams read the prefix of a section on its own
 // ([`decode_request_head_after_prefix`] and the like), and the writers encode
 // the parts of a head ([`encode_request_headers`] and the like). What takes a
-// whole payload, or a whole head, is for the tests and the test support.
-#[cfg(any(test, feature = "test-support"))]
+// whole payload, or a whole head, is for the tests of this module.
+#[cfg(test)]
 pub(crate) use request::{decode_request_head, encode_request_head};
 pub(crate) use request::{decode_request_head_after_prefix, encode_request_headers};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) use response::{decode_response_head, encode_response_head};
 pub(crate) use response::{decode_response_head_after_prefix, encode_response_headers};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) use trailers::decode_trailers;
 pub(crate) use trailers::{decode_trailers_after_prefix, encode_trailers};
 
