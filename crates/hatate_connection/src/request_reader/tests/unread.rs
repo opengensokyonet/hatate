@@ -1,0 +1,171 @@
+//! A reader that has read nothing of its stream, as the client's is.
+use alloc::string::ToString as _;
+
+use super::*;
+
+#[test]
+fn the_first_read_reads_the_first_frame_and_the_frames_follow() {
+    let mut rig = Rig::new();
+    let bytes = [
+        response("103", &[("link", "</a>")]),
+        response("200", &[]),
+        data_frame(b"hello"),
+    ]
+    .concat();
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &bytes);
+    raw.end();
+    for status in ["103", "200"] {
+        let Seen::Headers(Headers {
+            pseudo: PseudoHeaders::Response(response),
+            ..
+        }) = rig.run(read_frame(&mut reader)).unwrap()
+        else {
+            panic!("a response head");
+        };
+        assert_eq!(response.status.to_string(), status);
+    }
+    assert_eq!(
+        rig.run(read_frame(&mut reader)).unwrap(),
+        Seen::Data(b"hello".to_vec())
+    );
+    for _ in 0..2 {
+        assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
+    }
+    assert_eq!(rig.closed_with(), None);
+}
+
+#[test]
+fn a_reserved_first_frame_is_skipped() {
+    let mut rig = Rig::new();
+    let bytes = [vec![0x21, 0x01, b'a'], response("200", &[])].concat();
+    let (mut reader, _raw) = rig.unread_reader_on(Role::Client, &bytes);
+    assert!(matches!(
+        rig.run(read_frame(&mut reader)).unwrap(),
+        Seen::Headers(_)
+    ));
+}
+
+#[test]
+fn a_stream_that_ends_before_its_first_frame_has_no_frame() {
+    let mut rig = Rig::new();
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[]);
+    raw.end();
+    for _ in 0..3 {
+        assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
+    }
+    assert_eq!(rig.closed_with(), None);
+}
+
+#[test]
+fn a_first_read_waits_for_the_first_byte() {
+    let mut rig = Rig::new();
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[]);
+    {
+        let mut next = Box::pin(read_frame(&mut reader));
+        assert!(rig.waits(&mut next));
+        raw.write(&response("200", &[]));
+        assert!(matches!(rig.run(&mut next).unwrap(), Seen::Headers(_)));
+    }
+    assert_eq!(raw.stopped(), None);
+}
+
+#[test]
+fn a_first_read_dropped_while_it_waits_abandons_the_reader_and_stops_the_peer() {
+    let mut rig = Rig::new();
+    let _peer = rig.open_peer();
+    let decoder = rig.decoder_stream();
+    decoder.read_available();
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[]);
+    {
+        let mut next = Box::pin(read_frame(&mut reader));
+        assert!(rig.waits(&mut next));
+    }
+    // The read held the stream, and dropping it stopped the peer.
+    assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_CANCELLED));
+    let error = rig.run(read_frame(&mut reader)).unwrap_err();
+    assert!(
+        matches!(error, ReadRequestStreamError::Interrupted),
+        "{error:?}"
+    );
+    assert!(matches!(
+        rig.run(read_frame(&mut reader)),
+        Err(ReadRequestStreamError::Failed)
+    ));
+    // The peer's encoder is told, as it is of any stream that is given up.
+    rig.settle();
+    assert_eq!(decoder.read_available(), [0x40]);
+}
+
+#[test]
+fn an_unread_reader_that_is_dropped_stops_the_peer_with_the_code_of_a_client() {
+    let mut rig = Rig::new();
+    let (reader, raw) = rig.unread_reader_on(Role::Client, &[]);
+    drop(reader);
+    assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_CANCELLED));
+}
+
+#[test]
+fn an_unread_reader_stopped_stops_the_peer_with_the_code_given() {
+    let mut rig = Rig::new();
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[]);
+    reader.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
+    assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_REJECTED));
+    assert!(matches!(
+        rig.run(read_frame(&mut reader)),
+        Err(ReadRequestStreamError::Failed)
+    ));
+}
+
+#[test]
+fn an_unread_reader_has_no_frames_to_give_up() {
+    let mut rig = Rig::new();
+    let (reader, raw) = rig.unread_reader_on(Role::Client, &[]);
+    assert!(reader.into_frame_stream().is_none());
+    assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_CANCELLED));
+}
+
+#[test]
+fn a_stream_the_peer_reset_before_its_first_frame_is_a_failure_of_the_stream() {
+    let mut rig = Rig::new();
+    let (mut reader, raw) = rig.unread_reader_on(Role::Client, &[]);
+    raw.fail_transport(ErrorCode::H3_INTERNAL_ERROR);
+    let error = rig.run(read_frame(&mut reader)).unwrap_err();
+    assert!(
+        matches!(error, ReadRequestStreamError::Stream { .. }),
+        "{error:?}"
+    );
+    assert_eq!(rig.closed_with(), None);
+}
+
+#[test]
+fn a_first_frame_of_a_type_a_response_may_not_start_with_fails_the_connection() {
+    // SETTINGS, which only the control stream has.
+    let mut rig = Rig::new();
+    let (mut reader, _raw) = rig.unread_reader_on(Role::Client, &[0x04, 0x00]);
+    let error = rig.run(read_frame(&mut reader)).unwrap_err();
+    assert!(
+        matches!(error, ReadRequestStreamError::Frame { .. }),
+        "{error:?}"
+    );
+    rig.settle();
+    assert_eq!(rig.closed_with(), Some(ErrorCode::H3_FRAME_UNEXPECTED));
+}
+
+#[test]
+fn the_method_of_the_request_is_taken_from_the_slot_when_the_first_frame_is_read() {
+    let mut rig = Rig::new();
+    let slot = MethodSlot::new();
+    let opened = rig.open(&response("200", &[("content-length", "5")]));
+    let id = opened.receive.stream_id();
+    let raw = opened.peer_send;
+    raw.end();
+    let mut reader = Reader::unread(rig.shared.clone(), id, Role::Client, opened.receive)
+        .with_method_slot(slot.clone());
+    slot.set(&Method::HEAD);
+    assert!(matches!(
+        rig.run(read_frame(&mut reader)).unwrap(),
+        Seen::Headers(_)
+    ));
+    // A response to HEAD has no content, whatever its Content-Length says.
+    assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
+}

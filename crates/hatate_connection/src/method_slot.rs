@@ -77,13 +77,6 @@ pub(crate) struct MethodSlot(Arc<AtomicU8>);
 
 impl MethodSlot {
     /// An empty slot.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the dispatch of requests makes the slots of streams"
-        )
-    )]
     pub(crate) fn new() -> Self {
         Self::default()
     }

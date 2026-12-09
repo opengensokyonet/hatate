@@ -15,7 +15,7 @@ use iku_semantics::{
     target::RequestTarget,
     te::has_member_other_than_trailers,
 };
-use nitori_call::{OnReceiver, ReceiverAccess};
+use nitori_call::ReceiverAccess;
 use nitori_codec::{DecodeOn, prelude::*};
 use nitori_io::{
     Read,
@@ -31,7 +31,6 @@ use crate::{
     head::{DecodeHeadError, Decoded},
     qpack_table::{DecodeFailure, DecoderTable},
     quic::{QuicLayer, SendStream, StreamId},
-    state::RequestFrames,
 };
 
 /// The head of a frame of type `frame_type` whose payload is `length`
@@ -273,39 +272,6 @@ where
     }
 }
 
-/// What reading the field section of the HEADERS frame a stream is at gave.
-pub(crate) enum SectionRead {
-    /// The payload is longer than the payloads this endpoint reads, which is
-    /// more than a field section it takes can have ([RFC 9114 §4.2.2]): it
-    /// was not read.
-    ///
-    /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
-    TooLarge,
-    /// The payload, which is the field section, whose size is not checked
-    /// yet.
-    Section(Bytes),
-    /// The stream failed, or ended inside the frame; the code of that
-    /// failure, if it has one, which fails the connection.
-    Failed(Option<ErrorCode>),
-}
-
-/// Reads the field section that is the payload of the HEADERS frame `frames`
-/// is at.
-pub(crate) async fn read_section<Y: QuicLayer>(frames: &mut RequestFrames<Y>) -> SectionRead {
-    let mut payload = frames.frame().into_payload();
-    if payload.remaining() > maximum_payload_length() {
-        drop(payload);
-        return SectionRead::TooLarge;
-    }
-    match payload
-        .decode_to_end::<FieldSectionBytes, OnReceiver>()
-        .await
-    {
-        Ok(FieldSectionBytes(bytes)) => SectionRead::Section(bytes.freeze()),
-        Err(error) => SectionRead::Failed(error.error_code()),
-    }
-}
-
 /// The largest field section this endpoint takes, as the decoders count it.
 pub(crate) fn maximum_section_size() -> usize {
     usize::try_from(crate::MAXIMUM_FIELD_SECTION_SIZE).unwrap_or(usize::MAX)
@@ -367,11 +333,6 @@ impl<S: SharedConnection> CancelOnDrop<S> {
             stream,
             armed: true,
         }
-    }
-
-    /// The request stream.
-    pub(crate) const fn stream(&self) -> StreamId {
-        self.stream
     }
 
     /// The stream was read to its end, or the connection fails: dropping this

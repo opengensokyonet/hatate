@@ -12,6 +12,8 @@
 //!
 //! - [`error`]: why a frame could not be read.
 //! - [`frame`]: the frames, and the payload of a DATA frame.
+//! - `content`: what the content of a message is, as its head says.
+//! - `input`: what a reader has of its stream, and the heads of its frames.
 //! - `section`: reading the field section of a HEADERS frame, prefix first.
 //!
 //! [`next_frame`]: RequestStreamReader::next_frame
@@ -19,18 +21,18 @@
 //! [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 //! [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
+mod content;
 mod error;
 mod frame;
+mod input;
 mod section;
 #[cfg(test)]
 pub(crate) mod tests;
 
 use bytes::Bytes;
-use frunk_core::coproduct::Coproduct;
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
-    frame::{FrameType, RequestFrameType},
     stream::{FrameStream, FrameStreamParts, kind::RequestStreamKind},
 };
 use iku_semantics::{head::ResponseHead, method::Method, status::StatusClass};
@@ -41,9 +43,7 @@ pub use frame::{Data, DataPayload, ReceivedRequestFrame, RequestStreamFrame};
 
 use crate::{
     SharedConnection,
-    body::Content,
-    client::response_content,
-    codeless::StopOnDrop,
+    codeless::{CodelessReceiveStream, StoppedOnDrop},
     error::{ConnectionError, MalformedMessageError},
     head::{self, MalformedError},
     headers::{Headers, request_headers, response_headers, trailer_headers},
@@ -51,9 +51,10 @@ use crate::{
     method_slot::{MethodClass, MethodSlot},
     peer::Parts,
     quic::{QuicLayer, StreamId},
-    server::request_content,
     state::RequestFrames,
 };
+use content::{Content, request_content, response_content};
+use input::{Head, HeadFailure, Input, next_head};
 use section::{SectionFault, read_section};
 
 /// Where a reader is in the frames of the message.
@@ -72,34 +73,26 @@ enum Stage {
     Failed,
 }
 
-/// What the next frame of a stream is, of the types this endpoint knows.
-enum Head {
-    /// A DATA frame of that length.
-    Data { length: u64 },
-    /// A HEADERS frame.
-    Headers,
-    /// A PUSH_PROMISE frame.
-    PushPromise,
-    /// The stream ended at a frame boundary.
-    End,
-}
-
-/// Why the head of the next frame could not be read.
-enum HeadFailure {
-    /// The stream ended inside a frame, or the head of a frame is not valid:
-    /// the code of the failure, which fails the connection.
-    Code(ErrorCode),
-    /// The stream failed.
-    Stream,
-    /// An earlier read began the head of a frame and did not complete it.
-    Interrupted,
-}
-
 /// What reading one step of the stream gave.
 enum Step {
     Headers(Headers),
     Data { length: u64 },
     End,
+}
+
+/// What stops the peer when the receiving end of a request stream, held by a
+/// reader of an endpoint in `role` or by the dispatch of the stream, is dropped
+/// before the stream ended: H3_NO_ERROR for a server, which has the request
+/// it needs or has answered it ([RFC 9114 §4.1]), and H3_REQUEST_CANCELLED for
+/// a client, which does not want the response any more ([RFC 9114 §4.1.1]).
+///
+/// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+/// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
+pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
+    match role {
+        Role::Server => ErrorCode::H3_NO_ERROR,
+        Role::Client => ErrorCode::H3_REQUEST_CANCELLED,
+    }
 }
 
 /// The receiving end of a request stream: what the peer sends on it, as
@@ -171,7 +164,11 @@ enum Step {
 /// Dropped in the middle of a field section or of the head of a frame, it
 /// leaves the reader abandoned: later reads fail with
 /// [`ReadRequestStreamError::Interrupted`], and the stream is given up as
-/// above.
+/// above. The first [`next_frame`](Self::next_frame) of a client's reader,
+/// which reads the first frame of the response from a stream that was
+/// not read at all, is the exception: the read holds the stream while it waits
+/// for the first byte, so it is abandoned if dropped there, whatever the
+/// stream had given.
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
@@ -192,19 +189,15 @@ pub struct RequestStreamReader<S: SharedConnection> {
     shared: S,
     id: StreamId,
     role: Role,
-    /// The frames of the stream, until the stream is given up.
-    frames: Option<RequestFrames<S::Layer>>,
+    /// What the reader has of the stream.
+    input: Input<S::Layer>,
     stage: Stage,
-    /// Whether the frame the stream is at, which dispatch read, was not
-    /// looked at yet.
-    at_first_frame: bool,
     /// What the content of the message is, once its head was read.
     content: Content,
     /// The octets of the DATA frames so far, as their lengths say.
     received: u64,
     /// The method of the request a client sent, which says whether the
-    /// response has content. Unknown while the writing end has not written
-    /// the request head.
+    /// response has content, when it is not learned from `method_slot`.
     request_method: Option<Method>,
     /// Where the method of the request is noted: the reader of a server notes
     /// it for the writer of the response, and the reader of a client learns
@@ -222,47 +215,43 @@ pub struct RequestStreamReader<S: SharedConnection> {
 }
 
 impl<S: SharedConnection> RequestStreamReader<S> {
-    /// What stops the peer when a request stream's receiving end held by a
-    /// reader of an endpoint in `role` is dropped before the stream ended.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the dispatch of requests builds readers with it")
-    )]
-    pub(crate) const fn stop_on_drop(role: Role) -> StopOnDrop {
-        StopOnDrop::With(match role {
-            Role::Server => ErrorCode::H3_NO_ERROR,
-            Role::Client => ErrorCode::H3_REQUEST_CANCELLED,
-        })
-    }
-
-    /// The reader of the stream `id`, whose `frames` are at the first frame
-    /// that dispatch read, and whose receiving end stops the peer with
-    /// [`stop_on_drop`](Self::stop_on_drop) when dropped.
-    ///
-    /// `request_method` is the method of the request a client sent, if the
-    /// reader of a client is told it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the dispatch of requests builds readers with it")
-    )]
+    /// The reader of the stream `id` for an endpoint in `role`, whose `frames`
+    /// are at the first frame that the dispatch of the stream read, and
+    /// whose receiving end stops the peer with [`stop_on_drop`] when dropped.
     pub(crate) fn new(
         shared: S,
         id: StreamId,
         role: Role,
         frames: RequestFrames<S::Layer>,
-        request_method: Option<Method>,
     ) -> Self {
+        Self::with_input(shared, id, role, Input::First(frames))
+    }
+
+    /// The reader of the stream `id` for an endpoint in `role`, which has
+    /// read nothing of the stream `receive`: its first read reads the first
+    /// frame. The receiving end stops the peer with [`stop_on_drop`] when
+    /// dropped.
+    pub(crate) fn unread(
+        shared: S,
+        id: StreamId,
+        role: Role,
+        receive: <S::Layer as QuicLayer>::ReceiveStream,
+    ) -> Self {
+        let io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), stop_on_drop(role));
+        Self::with_input(shared, id, role, Input::Unread(io))
+    }
+
+    fn with_input(shared: S, id: StreamId, role: Role, input: Input<S::Layer>) -> Self {
         Self {
             cancellation: CancelOnDrop::new(shared.clone(), id),
             shared,
             id,
             role,
-            frames: Some(frames),
+            input,
             stage: Stage::Head,
-            at_first_frame: true,
             content: Content::Message { announced: None },
             received: 0,
-            request_method,
+            request_method: None,
             method_slot: None,
             extended_connect: false,
             reading_section: false,
@@ -272,11 +261,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// The reader that shares the method of the request with the writer of
     /// the same stream, through `slot`: a server's reader notes it when it
     /// reads the head of the request, and a client's reader takes it when it
-    /// reads the final response, unless it was built with the method.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the dispatch of requests builds readers with it")
-    )]
+    /// reads the final response.
     pub(crate) fn with_method_slot(mut self, slot: MethodSlot) -> Self {
         self.method_slot = Some(slot);
         self
@@ -309,8 +294,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             Step::Headers(headers) => Ok(Some(RequestStreamFrame::Headers(headers))),
             Step::Data { length } => {
                 let frames = self
-                    .frames
-                    .as_mut()
+                    .input
+                    .frames_mut()
                     // invariant: a DATA frame was just given, which only a
                     // reader that has its frames does.
                     .expect("a reader that read a DATA frame has its frames");
@@ -330,8 +315,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
     pub fn stop_sending(&mut self, code: ErrorCode) {
         self.stage = Stage::Failed;
-        if let Some(frames) = self.frames.take() {
-            frames.into_io().stop(code);
+        if let Some(io) = self.input.take_io() {
+            io.stop(code);
         }
         self.cancellation.cancel_now();
     }
@@ -343,13 +328,16 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// to acknowledge what comes on it.
     ///
     /// It is `None` when the reader has no stream any more: it was stopped,
-    /// or it failed, or the stream ended.
+    /// or it failed, or the stream ended. It is also `None` for the reader of
+    /// a client that has not read the first frame: there are no frames yet
+    /// to give the stream at, and the stream is given up as when the reader
+    /// is dropped, which stops the peer.
     pub fn into_frame_stream(
         mut self,
     ) -> Option<FrameStream<Parts, RequestStreamKind, <S::Layer as QuicLayer>::ReceiveStream, ()>>
     {
         self.cancellation.cancel_now();
-        let frames = self.frames.take()?;
+        let frames = self.input.take_frames()?;
         let FrameStreamParts { io, state } = frames.into_parts();
         Some(FrameStream::from_parts(FrameStreamParts {
             io: io.into_stream(),
@@ -379,15 +367,20 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             Stage::Failed => return Err(ReadRequestStreamError::Failed),
             _ => {}
         }
-        if self.reading_section {
-            // A read was dropped in the middle of a field section.
+        if self.reading_section || matches!(self.input, Input::Reading) {
+            // A read was dropped in the middle of a field section, or of the
+            // first frame of the stream.
             return Err(self.interrupted());
         }
-        let Some(frames) = self.frames.as_mut() else {
+        if matches!(self.input, Input::Unread(_)) && !self.read_first_frame().await? {
+            return self.end();
+        }
+        let at_first_frame = matches!(self.input, Input::First(_));
+        let Some(frames) = self.input.frames_mut() else {
             return Err(ReadRequestStreamError::Failed);
         };
-        let head = next_head::<S::Layer>(frames, self.at_first_frame).await;
-        self.at_first_frame = false;
+        let head = next_head::<S::Layer>(frames, at_first_frame).await;
+        self.input.looked_at();
         match head {
             Ok(Head::Data { length }) => self.data(length),
             Ok(Head::Headers) => self.headers().await,
@@ -398,6 +391,34 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             }
             Err(HeadFailure::Stream) => Err(self.stream_failed()),
             Err(HeadFailure::Interrupted) => Err(self.interrupted()),
+        }
+    }
+
+    /// Reads the first frame of a stream that was not read: whether there is
+    /// one, or the stream ended before it.
+    ///
+    /// The receiving end is held by the read, which a read that is dropped
+    /// takes with it.
+    async fn read_first_frame(&mut self) -> Result<bool, ReadRequestStreamError> {
+        let Input::Unread(io) = core::mem::replace(&mut self.input, Input::Reading) else {
+            return Ok(true);
+        };
+        match RequestFrames::<S::Layer>::read::<OnReceiver, _>(io, self.role).await {
+            Ok(Some(frames)) => {
+                self.input = Input::First(frames);
+                Ok(true)
+            }
+            Ok(None) => {
+                self.input = Input::Gone;
+                Ok(false)
+            }
+            Err(error) => {
+                self.input = Input::Gone;
+                Err(match error.error_code() {
+                    Some(code) => self.fail_connection(ConnectionError::RequestStream { code }),
+                    None => self.stream_failed(),
+                })
+            }
         }
     }
 
@@ -453,7 +474,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             &crate::qpack_table::DecoderTable,
         ) -> Result<crate::head::Decoded<T>, crate::head::DecodeHeadError>,
     ) -> Result<T, ReadRequestStreamError> {
-        let Some(frames) = self.frames.as_mut() else {
+        let Some(frames) = self.input.frames_mut() else {
             return Err(ReadRequestStreamError::Failed);
         };
         self.reading_section = true;
@@ -533,8 +554,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// The stream ended at a frame boundary.
     fn end(&mut self) -> Result<Step, ReadRequestStreamError> {
         self.cancellation.disarm();
-        if let Some(frames) = self.frames.take() {
-            frames.into_io().done();
+        if let Some(io) = self.input.take_io() {
+            io.done();
         }
         let content = self.content;
         let received = self.received;
@@ -573,8 +594,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         self.stage = Stage::Failed;
         self.cancellation.disarm();
         // The connection closes, and with it the stream.
-        if let Some(frames) = self.frames.take() {
-            frames.into_io().done();
+        if let Some(io) = self.input.take_io() {
+            io.done();
         }
         self.shared.with(|driver| driver.fail(error.clone()));
         match error {
@@ -593,8 +614,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// The message is not valid: stops the peer with H3_MESSAGE_ERROR.
     fn stop_stream(&mut self, malformed: MalformedError) -> ReadRequestStreamError {
         self.stage = Stage::Failed;
-        if let Some(frames) = self.frames.take() {
-            frames.into_io().stop(ErrorCode::H3_MESSAGE_ERROR);
+        if let Some(io) = self.input.take_io() {
+            io.stop(ErrorCode::H3_MESSAGE_ERROR);
         }
         // This endpoint reads the stream no more, whether the application
         // drops the reader or not.
@@ -607,8 +628,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// The stream itself failed, or the connection ended.
     fn stream_failed(&mut self) -> ReadRequestStreamError {
         self.stage = Stage::Failed;
-        if let Some(frames) = self.frames.take() {
-            frames.into_io().done();
+        if let Some(io) = self.input.take_io() {
+            io.done();
         }
         // The peer reset the stream, which its encoder is told of ([RFC 9204
         // §2.2.2.2]), whether the application drops the reader or not.
@@ -625,54 +646,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         self.reading_section = false;
         // Dropped, the receiving end stops the peer with the code of its
         // role.
-        drop(self.frames.take());
+        drop(self.input.take_io());
         self.cancellation.cancel_now();
         ReadRequestStreamError::Interrupted
     }
-}
-
-/// Reads the head of the next frame of a type this endpoint knows, skipping
-/// the reserved and unknown frames. With `current`, the frame the stream is
-/// at is the one if it is of a type this endpoint knows.
-async fn next_head<Y: QuicLayer>(
-    frames: &mut RequestFrames<Y>,
-    current: bool,
-) -> Result<Head, HeadFailure> {
-    let current = if current {
-        let frame = frames.frame();
-        match frame.frame_type() {
-            FrameType::Known(frame_type) => Some((frame_type, frame.length().get().get())),
-            FrameType::Reserved(_) | FrameType::Unknown(_) => None,
-        }
-    } else {
-        None
-    };
-    let (frame_type, length) = match current {
-        Some(current) => current,
-        None => match frames.next_known_frame::<OnReceiver, _>().await {
-            Ok(Some(frame)) => match frame.frame_type() {
-                FrameType::Known(frame_type) => (frame_type, frame.length().get().get()),
-                // invariant: the frame is one of a type the parts know.
-                FrameType::Reserved(_) | FrameType::Unknown(_) => {
-                    unreachable!("a known frame has a known type")
-                }
-            },
-            Ok(None) => return Ok(Head::End),
-            Err(hatate_wire::stream::NextFrameError::Interrupted) => {
-                return Err(HeadFailure::Interrupted);
-            }
-            Err(error) => {
-                return Err(match error.error_code() {
-                    Some(code) => HeadFailure::Code(code),
-                    None => HeadFailure::Stream,
-                });
-            }
-        },
-    };
-    Ok(match frame_type {
-        Coproduct::Inl(RequestFrameType::Data) => Head::Data { length },
-        Coproduct::Inl(RequestFrameType::Headers) => Head::Headers,
-        Coproduct::Inl(RequestFrameType::PushPromise) => Head::PushPromise,
-        Coproduct::Inr(none) => match none {},
-    })
 }

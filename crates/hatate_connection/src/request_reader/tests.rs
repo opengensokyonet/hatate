@@ -153,7 +153,7 @@ impl Rig {
     ) -> (Reader, MemorySendStream) {
         let Opened { peer_send, receive } = opened;
         let id = receive.stream_id();
-        let on_drop = Reader::stop_on_drop(role);
+        let on_drop = stop_on_drop(role);
         let io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), on_drop);
         let mut start = Box::pin(RequestFrames::<MemoryLayer>::read::<OnReceiver, _>(
             io, role,
@@ -165,7 +165,7 @@ impl Rig {
             }
         };
         drop(start);
-        let reader = Reader::new(self.shared.clone(), id, role, frames, None);
+        let reader = Reader::new(self.shared.clone(), id, role, frames);
         let reader = match slot {
             Some(slot) => reader.with_method_slot(slot),
             None => reader,
@@ -177,6 +177,21 @@ impl Rig {
     pub(crate) fn reader_on(&mut self, role: Role, bytes: &[u8]) -> (Reader, MemorySendStream) {
         let opened = self.open(bytes);
         self.reader(role, opened)
+    }
+
+    /// A reader of `role` that has read nothing of a stream with `bytes`
+    /// written to it.
+    pub(crate) fn unread_reader_on(
+        &mut self,
+        role: Role,
+        bytes: &[u8],
+    ) -> (Reader, MemorySendStream) {
+        let Opened { peer_send, receive } = self.open(bytes);
+        let id = receive.stream_id();
+        (
+            Reader::unread(self.shared.clone(), id, role, receive),
+            peer_send,
+        )
     }
 
     /// A reader of `role` on a stream with `bytes` written to it, that shares
@@ -346,5 +361,7 @@ pub(crate) const DYNAMIC_GET: [u8; 6] = [0x03, 0x00, 0xd1, 0xd7, 0x81, 0x80];
 
 mod checks;
 mod frames;
+mod sections;
 mod table;
+mod unread;
 mod waiting;

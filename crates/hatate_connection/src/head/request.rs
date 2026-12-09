@@ -1,9 +1,7 @@
 //! The head of a request: RFC 9114 §4.3.1, the CONNECT method of §4.4, and
 //! the extended CONNECT of RFC 9220 §3 (RFC 8441 §4).
 
-use super::section::{
-    Lines, MessageKind, PseudoFields, Section, read_prefix, read_section_after_prefix,
-};
+use super::section::{Lines, MessageKind, PseudoFields, Section, read_section_after_prefix};
 use super::{
     AuthorityHostMismatchSnafu, ConnectWithPathSnafu, ConnectWithSchemeSnafu,
     ConnectWithoutAuthoritySnafu, DecodeHeadError, Decoded, EmptyPathSnafu,
@@ -38,12 +36,13 @@ use snafu::{OptionExt, ResultExt};
 ///
 /// The Cookie fields stay as the lines that the peer sent, which RFC 9114
 /// §4.2.1 allows it to split.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn decode_request_head(
     mut payload: Bytes,
     maximum_size: usize,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<RequestHead>, DecodeHeadError> {
-    let prefix = read_prefix(&mut payload)?;
+    let prefix = super::section::read_prefix(&mut payload)?;
     decode_request_head_after_prefix(prefix, payload, maximum_size, table)
 }
 
@@ -140,6 +139,7 @@ fn check_host(
 /// written as they are, which are the fields that the head has: it is the
 /// task of the sender to remove the connection-specific fields first
 /// (§4.2, `iku_semantics::connection::remove_connection_specific`).
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_request_head(head: &RequestHead, output: &mut BytesMut) {
     let (scheme, authority, path) = match head.target() {
         RequestTarget::Authority(authority) => (None, Some(authority), None),

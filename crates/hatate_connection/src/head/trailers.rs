@@ -1,6 +1,6 @@
 //! A trailer section: RFC 9114 §4.1, §4.3.
 
-use super::section::{Lines, MessageKind, Section, read_prefix, read_section_after_prefix};
+use super::section::{Lines, MessageKind, Section, read_section_after_prefix};
 use super::{DecodeHeadError, Decoded};
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::section::{DynamicTable, SectionPrefix};
@@ -12,12 +12,13 @@ use iku_semantics::field::FieldSection;
 /// A trailer section has no pseudo-header field (§4.3) and, like any other
 /// section, no connection-specific field (§4.2). `maximum_size` limits the
 /// section as RFC 9114 §4.2.2 counts it, and the length of each literal in it.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn decode_trailers(
     mut payload: Bytes,
     maximum_size: usize,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<FieldSection>, DecodeHeadError> {
-    let prefix = read_prefix(&mut payload)?;
+    let prefix = super::section::read_prefix(&mut payload)?;
     decode_trailers_after_prefix(prefix, payload, maximum_size, table)
 }
 

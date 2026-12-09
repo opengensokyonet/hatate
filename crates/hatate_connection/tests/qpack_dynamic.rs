@@ -4,178 +4,40 @@
 //! it received on the decoder stream (RFC 9204 §2.2, §3.2, §4.3, §4.4).
 //!
 //! The peer is played by the test with the bytes of the instructions and of
-//! the field sections, by hand, as RFC 9204 Appendix B shows them.
+//! the field sections, by hand, as RFC 9204 Appendix B shows them. The field
+//! section of a head is read when the application reads the frame, not when
+//! it accepts the stream.
 mod common;
 
 use std::{
-    future::Future,
-    num::NonZeroUsize,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    task::{Context, Poll, Wake, Waker},
+    pin::pin,
+    task::{Context, Poll},
 };
 
-use common::{CONTROL_WITH_SETTINGS, Played, Shared, played, poll_once, request, run};
-use hatate_connection::{
-    BodyReadError, ReceiveResponseError, ReceivedRequest, ReceivedResponse, SentRequest,
-    error::{ConnectionEnd, ConnectionError},
-    test_support::{MemoryBidirectionalStream, MemoryReceiveStream, MemorySendStream},
+use common::{
+    Played, Seen, counting, field, played, poll_once,
+    qpack::{
+        CAPACITY_220, Peer, Reading, accepted, authority_and_path, blocked_request, decoder_stream,
+        dynamic_get, failure_chain, headers_frame, insert_with_literal_name, opened_request,
+        read_step, reading, static_get, step, trailer_entry, with_trailer_entry,
+    },
+    read_frame, request_of, status_of, woken,
 };
-use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
-use iku_semantics::{field::FieldName, method::Method, target::RequestTarget};
+use hatate_connection::{
+    ReadRequestStreamError,
+    error::{ConnectionEnd, ConnectionError},
+    test_support::MemoryBidirectionalStream,
+};
+use hatate_wire::{Role, error_code::ErrorCode};
+use iku_semantics::target::RequestTarget;
 use sakuya_var_int::VarInt;
 
 const DECOMPRESSION_FAILED: ErrorCode = ErrorCode::new(VarInt::from_u32(0x0200));
 
-/// Set Dynamic Table Capacity 220 (RFC 9204 Appendix B.2).
-const CAPACITY_220: [u8; 3] = [0x3f, 0xbd, 0x01];
-
-/// Insert With Name Reference to the static name of index `index`, with the
-/// value `value` (shorter than 127 octets, not Huffman-coded).
-fn insert_with_static_name(index: u8, value: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![0xc0 | index, u8::try_from(value.len()).unwrap()];
-    bytes.extend(value);
-    bytes
-}
-
-/// Insert With Literal Name, neither name nor value Huffman-coded.
-fn insert_with_literal_name(name: &[u8], value: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![0x40 | u8::try_from(name.len()).unwrap()];
-    bytes.extend(name);
-    bytes.push(u8::try_from(value.len()).unwrap());
-    bytes.extend(value);
-    bytes
-}
-
-/// The instructions of RFC 9204 Appendix B.2: the capacity 220, `:authority:
-/// www.example.com` and `:path: /sample/path`, the entries 0 and 1.
-fn authority_and_path() -> Vec<u8> {
-    [
-        CAPACITY_220.to_vec(),
-        insert_with_static_name(0, b"www.example.com"),
-        insert_with_static_name(1, b"/sample/path"),
-    ]
-    .concat()
-}
-
-/// The capacity 220 and the entry `x-t: v`, the entry 0, which is the 36
-/// octets of a field that fits in the middle of a message.
-fn trailer_entry() -> Vec<u8> {
-    [
-        CAPACITY_220.to_vec(),
-        insert_with_literal_name(b"x-t", b"v"),
-    ]
-    .concat()
-}
-
-/// A HEADERS frame whose payload is shorter than 64 octets.
-fn headers_frame(payload: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0x01, u8::try_from(payload.len()).unwrap()];
-    frame.extend(payload);
-    frame
-}
-
-/// The section of `GET https://www.example.com/sample/path` as the entries of
-/// `authority_and_path` give two of its lines: the Required Insert Count 2,
-/// the Base 2, and the relative indexes 1 and 0.
-fn dynamic_get() -> Vec<u8> {
-    headers_frame(&[0x03, 0x00, 0xd1, 0xd7, 0x81, 0x80])
-}
-
-/// The section of a request that has no reference to the dynamic table:
-/// `GET https://example.com/`.
-fn static_get() -> Vec<u8> {
-    let mut payload = vec![0x00, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x0b];
-    payload.extend(b"example.com");
-    headers_frame(&payload)
-}
-
-/// The section of a message with the line `x-t: v` of the entry 0 of
-/// `trailer_entry`, after `lines`: the Required Insert Count 1, the Base 1.
-fn with_trailer_entry(lines: &[u8]) -> Vec<u8> {
-    let mut payload = vec![0x02, 0x00];
-    payload.extend(lines);
-    payload.push(0x80);
-    headers_frame(&payload)
-}
-
-/// The streams the peer has opened to a connection under test.
-struct Peer {
-    encoder: MemorySendStream,
-    /// Kept: the control stream is read as long as the connection lasts.
-    _control: MemorySendStream,
-}
-
-impl Peer {
-    fn open(played: &Played) -> Self {
-        let control = played.peer_stream(&CONTROL_WITH_SETTINGS);
-        let encoder = played.peer_stream(&[0x02]);
-        Self {
-            encoder,
-            _control: control,
-        }
-    }
-
-    /// The instructions the peer's encoder sends.
-    fn send(&self, instructions: &[u8]) {
-        self.encoder.write(instructions);
-    }
-}
-
-/// The decoder stream of the connection, which it wrote to as the peer
-/// reads it.
-fn decoder_stream(played: &mut Played) -> MemoryReceiveStream {
-    played.settle();
-    let _control = played.peer.accept_unidirectional().expect("control");
-    let _encoder = played.peer.accept_unidirectional().expect("encoder");
-    let decoder = played.peer.accept_unidirectional().expect("decoder");
-    // They are read for as long as the test lasts.
-    std::mem::forget((_control, _encoder));
-    decoder
-}
-
-/// Polls the connection and the future until the future is ready, or for a
-/// while: the connection is polled between the polls of the future.
-fn step<F: Future + Unpin>(played: &mut Played, future: &mut F) -> Poll<F::Output> {
-    for _ in 0..5 {
-        played.settle();
-        if let Poll::Ready(output) = poll_once(future) {
-            return Poll::Ready(output);
-        }
-    }
-    Poll::Pending
-}
-
-/// The messages of the error that ended the connection and of its sources,
-/// outermost first.
-fn failure_chain(played: &Played) -> Vec<String> {
-    let Some(ConnectionEnd::Failed { error }) = &played.end else {
-        panic!("the connection failed, not {:?}", played.end);
-    };
-    let mut chain = vec![error.to_string()];
-    let mut source = std::error::Error::source(error);
-    while let Some(error) = source {
-        chain.push(error.to_string());
-        source = error.source();
-    }
-    chain
-}
-
-/// The request the connection gives, if it gives one.
-fn accept(played: &mut Played) -> Option<ReceivedRequest<Shared>> {
-    let handle = played.driver.handle();
-    let mut accepting = Box::pin(handle.accept_request());
-    match step(played, &mut accepting) {
-        Poll::Ready(request) => Some(request.expect("the connection is there")),
-        Poll::Pending => None,
-    }
-}
-
-fn path_of(request: &ReceivedRequest<Shared>) -> (Vec<u8>, Vec<u8>) {
-    let RequestTarget::Uri(uri) = request.head.target() else {
+/// The authority and the path of the request that the headers make.
+fn path_of(headers: hatate_connection::Headers) -> (Vec<u8>, Vec<u8>) {
+    let head = request_of(headers);
+    let RequestTarget::Uri(uri) = head.target() else {
         panic!("a request with a URI");
     };
     (
@@ -184,33 +46,12 @@ fn path_of(request: &ReceivedRequest<Shared>) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-/// A request the client sent, and the stream the peer reads it from.
-fn sent_request(played: &mut Played) -> (SentRequest<Shared>, MemoryBidirectionalStream) {
-    let handle = played.driver.handle();
-    let mut sent = None;
-    run(
-        &mut [&mut played.driver],
-        vec![Box::pin(async {
-            sent = Some(
-                handle
-                    .send_request(request(Method::GET, "/", &[]))
-                    .await
-                    .unwrap(),
-            );
-        })],
-    );
-    let raw = played
-        .peer
-        .accept_bidirectional()
-        .expect("the request stream");
-    (sent.unwrap(), raw)
-}
-
-fn value_of(fields: &iku_semantics::field::FieldSection, name: &'static str) -> Option<Vec<u8>> {
-    fields
-        .get_all(&FieldName::from_static(name).unwrap())
-        .next()
-        .map(|value| value.as_bytes().to_vec())
+/// The headers that a read gave.
+fn headers_of(read: Poll<Result<Seen, ReadRequestStreamError>>) -> hatate_connection::Headers {
+    match read {
+        Poll::Ready(Ok(Seen::Headers(headers))) => headers,
+        other => panic!("expected a HEADERS frame, got {other:?}"),
+    }
 }
 
 // What the decoder tells the encoder.
@@ -227,11 +68,15 @@ fn a_section_that_refers_to_the_inserted_entries_is_read_and_acknowledged() {
 
     let raw = played.peer.open_bidirectional();
     raw.send.write(&dynamic_get());
-    let request = accept(&mut played).expect("the request is not blocked");
+    let (mut reader, _writer) = accepted(&mut played).expect("the stream is given");
+    // Nothing is acknowledged before the head is read.
+    assert_eq!(decoder.read_available(), [] as [u8; 0]);
+    let head = headers_of(read_step(&mut played, &mut reader));
     assert_eq!(
-        path_of(&request),
+        path_of(head),
         (b"www.example.com".to_vec(), b"/sample/path".to_vec())
     );
+    played.settle();
     // The Section Acknowledgment of stream 0, and no increment: the entries
     // were told of.
     assert_eq!(decoder.read_available(), [0x80]);
@@ -264,16 +109,22 @@ fn the_head_of_a_request_waits_for_the_entries_it_refers_to() {
     let peer = Peer::open(&played);
     let raw = played.peer.open_bidirectional();
     raw.send.write(&dynamic_get());
-    assert!(accept(&mut played).is_none(), "blocked");
+    // The stream is given: it is the head that is blocked.
+    let (reader, _writer) = accepted(&mut played).expect("the stream is given");
+    let mut waiting = reading(reader);
+    assert!(step(&mut played, &mut waiting).is_pending(), "blocked");
     let decoder = decoder_stream(&mut played);
     assert_eq!(decoder.read_available(), [0x03]);
 
     peer.send(&authority_and_path());
-    let request = accept(&mut played).expect("the entries came");
+    let Poll::Ready((Ok(Seen::Headers(head)), _reader)) = step(&mut played, &mut waiting) else {
+        panic!("the entries came");
+    };
     assert_eq!(
-        path_of(&request),
+        path_of(head),
         (b"www.example.com".to_vec(), b"/sample/path".to_vec())
     );
+    played.settle();
     let written = decoder.read_available();
     assert_eq!(
         written.last(),
@@ -293,18 +144,18 @@ fn the_head_of_a_request_waits_for_the_entries_it_refers_to() {
 fn the_head_of_a_response_waits_for_the_entries_it_refers_to() {
     let mut played = played(Role::Client);
     let peer = Peer::open(&played);
-    let (sent, raw) = sent_request(&mut played);
+    let (reader, _writer, raw) = opened_request(&mut played);
     // `:status` 200 and `x-t: v` of the entry 0, which has not come.
     raw.send.write(&with_trailer_entry(&[0xd9]));
-    let mut receiving = Box::pin(sent.response.receive());
-    assert!(step(&mut played, &mut receiving).is_pending());
+    let mut waiting = reading(reader);
+    assert!(step(&mut played, &mut waiting).is_pending());
 
     peer.send(&trailer_entry());
-    let Poll::Ready(Ok(response)) = step(&mut played, &mut receiving) else {
+    let Poll::Ready((Ok(Seen::Headers(head)), _reader)) = step(&mut played, &mut waiting) else {
         panic!("the entry came, and the response is read");
     };
-    assert_eq!(response.head.status().get(), 200);
-    assert_eq!(value_of(response.head.fields(), "x-t"), Some(b"v".to_vec()));
+    assert_eq!(field(&head.fields, "x-t"), Some(b"v".to_vec()));
+    assert_eq!(status_of(head), 200);
     played.settle();
     let decoder = decoder_stream(&mut played);
     // The type; the insertion is told by an Increment, which the insertion
@@ -316,7 +167,7 @@ fn the_head_of_a_response_waits_for_the_entries_it_refers_to() {
 fn each_head_of_a_response_is_acknowledged_by_itself() {
     let mut played = played(Role::Client);
     let peer = Peer::open(&played);
-    let (sent, raw) = sent_request(&mut played);
+    let (mut reader, _writer, raw) = opened_request(&mut played);
     peer.send(&trailer_entry());
     played.settle();
     let decoder = decoder_stream(&mut played);
@@ -325,11 +176,10 @@ fn each_head_of_a_response_is_acknowledged_by_itself() {
     let mut bytes = with_trailer_entry(&[0xd8]);
     bytes.extend(with_trailer_entry(&[0xd9]));
     raw.send.write(&bytes);
-    let mut receiving = Box::pin(sent.response.receive());
-    let Poll::Ready(Ok(response)) = step(&mut played, &mut receiving) else {
-        panic!("the final response");
-    };
-    assert_eq!(response.head.status().get(), 200);
+    let interim = headers_of(read_step(&mut played, &mut reader));
+    assert_eq!(status_of(interim), 103);
+    let response = headers_of(read_step(&mut played, &mut reader));
+    assert_eq!(status_of(response), 200);
     played.settle();
     assert_eq!(decoder.read_available(), [0x80, 0x80]);
 }
@@ -342,22 +192,18 @@ fn trailers_wait_for_the_entries_they_refer_to() {
     raw.send.write(&static_get());
     raw.send.write(&with_trailer_entry(&[]));
     raw.send.end();
-    let request = accept(&mut played).expect("the head needs no entry");
-    let mut body = request.body;
-    let size = NonZeroUsize::new(8).unwrap();
-    let mut reading = Box::pin(async move {
-        let read = body.read_chunk(size).await.map(|chunk| chunk.is_some());
-        (read, body)
-    });
-    assert!(step(&mut played, &mut reading).is_pending(), "blocked");
+    let (mut reader, _writer) = accepted(&mut played).expect("the stream is given");
+    headers_of(read_step(&mut played, &mut reader));
+    let mut waiting = reading(reader);
+    assert!(step(&mut played, &mut waiting).is_pending(), "blocked");
 
     peer.send(&trailer_entry());
-    let Poll::Ready((read, body)) = step(&mut played, &mut reading) else {
+    let Poll::Ready((Ok(Seen::Headers(trailers)), _reader)) = step(&mut played, &mut waiting)
+    else {
         panic!("the entry came");
     };
-    assert!(!read.expect("the trailers are read"));
-    let trailers = body.trailers().expect("trailers");
-    assert_eq!(value_of(trailers, "x-t"), Some(b"v".to_vec()));
+    assert_eq!(trailers.pseudo, hatate_connection::PseudoHeaders::Trailers);
+    assert_eq!(field(&trailers.fields, "x-t"), Some(b"v".to_vec()));
     played.settle();
     let decoder = decoder_stream(&mut played);
     let written = decoder.read_available();
@@ -380,8 +226,16 @@ fn the_head_of_a_malformed_request_is_acknowledged_before_the_stream_is_cancelle
     let raw = played.peer.open_bidirectional();
     // `:method` GET and `x-t: v` of the entry 0: no `:scheme`, no `:path`.
     raw.send.write(&headers_frame(&[0x02, 0x00, 0xd1, 0x80]));
-    assert!(accept(&mut played).is_none(), "the request is turned away");
+    let (mut reader, _writer) = accepted(&mut played).expect("the stream is given");
+    let Poll::Ready(Err(error)) = read_step(&mut played, &mut reader) else {
+        panic!("the request is malformed");
+    };
+    assert!(
+        matches!(error, ReadRequestStreamError::Malformed { .. }),
+        "{error:?}"
+    );
     assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+    played.settle();
     // The Section Acknowledgment of stream 0, then its Stream Cancellation.
     assert_eq!(decoder.read_available(), [0x80, 0x40]);
     assert_eq!(played.closed_with(), None);
@@ -395,15 +249,14 @@ fn the_head_of_a_malformed_response_is_acknowledged_before_the_stream_is_cancell
     peer.send(&trailer_entry());
     played.settle();
     assert_eq!(decoder.read_available(), [0x03, 0x01]);
-    let (sent, raw) = sent_request(&mut played);
+    let (mut reader, _writer, raw) = opened_request(&mut played);
     // `x-t: v` of the entry 0, and no `:status`.
     raw.send.write(&with_trailer_entry(&[]));
-    let mut receiving = Box::pin(sent.response.receive());
-    let Poll::Ready(Err(error)) = step(&mut played, &mut receiving) else {
+    let Poll::Ready(Err(error)) = read_step(&mut played, &mut reader) else {
         panic!("the response is malformed");
     };
     assert!(
-        matches!(error, ReceiveResponseError::MalformedResponse { .. }),
+        matches!(error, ReadRequestStreamError::Malformed { .. }),
         "{error:?}"
     );
     played.settle();
@@ -424,18 +277,13 @@ fn malformed_trailers_are_acknowledged_before_the_stream_is_cancelled() {
     // `:status` 200, a pseudo-header field in trailers, and `x-t: v`.
     raw.send.write(&with_trailer_entry(&[0xd9]));
     raw.send.end();
-    let request = accept(&mut played).expect("the head needs no entry");
-    let mut body = request.body;
-    let size = NonZeroUsize::new(8).unwrap();
-    let mut reading = Box::pin(async move {
-        let read = body.read_chunk(size).await.map(|_| ());
-        (read, body)
-    });
-    let Poll::Ready((Err(error), _body)) = step(&mut played, &mut reading) else {
+    let (mut reader, _writer) = accepted(&mut played).expect("the stream is given");
+    headers_of(read_step(&mut played, &mut reader));
+    let Poll::Ready(Err(error)) = read_step(&mut played, &mut reader) else {
         panic!("the trailers are malformed");
     };
     assert!(
-        matches!(error, BodyReadError::MalformedTrailers { .. }),
+        matches!(error, ReadRequestStreamError::Malformed { .. }),
         "{error:?}"
     );
     played.settle();
@@ -445,50 +293,48 @@ fn malformed_trailers_are_acknowledged_before_the_stream_is_cancelled() {
     assert_eq!(played.closed_with(), None);
 }
 
-#[test]
-fn a_request_body_whose_stream_fails_is_cancelled_while_the_reader_is_held() {
-    let mut played = played(Role::Server);
-    let _peer = Peer::open(&played);
-    let decoder = decoder_stream(&mut played);
-    let raw = played.peer.open_bidirectional();
-    raw.send.write(&static_get());
-    let request = accept(&mut played).expect("the head needs no entry");
-    raw.send.fail_transport(ErrorCode::H3_REQUEST_CANCELLED);
-    let mut body = request.body;
-    let size = NonZeroUsize::new(8).unwrap();
-    let mut reading = Box::pin(async move {
-        let read = body.read_chunk(size).await.map(|_| ());
-        (read, body)
-    });
-    let Poll::Ready((Err(_), _body)) = step(&mut played, &mut reading) else {
-        panic!("the stream failed");
-    };
-    played.settle();
-    assert_eq!(decoder.read_available(), [0x03, 0x40]);
-}
+// The streams that may be blocked: a stream is blocked while a read waits in
+// its field section for the entries, so the application's reads are what
+// count.
 
-// The streams that may be blocked.
-
-/// A head of a request that waits for the entry 0, which does not come.
-fn blocked_request() -> Vec<u8> {
-    headers_frame(&[0x02, 0x00, 0xd1, 0xd7, 0xc1, 0x80])
+/// `count` requests whose heads wait for an entry that does not come: the
+/// reads of them, pending, and the streams of the peer.
+fn blocked_requests(
+    played: &mut Played,
+    count: usize,
+) -> Vec<(
+    Reading,
+    MemoryBidirectionalStream,
+    hatate_connection::RequestStreamWriter<common::Shared>,
+)> {
+    (0..count)
+        .map(|_| {
+            let raw = played.peer.open_bidirectional();
+            raw.send.write(&blocked_request());
+            let (reader, writer) = accepted(played).expect("the stream is given");
+            (reading(reader), raw, writer)
+        })
+        .collect()
 }
 
 #[test]
 fn the_seventeenth_blocked_stream_fails_the_connection() {
     let mut played = played(Role::Server);
     let _peer = Peer::open(&played);
-    let streams: Vec<_> = (0..16)
-        .map(|_| {
-            let raw = played.peer.open_bidirectional();
-            raw.send.write(&blocked_request());
-            raw
-        })
-        .collect();
-    assert!(!played.settle());
+    let mut waiting = blocked_requests(&mut played, 16);
+    for (read, _, _) in &mut waiting {
+        assert!(poll_once(read).is_pending());
+    }
+    played.settle();
     assert_eq!(played.closed_with(), None, "16 may be blocked");
-    let seventeenth = played.peer.open_bidirectional();
-    seventeenth.send.write(&blocked_request());
+    let mut more = blocked_requests(&mut played, 1);
+    let Poll::Ready((Err(error), _reader)) = poll_once(&mut more[0].0) else {
+        panic!("the seventeenth fails the connection");
+    };
+    assert!(
+        matches!(error, ReadRequestStreamError::TooManyBlockedStreams),
+        "{error:?}"
+    );
     assert!(played.settle());
     assert_eq!(played.closed_with(), Some(DECOMPRESSION_FAILED));
     assert_eq!(
@@ -497,30 +343,25 @@ fn the_seventeenth_blocked_stream_fails_the_connection() {
             error: ConnectionError::TooManyBlockedStreams { maximum: 16 }
         })
     );
-    drop(streams);
 }
 
-/// A response that is received.
-type Receiving =
-    Pin<Box<dyn Future<Output = Result<ReceivedResponse<Shared>, ReceiveResponseError>>>>;
-
 /// `count` requests of a client, whose responses wait for an entry that does
-/// not come, each in a `receive` that is not yet polled.
+/// not come, each in a read that is not yet polled.
 fn blocked_responses(
     played: &mut Played,
     count: usize,
-) -> Vec<(Receiving, MemoryBidirectionalStream)> {
+) -> Vec<(Reading, MemoryBidirectionalStream)> {
     (0..count)
         .map(|_| {
-            let (sent, raw) = sent_request(played);
+            let (reader, writer, raw) = opened_request(played);
             raw.send.write(&with_trailer_entry(&[0xd9]));
-            let SentRequest { body, response, .. } = sent;
-            // The writer is kept with the receive, which owns it.
-            let receiving: Receiving = Box::pin(async move {
-                let _body = body;
-                response.receive().await
+            // The writer is kept with the read, which owns the reader.
+            let mut read = reading(reader);
+            read = Box::pin(async move {
+                let _writer = writer;
+                read.await
             });
-            (receiving, raw)
+            (read, raw)
         })
         .collect()
 }
@@ -530,19 +371,19 @@ fn a_response_that_waits_is_a_blocked_stream_of_the_client() {
     let mut played = played(Role::Client);
     let _peer = Peer::open(&played);
     let mut waiting = blocked_responses(&mut played, 16);
-    for (receiving, _) in &mut waiting {
-        assert!(poll_once(receiving).is_pending());
+    for (read, _) in &mut waiting {
+        assert!(poll_once(read).is_pending());
     }
     played.settle();
     assert_eq!(played.closed_with(), None, "16 may be blocked");
     let mut waiting_more = blocked_responses(&mut played, 1);
-    let (receiving, _) = &mut waiting_more[0];
-    let Poll::Ready(Err(ReceiveResponseError::Connection { source })) = poll_once(receiving) else {
+    let (read, _) = &mut waiting_more[0];
+    let Poll::Ready((Err(error), _reader)) = poll_once(read) else {
         panic!("the seventeenth fails the connection");
     };
-    assert_eq!(
-        source,
-        ConnectionError::TooManyBlockedStreams { maximum: 16 }
+    assert!(
+        matches!(error, ReadRequestStreamError::TooManyBlockedStreams),
+        "{error:?}"
     );
     played.settle();
     assert_eq!(played.closed_with(), Some(DECOMPRESSION_FAILED));
@@ -557,13 +398,13 @@ fn a_blocked_stream_that_is_given_up_makes_room_for_another() {
         decoder_stream(&mut played)
     };
     let mut waiting = blocked_responses(&mut played, 16);
-    for (receiving, _) in &mut waiting {
-        assert!(poll_once(receiving).is_pending());
+    for (read, _) in &mut waiting {
+        assert!(poll_once(read).is_pending());
     }
     played.settle();
     assert_eq!(decoder.read_available(), [0x03]);
-    // The first receive is dropped, as its request is not wanted any more:
-    // the encoder is told, and the slot is free.
+    // The first read is dropped, as its request is not wanted any more: the
+    // encoder is told, and the slot is free.
     drop(waiting.remove(0));
     played.settle();
     assert_eq!(decoder.read_available(), [0x40], "cancels stream 0");
@@ -574,168 +415,6 @@ fn a_blocked_stream_that_is_given_up_makes_room_for_another() {
     );
     played.settle();
     assert_eq!(played.closed_with(), None);
-}
-
-// The reading that stops, and the reset that comes: the encoder is told.
-
-#[test]
-fn a_request_stream_the_peer_resets_is_cancelled() {
-    let mut played = played(Role::Server);
-    let _peer = Peer::open(&played);
-    let raw = played.peer.open_bidirectional();
-    // The start of a HEADERS frame, and then the stream fails.
-    raw.send.write(&[0x01, 0x10, 0x00]);
-    raw.send.fail_transport(ErrorCode::H3_REQUEST_CANCELLED);
-    played.settle();
-    let decoder = decoder_stream(&mut played);
-    assert_eq!(decoder.read_available(), [0x03, 0x40]);
-    assert_eq!(played.closed_with(), None);
-}
-
-#[test]
-fn a_stream_that_ends_before_its_first_frame_is_not_cancelled() {
-    let mut played = played(Role::Server);
-    let _peer = Peer::open(&played);
-    let raw = played.peer.open_bidirectional();
-    raw.send.end();
-    played.settle();
-    let decoder = decoder_stream(&mut played);
-    assert_eq!(decoder.read_available(), [0x03]);
-}
-
-#[test]
-fn a_head_that_is_a_message_error_is_cancelled() {
-    let mut played = played(Role::Server);
-    let _peer = Peer::open(&played);
-    let raw = played.peer.open_bidirectional();
-    // `:scheme` and `:path`, and no `:method`.
-    raw.send.write(&headers_frame(&[0x00, 0x00, 0xd7, 0xc1]));
-    played.settle();
-    assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
-    let decoder = decoder_stream(&mut played);
-    assert_eq!(decoder.read_available(), [0x03, 0x40]);
-}
-
-#[test]
-fn a_request_turned_away_by_a_goaway_frame_is_cancelled() {
-    let mut played = played(Role::Server);
-    let _peer = Peer::open(&played);
-    // Two requests whose heads wait to be accepted, and then a GOAWAY frame
-    // that names the second one: its stream is no longer read.
-    let first = played.peer.open_bidirectional();
-    let second = played.peer.open_bidirectional();
-    first.send.write(&static_get());
-    second.send.write(&static_get());
-    played.settle();
-    played
-        .driver
-        .send_goaway(GoawayId::new(VarInt::from_u32(4)))
-        .unwrap();
-    played.settle();
-    assert_eq!(second.send.stopped(), Some(ErrorCode::H3_REQUEST_REJECTED));
-    let decoder = decoder_stream(&mut played);
-    // The cancellation of stream 4.
-    assert_eq!(decoder.read_available(), [0x03, 0x44]);
-    drop(first);
-}
-
-#[test]
-fn a_request_after_the_goaway_frame_is_cancelled() {
-    let mut played = played(Role::Server);
-    let _peer = Peer::open(&played);
-    played
-        .driver
-        .send_goaway(GoawayId::new(VarInt::from_u32(0)))
-        .unwrap();
-    played.settle();
-    let raw = played.peer.open_bidirectional();
-    raw.send.write(&static_get());
-    played.settle();
-    assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_REQUEST_REJECTED));
-    let decoder = decoder_stream(&mut played);
-    let written = decoder.read_available();
-    assert_eq!(written, [0x03, 0x40]);
-}
-
-#[test]
-fn a_request_body_dropped_early_is_cancelled_and_one_read_to_its_end_is_not() {
-    let mut played = played(Role::Server);
-    let _peer = Peer::open(&played);
-    let decoder = decoder_stream(&mut played);
-    let raw = played.peer.open_bidirectional();
-    raw.send.write(&static_get());
-    let request = accept(&mut played).expect("a request");
-    // Nothing is written for a body that is read to its end, and for a head
-    // that refers to no entry no acknowledgment either.
-    let mut body = request.body;
-    raw.send.end();
-    let size = NonZeroUsize::new(8).unwrap();
-    let mut reading = Box::pin(async move {
-        while body.read_chunk(size).await?.is_some() {}
-        Ok::<_, BodyReadError>(body)
-    });
-    let Poll::Ready(Ok(body)) = step(&mut played, &mut reading) else {
-        panic!("the body is read");
-    };
-    drop(body);
-    drop(request.response);
-    played.settle();
-    assert_eq!(decoder.read_available(), [0x03]);
-
-    // And one dropped at the start of its content is cancelled.
-    let raw = played.peer.open_bidirectional();
-    raw.send.write(&static_get());
-    let request = accept(&mut played).expect("a request");
-    drop(request.body);
-    played.settle();
-    assert_eq!(decoder.read_available(), [0x44]);
-}
-
-#[test]
-fn a_response_body_dropped_before_its_end_is_cancelled() {
-    let mut played = played(Role::Client);
-    let _peer = Peer::open(&played);
-    let (sent, raw) = sent_request(&mut played);
-    raw.send.write(&[0x01, 0x03, 0x00, 0x00, 0xd9]);
-    let mut receiving = Box::pin(sent.response.receive());
-    let Poll::Ready(Ok(response)) = step(&mut played, &mut receiving) else {
-        panic!("a response");
-    };
-    drop(response);
-    played.settle();
-    let decoder = decoder_stream(&mut played);
-    assert_eq!(decoder.read_available(), [0x03, 0x40]);
-}
-
-#[test]
-fn a_response_stream_that_fails_is_cancelled() {
-    let mut played = played(Role::Client);
-    let _peer = Peer::open(&played);
-    let (sent, raw) = sent_request(&mut played);
-    raw.send.fail_transport(ErrorCode::H3_REQUEST_CANCELLED);
-    let mut receiving = Box::pin(sent.response.receive());
-    let Poll::Ready(Err(_)) = step(&mut played, &mut receiving) else {
-        panic!("the stream failed");
-    };
-    played.settle();
-    let decoder = decoder_stream(&mut played);
-    assert_eq!(decoder.read_available(), [0x03, 0x40]);
-}
-
-#[test]
-fn a_response_stream_that_ends_before_the_response_is_not_cancelled() {
-    let mut played = played(Role::Client);
-    let _peer = Peer::open(&played);
-    let (sent, raw) = sent_request(&mut played);
-    raw.send.end();
-    let mut receiving = Box::pin(sent.response.receive());
-    let Poll::Ready(Err(ReceiveResponseError::Incomplete)) = step(&mut played, &mut receiving)
-    else {
-        panic!("the stream ended");
-    };
-    played.settle();
-    let decoder = decoder_stream(&mut played);
-    assert_eq!(decoder.read_available(), [0x03]);
 }
 
 // What the decoder cannot read.
@@ -756,6 +435,14 @@ fn a_reference_to_an_entry_that_was_evicted_fails_the_connection() {
     // entry 0.
     raw.send
         .write(&headers_frame(&[0x04, 0x00, 0xd1, 0xd7, 0xc1, 0x82]));
+    let (mut reader, _writer) = accepted(&mut played).expect("the stream is given");
+    let Poll::Ready(Err(error)) = read_step(&mut played, &mut reader) else {
+        panic!("the section cannot be read");
+    };
+    assert!(
+        matches!(error, ReadRequestStreamError::Decompression { .. }),
+        "{error:?}"
+    );
     assert!(played.settle());
     assert_eq!(played.closed_with(), Some(DECOMPRESSION_FAILED));
     // The source chain says which rule: a reference to an entry that may not
@@ -780,6 +467,14 @@ fn a_reference_at_or_above_the_required_insert_count_fails_the_connection() {
     // relative index 0: the entry 1, which the section does not require.
     raw.send
         .write(&headers_frame(&[0x02, 0x01, 0xd1, 0xd7, 0xc1, 0x80]));
+    let (mut reader, _writer) = accepted(&mut played).expect("the stream is given");
+    let Poll::Ready(Err(error)) = read_step(&mut played, &mut reader) else {
+        panic!("the section cannot be read");
+    };
+    assert!(
+        matches!(error, ReadRequestStreamError::Decompression { .. }),
+        "{error:?}"
+    );
     assert!(played.settle());
     assert_eq!(played.closed_with(), Some(DECOMPRESSION_FAILED));
 }
@@ -792,6 +487,14 @@ fn an_encoded_insert_count_the_table_cannot_have_fails_the_connection() {
     // 257 is above the 256 that a table of 128 entries encodes.
     raw.send
         .write(&headers_frame(&[0xff, 0x02, 0x00, 0xd1, 0xd7, 0xc1]));
+    let (mut reader, _writer) = accepted(&mut played).expect("the stream is given");
+    let Poll::Ready(Err(error)) = read_step(&mut played, &mut reader) else {
+        panic!("the section cannot be read");
+    };
+    assert!(
+        matches!(error, ReadRequestStreamError::Decompression { .. }),
+        "{error:?}"
+    );
     assert!(played.settle());
     assert_eq!(played.closed_with(), Some(DECOMPRESSION_FAILED));
     let chain = failure_chain(&played);
@@ -817,45 +520,29 @@ fn a_reference_that_is_a_name_of_a_literal_is_read_from_the_entry() {
     let mut payload = vec![0x02, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'x'];
     payload.extend([0x40, 0x01, b'w']);
     raw.send.write(&headers_frame(&payload));
-    let request = accept(&mut played).expect("a request");
-    assert_eq!(value_of(request.head.fields(), "x-t"), Some(b"w".to_vec()));
+    let (mut reader, _writer) = accepted(&mut played).expect("the stream is given");
+    let head = headers_of(read_step(&mut played, &mut reader));
+    assert_eq!(field(&head.fields, "x-t"), Some(b"w".to_vec()));
 }
 
 // What waits is woken.
-
-struct Counting(AtomicUsize);
-
-impl Wake for Counting {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-fn counting() -> (Arc<Counting>, Waker) {
-    let counter = Arc::new(Counting(AtomicUsize::new(0)));
-    (counter.clone(), Waker::from(counter))
-}
-
-fn woken(counter: &Counting) -> usize {
-    counter.0.load(Ordering::SeqCst)
-}
 
 #[test]
 fn a_response_that_waits_is_woken_by_the_insertions() {
     let mut played = played(Role::Client);
     let peer = Peer::open(&played);
-    let (sent, raw) = sent_request(&mut played);
+    let (mut reader, _writer, raw) = opened_request(&mut played);
     raw.send.write(&with_trailer_entry(&[0xd9]));
     played.settle();
     let (counter, waker) = counting();
     let mut cx = Context::from_waker(&waker);
-    let mut receiving = std::pin::pin!(sent.response.receive());
+    let mut receiving = pin!(read_frame(&mut reader));
     assert!(receiving.as_mut().poll(&mut cx).is_pending());
     assert_eq!(woken(&counter), 0);
     peer.send(&trailer_entry());
     played.settle();
     assert!(woken(&counter) > 0, "the insertion wakes the reader");
-    let Poll::Ready(Ok(_)) = receiving.as_mut().poll(&mut cx) else {
+    let Poll::Ready(Ok(Seen::Headers(_))) = receiving.as_mut().poll(&mut cx) else {
         panic!("the response is read");
     };
 }
@@ -864,17 +551,17 @@ fn a_response_that_waits_is_woken_by_the_insertions() {
 fn a_response_that_waits_is_woken_by_the_end_of_the_connection() {
     let mut played = played(Role::Client);
     let _peer = Peer::open(&played);
-    let (sent, raw) = sent_request(&mut played);
+    let (mut reader, _writer, raw) = opened_request(&mut played);
     raw.send.write(&with_trailer_entry(&[0xd9]));
     played.settle();
     let (counter, waker) = counting();
     let mut cx = Context::from_waker(&waker);
-    let mut receiving = std::pin::pin!(sent.response.receive());
+    let mut receiving = pin!(read_frame(&mut reader));
     assert!(receiving.as_mut().poll(&mut cx).is_pending());
     played.driver.close(ErrorCode::H3_NO_ERROR).unwrap();
     played.settle();
     assert!(woken(&counter) > 0, "the end wakes the reader");
-    let Poll::Ready(Err(ReceiveResponseError::ConnectionEnded { source })) =
+    let Poll::Ready(Err(ReadRequestStreamError::ConnectionEnded { source })) =
         receiving.as_mut().poll(&mut cx)
     else {
         panic!("the connection ended");
@@ -889,19 +576,17 @@ fn trailers_that_wait_are_woken_by_the_end_of_the_connection() {
     let raw = played.peer.open_bidirectional();
     raw.send.write(&static_get());
     raw.send.write(&with_trailer_entry(&[]));
-    let request = accept(&mut played).expect("a request");
-    let mut body = request.body;
+    let (mut reader, _writer) = accepted(&mut played).expect("the stream is given");
+    headers_of(read_step(&mut played, &mut reader));
     let (counter, waker) = counting();
     let mut cx = Context::from_waker(&waker);
-    let size = NonZeroUsize::new(8).unwrap();
-    let mut reading =
-        std::pin::pin!(async move { body.read_chunk(size).await.map(|chunk| chunk.is_some()) });
-    assert!(reading.as_mut().poll(&mut cx).is_pending());
+    let mut reading_trailers = pin!(read_frame(&mut reader));
+    assert!(reading_trailers.as_mut().poll(&mut cx).is_pending());
     played.driver.close(ErrorCode::H3_NO_ERROR).unwrap();
     played.settle();
     assert!(woken(&counter) > 0);
     assert!(matches!(
-        reading.as_mut().poll(&mut cx),
-        Poll::Ready(Err(BodyReadError::ConnectionEnded { .. }))
+        reading_trailers.as_mut().poll(&mut cx),
+        Poll::Ready(Err(ReadRequestStreamError::ConnectionEnded { .. }))
     ));
 }

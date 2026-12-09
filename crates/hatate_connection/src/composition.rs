@@ -30,13 +30,13 @@ use crate::{
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     qpack_table::{DecodeFailure, DecoderTable, QpackTables},
     quic::{QuicLayer, StreamId},
-    request::{__nitori_CallKind_ReadRequest, ReadRequest},
+    request::{__nitori_CallKind_ReadRequestStart, ReadRequestStart},
     session::{
         __nitori_CallKind_Accept, __nitori_CallKind_AcceptRequests, __nitori_CallKind_Closer,
         __nitori_CallKind_LocalStreams, __nitori_CallKind_SendDecoderInstructions, Accept,
         AcceptRequests, Closer, LocalStreams, SendDecoderInstructions,
     },
-    state::{Closing, Incoming, LocalSide, PeerSide, Quic, ReceivedRequestParts},
+    state::{Closing, DispatchedRequest, Incoming, LocalSide, PeerSide, Quic},
     structure::{
         __nitori_HandleRequest_ConnectionHandler, __nitori_HandleRequest_PeerHandler,
         __nitori_HandleRequest_RequestHandler, Connection, ConnectionHandler, ConnectionStart,
@@ -79,7 +79,7 @@ part! {
                 Closer<Y>
             ],
             PeerUnidirectional<Y>: [PeerStream<Y>],
-            RequestStream<Y>: [ReadRequest<Y>]
+            RequestStream<Y>: [ReadRequestStart<Y>]
         ];
     }
 }
@@ -333,7 +333,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             };
             local.request_goaway(id, role, accepted)?;
             if role == Role::Server {
-                // The requests whose heads were read, and wait for the
+                // The requests whose first frames were read, and wait for the
                 // application, are not processed either, and their streams
                 // are no longer read.
                 incoming.reject_from(id, |stream| tables.cancel_stream(closing, stream));
@@ -450,8 +450,8 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
         self.enter(|view| record(ViewField::<Closing>::into_field(view)));
     }
 
-    /// The request queued first, waiting for one, for a task of the
-    /// application: its waker is woken when a request arrives or the
+    /// The request stream queued first, waiting for one, for a task of the
+    /// application: its waker is woken when a stream is queued or the
     /// connection ended.
     ///
     /// # Errors
@@ -460,7 +460,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     pub(crate) fn poll_request(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<ReceivedRequestParts<Y>, ConnectionEnd>> {
+    ) -> Poll<Result<DispatchedRequest<Y>, ConnectionEnd>> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }
@@ -474,15 +474,15 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     ///
     /// # Errors
     ///
-    /// [`OpenRequestError`]: the connection ended, or the peer sent GOAWAY.
-    pub(crate) fn request_layer(&mut self) -> Result<Y, OpenRequestError> {
+    /// [`RequestLayerError`]: the connection ended, or the peer sent GOAWAY.
+    pub(crate) fn request_layer(&mut self) -> Result<Y, RequestLayerError> {
         if let Some(end) = &self.end {
-            return Err(OpenRequestError::Ended { end: end.clone() });
+            return Err(RequestLayerError::Ended { end: end.clone() });
         }
         self.enter(|view| {
             let list_pat![quic, peer] = view.into_fields::<List![Quic<Y>, PeerSide]>();
             if let Some(goaway) = peer.goaway {
-                return Err(OpenRequestError::Goaway { goaway });
+                return Err(RequestLayerError::Goaway { goaway });
             }
             Ok(quic.layer.clone())
         })
@@ -547,7 +547,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
 
 /// Why a task of the application cannot open a request stream.
 #[derive(Debug)]
-pub(crate) enum OpenRequestError {
+pub(crate) enum RequestLayerError {
     /// The connection ended.
     Ended {
         /// How.
@@ -562,9 +562,9 @@ pub(crate) enum OpenRequestError {
 
 #[cfg(test)]
 impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
-    /// The request queued first, without waiting, as the application takes
-    /// it over.
-    pub(crate) fn take_request(&mut self) -> Option<crate::state::ReceivedRequestParts<Y>> {
+    /// The request stream queued first, without waiting, as the application
+    /// takes it over.
+    pub(crate) fn take_request(&mut self) -> Option<DispatchedRequest<Y>> {
         match self.poll_request(&mut Context::from_waker(core::task::Waker::noop())) {
             Poll::Ready(Ok(request)) => Some(request),
             Poll::Ready(Err(_)) | Poll::Pending => None,

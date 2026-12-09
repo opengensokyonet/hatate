@@ -1,6 +1,6 @@
 //! The shape of a connection's tree: the connection at the root and, below
 //! it, one node for each unidirectional stream the peer opened that is
-//! still being read, and one for each request stream whose head is still
+//! still being read, and one for each request stream whose start is still
 //! being read.
 use core::marker::PhantomData;
 
@@ -147,8 +147,9 @@ impl<Y: QuicLayer + 'static> HandleRequest<PeerUnidirectional<Y>, WakePriority> 
 pub struct RequestStreamTag;
 
 /// A bidirectional stream a client opened on the layer `Y`, from its first
-/// byte on: it reads the head of the request, and is done when it has handed
-/// the request over or refused it.
+/// byte on: it reads the start of the stream, which is the type and Length of
+/// its first frame, and is done when it has handed the stream over or
+/// refused it.
 pub struct RequestStream<Y>(PhantomData<fn() -> Y>);
 
 impl<Y> Numbered for RequestStream<Y> {
@@ -171,8 +172,7 @@ impl<Y: QuicLayer + 'static> NodeKind for RequestStream<Y> {
 /// What a node of a request stream is asked to change in itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestAsk {
-    /// The head of the request was handed over or the request was refused:
-    /// the node ends.
+    /// The stream was handed over or refused: the node ends.
     End,
 }
 

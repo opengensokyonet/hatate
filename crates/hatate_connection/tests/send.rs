@@ -1,26 +1,33 @@
 //! The connection is `Send` when the layer and its streams are, and so are
-//! the handles on it when the host shares it with a mutex.
+//! the handles on it when the host shares it with a mutex, and the two ends
+//! of a request stream they give.
 mod common;
 
 use std::{
     future::Future,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Waker},
 };
 
-use common::request;
+use bytes::{Buf as _, Bytes};
+use common::{request_headers, response_headers};
 use hatate_connection::{
-    BodyReader, BodyWriter, ConnectionDriver, ConnectionHandle, ReceivedRequest, ResponseSender,
-    SentRequest, SharedConnectionDriver,
+    ConnectionDriver, ConnectionHandle, Data, Headers, RequestStreamFrame, RequestStreamReader,
+    RequestStreamWriter, SharedConnectionDriver,
+    quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_wire::Role;
-use iku_semantics::{head::RequestHead, method::Method};
+use iku_semantics::method::Method;
+use nitori_io::ReadChunkHostExt as _;
 
 fn assert_send<T: Send>(_: &T) {}
 
 type Shared = Arc<Mutex<ConnectionDriver<MemoryLayer>>>;
+type Reader = RequestStreamReader<Shared>;
+type Writer = RequestStreamWriter<Shared>;
 
 #[test]
 fn the_driver_of_a_connection_is_send() {
@@ -41,22 +48,27 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
     let handle = ConnectionHandle::new(shared);
     assert_send(&handle);
     assert_send(&handle.accept_request());
-    let head: RequestHead = request(Method::GET, "/", &[]);
-    assert_send(&handle.send_request(head));
+    assert_send(&handle.open_request());
 
-    fn takes_parts(request: ReceivedRequest<Shared>) {
-        assert_send(&request);
-        let ReceivedRequest { body, response, .. } = request;
-        assert_send(&body);
-        assert_send(&response);
+    // The ends of a stream, and what they do.
+    fn takes_ends(stream: BidirectionalStream<Reader, Writer>) {
+        let BidirectionalStream {
+            receive: mut reader,
+            send: mut writer,
+        } = stream;
+        assert_send(&reader);
+        assert_send(&writer);
+        assert_send(&reader.next_frame());
+        let headers: Headers = request_headers(Method::GET, "/", &[]);
+        assert_send(&writer.write_headers(&headers));
+        assert_send(&writer.write_data(Bytes::from_static(b"payload")));
+        assert_send(
+            &writer.write_frame(RequestStreamFrame::Data(Data(Bytes::from_static(
+                b"payload",
+            )))),
+        );
     }
-    fn takes_readers(_: &BodyReader<Shared>, _: &BodyWriter<Shared>, _: &ResponseSender<Shared>) {}
-    fn takes_sent(sent: SentRequest<Shared>) {
-        assert_send(&sent);
-        let SentRequest { response, .. } = sent;
-        assert_send(&response.receive());
-    }
-    let _ = (takes_parts, takes_readers, takes_sent);
+    let _ = takes_ends;
 }
 
 /// Polls `task` and the driver of the connection on this thread until the
@@ -89,29 +101,30 @@ fn block_on<T>(driver: &mut SharedConnectionDriver<Shared>, task: impl Future<Ou
     }
 }
 
-async fn read_to_end(body: &mut BodyReader<Shared>) -> Vec<u8> {
-    use bytes::Buf as _;
+async fn read_to_end(reader: &mut Reader) -> (Vec<Headers>, Vec<u8>) {
+    let mut heads = Vec::new();
     let mut content = Vec::new();
-    while let Some(mut chunk) = body
-        .read_chunk(std::num::NonZeroUsize::new(16).unwrap())
-        .await
-        .unwrap()
-    {
-        while chunk.has_remaining() {
-            let part = chunk.chunk().to_vec();
-            chunk.advance(part.len());
-            content.extend(part);
+    while let Some(frame) = reader.next_frame().await.unwrap() {
+        match frame {
+            RequestStreamFrame::Headers(headers) => heads.push(headers),
+            RequestStreamFrame::Data(Data(mut payload)) => {
+                while let Some(segment) = payload
+                    .read_chunk_unpin(NonZeroUsize::new(16).unwrap())
+                    .await
+                    .unwrap()
+                {
+                    let mut chunk = segment.chunk;
+                    content.extend(chunk.copy_to_bytes(chunk.remaining()));
+                }
+            }
+            _ => unreachable!("a frame of a message is HEADERS or DATA"),
         }
     }
-    content
+    (heads, content)
 }
 
 #[test]
 fn a_client_and_a_server_on_two_threads_exchange_a_request_and_a_response() {
-    use bytes::Bytes;
-    use common::response;
-    use hatate_connection::FinalResponseHead;
-
     let (client_layer, server_layer) = memory_layers();
     let (done, client_done) = std::sync::mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
@@ -122,21 +135,21 @@ fn a_client_and_a_server_on_two_threads_exchange_a_request_and_a_response() {
         let mut driver = SharedConnectionDriver::new(shared.clone());
         let handle = ConnectionHandle::new(shared);
         let answered = block_on(&mut driver, async {
-            let ReceivedRequest {
-                head,
-                mut body,
-                response: sender,
-                ..
+            let BidirectionalStream {
+                receive: mut reader,
+                send: mut writer,
             } = handle.accept_request().await.unwrap();
-            let content = read_to_end(&mut body).await;
-            let head_of_response = FinalResponseHead::try_from(response(200, &[])).unwrap();
-            let mut writer = sender.send(head_of_response).await.unwrap();
+            let (heads, content) = read_to_end(&mut reader).await;
             writer
-                .send_data(Bytes::from_static(b"world"))
+                .write_headers(&response_headers(200, &[]))
                 .await
                 .unwrap();
-            writer.finish(None).await.unwrap();
-            (head.method().clone(), content)
+            writer
+                .write_data(Bytes::from_static(b"world"))
+                .await
+                .unwrap();
+            writer.finish().unwrap();
+            (heads, content)
         });
         // The connection is not dropped, which ends it, before the client
         // read the response.
@@ -150,25 +163,32 @@ fn a_client_and_a_server_on_two_threads_exchange_a_request_and_a_response() {
     let mut driver = SharedConnectionDriver::new(shared.clone());
     let handle = ConnectionHandle::new(shared);
     let answer = block_on(&mut driver, async {
-        let mut sent = handle
-            .send_request(request(Method::POST, "/", &[]))
+        let BidirectionalStream {
+            receive: mut reader,
+            send: mut writer,
+        } = handle.open_request().await.unwrap();
+        writer
+            .write_headers(&request_headers(Method::POST, "/", &[]))
             .await
             .unwrap();
-        sent.body
-            .send_data(Bytes::from_static(b"hello"))
+        writer
+            .write_data(Bytes::from_static(b"hello"))
             .await
             .unwrap();
-        sent.body.finish(None).await.unwrap();
-        let mut received = sent.response.receive().await.unwrap();
-        (
-            received.head.status(),
-            read_to_end(&mut received.body).await,
-        )
+        writer.finish().unwrap();
+        read_to_end(&mut reader).await
     });
     done.send(()).unwrap();
-    let (method, content) = server.join().unwrap();
-    assert_eq!(method, Method::POST);
+    let (heads, content) = server.join().unwrap();
+    let [request] = &heads[..] else {
+        panic!("one head: {heads:?}");
+    };
+    assert_eq!(common::request_of(request.clone()).method(), &Method::POST);
     assert_eq!(content, b"hello");
-    assert_eq!(answer.0.get(), 200);
-    assert_eq!(answer.1, b"world");
+    let (heads, content) = answer;
+    let [response] = &heads[..] else {
+        panic!("one head: {heads:?}");
+    };
+    assert_eq!(common::status_of(response.clone()), 200);
+    assert_eq!(content, b"world");
 }

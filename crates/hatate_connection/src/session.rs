@@ -391,7 +391,7 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, Connection<Y>> for Acce
 /// H3_REQUEST_REJECTED, so that it may send the request again elsewhere
 /// ([RFC 9114 §5.2], [RFC 9114 §4.1.1]), and its QPACK encoder is told that
 /// the stream is not read ([RFC 9204 §4.4.2]). Otherwise the connection adds a
-/// node to read the request. A client has no bidirectional stream to
+/// node to read the start of the stream. A client has no bidirectional stream to
 /// accept: a server that opens one is a failure of the connection
 /// ([RFC 9114 §6.1]).
 ///

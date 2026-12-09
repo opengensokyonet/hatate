@@ -1,21 +1,31 @@
 //! Helpers for the tests: driving connections by hand and writing what a
 //! peer sends.
 #![allow(dead_code, reason = "each test file uses some of the helpers")]
+pub mod qpack;
 use std::{
     cell::RefCell,
     future::Future,
+    num::NonZeroUsize,
     ops::Deref,
     pin::Pin,
     rc::Rc,
-    task::{Context, Poll, Waker},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
 };
 
+use bytes::{Buf, Bytes};
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, SharedConnectionDriver,
+    ConnectionDriver, ConnectionHandle, Data, Headers, ReadRequestStreamError, RequestStreamFrame,
+    RequestStreamReader, RequestStreamWriter, SharedConnectionDriver,
     error::ConnectionEnd,
+    quic::BidirectionalStream,
     test_support::{MemoryLayer, MemorySendStream, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode};
+use nitori_io::ReadChunkHostExt as _;
 
 /// Polls a future once with a waker that does nothing: the connections
 /// are woken by the streams they wait on, and the tests poll again.
@@ -228,4 +238,215 @@ pub async fn yield_now() {
         }
     })
     .await;
+}
+
+/// The handle on a connection that `Connection` makes.
+pub type Handle = ConnectionHandle<Shared>;
+/// The ends of a request stream on such a connection.
+pub type Reader = RequestStreamReader<Shared>;
+pub type Writer = RequestStreamWriter<Shared>;
+
+/// A client and a server on a pair of layers, with their connections.
+pub struct Pair {
+    pub client: Connection,
+    pub server: Connection,
+    pub client_layer: MemoryLayer,
+}
+
+pub fn pair() -> Pair {
+    let (client_layer, server_layer) = memory_layers();
+    Pair {
+        client: Connection::new(client_layer.clone(), Role::Client),
+        server: Connection::new(server_layer, Role::Server),
+        client_layer,
+    }
+}
+
+impl Pair {
+    pub fn run(&mut self, tasks: Vec<Task<'_>>) {
+        run(&mut [&mut self.client, &mut self.server], tasks);
+    }
+
+    pub fn settle(&mut self) {
+        settle(&mut [&mut self.client, &mut self.server]);
+    }
+}
+
+/// Opens a request stream as the client `handle` does.
+///
+/// # Panics
+///
+/// When the stream cannot be opened.
+pub async fn open(handle: &Handle) -> (Reader, Writer) {
+    let BidirectionalStream { receive, send } = handle.open_request().await.unwrap();
+    (receive, send)
+}
+
+/// Accepts a request stream as the server `handle` does.
+///
+/// # Panics
+///
+/// When the connection cannot give one.
+pub async fn accept(handle: &Handle) -> (Reader, Writer) {
+    let BidirectionalStream { receive, send } = handle.accept_request().await.unwrap();
+    (receive, send)
+}
+
+/// A frame as a reader gave it, with the payload of a DATA frame read.
+#[derive(Debug, PartialEq)]
+pub enum Seen {
+    Headers(Headers),
+    Data(Vec<u8>),
+    End,
+}
+
+/// Reads the next frame, a DATA frame to its end.
+pub async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadRequestStreamError> {
+    match reader.next_frame().await? {
+        Some(RequestStreamFrame::Headers(headers)) => Ok(Seen::Headers(headers)),
+        Some(RequestStreamFrame::Data(Data(mut payload))) => {
+            let mut data = Vec::new();
+            while let Some(segment) = payload
+                .read_chunk_unpin(NonZeroUsize::new(64).unwrap())
+                .await
+                .expect("the payload is read")
+            {
+                let mut chunk = segment.chunk;
+                data.extend(chunk.copy_to_bytes(chunk.remaining()));
+            }
+            Ok(Seen::Data(data))
+        }
+        Some(other) => panic!("a frame this test does not know: {other:?}"),
+        None => Ok(Seen::End),
+    }
+}
+
+/// Reads the frames to the end of the stream, or to the first error, which
+/// is given with what was read before it.
+pub async fn read_all(reader: &mut Reader) -> (Vec<Seen>, Result<(), ReadRequestStreamError>) {
+    let mut seen = Vec::new();
+    loop {
+        match read_frame(reader).await {
+            Ok(Seen::End) => return (seen, Ok(())),
+            Ok(frame) => seen.push(frame),
+            Err(error) => return (seen, Err(error)),
+        }
+    }
+}
+
+/// Reads the next frame, which is a HEADERS frame.
+///
+/// # Panics
+///
+/// When it is not.
+pub async fn read_head(reader: &mut Reader) -> Headers {
+    match read_frame(reader).await {
+        Ok(Seen::Headers(headers)) => headers,
+        other => panic!("expected a HEADERS frame, got {other:?}"),
+    }
+}
+
+/// The octets of the DATA frames among `seen`, in order.
+pub fn content(seen: &[Seen]) -> Vec<u8> {
+    seen.iter()
+        .filter_map(|frame| match frame {
+            Seen::Data(data) => Some(data.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// The lengths of the DATA frames among `seen`, in order.
+pub fn data_lengths(seen: &[Seen]) -> Vec<usize> {
+    seen.iter()
+        .filter_map(|frame| match frame {
+            Seen::Data(data) => Some(data.len()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Writes a DATA frame of `bytes`.
+///
+/// # Panics
+///
+/// When it cannot be written.
+pub async fn write_data(writer: &mut Writer, bytes: &'static [u8]) {
+    writer.write_data(Bytes::from_static(bytes)).await.unwrap();
+}
+
+/// The headers that write a request for `https://example.com{path}`.
+pub fn request_headers(
+    method: iku_semantics::method::Method,
+    path: &'static str,
+    list: &[(&'static str, &'static str)],
+) -> Headers {
+    Headers::from(&request(method, path, list))
+}
+
+/// The headers that write a response with `status`.
+pub fn response_headers(status: u16, list: &[(&'static str, &'static str)]) -> Headers {
+    Headers::from(&response(status, list))
+}
+
+/// The trailers with the fields `list`.
+pub fn trailers(list: &[(&'static str, &'static str)]) -> Headers {
+    Headers {
+        pseudo: hatate_connection::PseudoHeaders::Trailers,
+        fields: fields(list),
+    }
+}
+
+/// The head of a request that the headers of a reader make.
+///
+/// # Panics
+///
+/// When they are not those of a request.
+pub fn request_of(headers: Headers) -> iku_semantics::head::RequestHead {
+    iku_semantics::head::RequestHead::try_from(headers).unwrap()
+}
+
+/// The status of the response that the headers of a reader make.
+///
+/// # Panics
+///
+/// When they are not those of a response.
+pub fn status_of(headers: Headers) -> u16 {
+    iku_semantics::head::ResponseHead::try_from(headers)
+        .unwrap()
+        .status()
+        .get()
+}
+
+/// The first value of the field `name`.
+pub fn field(fields: &iku_semantics::field::FieldSection, name: &'static str) -> Option<Vec<u8>> {
+    let name = iku_semantics::field::FieldName::from_static(name).unwrap();
+    fields
+        .get_all(&name)
+        .next()
+        .map(|value| value.as_bytes().to_vec())
+}
+
+/// A waker that counts how often it is woken.
+pub struct Counting(AtomicUsize);
+
+impl Wake for Counting {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub fn counting() -> (Arc<Counting>, Waker) {
+    let counter = Arc::new(Counting(AtomicUsize::new(0)));
+    (counter.clone(), Waker::from(counter))
+}
+
+pub fn woken(counter: &Counting) -> usize {
+    counter.0.load(Ordering::SeqCst)
 }

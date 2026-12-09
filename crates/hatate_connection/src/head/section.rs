@@ -4,7 +4,7 @@
 
 use super::{
     ConnectionSpecificFieldSnafu, DecodeHeadError, Decoded, DuplicatePseudoHeaderSnafu,
-    InvalidFieldNameSnafu, InvalidFieldValueSnafu, MalformedError, PrefixReadSnafu, PrefixSnafu,
+    InvalidFieldNameSnafu, InvalidFieldValueSnafu, MalformedError, PrefixSnafu,
     PseudoHeaderAfterFieldSnafu, PseudoHeaderInTrailersSnafu, RequestPseudoHeaderInResponseSnafu,
     ResponsePseudoHeaderInRequestSnafu, UnknownPseudoHeaderSnafu, UppercaseFieldNameSnafu,
 };
@@ -20,7 +20,6 @@ use hatate_qpack::static_table::{ENTRIES, Index};
 use hatate_qpack::string_literal::StringLiteral;
 use iku_semantics::connection::is_connection_specific;
 use iku_semantics::field::{FieldName, FieldSection, FieldValue};
-use nitori_codec::host::DecodeHostExt as _;
 use snafu::ResultExt;
 
 /// What a field section is the head or the trailers of, which decides the
@@ -101,10 +100,12 @@ pub(super) struct Section {
 
 /// Reads the prefix of the field section `payload`, which is a whole HEADERS
 /// frame payload, and leaves the lines in it.
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn read_prefix(payload: &mut Bytes) -> Result<SectionPrefix, DecodeHeadError> {
+    use nitori_codec::host::DecodeHostExt as _;
     payload
         .sync_decode_unpin::<SectionPrefix>()
-        .context(PrefixReadSnafu)
+        .context(super::PrefixReadSnafu)
 }
 
 /// Reads the field section whose `prefix` was read already, as a reader of a

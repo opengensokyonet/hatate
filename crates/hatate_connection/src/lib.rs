@@ -13,8 +13,6 @@ extern crate alloc;
 #[cfg(any(test, feature = "test-support"))]
 extern crate std;
 
-mod body;
-mod client;
 mod clock;
 mod codeless;
 mod composition;
@@ -30,8 +28,6 @@ pub mod quic;
 mod request;
 mod request_reader;
 mod request_writer;
-mod response_head;
-mod server;
 mod session;
 mod shared;
 mod state;
@@ -39,10 +35,8 @@ mod structure;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-pub use body::{BodyReadError, BodyReader, BodyWriteError, BodyWriter};
-pub use client::{ReceiveResponseError, ReceivedResponse, ResponseReceiver, SentRequest};
 pub use composition::ConnectionDriver;
-pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, SendRequestError};
+pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};
 pub use headers::{
     Headers, HeadersKind, PseudoHeaders, RequestHeadFromHeadersError, RequestPseudoHeaders,
     ResponsePseudoHeaders, WrongPseudoHeadersError,
@@ -55,11 +49,6 @@ pub use request_writer::{
     ConnectionSpecificFieldName, DataPayloadSink, FinishRequestStreamError, RequestStreamWriter,
     WriteRequestStreamError,
 };
-pub use response_head::{
-    FinalResponseHead, FinalResponseHeadError, FinalStatus, InformationalStatus,
-    InterimResponseHead, InterimResponseHeadError,
-};
-pub use server::{ReceivedRequest, ResponseSender, SendResponseError};
 pub use shared::{SharedConnection, SharedConnectionDriver};
 
 /// The largest capacity this endpoint lets the peer's encoder give the

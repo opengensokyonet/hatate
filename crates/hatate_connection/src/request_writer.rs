@@ -148,10 +148,6 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// `method` is shared with the reader of the same stream, if it is
     /// built with one: a client's writer notes the method of the request in
     /// it, and a server's writer reads it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the dispatch of requests builds writers with it")
-    )]
     pub(crate) fn new(
         shared: S,
         send: <S::Layer as QuicLayer>::SendStream,

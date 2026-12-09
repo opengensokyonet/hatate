@@ -1,25 +1,19 @@
-//! The application's handle on a connection ([`ConnectionHandle`]): what a
-//! server accepts, what a client sends, and what either observes and asks of
-//! the connection.
-use bytes::BytesMut;
+//! The application's handle on a connection ([`ConnectionHandle`]): the
+//! request streams a server accepts and a client opens, and what either
+//! observes and asks of the connection.
 use core::future::poll_fn;
 
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
-use iku_semantics::head::RequestHead;
 use snafu::Snafu;
 
 use crate::{
-    SharedConnection,
-    body::{BodyWriteError, BodyWriter},
-    client::{ResponseReceiver, SentRequest},
-    codeless::{CodelessReceiveStream, StopOnDrop, StoppedOnDrop},
-    composition::OpenRequestError,
-    error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, StreamWriteError},
-    head,
-    message::{CancelOnDrop, SendEnd, remove_host_for_authority, remove_what_http3_does_not_carry},
+    RequestStreamReader, RequestStreamWriter, SharedConnection,
+    composition::RequestLayerError,
+    error::{ConnectionEnd, ConnectionEndedError, SendGoawayError},
+    method_slot::MethodSlot,
     quic::{BidirectionalStream, QuicLayer as _, ReceiveStream as _, SendStream},
-    server::ReceivedRequest,
+    state::DispatchedRequest,
 };
 
 /// Why a request could not be accepted.
@@ -40,21 +34,21 @@ pub enum AcceptRequestError {
     NotServer,
 }
 
-/// Why a request could not be sent.
+/// Why a request stream could not be opened.
 #[derive(Clone, Debug, PartialEq, Eq, Snafu)]
 #[snafu(module)]
-pub enum SendRequestError {
+pub enum OpenRequestError {
     /// The connection ended.
     #[snafu(transparent)]
     ConnectionEnded {
         /// That it ended, and how.
         source: ConnectionEndedError,
     },
-    /// This endpoint is a server: only a client sends requests ([RFC 9114
-    /// §3]).
+    /// This endpoint is a server: only a client opens request streams
+    /// ([RFC 9114 §3]).
     ///
     /// [RFC 9114 §3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3
-    #[snafu(display("a server sends no requests"))]
+    #[snafu(display("a server opens no request streams"))]
     NotClient,
     /// The server sent a GOAWAY frame: no new request is sent on the
     /// connection ([RFC 9114 §5.2]).
@@ -64,22 +58,6 @@ pub enum SendRequestError {
     Goaway {
         /// The identifier of the last GOAWAY frame.
         goaway: GoawayId,
-    },
-    /// The request is an extended CONNECT, which has `:protocol`: this
-    /// endpoint does not know whether the server allows it, since it does
-    /// not read SETTINGS_ENABLE_CONNECT_PROTOCOL, and a server that does not
-    /// takes the request for malformed ([RFC 8441 §3], [RFC 9220 §3]).
-    ///
-    /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
-    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
-    #[snafu(display("an extended CONNECT request is not sent: the server's setting is not known"))]
-    ExtendedConnect,
-    /// The head could not be written to the stream, and the connection has
-    /// not ended.
-    #[snafu(transparent)]
-    Stream {
-        /// What failed.
-        source: StreamWriteError,
     },
 }
 
@@ -99,11 +77,14 @@ pub enum CloseError {
 /// the host spawns a [`SharedConnectionDriver`](crate::SharedConnectionDriver)
 /// on. A clone is a handle on the same connection.
 ///
-/// A server takes the requests of its clients with
-/// [`accept_request`](Self::accept_request); a client sends them with
-/// [`send_request`](Self::send_request) ([RFC 9114 §4.1]). Either may send a
-/// GOAWAY frame, close the connection, and look at what the peer's control
-/// stream told it.
+/// A server takes the request streams of its clients with
+/// [`accept_request`](Self::accept_request); a client opens them with
+/// [`open_request`](Self::open_request) ([RFC 9114 §4.1]). Both give the two
+/// ends of the stream, a [`RequestStreamReader`] and a
+/// [`RequestStreamWriter`]: what is read from and written to the stream is
+/// the frames of the message, the head included, which the application
+/// drives from there. Either endpoint may send a GOAWAY frame, close the
+/// connection, and look at what the peer's control stream told it.
 ///
 /// Each operation borrows the connection for as long as it runs, not while
 /// it waits. What waits is woken by the connection, so the handle needs the
@@ -139,17 +120,21 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         Self { shared }
     }
 
-    /// Waits for the next request of a client ([RFC 9114 §4.1]), whose head
-    /// is read and which has not been taken by another call.
+    /// Waits for the next request stream of a client ([RFC 9114 §4.1]) that
+    /// has not been taken by another call, and gives its two ends.
     ///
-    /// Any number of tasks may wait; each request goes to one. The requests
-    /// come in the order their heads were read, which is not the order of
-    /// their streams.
+    /// Any number of tasks may wait; each stream goes to one. The streams
+    /// come in the order their first frames were read, which is not the
+    /// order of the streams. Only that first frame is read before the stream
+    /// is given: the type and Length of its head, so that a client that is
+    /// slow to send the rest holds up no other request. The reader gives the
+    /// frames from there, the HEADERS frame of the request first; the writer
+    /// writes the response ([`RequestStreamReader`], [`RequestStreamWriter`]).
     ///
     /// A request stream that starts with a frame of a type no part of the
-    /// connection has is turned away with H3_REQUEST_REJECTED, and is not
-    /// given: [RFC 9114 §4.1] and [RFC 9114 §9] have an endpoint ignore such
-    /// frames, so this deviates from them.
+    /// connection has is turned away with H3_STREAM_CREATION_ERROR, and is
+    /// not given: [RFC 9114 §4.1] and [RFC 9114 §9] have an endpoint ignore
+    /// such frames, so this deviates from them.
     ///
     /// # Errors
     ///
@@ -158,63 +143,68 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// # Cancellation
     ///
-    /// Dropping the future loses nothing: the request stays for the next
+    /// Dropping the future loses nothing: the stream stays for the next
     /// call.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
-    pub async fn accept_request(&self) -> Result<ReceivedRequest<S>, AcceptRequestError> {
+    pub async fn accept_request(
+        &self,
+    ) -> Result<
+        BidirectionalStream<RequestStreamReader<S>, RequestStreamWriter<S>>,
+        AcceptRequestError,
+    > {
         if self.shared.with(|driver| driver.role()) != Role::Server {
             return Err(AcceptRequestError::NotServer);
         }
-        let parts = poll_fn(|cx| self.shared.with(|driver| driver.poll_request(cx)))
-            .await
-            .map_err(|end| ConnectionEndedError { end })?;
-        Ok(ReceivedRequest::new(self.shared.clone(), parts))
+        let DispatchedRequest { id, frames, send } =
+            poll_fn(|cx| self.shared.with(|driver| driver.poll_request(cx)))
+                .await
+                .map_err(|end| ConnectionEndedError { end })?;
+        let slot = MethodSlot::new();
+        Ok(BidirectionalStream {
+            receive: RequestStreamReader::new(self.shared.clone(), id, Role::Server, frames)
+                .with_method_slot(slot.clone()),
+            send: RequestStreamWriter::new(self.shared.clone(), send, Role::Server, Some(slot)),
+        })
     }
 
-    /// Sends a request ([RFC 9114 §4.1]): opens a request stream, waiting
-    /// while the server allows no more streams, and writes the head.
+    /// Opens a request stream ([RFC 9114 §4.1]), waiting while the server
+    /// allows no more streams, and gives its two ends. Nothing is written
+    /// to the stream: the writer writes the head of the request, and the
+    /// reader reads the response ([`RequestStreamWriter`],
+    /// [`RequestStreamReader`]).
     ///
-    /// The connection-specific fields of the head are not written ([RFC 9114
-    /// §4.2]); `TE` is kept when it holds nothing but `trailers`. The Host
-    /// field is not written either when the request has an authority, which
-    /// goes in `:authority` ([RFC 9114 §4.3.1]). The head
-    /// is not checked against the size the server allows with
-    /// SETTINGS_MAX_FIELD_SECTION_SIZE, which an endpoint SHOULD NOT exceed
-    /// ([RFC 9114 §4.2.2]).
+    /// The two ends share what the response depends on of the request, its
+    /// method, which the writer notes when it writes the head: a response
+    /// to HEAD has no content, and a successful response to CONNECT starts a
+    /// tunnel ([RFC 9114 §4.1.2], [RFC 9114 §4.4]).
     ///
     /// # Errors
     ///
-    /// [`SendRequestError`]: this endpoint is a server, the head has a
-    /// `:protocol` ([RFC 8441 §3]), the server sent a GOAWAY frame ([RFC 9114
-    /// §5.2]), the connection ended, or the head could not be written.
+    /// [`OpenRequestError`]: this endpoint is a server, the server sent a
+    /// GOAWAY frame ([RFC 9114 §5.2]), or the connection ended.
     ///
     /// # Cancellation
     ///
-    /// Dropping the future before the stream was opened loses nothing. After
-    /// that, it drops the stream with the head half written, which is reset
-    /// with H3_REQUEST_CANCELLED.
+    /// Dropping the future before the stream was opened loses nothing. The
+    /// stream is opened by the last step of the future, so a future that
+    /// completes gives the stream.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-    /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
-    /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
-    /// [RFC 9114 §4.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.2
-    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+    /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-    pub async fn send_request(
+    pub async fn open_request(
         &self,
-        mut head: RequestHead,
-    ) -> Result<SentRequest<S>, SendRequestError> {
+    ) -> Result<BidirectionalStream<RequestStreamReader<S>, RequestStreamWriter<S>>, OpenRequestError>
+    {
         if self.shared.with(|driver| driver.role()) != Role::Client {
-            return Err(SendRequestError::NotClient);
-        }
-        if head.protocol().is_some() {
-            return Err(SendRequestError::ExtendedConnect);
+            return Err(OpenRequestError::NotClient);
         }
         let to_error = |error| match error {
-            OpenRequestError::Ended { end } => ConnectionEndedError { end }.into(),
-            OpenRequestError::Goaway { goaway } => SendRequestError::Goaway { goaway },
+            RequestLayerError::Ended { end } => ConnectionEndedError { end }.into(),
+            RequestLayerError::Goaway { goaway } => OpenRequestError::Goaway { goaway },
         };
         let layer = self
             .shared
@@ -232,43 +222,21 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             }
         };
         // A GOAWAY frame may have arrived while the stream was waited for:
-        // the stream is not used.
+        // the stream is not used ([RFC 9114 §5.2]).
+        //
+        // [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
         if let Err(error) = self.shared.with(|driver| driver.request_layer()) {
             receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
             send.reset(ErrorCode::H3_REQUEST_CANCELLED);
             return Err(to_error(error));
         }
         let id = send.stream_id();
-        remove_what_http3_does_not_carry(head.fields_mut(), true);
-        remove_host_for_authority(&mut head);
-        let mut section = BytesMut::new();
-        head::encode_request_head(&head, &mut section);
-        let mut body = BodyWriter::new(self.shared.clone(), SendEnd::new(send), None);
-        let response = ResponseReceiver {
-            shared: self.shared.clone(),
-            receive: StoppedOnDrop::new(
-                CodelessReceiveStream::new(receive),
-                StopOnDrop::With(ErrorCode::H3_REQUEST_CANCELLED),
-            ),
-            method: head.method().clone(),
-            cancellation: CancelOnDrop::new(self.shared.clone(), id),
-        };
-        // On failure the writer and the receiver are dropped, which resets
-        // the stream and stops the server.
-        body.send_head(section)
-            .await
-            .map_err(|failure| -> SendRequestError {
-                match failure {
-                    BodyWriteError::ConnectionEnded { source } => source.into(),
-                    BodyWriteError::Stream { source } => source.into(),
-                    // invariant: the writer was made a moment ago, and nothing
-                    // wrote to it before.
-                    BodyWriteError::Abandoned { .. } => {
-                        unreachable!("a new writer is not abandoned")
-                    }
-                }
-            })?;
-        Ok(SentRequest { id, body, response })
+        let slot = MethodSlot::new();
+        Ok(BidirectionalStream {
+            receive: RequestStreamReader::unread(self.shared.clone(), id, Role::Client, receive)
+                .with_method_slot(slot.clone()),
+            send: RequestStreamWriter::new(self.shared.clone(), send, Role::Client, Some(slot)),
+        })
     }
 
     /// Has the connection send a GOAWAY frame with `id` on its control
@@ -276,10 +244,11 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// A server names a client-initiated bidirectional stream: the requests
     /// on it and on the streams above it are not and will not be processed,
-    /// and a request on such a stream that arrives later, or whose head was
-    /// read already and waits for [`accept_request`](Self::accept_request),
-    /// is turned away with H3_REQUEST_REJECTED. A request the application has
-    /// taken is not: the frame may not name its stream or one below it, which
+    /// and a request on such a stream that arrives later, or whose first
+    /// frame was read already and waits for
+    /// [`accept_request`](Self::accept_request), is turned away with
+    /// H3_REQUEST_REJECTED. A request the application has taken is not: the
+    /// frame may not name its stream or one below it, which
     /// [`SendGoawayError::Accepted`] says. A client names a Push ID. Either may only lower
     /// the identifier from one frame to the next. Only the frame asked for
     /// last is sent if several are asked for before the control stream takes
@@ -372,3 +341,6 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             .with(|driver| driver.peer_qpack_blocked_streams())
     }
 }
+
+#[cfg(test)]
+mod tests;

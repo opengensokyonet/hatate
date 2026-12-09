@@ -1,8 +1,6 @@
 //! The head of a response: RFC 9114 §4.3.2.
 
-use super::section::{
-    Lines, MessageKind, PseudoFields, Section, read_prefix, read_section_after_prefix,
-};
+use super::section::{Lines, MessageKind, PseudoFields, Section, read_section_after_prefix};
 use super::{
     DecodeHeadError, Decoded, InvalidContentLengthSnafu, InvalidStatusSnafu, MalformedError,
     MissingStatusSnafu,
@@ -20,12 +18,13 @@ use snafu::{OptionExt, ResultExt};
 ///
 /// `maximum_size` limits the section as RFC 9114 §4.2.2 counts it, and the
 /// length of each literal in it.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn decode_response_head(
     mut payload: Bytes,
     maximum_size: usize,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<ResponseHead>, DecodeHeadError> {
-    let prefix = read_prefix(&mut payload)?;
+    let prefix = super::section::read_prefix(&mut payload)?;
     decode_response_head_after_prefix(prefix, payload, maximum_size, table)
 }
 
@@ -56,6 +55,7 @@ fn response_head(
 /// Writes the head of a response as the payload of a HEADERS frame: `:status`,
 /// then the fields as they are, which are the fields that the head has (the
 /// sender removes the connection-specific fields first, as for a request).
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_response_head(head: &ResponseHead, output: &mut BytesMut) {
     encode_response_headers(head.status(), head.fields(), output);
 }
