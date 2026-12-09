@@ -23,7 +23,7 @@ mod error;
 mod frame;
 mod section;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use bytes::Bytes;
 use frunk_core::coproduct::Coproduct;
@@ -48,6 +48,7 @@ use crate::{
     head::{self, MalformedError},
     headers::{Headers, request_headers, response_headers, trailer_headers},
     message::{CancelOnDrop, maximum_section_size, stream_read_failure},
+    method_slot::{MethodClass, MethodSlot},
     peer::Parts,
     quic::{QuicLayer, StreamId},
     server::request_content,
@@ -136,6 +137,15 @@ enum Step {
 ///   streams than the peer's encoder may leave, fails the connection
 ///   ([RFC 9204 §2.2.3], [RFC 9204 §2.1.2]).
 ///
+/// # Malformed messages
+///
+/// A malformed message stops the receiving end only: the reader reads no more,
+/// and the sending end of the same stream, the
+/// [`RequestStreamWriter`](crate::RequestStreamWriter), is not touched. What
+/// the application does after [`ReadRequestStreamError::Malformed`] is its
+/// own: a server may still write an error response ([RFC 9114 §4.1.2]), or
+/// reset the stream.
+///
 /// # QPACK
 ///
 /// A field section that refers to entries of the dynamic table that the
@@ -196,6 +206,10 @@ pub struct RequestStreamReader<S: SharedConnection> {
     /// response has content. Unknown while the writing end has not written
     /// the request head.
     request_method: Option<Method>,
+    /// Where the method of the request is noted: the reader of a server notes
+    /// it for the writer of the response, and the reader of a client learns
+    /// it from the writer of the request.
+    method_slot: Option<MethodSlot>,
     /// Whether this endpoint sent SETTINGS_ENABLE_CONNECT_PROTOCOL, which
     /// lets a request have `:protocol`.
     extended_connect: bool,
@@ -249,9 +263,23 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             content: Content::Message { announced: None },
             received: 0,
             request_method,
+            method_slot: None,
             extended_connect: false,
             reading_section: false,
         }
+    }
+
+    /// The reader that shares the method of the request with the writer of
+    /// the same stream, through `slot`: a server's reader notes it when it
+    /// reads the head of the request, and a client's reader takes it when it
+    /// reads the final response, unless it was built with the method.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the dispatch of requests builds readers with it")
+    )]
+    pub(crate) fn with_method_slot(mut self, slot: MethodSlot) -> Self {
+        self.method_slot = Some(slot);
+        self
     }
 
     /// The identifier of the request stream ([RFC 9114 §6.1]).
@@ -449,6 +477,9 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         if head.protocol().is_some() && !self.extended_connect {
             return Err(self.stop_stream(MalformedError::ProtocolNotEnabled));
         }
+        if let Some(slot) = &self.method_slot {
+            slot.set(head.method());
+        }
         self.content = request_content(&head);
         self.stage = Stage::Content;
         Ok(Step::Headers(request_headers(head)))
@@ -476,7 +507,12 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             }
             return Ok(Step::Headers(response_headers(head)));
         }
-        self.content = match &self.request_method {
+        let sent = self
+            .method_slot
+            .as_ref()
+            .and_then(MethodSlot::get)
+            .map(MethodClass::representative);
+        self.content = match self.request_method.as_ref().or(sent.as_ref()) {
             Some(method) => response_content(method, &head),
             None => response_content(&Method::GET, &head),
         };

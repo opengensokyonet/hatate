@@ -176,6 +176,39 @@ impl<Y: QuicLayer> SendEnd<Y> {
         written.map(|_| ()).map_err(|_| SendFailure::Stream)
     }
 
+    /// Begins a write that is not made with [`write`](Self::write): the end
+    /// is busy until [`complete`](Self::complete) says the write left no frame
+    /// half written. A write that is dropped, or that fails inside a frame,
+    /// leaves it busy, which abandons the end.
+    pub(crate) fn begin(&mut self) -> Result<&mut Y::SendStream, SendFailure> {
+        if self.busy {
+            return Err(SendFailure::Abandoned);
+        }
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(SendFailure::Stream);
+        };
+        self.busy = true;
+        Ok(stream)
+    }
+
+    /// Whether a write was dropped before it completed, or failed inside a
+    /// frame: the end writes no more.
+    pub(crate) const fn abandoned(&self) -> bool {
+        self.busy
+    }
+
+    /// The write begun with [`begin`](Self::begin) is over, and no frame is
+    /// half written.
+    pub(crate) const fn complete(&mut self) {
+        self.busy = false;
+    }
+
+    /// Gives the stream up as it is, which is no longer the end's to reset
+    /// when it is dropped: `None` if it was finished or reset.
+    pub(crate) fn into_stream(mut self) -> Option<Y::SendStream> {
+        self.stream.take()
+    }
+
     /// Ends what is written: the message is complete.
     pub(crate) fn finish(mut self) -> Result<(), SendFailure> {
         if self.busy {

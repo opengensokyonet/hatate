@@ -20,7 +20,6 @@ use nitori_io::ReadChunkHostExt as _;
 use sakuya_var_int::VarInt;
 
 use super::*;
-use crate::codeless::StoppedOnDrop;
 use crate::{
     ConnectionDriver, PseudoHeaders, RequestPseudoHeaders, SharedConnectionDriver,
     codeless::CodelessReceiveStream,
@@ -33,36 +32,37 @@ use crate::{
         memory_layers,
     },
 };
+use crate::{codeless::StoppedOnDrop, method_slot::MethodSlot};
 
-type Shared = Rc<RefCell<ConnectionDriver<MemoryLayer>>>;
-type Reader = RequestStreamReader<Shared>;
+pub(crate) type Shared = Rc<RefCell<ConnectionDriver<MemoryLayer>>>;
+pub(crate) type Reader = RequestStreamReader<Shared>;
 
 /// The streams the peer has opened to the connection, which are read for as
 /// long as the test lasts.
-struct Peer {
-    encoder: MemorySendStream,
-    _control: MemorySendStream,
+pub(crate) struct Peer {
+    pub(crate) encoder: MemorySendStream,
+    pub(crate) _control: MemorySendStream,
 }
 
 /// A server connection whose peer is played by the test, and the readers
 /// on the request streams the peer opens.
-struct Rig {
-    shared: Shared,
-    driver: SharedConnectionDriver<Shared>,
-    end: Option<ConnectionEnd>,
-    own: MemoryLayer,
-    peer: MemoryLayer,
+pub(crate) struct Rig {
+    pub(crate) shared: Shared,
+    pub(crate) driver: SharedConnectionDriver<Shared>,
+    pub(crate) end: Option<ConnectionEnd>,
+    pub(crate) own: MemoryLayer,
+    pub(crate) peer: MemoryLayer,
 }
 
 /// A request stream the peer opened: its sending end, which the test writes,
 /// and its receiving end, which the reader reads.
-struct Opened {
-    peer_send: MemorySendStream,
-    receive: MemoryReceiveStream,
+pub(crate) struct Opened {
+    pub(crate) peer_send: MemorySendStream,
+    pub(crate) receive: MemoryReceiveStream,
 }
 
 impl Rig {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (client, server) = memory_layers();
         let shared = Rc::new(RefCell::new(ConnectionDriver::new(
             server.clone(),
@@ -78,7 +78,7 @@ impl Rig {
     }
 
     /// Polls the connection until nothing changes any more.
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         for _ in 0..30 {
             if self.end.is_some() {
                 return;
@@ -92,7 +92,7 @@ impl Rig {
     }
 
     /// The code the connection closed its layer with, if it did.
-    fn closed_with(&self) -> Option<ErrorCode> {
+    pub(crate) fn closed_with(&self) -> Option<ErrorCode> {
         self.own.closed().map(|(by_this_end, code)| {
             assert!(by_this_end, "the connection closed it, not the peer");
             code
@@ -100,7 +100,7 @@ impl Rig {
     }
 
     /// Opens the control stream and the QPACK encoder stream as the peer.
-    fn open_peer(&self) -> Peer {
+    pub(crate) fn open_peer(&self) -> Peer {
         let control = self.peer.open_unidirectional();
         control.write(&[0x00, 0x04, 0x00]);
         let encoder = self.peer.open_unidirectional();
@@ -112,7 +112,7 @@ impl Rig {
     }
 
     /// The QPACK decoder stream of the connection, which the peer reads.
-    fn decoder_stream(&mut self) -> MemoryReceiveStream {
+    pub(crate) fn decoder_stream(&mut self) -> MemoryReceiveStream {
         self.settle();
         let control = self.peer.accept_unidirectional().expect("control");
         let encoder = self.peer.accept_unidirectional().expect("encoder");
@@ -124,7 +124,7 @@ impl Rig {
 
     /// Opens a request stream as the peer, with `bytes` written to it, and
     /// takes the receiving end: it is not for the connection to dispatch.
-    fn open(&self, bytes: &[u8]) -> Opened {
+    pub(crate) fn open(&self, bytes: &[u8]) -> Opened {
         let stream = self.peer.open_bidirectional();
         stream.send.write(bytes);
         let MemoryBidirectionalStream { receive, .. } = self
@@ -139,7 +139,18 @@ impl Rig {
 
     /// A reader of an endpoint in `role` on a request stream the peer
     /// opened.
-    fn reader(&mut self, role: Role, opened: Opened) -> (Reader, MemorySendStream) {
+    pub(crate) fn reader(&mut self, role: Role, opened: Opened) -> (Reader, MemorySendStream) {
+        self.reader_sharing(role, opened, None)
+    }
+
+    /// A reader as [`reader`](Self::reader), that shares the method of the
+    /// request through `slot`, if given.
+    pub(crate) fn reader_sharing(
+        &mut self,
+        role: Role,
+        opened: Opened,
+        slot: Option<MethodSlot>,
+    ) -> (Reader, MemorySendStream) {
         let Opened { peer_send, receive } = opened;
         let id = receive.stream_id();
         let on_drop = Reader::stop_on_drop(role);
@@ -154,21 +165,35 @@ impl Rig {
             }
         };
         drop(start);
-        (
-            Reader::new(self.shared.clone(), id, role, frames, None),
-            peer_send,
-        )
+        let reader = Reader::new(self.shared.clone(), id, role, frames, None);
+        let reader = match slot {
+            Some(slot) => reader.with_method_slot(slot),
+            None => reader,
+        };
+        (reader, peer_send)
     }
 
     /// A reader of `role` on a stream with `bytes` written to it.
-    fn reader_on(&mut self, role: Role, bytes: &[u8]) -> (Reader, MemorySendStream) {
+    pub(crate) fn reader_on(&mut self, role: Role, bytes: &[u8]) -> (Reader, MemorySendStream) {
         let opened = self.open(bytes);
         self.reader(role, opened)
     }
 
+    /// A reader of `role` on a stream with `bytes` written to it, that shares
+    /// the method of the request through `slot`.
+    pub(crate) fn reader_on_sharing(
+        &mut self,
+        role: Role,
+        bytes: &[u8],
+        slot: &MethodSlot,
+    ) -> (Reader, MemorySendStream) {
+        let opened = self.open(bytes);
+        self.reader_sharing(role, opened, Some(slot.clone()))
+    }
+
     /// Runs `future` until it completes, with the connection polled in
     /// between.
-    fn run<F: Future>(&mut self, future: F) -> F::Output {
+    pub(crate) fn run<F: Future>(&mut self, future: F) -> F::Output {
         let mut future = Box::pin(future);
         for _ in 0..20 {
             self.settle();
@@ -181,7 +206,7 @@ impl Rig {
 
     /// Whether `future` is still waiting after the connection and it were
     /// polled a few times.
-    fn waits<F: Future + Unpin>(&mut self, future: &mut F) -> bool {
+    pub(crate) fn waits<F: Future + Unpin>(&mut self, future: &mut F) -> bool {
         for _ in 0..5 {
             self.settle();
             if poll(future).is_ready() {
@@ -191,25 +216,25 @@ impl Rig {
         true
     }
 
-    fn blocked_streams(&self) -> usize {
+    pub(crate) fn blocked_streams(&self) -> usize {
         self.shared.borrow_mut().blocked_streams()
     }
 }
 
-fn poll<F: Future + Unpin + ?Sized>(future: &mut F) -> Poll<F::Output> {
+pub(crate) fn poll<F: Future + Unpin + ?Sized>(future: &mut F) -> Poll<F::Output> {
     Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// What a frame is, with the payload of a DATA frame read.
 #[derive(Debug, PartialEq, Eq)]
-enum Seen {
+pub(crate) enum Seen {
     Headers(Headers),
     Data(Vec<u8>),
     End,
 }
 
 /// Reads the next frame, a DATA frame to its end.
-async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadRequestStreamError> {
+pub(crate) async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadRequestStreamError> {
     match reader.next_frame().await? {
         Some(RequestStreamFrame::Headers(headers)) => Ok(Seen::Headers(headers)),
         Some(RequestStreamFrame::Data(Data(mut payload))) => {
@@ -230,7 +255,7 @@ async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadRequestStreamError>
 
 /// A frame of type `ty` whose payload is `payload`, shorter than 16384
 /// octets.
-fn frame(ty: u8, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn frame(ty: u8, payload: &[u8]) -> Vec<u8> {
     let length = u16::try_from(payload.len()).unwrap();
     let mut bytes = vec![ty];
     if length < 64 {
@@ -243,24 +268,24 @@ fn frame(ty: u8, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn headers_frame(payload: &[u8]) -> Vec<u8> {
+pub(crate) fn headers_frame(payload: &[u8]) -> Vec<u8> {
     frame(0x01, payload)
 }
 
-fn data_frame(payload: &[u8]) -> Vec<u8> {
+pub(crate) fn data_frame(payload: &[u8]) -> Vec<u8> {
     frame(0x00, payload)
 }
 
 /// The head of `GET https://example.com/` in a HEADERS frame, with a prefix
 /// that needs no dynamic table.
-fn get() -> Vec<u8> {
+pub(crate) fn get() -> Vec<u8> {
     let mut payload = vec![0x00, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x0b];
     payload.extend(b"example.com");
     headers_frame(&payload)
 }
 
 /// A request head of the literal lines `lines`, in a HEADERS frame.
-fn request_with(lines: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn request_with(lines: &[(&str, &str)]) -> Vec<u8> {
     let mut all = vec![
         (":method", "GET"),
         (":scheme", "https"),
@@ -272,18 +297,18 @@ fn request_with(lines: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// A response head with the status `status`, and the fields `lines`.
-fn response(status: &str, lines: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn response(status: &str, lines: &[(&str, &str)]) -> Vec<u8> {
     let mut all = vec![(":status", status)];
     all.extend_from_slice(lines);
     headers_frame(&section(&all))
 }
 
 /// The trailers `lines`.
-fn trailers(lines: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn trailers(lines: &[(&str, &str)]) -> Vec<u8> {
     headers_frame(&section(lines))
 }
 
-fn expect_request(seen: Seen) -> (Method, Vec<u8>) {
+pub(crate) fn expect_request(seen: Seen) -> (Method, Vec<u8>) {
     let Seen::Headers(Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard { method, path, .. }),
         ..
@@ -294,10 +319,10 @@ fn expect_request(seen: Seen) -> (Method, Vec<u8>) {
     (method, path.as_bytes().to_vec())
 }
 
-const CAPACITY_220: [u8; 3] = [0x3f, 0xbd, 0x01];
+pub(crate) const CAPACITY_220: [u8; 3] = [0x3f, 0xbd, 0x01];
 
 /// Insert With Name Reference to the static name of index `index`.
-fn insert_with_static_name(index: u8, value: &[u8]) -> Vec<u8> {
+pub(crate) fn insert_with_static_name(index: u8, value: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0xc0 | index, u8::try_from(value.len()).unwrap()];
     bytes.extend(value);
     bytes
@@ -305,7 +330,7 @@ fn insert_with_static_name(index: u8, value: &[u8]) -> Vec<u8> {
 
 /// The capacity 220 and the entries `:authority: www.example.com` and `:path:
 /// /sample/path` (RFC 9204 Appendix B.2).
-fn authority_and_path() -> Vec<u8> {
+pub(crate) fn authority_and_path() -> Vec<u8> {
     [
         CAPACITY_220.to_vec(),
         insert_with_static_name(0, b"www.example.com"),
@@ -317,7 +342,7 @@ fn authority_and_path() -> Vec<u8> {
 /// The payload of `GET https://www.example.com/sample/path` as the entries
 /// of [`authority_and_path`] give two of its lines: the Required Insert
 /// Count is 2.
-const DYNAMIC_GET: [u8; 6] = [0x03, 0x00, 0xd1, 0xd7, 0x81, 0x80];
+pub(crate) const DYNAMIC_GET: [u8; 6] = [0x03, 0x00, 0xd1, 0xd7, 0x81, 0x80];
 
 mod checks;
 mod frames;

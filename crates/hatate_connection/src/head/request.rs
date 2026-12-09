@@ -12,6 +12,7 @@ use super::{
     MissingMethodSnafu, MissingPathSnafu, MissingSchemeSnafu, SchemeWithoutAuthoritySnafu,
     TeOtherThanTrailersSnafu,
 };
+use crate::headers::RequestPseudoHeaders;
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::section::{DynamicTable, SectionPrefix};
 use iku_semantics::content_length::ContentLength;
@@ -154,21 +155,101 @@ pub(crate) fn encode_request_head(head: &RequestHead, output: &mut BytesMut) {
         ),
     };
     let authority = authority.map(Authority::to_bytes);
+    write_request(
+        &RequestLines {
+            method: head.method().as_bytes(),
+            protocol: head.protocol().map(Protocol::as_bytes),
+            scheme: scheme.map(Scheme::as_bytes),
+            authority: authority.as_deref(),
+            path,
+        },
+        head.fields(),
+        output,
+    );
+}
+
+/// Writes the head a request's pseudo-header fields and fields make as the
+/// payload of a HEADERS frame, in the order of [`encode_request_head`].
+pub(crate) fn encode_request_headers(
+    pseudo: &RequestPseudoHeaders,
+    fields: &FieldSection,
+    output: &mut BytesMut,
+) {
+    let (method, protocol, scheme, authority, path) = match pseudo {
+        RequestPseudoHeaders::Standard {
+            method,
+            scheme,
+            authority,
+            path,
+        } => (
+            method.as_bytes(),
+            None,
+            Some(scheme),
+            authority.as_ref(),
+            Some(path.as_bytes()),
+        ),
+        RequestPseudoHeaders::Asterisk { scheme, authority } => (
+            &b"OPTIONS"[..],
+            None,
+            Some(scheme),
+            authority.as_ref(),
+            Some(&b"*"[..]),
+        ),
+        RequestPseudoHeaders::Connect { authority } => {
+            (&b"CONNECT"[..], None, None, Some(authority), None)
+        }
+        RequestPseudoHeaders::ExtendedConnect {
+            protocol,
+            scheme,
+            authority,
+            path,
+        } => (
+            &b"CONNECT"[..],
+            Some(protocol.as_bytes()),
+            Some(scheme),
+            authority.as_ref(),
+            Some(path.as_bytes()),
+        ),
+    };
+    let authority = authority.map(Authority::to_bytes);
+    write_request(
+        &RequestLines {
+            method,
+            protocol,
+            scheme: scheme.map(Scheme::as_bytes),
+            authority: authority.as_deref(),
+            path,
+        },
+        fields,
+        output,
+    );
+}
+
+/// The pseudo-header fields of a request head that is written.
+struct RequestLines<'a> {
+    method: &'a [u8],
+    protocol: Option<&'a [u8]>,
+    scheme: Option<&'a [u8]>,
+    authority: Option<&'a [u8]>,
+    path: Option<&'a [u8]>,
+}
+
+fn write_request(pseudo: &RequestLines<'_>, fields: &FieldSection, output: &mut BytesMut) {
     let mut lines = Lines::new();
-    lines.pseudo(b":method", head.method().as_bytes());
-    if let Some(protocol) = head.protocol() {
-        lines.pseudo(b":protocol", protocol.as_bytes());
+    lines.pseudo(b":method", pseudo.method);
+    if let Some(protocol) = pseudo.protocol {
+        lines.pseudo(b":protocol", protocol);
     }
-    if let Some(scheme) = scheme {
-        lines.pseudo(b":scheme", scheme.as_bytes());
+    if let Some(scheme) = pseudo.scheme {
+        lines.pseudo(b":scheme", scheme);
     }
-    if let Some(authority) = &authority {
+    if let Some(authority) = pseudo.authority {
         lines.pseudo(b":authority", authority);
     }
-    if let Some(path) = path {
+    if let Some(path) = pseudo.path {
         lines.pseudo(b":path", path);
     }
-    lines.fields(head.fields());
+    lines.fields(fields);
     lines.write(output);
 }
 

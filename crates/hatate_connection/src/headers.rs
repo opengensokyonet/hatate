@@ -14,6 +14,7 @@
 //! [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 //! [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
 //! [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
+use bytes::BytesMut;
 use iku_semantics::{
     field::FieldSection,
     head::{RequestHead, RequestHeadError, ResponseHead},
@@ -25,6 +26,8 @@ use iku_semantics::{
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use snafu::Snafu;
+
+use crate::message::{remove_host_for_authority, remove_what_http3_does_not_carry};
 
 /// The content of one HEADERS frame: its pseudo-header fields, and the fields
 /// after them ([RFC 9114 §4.1], [RFC 9114 §4.3]).
@@ -309,6 +312,51 @@ impl TryFrom<Headers> for ResponseHead {
                 found: other.kind(),
             }),
         }
+    }
+}
+
+impl From<&RequestHead> for Headers {
+    /// The headers that write the head of a request: the method, the target
+    /// and the protocol become its pseudo-header fields, and the fields are
+    /// the head's without what HTTP/3 does not carry: the connection-specific
+    /// fields, except `TE` when it holds nothing but `trailers`, and the Host
+    /// field when the request has an authority, which `:authority` gives
+    /// ([RFC 9114 §4.2], [RFC 9114 §4.3.1]).
+    ///
+    /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
+    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+    fn from(head: &RequestHead) -> Self {
+        let mut head = head.clone();
+        remove_what_http3_does_not_carry(head.fields_mut(), true);
+        remove_host_for_authority(&mut head);
+        request_headers(head)
+    }
+}
+
+impl From<&ResponseHead> for Headers {
+    /// The headers that write the head of a response: its status becomes
+    /// `:status`, and the fields are the head's without the
+    /// connection-specific fields ([RFC 9114 §4.2]).
+    ///
+    /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
+    fn from(head: &ResponseHead) -> Self {
+        let mut head = head.clone();
+        remove_what_http3_does_not_carry(head.fields_mut(), false);
+        response_headers(head)
+    }
+}
+
+/// Writes the headers as the payload of a HEADERS frame: the pseudo-header
+/// fields, then the fields as they are.
+pub(crate) fn encode_headers(headers: &Headers, output: &mut BytesMut) {
+    match &headers.pseudo {
+        PseudoHeaders::Request(pseudo) => {
+            crate::head::encode_request_headers(pseudo, &headers.fields, output);
+        }
+        PseudoHeaders::Response(ResponsePseudoHeaders { status }) => {
+            crate::head::encode_response_headers(*status, &headers.fields, output);
+        }
+        PseudoHeaders::Trailers => crate::head::encode_trailers(&headers.fields, output),
     }
 }
 

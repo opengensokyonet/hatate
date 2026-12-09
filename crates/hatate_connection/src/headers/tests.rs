@@ -292,3 +292,149 @@ fn the_fields_after_the_pseudo_header_fields_are_kept_in_order() {
         .collect();
     assert_eq!(names, ["b", "a", "b"]);
 }
+
+fn names(headers: &Headers) -> Vec<Vec<u8>> {
+    headers
+        .fields
+        .iter()
+        .map(|(name, _)| name.as_bytes().to_vec())
+        .collect()
+}
+
+/// The head of the request `lines` make, with the fields `extra` after them,
+/// which a section cannot carry if HTTP/3 does not.
+fn request_head_with(
+    lines: &[(&str, &str)],
+    extra: &[(&'static str, &'static str)],
+) -> RequestHead {
+    let mut head = request_head(lines);
+    for &(name, value) in extra {
+        head.fields_mut().append(
+            FieldName::from_static(name).unwrap(),
+            FieldValue::from_static(value).unwrap(),
+        );
+    }
+    head
+}
+
+#[test]
+fn the_headers_of_a_request_head_leave_out_what_http3_does_not_carry() {
+    let head = request_head_with(
+        GET,
+        &[
+            ("accept", "*/*"),
+            ("connection", "close, x-listed"),
+            ("x-listed", "1"),
+            ("keep-alive", "timeout=5"),
+            ("transfer-encoding", "chunked"),
+            ("upgrade", "websocket"),
+            ("proxy-connection", "keep-alive"),
+            ("te", "trailers"),
+        ],
+    );
+    let headers = Headers::from(&head);
+    // The connection-specific fields are gone, those a `Connection` line
+    // lists with them, and `TE` with only `trailers` stays, after the
+    // others.
+    assert_eq!(names(&headers), [b"accept".to_vec(), b"te".to_vec()]);
+    assert_eq!(
+        headers.pseudo,
+        PseudoHeaders::Request(RequestPseudoHeaders::Standard {
+            method: Method::GET,
+            scheme: Scheme::HTTPS,
+            authority: Some(authority("example.com")),
+            path: path("/index.html?q=1"),
+        })
+    );
+    // A `TE` that holds more than `trailers` goes too.
+    let head = request_head_with(GET, &[("te", "trailers, gzip")]);
+    assert_eq!(names(&Headers::from(&head)), Vec::<Vec<u8>>::new());
+}
+
+#[test]
+fn the_headers_of_a_request_head_do_not_have_the_host_field_when_the_head_has_an_authority() {
+    let with_host = request_head(
+        &[
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":path", "/"),
+                ("host", "example.com"),
+            ][..],
+            &[("accept", "*/*")],
+        ]
+        .concat(),
+    );
+    // The Host field gave the authority, which `:authority` writes.
+    let headers = Headers::from(&with_host);
+    assert_eq!(names(&headers), [b"accept".to_vec()]);
+    let PseudoHeaders::Request(RequestPseudoHeaders::Standard {
+        authority: Some(got),
+        ..
+    }) = &headers.pseudo
+    else {
+        panic!("{headers:?}");
+    };
+    assert_eq!(got, &authority("example.com"));
+    // The head the headers make is the one they came from, but for the Host
+    // field.
+    let back = RequestHead::try_from(headers).unwrap();
+    assert_eq!(back.target(), with_host.target());
+    assert_eq!(back.method(), with_host.method());
+}
+
+#[test]
+fn the_headers_of_the_other_request_heads_have_the_forms_of_their_targets() {
+    let connect = request_head_with(
+        &[(":method", "CONNECT"), (":authority", "example.com:443")],
+        &[("connection", "close")],
+    );
+    let headers = Headers::from(&connect);
+    assert_eq!(
+        headers.pseudo,
+        PseudoHeaders::Request(RequestPseudoHeaders::Connect {
+            authority: authority("example.com:443"),
+        })
+    );
+    assert!(headers.fields.is_empty());
+    let asterisk = request_head(&[
+        (":method", "OPTIONS"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "*"),
+    ]);
+    assert!(matches!(
+        Headers::from(&asterisk).pseudo,
+        PseudoHeaders::Request(RequestPseudoHeaders::Asterisk { .. })
+    ));
+}
+
+#[test]
+fn the_headers_of_a_response_head_leave_out_what_http3_does_not_carry() {
+    let head = ResponseHead::new(
+        StatusCode::new(200).unwrap(),
+        fields(&[
+            ("content-type", "text/plain"),
+            ("connection", "close, x-listed"),
+            ("x-listed", "1"),
+            ("transfer-encoding", "chunked"),
+            ("keep-alive", "timeout=5"),
+            ("te", "trailers"),
+            ("content-length", "4"),
+        ]),
+    );
+    let headers = Headers::from(&head);
+    assert_eq!(
+        names(&headers),
+        [b"content-type".to_vec(), b"content-length".to_vec()]
+    );
+    assert_eq!(
+        headers.pseudo,
+        PseudoHeaders::Response(ResponsePseudoHeaders {
+            status: StatusCode::new(200).unwrap(),
+        })
+    );
+    // The head is the same one again, without the fields.
+    let back = ResponseHead::try_from(headers).unwrap();
+    assert_eq!(back.status(), head.status());
+}

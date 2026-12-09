@@ -57,10 +57,20 @@ fn response_head(
 /// then the fields as they are, which are the fields that the head has (the
 /// sender removes the connection-specific fields first, as for a request).
 pub(crate) fn encode_response_head(head: &ResponseHead, output: &mut BytesMut) {
-    let status = head.status().to_ascii_digits();
+    encode_response_headers(head.status(), head.fields(), output);
+}
+
+/// Writes the head that the status and the fields make, as
+/// [`encode_response_head`] does.
+pub(crate) fn encode_response_headers(
+    status: StatusCode,
+    fields: &FieldSection,
+    output: &mut BytesMut,
+) {
+    let status = status.to_ascii_digits();
     let mut lines = Lines::new();
     lines.pseudo(b":status", &status);
-    lines.fields(head.fields());
+    lines.fields(fields);
     lines.write(output);
 }
 

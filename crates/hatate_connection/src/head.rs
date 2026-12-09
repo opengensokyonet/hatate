@@ -45,9 +45,11 @@ use snafu::Snafu;
 
 pub(crate) use request::{
     decode_request_head, decode_request_head_after_prefix, encode_request_head,
+    encode_request_headers,
 };
 pub(crate) use response::{
     decode_response_head, decode_response_head_after_prefix, encode_response_head,
+    encode_response_headers,
 };
 pub(crate) use trailers::{decode_trailers, decode_trailers_after_prefix, encode_trailers};
 

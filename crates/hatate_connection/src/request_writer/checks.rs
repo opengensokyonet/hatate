@@ -1,0 +1,189 @@
+//! The rules a writer holds what it writes to: the order of the frames of the
+//! message of its end of the stream, and what the headers of a frame may
+//! hold ([RFC 9114 §4.1], [RFC 9114 §4.2], [RFC 9114 §4.3]).
+//!
+//! [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+//! [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
+//! [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
+use hatate_wire::Role;
+use iku_semantics::{
+    connection::is_connection_specific,
+    field::{FieldName, FieldSection},
+    method::Method,
+    status::StatusClass,
+    te::has_member_other_than_trailers,
+};
+
+use super::error::{ConnectionSpecificFieldName, WriteRequestStreamError};
+use crate::{
+    Headers, HeadersKind, PseudoHeaders, RequestPseudoHeaders, ResponsePseudoHeaders,
+    WrongPseudoHeadersError, method_slot::MethodClass,
+};
+
+/// Where the writer is in the frames of the message it writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// Before the head of the message: the HEADERS frame of a request, or the
+    /// informational responses and the final one.
+    Head,
+    /// After the head: DATA frames, and then the trailers.
+    Content,
+    /// After the head of a CONNECT request, or the successful response to
+    /// one: only DATA frames ([RFC 9114 §4.4]).
+    ///
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+    Tunnel,
+    /// After the trailers: nothing.
+    Trailers,
+}
+
+/// What a writer holds what it writes to.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Checks {
+    role: Role,
+    /// Whether the peer enabled the extended CONNECT with
+    /// SETTINGS_ENABLE_CONNECT_PROTOCOL, so that a request may have
+    /// `:protocol`.
+    extended_connect: bool,
+}
+
+impl Checks {
+    pub(super) const fn new(role: Role) -> Self {
+        Self {
+            role,
+            extended_connect: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn enable_extended_connect(&mut self) {
+        self.extended_connect = true;
+    }
+
+    /// Whether a DATA frame may be written at `stage`.
+    pub(super) fn data<L, E>(self, stage: Stage) -> Result<(), WriteRequestStreamError<L, E>> {
+        match stage {
+            Stage::Head => Err(WriteRequestStreamError::DataBeforeHead),
+            Stage::Trailers => Err(WriteRequestStreamError::FrameAfterTrailers),
+            Stage::Content | Stage::Tunnel => Ok(()),
+        }
+    }
+
+    /// Whether a HEADERS frame of `headers` may be written at `stage`, and
+    /// the stage after it. `request` is the class of the method of the
+    /// request a server answers, if it is known.
+    pub(super) fn headers<L, E>(
+        self,
+        stage: Stage,
+        headers: &Headers,
+        request: Option<MethodClass>,
+    ) -> Result<Stage, WriteRequestStreamError<L, E>> {
+        match stage {
+            Stage::Trailers => Err(WriteRequestStreamError::FrameAfterTrailers),
+            Stage::Tunnel => Err(WriteRequestStreamError::HeadersInTunnel),
+            Stage::Content => {
+                expect_kind(headers, HeadersKind::Trailers)?;
+                fields(&headers.fields, false)?;
+                Ok(Stage::Trailers)
+            }
+            Stage::Head => match (self.role, &headers.pseudo) {
+                (Role::Client, PseudoHeaders::Request(pseudo)) => self.request(pseudo, headers),
+                (Role::Server, PseudoHeaders::Response(response)) => {
+                    Self::response(*response, headers, request)
+                }
+                (Role::Client, _) => Err(misplaced(headers, HeadersKind::Request)),
+                (Role::Server, _) => Err(misplaced(headers, HeadersKind::Response)),
+            },
+        }
+    }
+
+    /// The head of a request, which a client writes.
+    fn request<L, E>(
+        self,
+        pseudo: &RequestPseudoHeaders,
+        headers: &Headers,
+    ) -> Result<Stage, WriteRequestStreamError<L, E>> {
+        fields(&headers.fields, true)?;
+        match pseudo {
+            RequestPseudoHeaders::Standard { method, .. } if *method == Method::CONNECT => {
+                Err(WriteRequestStreamError::ConnectInStandardRequest)
+            }
+            RequestPseudoHeaders::ExtendedConnect { .. } if !self.extended_connect => {
+                Err(WriteRequestStreamError::ExtendedConnectNotEnabled)
+            }
+            RequestPseudoHeaders::Connect { .. } | RequestPseudoHeaders::ExtendedConnect { .. } => {
+                Ok(Stage::Tunnel)
+            }
+            RequestPseudoHeaders::Standard { .. } | RequestPseudoHeaders::Asterisk { .. } => {
+                Ok(Stage::Content)
+            }
+        }
+    }
+
+    /// The head of a response, which a server writes.
+    fn response<L, E>(
+        response: ResponsePseudoHeaders,
+        headers: &Headers,
+        request: Option<MethodClass>,
+    ) -> Result<Stage, WriteRequestStreamError<L, E>> {
+        fields(&headers.fields, false)?;
+        let status = response.status;
+        if status.get() == 101 {
+            return Err(WriteRequestStreamError::SwitchingProtocols);
+        }
+        Ok(match status.class() {
+            StatusClass::Informational => Stage::Head,
+            StatusClass::Successful if request == Some(MethodClass::Connect) => Stage::Tunnel,
+            _ => Stage::Content,
+        })
+    }
+}
+
+/// The class of the method of the request that `pseudo` are the pseudo-header
+/// fields of.
+pub(super) fn method_class(pseudo: &RequestPseudoHeaders) -> MethodClass {
+    match pseudo {
+        RequestPseudoHeaders::Standard { method, .. } => MethodClass::of(method),
+        RequestPseudoHeaders::Connect { .. } | RequestPseudoHeaders::ExtendedConnect { .. } => {
+            MethodClass::Connect
+        }
+        RequestPseudoHeaders::Asterisk { .. } => MethodClass::Other,
+    }
+}
+
+fn misplaced<L, E>(headers: &Headers, expected: HeadersKind) -> WriteRequestStreamError<L, E> {
+    WriteRequestStreamError::MisplacedPseudoHeaders {
+        source: WrongPseudoHeadersError {
+            expected,
+            found: headers.pseudo.kind(),
+        },
+    }
+}
+
+fn expect_kind<L, E>(
+    headers: &Headers,
+    expected: HeadersKind,
+) -> Result<(), WriteRequestStreamError<L, E>> {
+    if headers.pseudo.kind() == expected {
+        Ok(())
+    } else {
+        Err(misplaced(headers, expected))
+    }
+}
+
+/// Whether `fields` hold no field that HTTP/3 does not carry: no
+/// connection-specific field, except `te` in a request when it holds nothing
+/// but `trailers` ([RFC 9114 §4.2]).
+///
+/// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
+fn fields<L, E>(fields: &FieldSection, request: bool) -> Result<(), WriteRequestStreamError<L, E>> {
+    for (name, _) in fields.iter() {
+        let allowed = request && *name == FieldName::TE && !has_member_other_than_trailers(fields);
+        if is_connection_specific(name) && !allowed {
+            return Err(WriteRequestStreamError::ConnectionSpecificField {
+                name: ConnectionSpecificFieldName::new(name.clone()),
+            });
+        }
+    }
+    Ok(())
+}

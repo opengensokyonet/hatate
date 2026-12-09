@@ -1,0 +1,224 @@
+//! Why a frame could not be written to a request stream, and why the message
+//! could not be finished.
+use hatate_wire::frame::codec::length_check::ShortPayloadError;
+use iku_semantics::field::FieldName;
+use snafu::Snafu;
+
+use crate::{
+    WrongPseudoHeadersError,
+    error::{AbandonedError, ConnectionEndedError, StreamWriteError},
+};
+
+/// A field that HTTP/3 does not carry: `connection`, `proxy-connection`,
+/// `keep-alive`, `te`, `transfer-encoding` or `upgrade` ([RFC 9114 §4.2],
+/// [RFC 9110 §7.6.1]). `te` is one only where it does not hold nothing but
+/// `trailers` in a request.
+///
+/// [RFC 9110 §7.6.1]: https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1
+/// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionSpecificFieldName(FieldName);
+
+impl ConnectionSpecificFieldName {
+    /// The name `name`, which the caller has found to be one of a field that
+    /// HTTP/3 does not carry.
+    pub(super) const fn new(name: FieldName) -> Self {
+        Self(name)
+    }
+
+    /// The name of the field.
+    pub const fn name(&self) -> &FieldName {
+        &self.0
+    }
+}
+
+/// Why [`RequestStreamWriter::write_frame`] wrote no frame, or wrote it
+/// incompletely.
+///
+/// `L` is why the payload of a DATA frame cannot tell its length, and `E`
+/// why writing it fails; both are `!` for the frames that have no
+/// payload to write ([`write_headers`]).
+///
+/// The failures that the writer finds in what it is given
+/// ([`DataBeforeHead`](Self::DataBeforeHead),
+/// [`FrameAfterTrailers`](Self::FrameAfterTrailers),
+/// [`HeadersInTunnel`](Self::HeadersInTunnel),
+/// [`MisplacedPseudoHeaders`](Self::MisplacedPseudoHeaders),
+/// [`ConnectionSpecificField`](Self::ConnectionSpecificField),
+/// [`ConnectInStandardRequest`](Self::ConnectInStandardRequest),
+/// [`ExtendedConnectNotEnabled`](Self::ExtendedConnectNotEnabled),
+/// [`SwitchingProtocols`](Self::SwitchingProtocols)) are found before
+/// anything is written: the writer is as it was, and the frame may be
+/// written again, corrected. A failure after something was written
+/// ([`PayloadLength`](Self::PayloadLength), [`Payload`](Self::Payload),
+/// [`Interrupted`](Self::Interrupted)) leaves the stream inside a frame, so
+/// the writer is abandoned: it writes no more.
+///
+/// [`RequestStreamWriter::write_frame`]: crate::RequestStreamWriter::write_frame
+/// [`write_headers`]: crate::RequestStreamWriter::write_headers
+#[derive(Debug, Snafu)]
+#[snafu(module)]
+pub enum WriteRequestStreamError<L = !, E = !> {
+    /// The sending end of the stream cannot be written any more: the peer
+    /// stopped it, or the transport failed it, and the connection has not
+    /// ended.
+    #[snafu(transparent)]
+    Stream {
+        /// What failed.
+        source: StreamWriteError,
+    },
+    /// The connection has ended.
+    #[snafu(transparent)]
+    ConnectionEnded {
+        /// That it ended, and how.
+        source: ConnectionEndedError,
+    },
+    /// An earlier write was dropped before it completed, or failed inside a
+    /// frame: the writer may have written part of a frame, and writes no
+    /// more.
+    #[snafu(display("an earlier write did not complete"))]
+    Interrupted,
+    /// A DATA frame is written before the head of the message: the HEADERS
+    /// frame of a request that a client writes, or the final response that a
+    /// server writes ([RFC 9114 §4.1]).
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    #[snafu(display("a DATA frame is written before the head of the message"))]
+    DataBeforeHead,
+    /// A frame is written after the trailers, which end the message
+    /// ([RFC 9114 §4.1]).
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    #[snafu(display("a frame is written after the trailers"))]
+    FrameAfterTrailers,
+    /// A HEADERS frame is written in the tunnel of a CONNECT request, after
+    /// its head and the successful response: only DATA frames follow
+    /// ([RFC 9114 §4.4]).
+    ///
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+    #[snafu(display("a HEADERS frame is written in a CONNECT tunnel"))]
+    HeadersInTunnel,
+    /// The pseudo-header fields are of another kind than this position of the
+    /// stream has: a request on the stream of a server, a response on that
+    /// of a client, pseudo-header fields in the trailers, or trailers where
+    /// the head is due ([RFC 9114 §4.3]).
+    ///
+    /// [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
+    #[snafu(display("the pseudo-header fields are not those of this position of the stream"))]
+    MisplacedPseudoHeaders {
+        /// What the headers are, and what the position takes.
+        source: WrongPseudoHeadersError,
+    },
+    /// The headers have a field that HTTP/3 does not carry, which the
+    /// receiver takes for malformed ([RFC 9114 §4.2]). Writing a head that
+    /// was converted from a head of `iku_semantics` ([`Headers::from`])
+    /// leaves such fields out.
+    ///
+    /// [`Headers::from`]: crate::Headers
+    /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
+    #[snafu(display("the headers have a field that HTTP/3 does not carry"))]
+    ConnectionSpecificField {
+        /// The name of the field.
+        name: ConnectionSpecificFieldName,
+    },
+    /// A request of the standard form has the method CONNECT, which has the
+    /// forms of its own ([RFC 9114 §4.4], [RFC 9220 §3]).
+    ///
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+    #[snafu(display("a request of the standard form has the method CONNECT"))]
+    ConnectInStandardRequest,
+    /// The request has `:protocol`, and the peer did not enable it with
+    /// SETTINGS_ENABLE_CONNECT_PROTOCOL: it takes the request for malformed
+    /// ([RFC 8441 §3], [RFC 9220 §3]).
+    ///
+    /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
+    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+    #[snafu(display("the peer did not enable the extended CONNECT"))]
+    ExtendedConnectNotEnabled,
+    /// A response has the status 101, which HTTP/3 does not have
+    /// ([RFC 9114 §4.5]).
+    ///
+    /// [RFC 9114 §4.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5
+    #[snafu(display("HTTP/3 has no 101 response"))]
+    SwitchingProtocols,
+    /// The payload of a DATA frame cannot tell its length, which the frame
+    /// states before the payload ([RFC 9114 §7.1]).
+    ///
+    /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
+    #[snafu(display("the payload of a DATA frame cannot tell its length"))]
+    PayloadLengthUnknown {
+        /// Why it cannot.
+        source: L,
+    },
+    /// The payload of a DATA frame is longer than a frame can state
+    /// ([RFC 9000 §16]).
+    ///
+    /// [RFC 9000 §16]: https://www.rfc-editor.org/rfc/rfc9000.html#section-16
+    #[snafu(display("the payload of a DATA frame is {length} bytes long, which is too long"))]
+    PayloadTooLong {
+        /// The length it told.
+        length: u64,
+    },
+    /// The payload of a DATA frame wrote fewer bytes than the length it
+    /// told, which the frame stated: the frame is cut short, and the writer
+    /// is abandoned.
+    #[snafu(display("the payload of a DATA frame wrote fewer bytes than its length"))]
+    PayloadLength {
+        /// The length it told, and the bytes it did not write.
+        source: ShortPayloadError,
+    },
+    /// The payload of a DATA frame failed to write: it is cut short, and the
+    /// writer is abandoned.
+    #[snafu(display("the payload of a DATA frame failed to write"))]
+    Payload {
+        /// What failed.
+        source: E,
+    },
+}
+
+impl<L, E> From<AbandonedError> for WriteRequestStreamError<L, E> {
+    fn from(_: AbandonedError) -> Self {
+        Self::Interrupted
+    }
+}
+
+/// Why [`RequestStreamWriter::finish`] did not end the message.
+///
+/// [`RequestStreamWriter::finish`]: crate::RequestStreamWriter::finish
+#[derive(Debug, Snafu)]
+#[snafu(module)]
+pub enum FinishRequestStreamError {
+    /// The message is not complete: the client wrote no request head, or the
+    /// server wrote no final response ([RFC 9114 §4.1]). The stream is reset
+    /// with H3_REQUEST_CANCELLED, as for a writer that is dropped.
+    ///
+    /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    #[snafu(display("the message is not complete"))]
+    Incomplete,
+    /// The sending end of the stream cannot be written any more: the peer
+    /// stopped it, or the transport failed it, and the connection has not
+    /// ended. The stream is reset with H3_REQUEST_CANCELLED.
+    #[snafu(transparent)]
+    Stream {
+        /// What failed.
+        source: StreamWriteError,
+    },
+    /// The connection has ended.
+    #[snafu(transparent)]
+    ConnectionEnded {
+        /// That it ended, and how.
+        source: ConnectionEndedError,
+    },
+    /// An earlier write was dropped before it completed, or failed inside a
+    /// frame: the stream is left inside a frame, and is reset with
+    /// H3_REQUEST_CANCELLED.
+    #[snafu(display("an earlier write did not complete"))]
+    Interrupted,
+}
+
+impl From<AbandonedError> for FinishRequestStreamError {
+    fn from(_: AbandonedError) -> Self {
+        Self::Interrupted
+    }
+}

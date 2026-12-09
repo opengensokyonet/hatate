@@ -23,11 +23,13 @@ mod handle;
 mod head;
 mod headers;
 mod message;
+mod method_slot;
 mod peer;
 mod qpack_table;
 pub mod quic;
 mod request;
 mod request_reader;
+mod request_writer;
 mod response_head;
 mod server;
 mod session;
@@ -48,6 +50,10 @@ pub use headers::{
 pub use request_reader::{
     Data, DataPayload, ReadRequestStreamError, ReceivedRequestFrame, RequestStreamFrame,
     RequestStreamReader,
+};
+pub use request_writer::{
+    ConnectionSpecificFieldName, DataPayloadSink, FinishRequestStreamError, RequestStreamWriter,
+    WriteRequestStreamError,
 };
 pub use response_head::{
     FinalResponseHead, FinalResponseHeadError, FinalStatus, InformationalStatus,
