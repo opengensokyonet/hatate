@@ -68,6 +68,7 @@ dependencies = [
  "nitori_codec",
  "nitori_io",
  "pin-project-lite",
+ "sakuya_var_int",
  "snafu",
 ]
 
@@ -139,7 +140,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "iku_semantics"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/iku?rev=c03669deba73af6e0936f8d859f3ea24a90bb87f#c03669deba73af6e0936f8d859f3ea24a90bb87f"
+source = "git+https://github.com/opengensokyonet/iku?rev=4c97dd32efc6decc7321dfe6b89b8a6d585b601f#4c97dd32efc6decc7321dfe6b89b8a6d585b601f"
 dependencies = [
  "bytes",
  "iku_uri",
@@ -149,7 +150,7 @@ dependencies = [
 [[package]]
 name = "iku_uri"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/iku?rev=c03669deba73af6e0936f8d859f3ea24a90bb87f#c03669deba73af6e0936f8d859f3ea24a90bb87f"
+source = "git+https://github.com/opengensokyonet/iku?rev=4c97dd32efc6decc7321dfe6b89b8a6d585b601f#4c97dd32efc6decc7321dfe6b89b8a6d585b601f"
 dependencies = [
  "bytes",
  "snafu",
