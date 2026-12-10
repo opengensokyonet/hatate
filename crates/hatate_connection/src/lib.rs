@@ -1,4 +1,5 @@
 //! An HTTP/3 connection as a nitori driver.
+#![feature(associated_type_defaults)]
 #![feature(impl_trait_in_assoc_type)]
 #![no_std]
 #![forbid(unsafe_code)]
@@ -16,6 +17,7 @@ extern crate std;
 mod clock;
 mod codeless;
 mod composition;
+mod config;
 pub mod error;
 mod handle;
 mod head;
@@ -23,6 +25,7 @@ mod headers;
 mod message;
 mod method_slot;
 mod peer;
+mod policy;
 mod qpack_table;
 pub mod quic;
 mod request;
@@ -36,11 +39,15 @@ mod structure;
 pub mod test_support;
 
 pub use composition::ConnectionDriver;
+pub use config::{
+    ConnectionChoices, ConnectionConfig, EncoderPolicyOf, LayerChoices, LayerOf, QpackConfig,
+};
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};
 pub use headers::{
     Headers, HeadersKind, PseudoHeaders, RequestHeadFromHeadersError, RequestPseudoHeaders,
     ResponsePseudoHeaders, WrongPseudoHeadersError,
 };
+pub use policy::{DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate, NameListPolicy};
 pub use request_reader::{
     Data, DataPayload, ReadRequestStreamError, ReceivedRequestFrame, ReleasedReceiveStream,
     RequestStreamFrame, RequestStreamReader,

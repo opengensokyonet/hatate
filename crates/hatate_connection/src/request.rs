@@ -24,6 +24,7 @@ use nitori_driver::{
 
 use crate::{
     codeless::{CodelessReceiveStream, StoppedOnDrop},
+    config::ConnectionChoices,
     error::{ConnectionError, FrameOrderError},
     peer::Parts,
     qpack_table::QpackTables,
@@ -130,18 +131,18 @@ async fn read_stream_start<Y: QuicLayer>(
 }
 
 #[export_needs]
-impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, RequestStream<Y>> for ReadRequestStart<Y> {
+impl<T: ConnectionChoices, Q: Composition> CallKind<Q, RequestStream<T>> for ReadRequestStart<T> {
     type Needs = List![
         Mut<Closing>,
         Ref<LocalSide>,
-        Mut<Incoming<Y>>,
-        Mut<QpackTables>,
-        OwnAddress<KeyAddress<Connection<Y>, RequestStream<Y>>>,
-        Requests<NodeRequest<Connection<Y>, RequestStream<Y>>>
+        Mut<Incoming<T::Layer>>,
+        Mut<QpackTables<T::EncoderPolicy>>,
+        OwnAddress<KeyAddress<Connection<T>, RequestStream<T>>>,
+        Requests<NodeRequest<Connection<T>, RequestStream<T>>>
     ];
     type Plan = Declared<Self>;
     type Op = Self;
-    fn start(start: &mut RequestStart<Y>) -> Self {
+    fn start(start: &mut RequestStart<T::Layer>) -> Self {
         // invariant: the node is started once, with its stream.
         let receive = start.receive.take().expect("the stream is taken once");
         let send = start.send.take().expect("the stream is taken once");
@@ -186,19 +187,19 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, RequestStream<Y>> for R
 /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 #[call]
 pub(crate) async fn read_request_start<
-    Y: QuicLayer + 'static,
+    T: ConnectionChoices,
     W: CallFamily<
-            C = ReadRequestStart<Y>,
-            K = RequestStream<Y>,
+            C = ReadRequestStart<T>,
+            K = RequestStream<T>,
             Q: Composition<Priority = WakePriority>,
         >,
 >(
     host: &mut impl LentAccess<Family = W>,
-    receive: Y::ReceiveStream,
-    mut send: Y::SendStream,
+    receive: <T::Layer as QuicLayer>::ReceiveStream,
+    mut send: <T::Layer as QuicLayer>::SendStream,
 ) {
     let id = receive.stream_id();
-    let outcome = read_stream_start::<Y>(receive).await;
+    let outcome = read_stream_start::<T::Layer>(receive).await;
     host.with(|mut view| {
         let list_pat![closing, local, incoming, tables, own, requests] = view.needs();
         match outcome {
@@ -248,7 +249,7 @@ mod tests {
     use sakuya_var_int::VarInt;
 
     use crate::{
-        ConnectionDriver,
+        ConnectionDriver, LayerChoices,
         error::{ConnectionEnd, ConnectionError, FrameOrderError, SendGoawayError},
         quic::{BidirectionalStream, SendStream, StreamId},
         test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
@@ -256,7 +257,7 @@ mod tests {
 
     /// A server, whose peer the test plays through the client's layer.
     struct Played {
-        driver: ConnectionDriver<MemoryLayer>,
+        driver: ConnectionDriver<LayerChoices<MemoryLayer>>,
         end: Option<ConnectionEnd>,
         /// The layer of the server, to see how it closed.
         observer: MemoryLayer,

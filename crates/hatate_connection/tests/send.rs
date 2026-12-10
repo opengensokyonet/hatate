@@ -15,8 +15,8 @@ use std::{
 use bytes::{Buf as _, Bytes};
 use common::{request_headers, response_headers};
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, Data, Headers, RequestStreamFrame, RequestStreamReader,
-    RequestStreamWriter, SharedConnectionDriver,
+    ConnectionDriver, ConnectionHandle, Data, Headers, LayerChoices, RequestStreamFrame,
+    RequestStreamReader, RequestStreamWriter, SharedConnectionDriver,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
 };
@@ -26,14 +26,14 @@ use nitori_io::ReadChunkHostExt as _;
 
 fn assert_send<T: Send>(_: &T) {}
 
-type Shared = Arc<Mutex<ConnectionDriver<MemoryLayer>>>;
+type Shared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
 type Reader = RequestStreamReader<Shared>;
 type Writer = RequestStreamWriter<Shared>;
 
 #[test]
 fn the_driver_of_a_connection_is_send() {
     let (_, server) = memory_layers();
-    let mut driver = ConnectionDriver::new(server, Role::Server);
+    let mut driver = ConnectionDriver::<LayerChoices<MemoryLayer>>::new(server, Role::Server);
     assert_send(&driver);
     // Also once its calls have started, which hold the streams.
     let _ = Pin::new(&mut driver).poll(&mut Context::from_waker(Waker::noop()));

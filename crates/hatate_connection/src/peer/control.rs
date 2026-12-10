@@ -7,17 +7,19 @@ use hatate_wire::{
     settings::{codec::SettingParameter, set::Settings},
     stream::http3::ControlStream,
 };
+use hatate_wire_qpack::QpackMaxTableCapacity;
 use nitori_call::{LentAccess, OnReceiver};
 use nitori_driver::{
     call::{CallFamily, Composition, LoanNeeds},
     nitori_hetero::list_pat,
 };
 use nitori_io::Value;
-use sakuya_var_int::VarIntField;
+use sakuya_var_int::{VarInt, VarIntField};
 
 use super::{Parts, PeerStream, code_or_closed};
 use crate::{
     codeless::CodelessReceiveStream,
+    config::ConnectionChoices,
     error::ConnectionError,
     quic::QuicLayer,
     state::PeerSettingList,
@@ -31,16 +33,20 @@ use crate::{
 /// frames `hatate_wire` reads for the kind of stream are the only ones that
 /// arrive here; GOAWAY and MAX_PUSH_ID are kept, CANCEL_PUSH is refused for
 /// there is no push to cancel.
-pub(super) async fn read<Y, W>(
+pub(super) async fn read<T, W>(
     role: Role,
     host: &mut impl LentAccess<Family = W>,
-    mut stream: ControlStream<Parts, CodelessReceiveStream<Y::ReceiveStream>, ()>,
+    mut stream: ControlStream<
+        Parts,
+        CodelessReceiveStream<<T::Layer as QuicLayer>::ReceiveStream>,
+        (),
+    >,
 ) -> Result<(), ConnectionError>
 where
-    Y: QuicLayer + 'static,
+    T: ConnectionChoices,
     W: CallFamily<
-            C = PeerStream<Y>,
-            K = PeerUnidirectional<Y>,
+            C = PeerStream<T>,
+            K = PeerUnidirectional<T>,
             Q: Composition<Priority = WakePriority>,
         >,
 {
@@ -62,7 +68,11 @@ where
         }
     }
     host.with(|mut view| {
-        let list_pat![peer, _, _, _, _] = view.needs();
+        let list_pat![peer, _, tables, _, _] = view.needs();
+        let peer_max = settings
+            .get::<QpackMaxTableCapacity, _>()
+            .map_or(VarInt::ZERO, |setting| setting.value().get());
+        tables.apply_peer_settings(peer_max);
         peer.settings = Some(settings);
     });
     loop {

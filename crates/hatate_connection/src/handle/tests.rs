@@ -14,14 +14,14 @@ use iku_uri::{Authority, PathAndQuery, Scheme};
 use sakuya_var_int::VarInt;
 
 use crate::{
-    AcceptRequestError, ConnectionDriver, ConnectionHandle, Headers, OpenRequestError,
-    PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame, ResponsePseudoHeaders,
-    SharedConnectionDriver,
+    AcceptRequestError, ConnectionDriver, ConnectionHandle, Headers, LayerChoices,
+    OpenRequestError, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
+    ResponsePseudoHeaders, SharedConnectionDriver,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError},
     test_support::{MemoryLayer, memory_layers},
 };
 
-type Shared = Rc<RefCell<ConnectionDriver<MemoryLayer>>>;
+type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
 type Handle = ConnectionHandle<Shared>;
 
 /// One endpoint: its handle, and the future that drives it.

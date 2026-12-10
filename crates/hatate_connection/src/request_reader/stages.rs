@@ -14,7 +14,7 @@ use super::{
     read_section, request_content, response_content,
 };
 use crate::{
-    ReadRequestStreamError, SharedConnection,
+    LayerOf, ReadRequestStreamError, SharedConnection,
     error::FrameOrderError,
     head::{self, MalformedMessageError},
     headers::{request_headers, response_headers, trailer_headers},
@@ -44,7 +44,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         let Some(frames) = self.input.frames_mut() else {
             return Err(ReadRequestStreamError::Failed);
         };
-        let head = next_head::<S::Layer>(frames, at_first_frame).await;
+        let head = next_head::<LayerOf<S::Choices>>(frames, at_first_frame).await;
         self.input.looked_at();
         match head {
             Ok(Head::Data { length }) => self.data(length),
@@ -65,7 +65,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         let Input::Unread(io) = &mut self.input else {
             return Ok(true);
         };
-        match RequestFrames::<S::Layer>::read::<OnReceiver, _>(io, self.role).await {
+        match RequestFrames::<LayerOf<S::Choices>>::read::<OnReceiver, _>(io, self.role).await {
             Ok(Some(state)) => {
                 let Input::Unread(io) = core::mem::replace(&mut self.input, Input::Gone) else {
                     unreachable!("the input was unread above")

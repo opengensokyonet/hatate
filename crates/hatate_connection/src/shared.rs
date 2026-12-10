@@ -17,31 +17,31 @@ use core::{
 
 use nitori_sync::SharedState;
 
-use crate::{ConnectionDriver, error::ConnectionEnd, quic::QuicLayer};
+use crate::{ConnectionDriver, config::ConnectionChoices, error::ConnectionEnd};
 
 /// A [`ConnectionDriver`] in a [`SharedState`] wrapper that is cloned for
 /// each user: every `S` whose state is a driver and that is `Clone`, such as
-/// `Rc<RefCell<ConnectionDriver<Y>>>` and `Arc<Mutex<ConnectionDriver<Y>>>`.
+/// `Rc<RefCell<ConnectionDriver<T>>>` and `Arc<Mutex<ConnectionDriver<T>>>`.
 ///
 /// A clone is the same connection. An operation of a user borrows it `&mut`
 /// for as long as the operation runs, and must not borrow it again in that
 /// time.
 pub trait SharedConnection: Clone {
-    /// The layer of QUIC the connection runs on.
-    type Layer: QuicLayer + 'static;
+    /// The type choices parameterizing the connection.
+    type Choices: ConnectionChoices;
 
     /// Runs `op` on the connection, borrowed for as long as it runs.
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Layer>) -> R) -> R;
+    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Choices>) -> R) -> R;
 }
 
-impl<S, Y> SharedConnection for S
+impl<S, T> SharedConnection for S
 where
-    S: SharedState<State = ConnectionDriver<Y>> + Clone,
-    Y: QuicLayer + 'static,
+    S: SharedState<State = ConnectionDriver<T>> + Clone,
+    T: ConnectionChoices,
 {
-    type Layer = Y;
+    type Choices = T;
 
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Y>) -> R) -> R {
+    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<T>) -> R) -> R {
         SharedState::with(self, op)
     }
 }

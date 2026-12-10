@@ -49,7 +49,7 @@ pub use frame::{Data, DataPayload, ReceivedRequestFrame, RequestStreamFrame};
 pub use released::ReleasedReceiveStream;
 
 use crate::{
-    SharedConnection,
+    LayerOf, SharedConnection,
     codeless::{CodelessReceiveStream, StoppedOnDrop},
     error::StreamReadError,
     head::MalformedMessageError,
@@ -65,7 +65,8 @@ use input::{Head, Input, next_head};
 use section::{SectionFault, read_section};
 
 /// The error of a reader of the connection `S`.
-type ReaderError<S> = ReadRequestStreamError<ReceiveError<<S as SharedConnection>::Layer>>;
+type ReaderError<S> =
+    ReadRequestStreamError<ReceiveError<LayerOf<<S as SharedConnection>::Choices>>>;
 
 /// Where a reader is in the frames of the message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,7 +206,7 @@ pub struct RequestStreamReader<S: SharedConnection> {
     id: StreamId,
     role: Role,
     /// What the reader has of the stream.
-    input: Input<S::Layer>,
+    input: Input<LayerOf<S::Choices>>,
     stage: Stage,
     /// What the content of the message is, once its head was read.
     content: Content,
@@ -249,7 +250,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         shared: S,
         id: StreamId,
         role: Role,
-        frames: RequestFrames<S::Layer>,
+        frames: RequestFrames<LayerOf<S::Choices>>,
     ) -> Self {
         Self::with_input(shared, id, role, Input::First(frames))
     }
@@ -262,13 +263,13 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         shared: S,
         id: StreamId,
         role: Role,
-        receive: <S::Layer as QuicLayer>::ReceiveStream,
+        receive: <LayerOf<S::Choices> as QuicLayer>::ReceiveStream,
     ) -> Self {
         let io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), stop_on_drop(role));
         Self::with_input(shared, id, role, Input::Unread(Poisonable::new(io)))
     }
 
-    fn with_input(shared: S, id: StreamId, role: Role, input: Input<S::Layer>) -> Self {
+    fn with_input(shared: S, id: StreamId, role: Role, input: Input<LayerOf<S::Choices>>) -> Self {
         Self {
             cancellation: CancelOnDrop::new(shared.clone(), id),
             shared,
@@ -319,8 +320,10 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     pub async fn next_frame(
         &mut self,
-    ) -> Result<Option<ReceivedRequestFrame<'_, S>>, ReadRequestStreamError<ReceiveError<S::Layer>>>
-    {
+    ) -> Result<
+        Option<ReceivedRequestFrame<'_, S>>,
+        ReadRequestStreamError<ReceiveError<LayerOf<S::Choices>>>,
+    > {
         match self.step().await? {
             Step::Headers(headers) => Ok(Some(RequestStreamFrame::Headers(headers))),
             Step::Data { length } => {
@@ -370,7 +373,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
     pub fn into_stream(
         mut self,
-    ) -> Option<ReleasedReceiveStream<<S::Layer as QuicLayer>::ReceiveStream>> {
+    ) -> Option<ReleasedReceiveStream<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>> {
         if self.payload_truncated() {
             // The frame was cut short: the connection fails, and the stream
             // is not given.
@@ -413,7 +416,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// What reading a field section failed with.
     fn section_failed(
         &mut self,
-        fault: SectionFault<StreamReadError<ReceiveError<S::Layer>>>,
+        fault: SectionFault<StreamReadError<ReceiveError<LayerOf<S::Choices>>>>,
     ) -> ReaderError<S> {
         match fault {
             SectionFault::Read(fault) => self.read_failed(fault),
@@ -423,7 +426,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     }
 
     /// What a read of the frames of the stream failed with.
-    fn read_failed(&mut self, fault: StreamFault<S::Layer>) -> ReaderError<S> {
+    fn read_failed(&mut self, fault: StreamFault<LayerOf<S::Choices>>) -> ReaderError<S> {
         match fault {
             Fault::Breach(breach) => self.fail_connection(breach),
             Fault::Stream(source) => self.stream_failed(Some(source)),
@@ -462,7 +465,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// having ended is what the stream failed because of, if it has.
     fn stream_failed(
         &mut self,
-        source: Option<StreamReadError<ReceiveError<S::Layer>>>,
+        source: Option<StreamReadError<ReceiveError<LayerOf<S::Choices>>>>,
     ) -> ReaderError<S> {
         self.stage = Stage::Failed;
         if let Some(io) = self.input.take_io() {

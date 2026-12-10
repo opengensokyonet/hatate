@@ -25,6 +25,7 @@ use nitori_driver::{
 
 use crate::{
     clock::StoppedClock,
+    config::{ConnectionChoices, ConnectionConfig},
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     head::{DecodeHeadError, Decoded},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
@@ -33,8 +34,9 @@ use crate::{
     request::{__nitori_CallKind_ReadRequestStart, ReadRequestStart},
     session::{
         __nitori_CallKind_Accept, __nitori_CallKind_AcceptRequests, __nitori_CallKind_Closer,
-        __nitori_CallKind_LocalStreams, __nitori_CallKind_SendDecoderInstructions, Accept,
-        AcceptRequests, Closer, LocalStreams, SendDecoderInstructions,
+        __nitori_CallKind_LocalStreams, __nitori_CallKind_SendDecoderInstructions,
+        __nitori_CallKind_SendEncoderInstructions, Accept, AcceptRequests, Closer, LocalStreams,
+        SendDecoderInstructions, SendEncoderInstructions,
     },
     state::{Closing, DispatchedRequest, Incoming, LocalSide, PeerSide, Quic},
     structure::{
@@ -49,9 +51,9 @@ pub struct CoreTag;
 
 /// The part that holds the connection together: the layer, the streams of
 /// both sides and how the connection ends.
-pub(crate) struct Core<Y>(PhantomData<fn() -> Y>);
+pub(crate) struct Core<T>(PhantomData<fn() -> T>);
 
-impl<Y> Numbered for Core<Y> {
+impl<T> Numbered for Core<T> {
     type Number = <CoreTag as Numbered>::Number;
 }
 
@@ -60,41 +62,42 @@ pub struct QpackTag;
 
 /// QPACK, as a part of the connection: the state of the encoder, and of the
 /// decoder with its dynamic table.
-pub(crate) struct Qpack<Y>(PhantomData<fn() -> Y>);
+pub(crate) struct Qpack<T>(PhantomData<fn() -> T>);
 
-impl<Y> Numbered for Qpack<Y> {
+impl<T> Numbered for Qpack<T> {
     type Number = <QpackTag as Numbered>::Number;
 }
 
 part! {
-    impl<Y: QuicLayer + 'static, L> Part<L> for Core<Y> {
+    impl<T: ConnectionChoices, L> Part<L> for Core<T> {
         type Args = ();
-        components [Connection<Y>: [Quic<Y>, Closing, PeerSide, LocalSide, Incoming<Y>]];
+        components [Connection<T>: [Quic<T::Layer>, Closing, PeerSide, LocalSide, Incoming<T::Layer>]];
         calls [
-            Connection<Y>: [
-                LocalStreams<Y>,
-                SendDecoderInstructions<Y>,
-                Accept<Y>,
-                AcceptRequests<Y>,
-                Closer<Y>
+            Connection<T>: [
+                LocalStreams<T>,
+                SendEncoderInstructions<T>,
+                SendDecoderInstructions<T>,
+                Accept<T>,
+                AcceptRequests<T>,
+                Closer<T>
             ],
-            PeerUnidirectional<Y>: [PeerStream<Y>],
-            RequestStream<Y>: [ReadRequestStart<Y>]
+            PeerUnidirectional<T>: [PeerStream<T>],
+            RequestStream<T>: [ReadRequestStart<T>]
         ];
     }
 }
 
 part! {
-    impl<Y: QuicLayer + 'static, L> Part<L> for Qpack<Y> {
+    impl<T: ConnectionChoices, L> Part<L> for Qpack<T> {
         type Args = ();
-        components [Connection<Y>: [QpackTables]];
+        components [Connection<T>: [QpackTables<T::EncoderPolicy>]];
     }
 }
 
 #[export_needs]
-impl<Y: QuicLayer + 'static, L: PartList<L>> Build<Core<Y>, L, Connection<Y>> for Quic<Y> {
+impl<T: ConnectionChoices, L: PartList<L>> Build<Core<T>, L, Connection<T>> for Quic<T::Layer> {
     fn build<P: Pos>(
-        start: &mut ConnectionStart<Y>,
+        start: &mut ConnectionStart<T>,
         _: &(),
         _: &ArgsOf<L>,
         _: View<'_, Self::BuildNeeds, P>,
@@ -106,17 +109,42 @@ impl<Y: QuicLayer + 'static, L: PartList<L>> Build<Core<Y>, L, Connection<Y>> fo
 }
 
 #[export_needs]
-impl<Y: QuicLayer + 'static, L: PartList<L>> Component<Core<Y>, L, Connection<Y>> for Quic<Y> {}
+impl<T: ConnectionChoices, L: PartList<L>> Component<Core<T>, L, Connection<T>> for Quic<T::Layer> {}
+
+#[export_needs]
+impl<T: ConnectionChoices, L: PartList<L>> Build<Qpack<T>, L, Connection<T>>
+    for QpackTables<T::EncoderPolicy>
+{
+    fn build<P: Pos>(
+        start: &mut ConnectionStart<T>,
+        _: &(),
+        _: &ArgsOf<L>,
+        _: View<'_, Self::BuildNeeds, P>,
+    ) -> Self {
+        // invariant: a connection is started once, with its QPACK configuration.
+        let qpack = start
+            .qpack
+            .take()
+            .expect("the QPACK configuration is taken once");
+        QpackTables::new(qpack.encoder_table_capacity, qpack.encoder_policy)
+    }
+}
+
+#[export_needs]
+impl<T: ConnectionChoices, L: PartList<L>> Component<Qpack<T>, L, Connection<T>>
+    for QpackTables<T::EncoderPolicy>
+{
+}
 
 /// A component that starts empty, and has no behavior of its own.
 macro_rules! empty_component {
     ($part:ident, $component:ty, $new:expr) => {
         #[export_needs]
-        impl<Y: QuicLayer + 'static, L: PartList<L>> Build<$part<Y>, L, Connection<Y>>
+        impl<T: ConnectionChoices, L: PartList<L>> Build<$part<T>, L, Connection<T>>
             for $component
         {
             fn build<P: Pos>(
-                _: &mut ConnectionStart<Y>,
+                _: &mut ConnectionStart<T>,
                 _: &(),
                 _: &ArgsOf<L>,
                 _: View<'_, Self::BuildNeeds, P>,
@@ -126,7 +154,7 @@ macro_rules! empty_component {
         }
 
         #[export_needs]
-        impl<Y: QuicLayer + 'static, L: PartList<L>> Component<$part<Y>, L, Connection<Y>>
+        impl<T: ConnectionChoices, L: PartList<L>> Component<$part<T>, L, Connection<T>>
             for $component
         {
         }
@@ -136,30 +164,29 @@ macro_rules! empty_component {
 empty_component!(Core, Closing, Closing::default());
 empty_component!(Core, PeerSide, PeerSide::new());
 empty_component!(Core, LocalSide, LocalSide::default());
-empty_component!(Core, Incoming<Y>, Incoming::new());
-empty_component!(Qpack, QpackTables, QpackTables::new());
+empty_component!(Core, Incoming<T::Layer>, Incoming::new());
 
-/// The composition of an HTTP/3 connection on a layer `Y` of QUIC.
-struct Http3<Y>(PhantomData<fn() -> Y>);
+/// The composition of an HTTP/3 connection parameterized by `T`.
+struct Http3<T>(PhantomData<fn() -> T>);
 
 composition! {
-    impl<Y: QuicLayer + 'static> for Http3<Y>: Connection<Y>, StoppedClock, WakePriority;
-    parts [Core<Y>, Qpack<Y>];
+    impl<T: ConnectionChoices> for Http3<T>: Connection<T>, StoppedClock, WakePriority;
+    parts [Core<T>, Qpack<T>];
     views {
-        ConnectionView for Connection<Y>;
-        PeerStreamView for PeerUnidirectional<Y> under Connection<Y> key StreamId;
-        RequestStreamView for RequestStream<Y> under Connection<Y> key StreamId;
+        ConnectionView for Connection<T>;
+        PeerStreamView for PeerUnidirectional<T> under Connection<T> key StreamId;
+        RequestStreamView for RequestStream<T> under Connection<T> key StreamId;
     }
     handlers [
-        Connection<Y>: ConnectionHandler<Y>,
-        PeerUnidirectional<Y>: PeerHandler<Y>,
-        RequestStream<Y>: RequestHandler<Y>
+        Connection<T>: ConnectionHandler<T>,
+        PeerUnidirectional<T>: PeerHandler<T>,
+        RequestStream<T>: RequestHandler<T>
     ];
     locators {}
     scoped {}
 }
-/// A connection: the driver of an HTTP/3 connection on the layer `Y` of
-/// QUIC, which is a future that completes with how the connection ended.
+/// A connection: the driver of an HTTP/3 connection with type choices `T`,
+/// which is a future that completes with how the connection ended.
 ///
 /// The connection ends when its layer ends, which is
 /// [`ConnectionEnd::LayerEnded`], or with an error: the layer is closed with
@@ -173,15 +200,15 @@ composition! {
 /// chooses, spawns a [`SharedConnectionDriver`] on a clone of the wrapper, and
 /// gives the application a [`ConnectionHandle`] on another clone.
 ///
-/// With the `std` feature the driver is `Send` when the layer, its streams and
-/// the futures its methods return are: the driver holds those futures across
-/// its awaits.
+/// With the `std` feature the driver is `Send` when the layer, its streams,
+/// the encoder policy, and the futures the layer's methods return are: the
+/// driver holds those futures across its awaits.
 ///
 /// [`ConnectionHandle`]: crate::ConnectionHandle
 /// [`SharedConnectionDriver`]: crate::SharedConnectionDriver
 /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
-pub struct ConnectionDriver<Y: QuicLayer + 'static> {
-    driver: Driver<Http3<Y>>,
+pub struct ConnectionDriver<T: ConnectionChoices> {
+    driver: Driver<Http3<T>>,
     role: Role,
     /// How the connection ended, once the future completed.
     end: Option<ConnectionEnd>,
@@ -190,14 +217,23 @@ pub struct ConnectionDriver<Y: QuicLayer + 'static> {
     opening: Vec<Waker>,
 }
 
-impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
-    /// A connection of an endpoint in `role` on `layer`, which opens its
-    /// control and QPACK streams and accepts the peer's when first polled.
-    pub fn new(layer: Y, role: Role) -> Self {
+impl<T: ConnectionChoices> ConnectionDriver<T> {
+    /// A connection of an endpoint in `role` on `layer` with default
+    /// [`ConnectionConfig`], which opens its control and QPACK streams and
+    /// accepts the peer's when first polled.
+    pub fn new(layer: T::Layer, role: Role) -> Self
+    where
+        T::EncoderPolicy: Default,
+    {
+        Self::with_config(layer, role, ConnectionConfig::default())
+    }
+
+    /// A connection of an endpoint in `role` on `layer` with `config`.
+    pub fn with_config(layer: T::Layer, role: Role, config: ConnectionConfig<T>) -> Self {
         Self {
             driver: Driver::new(
                 StoppedClock,
-                ConnectionStart::new(layer, role),
+                ConnectionStart::new(layer, role, config.qpack),
                 list![(), ()],
                 WakePriority::Ordinary,
             ),
@@ -221,7 +257,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     /// driver cannot be entered: an earlier entry panicked.
     fn try_enter<O>(
         &mut self,
-        op: impl for<'a> FnOnce(<Http3<Y> as OperationView<Connection<Y>>>::View<'a>) -> O,
+        op: impl for<'a> FnOnce(<Http3<T> as OperationView<Connection<T>>>::View<'a>) -> O,
     ) -> Option<O> {
         self.driver.operate(&KeyAddress::here(), op).ok().flatten()
     }
@@ -235,7 +271,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     /// ([`ConnectionHandle`](crate::ConnectionHandle)).
     fn enter<O>(
         &mut self,
-        op: impl for<'a> FnOnce(<Http3<Y> as OperationView<Connection<Y>>>::View<'a>) -> O,
+        op: impl for<'a> FnOnce(<Http3<T> as OperationView<Connection<T>>>::View<'a>) -> O,
     ) -> O {
         // invariant: the root of a connection lives until the driver is
         // dropped, so the entry fails only after an earlier panic, which
@@ -244,7 +280,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     }
 
     /// Reads a field of the peer's state.
-    fn peer<T>(&mut self, read: impl FnOnce(&PeerSide) -> T) -> T {
+    fn peer<R>(&mut self, read: impl FnOnce(&PeerSide) -> R) -> R {
         self.enter(|view| read(ViewField::<PeerSide>::field(&view)))
     }
 
@@ -325,7 +361,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
         }
         self.enter(|view| {
             let list_pat![quic, local, incoming] =
-                view.into_fields::<List![Quic<Y>, LocalSide, Incoming<Y>]>();
+                view.into_fields::<List![Quic<T::Layer>, LocalSide, Incoming<T::Layer>]>();
             let role = quic.role;
             // A client names a Push ID, and has no requests to turn away.
             let dispatched = if role == Role::Server {
@@ -373,17 +409,18 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     /// # Errors
     ///
     /// How the connection ended, if it did.
-    pub(crate) fn poll_decode_section<T>(
+    pub(crate) fn poll_decode_section<R>(
         &mut self,
         cx: &Context<'_>,
         stream: StreamId,
-        decode: impl FnOnce(&DecoderTable) -> Result<Decoded<T>, DecodeHeadError>,
-    ) -> Poll<Result<Result<T, DecodeFailure>, ConnectionEnd>> {
+        decode: impl FnOnce(&DecoderTable) -> Result<Decoded<R>, DecodeHeadError>,
+    ) -> Poll<Result<Result<R, DecodeFailure>, ConnectionEnd>> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }
         self.enter(|view| {
-            let list_pat![tables, closing] = view.into_fields::<List![QpackTables, Closing]>();
+            let list_pat![tables, closing] =
+                view.into_fields::<List![QpackTables<T::EncoderPolicy>, Closing]>();
             tables.poll_decode(closing, cx, stream, decode)
         })
         .map(Ok)
@@ -407,7 +444,8 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             return Poll::Ready(Err(end.clone()));
         }
         self.enter(|view| {
-            let list_pat![tables, _] = view.into_fields::<List![QpackTables, Closing]>();
+            let list_pat![tables, _] =
+                view.into_fields::<List![QpackTables<T::EncoderPolicy>, Closing]>();
             tables.poll_section_ready(cx, stream, prefix)
         })
         .map(Ok)
@@ -417,7 +455,8 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     #[cfg(test)]
     pub(crate) fn blocked_streams(&mut self) -> usize {
         self.enter(|view| {
-            let list_pat![tables, _] = view.into_fields::<List![QpackTables, Closing]>();
+            let list_pat![tables, _] =
+                view.into_fields::<List![QpackTables<T::EncoderPolicy>, Closing]>();
             tables.blocked_streams()
         })
     }
@@ -435,7 +474,8 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             return;
         }
         let _ = self.try_enter(|view| {
-            let list_pat![tables, closing] = view.into_fields::<List![QpackTables, Closing]>();
+            let list_pat![tables, closing] =
+                view.into_fields::<List![QpackTables<T::EncoderPolicy>, Closing]>();
             if closing.reason.is_none() {
                 tables.cancel_stream(closing, stream);
             }
@@ -456,11 +496,11 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     pub(crate) fn poll_request(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<DispatchedRequest<Y>, ConnectionEnd>> {
+    ) -> Poll<Result<DispatchedRequest<T::Layer>, ConnectionEnd>> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }
-        self.enter(|view| ViewField::<Incoming<Y>>::into_field(view).poll_next(cx))
+        self.enter(|view| ViewField::<Incoming<T::Layer>>::into_field(view).poll_next(cx))
             .map(Ok)
     }
 
@@ -471,12 +511,12 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     /// # Errors
     ///
     /// [`RequestLayerError`]: the connection ended, or the peer sent GOAWAY.
-    pub(crate) fn request_layer(&mut self) -> Result<Y, RequestLayerError> {
+    pub(crate) fn request_layer(&mut self) -> Result<T::Layer, RequestLayerError> {
         if let Some(end) = &self.end {
             return Err(RequestLayerError::Ended { end: end.clone() });
         }
         self.enter(|view| {
-            let list_pat![quic, peer] = view.into_fields::<List![Quic<Y>, PeerSide]>();
+            let list_pat![quic, peer] = view.into_fields::<List![Quic<T::Layer>, PeerSide]>();
             if let Some(goaway) = peer.goaway {
                 return Err(RequestLayerError::Goaway { goaway });
             }
@@ -514,8 +554,10 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
     /// Wakes the tasks of the application that wait for the connection: for
     /// a request, for the end of the layer, or for the table of QPACK.
     fn wake_applications(&mut self) {
-        self.enter(|view| ViewField::<Incoming<Y>>::into_field(view).wake_all());
-        self.enter(|view| ViewField::<QpackTables>::into_field(view).wake_blocked());
+        self.enter(|view| ViewField::<Incoming<T::Layer>>::into_field(view).wake_all());
+        self.enter(|view| {
+            ViewField::<QpackTables<T::EncoderPolicy>>::into_field(view).wake_blocked()
+        });
         self.wake_enders();
     }
 
@@ -530,7 +572,7 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
             return;
         }
         let closed = self.try_enter(|view| {
-            ViewField::<Quic<Y>>::into_field(view)
+            ViewField::<Quic<T::Layer>>::into_field(view)
                 .layer
                 .close(ErrorCode::H3_INTERNAL_ERROR);
         });
@@ -557,10 +599,10 @@ pub(crate) enum RequestLayerError {
 }
 
 #[cfg(test)]
-impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
+impl<T: ConnectionChoices> ConnectionDriver<T> {
     /// The request stream queued first, without waiting, as the application
     /// takes it over.
-    pub(crate) fn take_request(&mut self) -> Option<DispatchedRequest<Y>> {
+    pub(crate) fn take_request(&mut self) -> Option<DispatchedRequest<T::Layer>> {
         match self.poll_request(&mut Context::from_waker(core::task::Waker::noop())) {
             Poll::Ready(Ok(request)) => Some(request),
             Poll::Ready(Err(_)) | Poll::Pending => None,
@@ -569,12 +611,12 @@ impl<Y: QuicLayer + 'static> ConnectionDriver<Y> {
 
     /// Whether the node of the request stream `id` is in the tree.
     pub(crate) fn request_node_live(&mut self, id: StreamId) -> bool {
-        let at = KeyAddress::<Connection<Y>, Connection<Y>>::child::<RequestStream<Y>, _>(id);
+        let at = KeyAddress::<Connection<T>, Connection<T>>::child::<RequestStream<T>, _>(id);
         self.driver.operate(&at, |_| ()).unwrap().is_some()
     }
 }
 
-impl<Y: QuicLayer + 'static> Future for ConnectionDriver<Y> {
+impl<T: ConnectionChoices> Future for ConnectionDriver<T> {
     type Output = ConnectionEnd;
 
     /// Drives the connection, and completes once it ended.
@@ -615,13 +657,14 @@ mod tests {
 
     use super::*;
     use crate::{
+        config::LayerChoices,
         quic::SendStream,
         test_support::{MemoryLayer, MemorySendStream, memory_layers},
     };
 
-    type Layer = MemoryLayer;
+    type Choices = LayerChoices<MemoryLayer>;
 
-    fn settle(driver: &mut ConnectionDriver<Layer>) {
+    fn settle(driver: &mut ConnectionDriver<Choices>) {
         for _ in 0..30 {
             let polled = Pin::new(&mut *driver).poll(&mut Context::from_waker(Waker::noop()));
             assert_eq!(polled, Poll::Pending, "the connection goes on");
@@ -629,9 +672,9 @@ mod tests {
     }
 
     /// Whether the node of the peer's stream `stream` is in the tree.
-    fn live(driver: &mut ConnectionDriver<Layer>, stream: &MemorySendStream) -> bool {
-        let at = KeyAddress::<Connection<Layer>, Connection<Layer>>::child::<
-            PeerUnidirectional<Layer>,
+    fn live(driver: &mut ConnectionDriver<Choices>, stream: &MemorySendStream) -> bool {
+        let at = KeyAddress::<Connection<Choices>, Connection<Choices>>::child::<
+            PeerUnidirectional<Choices>,
             _,
         >(stream.stream_id());
         driver.driver.operate(&at, |_| ()).unwrap().is_some()
@@ -641,7 +684,7 @@ mod tests {
     fn the_nodes_of_streams_that_are_done_with_end() {
         const STREAMS: usize = 64;
         let (client, server) = memory_layers();
-        let mut driver = ConnectionDriver::new(server, Role::Server);
+        let mut driver = ConnectionDriver::<Choices>::new(server, Role::Server);
         // The control stream of the peer is read as long as the connection
         // lasts.
         let control = client.open_unidirectional();

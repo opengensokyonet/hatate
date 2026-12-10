@@ -119,30 +119,39 @@ impl PeerSide {
     }
 }
 
-/// Whether the control stream and the QPACK encoder stream of this endpoint
-/// are open, which the call that opens the QPACK decoder stream waits for.
+/// Which of this endpoint's local unidirectional critical streams have been
+/// opened so far, enforcing the strict opening order: control stream, then
+/// QPACK encoder stream, then QPACK decoder stream.
 #[derive(Debug)]
-enum EarlierStreams {
-    /// They are yet to be opened; the call that waits is woken when they are.
-    Opening {
-        /// The call that waits, if one does.
-        waker: Option<Waker>,
+enum LocalStreamStage {
+    /// The control stream is yet to be opened; the encoder and decoder stream
+    /// tasks wait if polled.
+    OpeningControl {
+        encoder_waker: Option<Waker>,
+        decoder_waker: Option<Waker>,
     },
-    /// They are open.
-    Open,
+    /// The control stream is open; the QPACK encoder stream is yet to be
+    /// opened, and the decoder stream task waits.
+    OpeningEncoder { decoder_waker: Option<Waker> },
+    /// The control stream and the QPACK encoder stream are open; the QPACK
+    /// decoder stream may be opened.
+    Opened,
 }
 
-impl Default for EarlierStreams {
+impl Default for LocalStreamStage {
     fn default() -> Self {
-        Self::Opening { waker: None }
+        Self::OpeningControl {
+            encoder_waker: None,
+            decoder_waker: None,
+        }
     }
 }
 
 /// What this endpoint is asked to send on its control stream after its
 /// SETTINGS: the GOAWAY frame asked for last, which is the only one that is
 /// sent, since an identifier only ever lowers. It also orders the opening of
-/// this endpoint's unidirectional streams: the QPACK decoder stream is
-/// opened after the other two.
+/// this endpoint's unidirectional streams: control stream first, then QPACK
+/// encoder stream, then QPACK decoder stream.
 #[derive(Debug, Default, Numbered)]
 pub struct LocalSide {
     /// The identifier asked for last.
@@ -150,9 +159,8 @@ pub struct LocalSide {
     /// Whether the frame for `requested` is yet to be sent.
     unsent: bool,
     waker: Option<Waker>,
-    /// The control stream and the QPACK encoder stream, which the call that
-    /// opens the QPACK decoder stream waits for.
-    earlier_streams: EarlierStreams,
+    /// Opening progress of local unidirectional critical streams.
+    stream_stage: LocalStreamStage,
 }
 
 impl LocalSide {
@@ -216,25 +224,66 @@ impl LocalSide {
 }
 
 impl LocalSide {
-    /// Records that the control stream and the QPACK encoder stream are open:
-    /// the QPACK decoder stream may be opened.
-    pub(crate) fn open_earlier_streams(&mut self) {
-        if let EarlierStreams::Opening { waker } =
-            core::mem::replace(&mut self.earlier_streams, EarlierStreams::Open)
-            && let Some(waker) = waker
-        {
-            waker.wake();
+    /// Records that the control stream is open and wakes the task that opens
+    /// the QPACK encoder stream.
+    pub(crate) fn open_control_stream(&mut self) {
+        let prev = core::mem::replace(&mut self.stream_stage, LocalStreamStage::Opened);
+        match prev {
+            LocalStreamStage::OpeningControl {
+                encoder_waker,
+                decoder_waker,
+            } => {
+                self.stream_stage = LocalStreamStage::OpeningEncoder { decoder_waker };
+                if let Some(waker) = encoder_waker {
+                    waker.wake();
+                }
+            }
+            other => {
+                self.stream_stage = other;
+                debug_assert!(false, "open_control_stream called out of phase");
+            }
         }
     }
 
-    /// Waits for the control stream and the QPACK encoder stream to be open.
-    pub(crate) fn poll_earlier_streams_open(&mut self, cx: &Context<'_>) -> Poll<()> {
-        match &mut self.earlier_streams {
-            EarlierStreams::Open => Poll::Ready(()),
-            EarlierStreams::Opening { waker } => {
-                *waker = Some(cx.waker().clone());
+    /// Waits for the control stream to be open before opening the QPACK encoder
+    /// stream.
+    pub(crate) fn poll_control_stream_open(&mut self, cx: &Context<'_>) -> Poll<()> {
+        match &mut self.stream_stage {
+            LocalStreamStage::OpeningControl { encoder_waker, .. } => {
+                *encoder_waker = Some(cx.waker().clone());
                 Poll::Pending
             }
+            LocalStreamStage::OpeningEncoder { .. } | LocalStreamStage::Opened => Poll::Ready(()),
+        }
+    }
+
+    /// Records that the QPACK encoder stream is open and wakes the task that
+    /// opens the QPACK decoder stream.
+    pub(crate) fn open_encoder_stream(&mut self) {
+        let prev = core::mem::replace(&mut self.stream_stage, LocalStreamStage::Opened);
+        match prev {
+            LocalStreamStage::OpeningEncoder { decoder_waker } => {
+                if let Some(waker) = decoder_waker {
+                    waker.wake();
+                }
+            }
+            other => {
+                self.stream_stage = other;
+                debug_assert!(false, "open_encoder_stream called out of phase");
+            }
+        }
+    }
+
+    /// Waits for the control stream and the QPACK encoder stream to be open
+    /// before opening the QPACK decoder stream.
+    pub(crate) fn poll_encoder_stream_open(&mut self, cx: &Context<'_>) -> Poll<()> {
+        match &mut self.stream_stage {
+            LocalStreamStage::OpeningControl { decoder_waker, .. }
+            | LocalStreamStage::OpeningEncoder { decoder_waker } => {
+                *decoder_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            LocalStreamStage::Opened => Poll::Ready(()),
         }
     }
 }

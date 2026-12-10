@@ -45,7 +45,7 @@ use checks::{Checks, Stage, method_class};
 pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequestStreamError};
 
 use crate::{
-    Headers, PseudoHeaders, SharedConnection,
+    Headers, LayerOf, PseudoHeaders, SharedConnection,
     headers::encode_headers,
     message::{SendEnd, SendFailure},
     method_slot::MethodSlot,
@@ -91,7 +91,7 @@ fn var_int_failure<W>(error: WriteVarIntError<W>) -> SendFailure<W> {
 pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
     &'a mut ReceiverSlot<
         's,
-        <<<S as SharedConnection>::Layer as QuicLayer>::SendStream as Receiver>::Family,
+        <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::SendStream as Receiver>::Family,
     >,
     &'a mut PayloadWriteLimit,
 >;
@@ -189,7 +189,7 @@ pub struct RequestStreamWriter<S: SharedConnection> {
     id: StreamId,
     role: Role,
     /// The sending end of the stream, until the stream is given up.
-    send: SendEnd<S::Layer>,
+    send: SendEnd<LayerOf<S::Choices>>,
     checks: Checks,
     stage: Stage,
     /// Where the method of the request is noted: a client notes it for the
@@ -207,7 +207,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// it, and a server's writer reads it.
     pub(crate) fn new(
         shared: S,
-        send: <S::Layer as QuicLayer>::SendStream,
+        send: <LayerOf<S::Choices> as QuicLayer>::SendStream,
         role: Role,
         method: Option<MethodSlot>,
     ) -> Self {
@@ -252,7 +252,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     pub async fn write_headers(
         &mut self,
         headers: &Headers,
-    ) -> Result<(), WriteRequestStreamError<SendError<S::Layer>>> {
+    ) -> Result<(), WriteRequestStreamError<SendError<LayerOf<S::Choices>>>> {
         if self.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
         }
@@ -310,7 +310,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     pub async fn write_data<P, O, E>(
         &mut self,
         payload: P,
-    ) -> Result<(), WriteRequestStreamError<SendError<S::Layer>, P::LengthError, E>>
+    ) -> Result<(), WriteRequestStreamError<SendError<LayerOf<S::Choices>>, P::LengthError, E>>
     where
         P: EncodedLen<Length: Widen<u64>>,
         for<'s, 'a> P: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
@@ -372,7 +372,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// H3_REQUEST_CANCELLED.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-    pub fn finish(self) -> Result<(), FinishRequestStreamError<SendError<S::Layer>>> {
+    pub fn finish(self) -> Result<(), FinishRequestStreamError<SendError<LayerOf<S::Choices>>>> {
         let Self {
             shared,
             send,
@@ -401,7 +401,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// it is dropped.
     ///
     /// A writer that was abandoned gives the stream up inside a frame.
-    pub fn into_send_stream(self) -> <S::Layer as QuicLayer>::SendStream {
+    pub fn into_send_stream(self) -> <LayerOf<S::Choices> as QuicLayer>::SendStream {
         self.send
             .into_stream()
             // invariant: the stream is taken by the methods that consume the

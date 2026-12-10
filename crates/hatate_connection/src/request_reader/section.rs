@@ -13,7 +13,7 @@ use nitori_io::calls::{ReadArrayError, ReadToEndError};
 
 use super::fault::{Breach, Fault};
 use crate::{
-    SharedConnection,
+    LayerOf, SharedConnection,
     error::{FieldSectionDecompressionError, StreamReadError},
     head::{DecodeHeadError, Decoded, MalformedMessageError},
     message::{FieldSectionBytes, FieldSectionBytesError, decode_section, maximum_payload_length},
@@ -116,9 +116,9 @@ fn bytes_fault<H>(error: DecodeToEndError<FieldSectionBytesError<PayloadError<H>
 pub(super) async fn read_section<S: SharedConnection, T>(
     shared: &S,
     stream: StreamId,
-    frames: &mut RequestFrames<S::Layer>,
+    frames: &mut RequestFrames<LayerOf<S::Choices>>,
     decode: impl Fn(SectionPrefix, Bytes, &DecoderTable) -> Result<Decoded<T>, DecodeHeadError>,
-) -> Result<T, SectionFault<StreamReadError<ReceiveError<S::Layer>>>> {
+) -> Result<T, SectionFault<StreamReadError<ReceiveError<LayerOf<S::Choices>>>>> {
     let mut payload = frames.frame().into_payload();
     // A payload longer than the limit holds a section over the size limit
     // whatever it holds, and is not read ([RFC 9114 §4.2.2]).

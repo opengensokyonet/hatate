@@ -20,6 +20,7 @@
 mod blocked;
 mod decoder;
 mod encoder;
+mod encoder_instructions;
 mod instructions;
 
 use alloc::vec::Vec;
@@ -31,12 +32,14 @@ use hatate_qpack::{
     section::{DynamicTable as _, SectionPrefix, SectionStatus, read_section},
 };
 use nitori_driver::id::Numbered;
+use sakuya_var_int::VarInt;
 
 use blocked::{BlockedStreams, TooManyBlockedStreamsError};
 pub use decoder::EncoderInstructionError;
 pub(crate) use decoder::{DecoderTable, EntryBytes};
 pub use encoder::DecoderInstructionError;
 use encoder::EncoderTable;
+use encoder_instructions::EncoderInstructions;
 use instructions::DecoderInstructions;
 
 use crate::{
@@ -84,31 +87,64 @@ impl From<DecodeHeadError> for DecodeFailure {
     }
 }
 
+#[derive(Numbered)]
+pub struct QpackTablesTag;
+
 /// The state QPACK keeps for a connection.
-#[derive(Debug, Numbered)]
-pub(crate) struct QpackTables {
+#[derive(Debug)]
+pub(crate) struct QpackTables<P> {
     /// The decoder's dynamic table.
     pub(crate) decoder: DecoderTable,
-    /// The encoder's record of what it sent.
-    pub(crate) encoder: EncoderTable,
+    /// The encoder's dynamic table and outstanding section ledger.
+    pub(crate) encoder: EncoderTable<P>,
     /// The streams that wait for the decoder's table.
     blocked: BlockedStreams,
     /// What the decoder owes the peer's encoder.
     instructions: DecoderInstructions,
+    /// What this endpoint's encoder owes the peer's decoder.
+    encoder_instructions: EncoderInstructions,
 }
 
-impl QpackTables {
+impl<P> Numbered for QpackTables<P> {
+    type Number = <QpackTablesTag as Numbered>::Number;
+}
+
+impl<P> QpackTables<P> {
     /// The state of a connection that has exchanged no instruction: the
-    /// decoder's table is empty, and the limits are those of SETTINGS.
-    pub(crate) fn new() -> Self {
+    /// decoder's table is empty, and the encoder's dynamic table starts at 0
+    /// up to `encoder_max_capacity` governed by `encoder_policy`.
+    pub(crate) fn new(encoder_max_capacity: VarInt, encoder_policy: P) -> Self {
         Self {
             decoder: DecoderTable::new(crate::MAXIMUM_TABLE_CAPACITY),
-            encoder: EncoderTable::new(),
+            encoder: EncoderTable::new(encoder_max_capacity, encoder_policy),
             blocked: BlockedStreams::new(
                 usize::try_from(crate::MAXIMUM_BLOCKED_STREAMS.get()).unwrap_or(usize::MAX),
             ),
             instructions: DecoderInstructions::new(crate::MAXIMUM_PENDING_DECODER_INSTRUCTIONS),
+            encoder_instructions: EncoderInstructions::new(),
         }
+    }
+
+    /// Records the peer's `SETTINGS_QPACK_MAX_TABLE_CAPACITY` and queues a
+    /// `SetDynamicTableCapacity` instruction on the encoder stream when the
+    /// negotiated capacity is at least 32 octets.
+    pub(crate) fn apply_peer_settings(&mut self, peer_max_table_capacity: VarInt) {
+        if let Some(capacity) = self.encoder.apply_peer_settings(peer_max_table_capacity) {
+            self.encoder_instructions.push_capacity(capacity);
+        }
+    }
+
+    /// The octets of the encoder instructions to write to the encoder stream
+    /// next, waiting for some.
+    pub(crate) fn poll_encoder_instruction_octets(&mut self, cx: &Context<'_>) -> Poll<Vec<u8>> {
+        self.encoder_instructions.poll_octets(cx)
+    }
+
+    /// The octets that
+    /// [`poll_encoder_instruction_octets`](Self::poll_encoder_instruction_octets)
+    /// gave are written: the next field section may emit new insertions.
+    pub(crate) fn finish_encoder_instruction_write(&mut self) {
+        self.encoder_instructions.finish_write();
     }
 
     /// Applies an instruction the peer's encoder sent, and wakes what waits
@@ -307,16 +343,23 @@ mod tests {
         }
     }
 
-    fn poll(tables: &mut QpackTables, closing: &mut Closing, stream: StreamId) -> Poll<bool> {
+    fn poll<P>(tables: &mut QpackTables<P>, closing: &mut Closing, stream: StreamId) -> Poll<bool> {
         let cx = Context::from_waker(Waker::noop());
         tables
             .poll_decode(closing, &cx, stream, blocked())
             .map(|read| read.is_ok())
     }
 
+    fn tables() -> QpackTables<crate::NameListPolicy> {
+        QpackTables::new(
+            crate::MAXIMUM_TABLE_CAPACITY,
+            crate::NameListPolicy::default(),
+        )
+    }
+
     #[test]
     fn a_section_that_is_read_is_acknowledged_when_it_required_insertions() {
-        let mut tables = QpackTables::new();
+        let mut tables = tables();
         let mut closing = Closing::default();
         let cx = Context::from_waker(Waker::noop());
         let read = tables.poll_decode(&mut closing, &cx, stream(1), |_| {
@@ -341,7 +384,7 @@ mod tests {
 
     #[test]
     fn a_section_that_is_malformed_is_acknowledged_when_it_required_insertions() {
-        let mut tables = QpackTables::new();
+        let mut tables = tables();
         let mut closing = Closing::default();
         let cx = Context::from_waker(Waker::noop());
         let read = tables.poll_decode(&mut closing, &cx, stream(1), |_| {
@@ -374,7 +417,7 @@ mod tests {
 
     #[test]
     fn a_section_that_qpack_cannot_read_fails_the_connection_and_one_over_the_size_does_not() {
-        let mut tables = QpackTables::new();
+        let mut tables = tables();
         let mut closing = Closing::default();
         let cx = Context::from_waker(Waker::noop());
         let read = tables.poll_decode(
@@ -415,7 +458,7 @@ mod tests {
         .unwrap()
     }
 
-    fn insert_entry(tables: &mut QpackTables) {
+    fn insert_entry<P>(tables: &mut QpackTables<P>) {
         tables.decoder.set_capacity(220).unwrap();
         tables
             .decoder
@@ -428,7 +471,7 @@ mod tests {
 
     #[test]
     fn a_section_that_needs_no_insertions_is_ready_and_leaves_no_instruction() {
-        let mut tables = QpackTables::new();
+        let mut tables = tables();
         let cx = Context::from_waker(Waker::noop());
         let stream = stream(1);
         assert!(matches!(
@@ -442,7 +485,7 @@ mod tests {
 
     #[test]
     fn a_section_that_needs_insertions_the_table_lacks_waits_until_they_arrive() {
-        let mut tables = QpackTables::new();
+        let mut tables = tables();
         let cx = Context::from_waker(Waker::noop());
         // Encoded Insert Count 2: a Required Insert Count of 1.
         assert!(
@@ -470,7 +513,7 @@ mod tests {
 
     #[test]
     fn a_prefix_that_no_table_gives_fails_the_connection_and_blocks_nothing() {
-        let mut tables = QpackTables::new();
+        let mut tables = tables();
         let cx = Context::from_waker(Waker::noop());
         // Over twice the number of entries the maximum capacity holds.
         let read = tables.poll_section_ready(&cx, stream(1), prefix(300));
@@ -483,7 +526,7 @@ mod tests {
 
     #[test]
     fn a_prefix_beyond_the_blocked_streams_the_setting_allows_fails_the_connection() {
-        let mut tables = QpackTables::new();
+        let mut tables = tables();
         let cx = Context::from_waker(Waker::noop());
         let maximum = u32::try_from(crate::MAXIMUM_BLOCKED_STREAMS.get()).unwrap();
         for number in 0..maximum {
@@ -502,7 +545,7 @@ mod tests {
 
     #[test]
     fn no_more_streams_than_the_setting_say_are_blocked() {
-        let mut tables = QpackTables::new();
+        let mut tables = tables();
         let mut closing = Closing::default();
         let maximum = u32::try_from(crate::MAXIMUM_BLOCKED_STREAMS.get()).unwrap();
         for number in 0..maximum {
@@ -527,7 +570,7 @@ mod tests {
 
     #[test]
     fn instructions_that_wait_beyond_the_limit_fail_the_connection_with_h3_excessive_load() {
-        let mut tables = QpackTables::new();
+        let mut tables = tables();
         let mut closing = Closing::default();
         for number in 0..crate::MAXIMUM_PENDING_DECODER_INSTRUCTIONS {
             tables.cancel_stream(&mut closing, stream(u32::try_from(number).unwrap()));

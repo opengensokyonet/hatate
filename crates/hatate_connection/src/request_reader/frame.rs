@@ -5,7 +5,7 @@ use hatate_wire::frame::payload::{FramePayload, PayloadLimit, PayloadSource};
 use nitori_call::{Receiver, ReceiverFamily};
 
 use crate::{
-    Headers, SharedConnection,
+    Headers, LayerOf, SharedConnection,
     codeless::{Codeless, StoppedOnDrop},
     quic::QuicLayer,
 };
@@ -45,7 +45,7 @@ pub struct Data<P>(pub P);
 pub type ReceivedRequestFrame<'a, S> = RequestStreamFrame<DataPayload<'a, S>>;
 
 type Payload<'a, S> = FramePayload<
-    &'a mut StoppedOnDrop<<<S as SharedConnection>::Layer as QuicLayer>::ReceiveStream>,
+    &'a mut StoppedOnDrop<<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::ReceiveStream>,
     &'a mut PayloadLimit,
 >;
 
@@ -113,7 +113,7 @@ impl<S: SharedConnection> core::fmt::Debug for DataPayload<'_, S> {
 impl<S: SharedConnection> Receiver for DataPayload<'_, S> {
     type Family = PayloadSource<
         Codeless<
-            <<<S as SharedConnection>::Layer as QuicLayer>::ReceiveStream as Receiver>::Family,
+            <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::ReceiveStream as Receiver>::Family,
         >,
     >;
 

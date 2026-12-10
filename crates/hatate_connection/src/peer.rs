@@ -27,6 +27,7 @@ use nitori_driver::{
 
 use crate::{
     codeless::CodelessReceiveStream,
+    config::ConnectionChoices,
     error::{ConnectionError, SingleStreamKind},
     qpack_table::QpackTables,
     quic::QuicLayer,
@@ -75,17 +76,17 @@ fn claimed_stream_failure<E: ErrorCodeOf<ErrorCode>>(
 }
 
 #[export_needs]
-impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, PeerUnidirectional<Y>> for PeerStream<Y> {
+impl<T: ConnectionChoices, Q: Composition> CallKind<Q, PeerUnidirectional<T>> for PeerStream<T> {
     type Needs = List![
         Mut<PeerSide>,
         Mut<Closing>,
-        Mut<QpackTables>,
-        OwnAddress<KeyAddress<Connection<Y>, PeerUnidirectional<Y>>>,
-        Requests<NodeRequest<Connection<Y>, PeerUnidirectional<Y>>>
+        Mut<QpackTables<T::EncoderPolicy>>,
+        OwnAddress<KeyAddress<Connection<T>, PeerUnidirectional<T>>>,
+        Requests<NodeRequest<Connection<T>, PeerUnidirectional<T>>>
     ];
     type Plan = Declared<Self>;
     type Op = Self;
-    fn start(start: &mut PeerStart<Y>) -> Self {
+    fn start(start: &mut PeerStart<T::Layer>) -> Self {
         // invariant: the node is started once, with its stream.
         let stream = start.stream.take().expect("the stream is taken once");
         PeerStream::new(stream, start.role)
@@ -103,23 +104,23 @@ impl<Y: QuicLayer + 'static, Q: Composition> CallKind<Q, PeerUnidirectional<Y>> 
 /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
 #[call]
 pub(crate) async fn peer_stream<
-    Y: QuicLayer + 'static,
+    T: ConnectionChoices,
     W: CallFamily<
-            C = PeerStream<Y>,
-            K = PeerUnidirectional<Y>,
+            C = PeerStream<T>,
+            K = PeerUnidirectional<T>,
             Q: Composition<Priority = WakePriority>,
         >,
 >(
     host: &mut impl LentAccess<Family = W>,
-    stream: Y::ReceiveStream,
+    stream: <T::Layer as QuicLayer>::ReceiveStream,
     role: Role,
 ) {
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
     // The class of the stream is the peer's: the peer is the client if this
     // endpoint is the server.
     let result = match role {
-        Role::Server => read_from_client::<Y, W>(host, stream).await,
-        Role::Client => read_from_server::<Y, W>(host, stream).await,
+        Role::Server => read_from_client::<T, W>(host, stream).await,
+        Role::Client => read_from_server::<T, W>(host, stream).await,
     };
     if let Err(error) = result {
         host.with(|mut view| {
@@ -134,14 +135,14 @@ pub(crate) async fn peer_stream<
 }
 
 /// Marks a stream of a kind the peer opens once as opened, or says it was.
-fn claim<Y: QuicLayer + 'static, W>(
+fn claim<T: ConnectionChoices, W>(
     host: &mut impl LentAccess<Family = W>,
     kind: SingleStreamKind,
 ) -> Result<(), ConnectionError>
 where
     W: CallFamily<
-            C = PeerStream<Y>,
-            K = PeerUnidirectional<Y>,
+            C = PeerStream<T>,
+            K = PeerUnidirectional<T>,
             Q: Composition<Priority = WakePriority>,
         >,
 {
@@ -163,22 +164,24 @@ where
 /// of its own for each class, so that the parts' types are known.
 macro_rules! read_class {
     ($name:ident, $class:ty, $role:expr) => {
-        async fn $name<Y, W>(
+        async fn $name<T, W>(
             host: &mut impl LentAccess<Family = W>,
-            stream: Y::ReceiveStream,
+            stream: <T::Layer as QuicLayer>::ReceiveStream,
         ) -> Result<(), ConnectionError>
         where
-            Y: QuicLayer + 'static,
+            T: ConnectionChoices,
             W: CallFamily<
-                    C = PeerStream<Y>,
-                    K = PeerUnidirectional<Y>,
+                    C = PeerStream<T>,
+                    K = PeerUnidirectional<T>,
                     Q: Composition<Priority = WakePriority>,
                 >,
         {
-            type Stream<Y> = CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>;
+            type Stream<T> = CodelessReceiveStream<
+                <<T as ConnectionChoices>::Layer as QuicLayer>::ReceiveStream,
+            >;
             let start =
-                <ReceivedUnidirectionalStream<Parts, $class, Stream<Y>, ()> as DecodeFrom<
-                    Stream<Y>,
+                <ReceivedUnidirectionalStream<Parts, $class, Stream<T>, ()> as DecodeFrom<
+                    Stream<T>,
                     OnReceiver,
                 >>::decode_from(CodelessReceiveStream::new(stream))
                 .await;
@@ -212,16 +215,16 @@ macro_rules! read_class {
                 ReceivedStream::Known(known) => match known.transpose() {
                     Coproduct::Inl(http3) => match http3.transpose() {
                         Http3UnidirectionalStream::Control(stream) => {
-                            claim::<Y, W>(host, SingleStreamKind::Control)?;
+                            claim::<T, W>(host, SingleStreamKind::Control)?;
                             control::read($role, host, stream.into_stream()).await
                         }
                         Http3UnidirectionalStream::Push(_) => Err(ConnectionError::PushNotAllowed),
                         Http3UnidirectionalStream::QpackEncoder(stream) => {
-                            claim::<Y, W>(host, SingleStreamKind::QpackEncoder)?;
+                            claim::<T, W>(host, SingleStreamKind::QpackEncoder)?;
                             qpack_streams::read_encoder(host, stream.into_stream()).await
                         }
                         Http3UnidirectionalStream::QpackDecoder(stream) => {
-                            claim::<Y, W>(host, SingleStreamKind::QpackDecoder)?;
+                            claim::<T, W>(host, SingleStreamKind::QpackDecoder)?;
                             qpack_streams::read_decoder(host, stream.into_stream()).await
                         }
                     },

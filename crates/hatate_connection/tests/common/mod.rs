@@ -18,8 +18,8 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, Data, Headers, ReadRequestStreamError, RequestStreamFrame,
-    RequestStreamReader, RequestStreamWriter, SharedConnectionDriver,
+    ConnectionDriver, ConnectionHandle, Data, Headers, LayerChoices, ReadRequestStreamError,
+    RequestStreamFrame, RequestStreamReader, RequestStreamWriter, SharedConnectionDriver,
     error::ConnectionEnd,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, MemoryReadError, MemorySendStream, memory_layers},
@@ -38,7 +38,7 @@ pub fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
 
 /// The driver of a connection, shared by the future that drives it and the
 /// handle on it.
-pub type Shared = Rc<RefCell<ConnectionDriver<MemoryLayer>>>;
+pub type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
 
 /// A connection on one thread: the future that drives it, and a handle on
 /// it, which the connection derefs to.

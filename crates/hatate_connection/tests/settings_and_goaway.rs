@@ -288,3 +288,74 @@ fn the_failure_that_ended_the_connection_is_what_it_completes_with() {
         })
     );
 }
+
+#[test]
+fn peer_qpack_capacity_triggers_set_dynamic_table_capacity_on_encoder_stream() {
+    let mut played = played(Role::Client);
+    // Peer control stream with SETTINGS_QPACK_MAX_TABLE_CAPACITY = 220.
+    let _control = played.peer_stream(&[0x00, 0x04, 0x03, 0x01, 0x40, 0xdc]);
+    played.settle();
+    let _local_control = played.peer.accept_unidirectional().expect("control");
+    let local_encoder = played.peer.accept_unidirectional().expect("encoder");
+    // Stream type 0x02 followed by SetDynamicTableCapacity(220) = [0x3f, 0xbd, 0x01].
+    assert_eq!(local_encoder.read_available(), [0x02, 0x3f, 0xbd, 0x01]);
+}
+
+#[test]
+fn custom_connection_choices_and_non_clone_policy_config_work() {
+    use core::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+    use hatate_connection::{
+        ConnectionChoices, ConnectionConfig, ConnectionDriver, DynamicTablePolicy, InsertCandidate,
+        QpackConfig,
+        test_support::{MemoryLayer, memory_layers},
+    };
+
+    // Custom ConnectionChoices relying on associated type default NameListPolicy,
+    // without implementing Clone/Debug/PartialEq/Eq/Default on itself.
+    struct DefaultPolicyChoices;
+    impl ConnectionChoices for DefaultPolicyChoices {
+        type Layer = MemoryLayer;
+    }
+
+    let cfg: ConnectionConfig<DefaultPolicyChoices> = ConnectionConfig::default();
+    let cloned = cfg.clone();
+    assert_eq!(cfg, cloned);
+    assert!(!format!("{cfg:?}").is_empty());
+
+    // Custom choices with a !Clone policy and capped encoder_table_capacity.
+    struct NonClonePolicy;
+    impl DynamicTablePolicy for NonClonePolicy {
+        fn should_insert(&mut self, _candidate: InsertCandidate<'_>) -> bool {
+            false
+        }
+    }
+    struct CustomChoices;
+    impl ConnectionChoices for CustomChoices {
+        type Layer = MemoryLayer;
+        type EncoderPolicy = NonClonePolicy;
+    }
+
+    let (client_layer, server_layer) = memory_layers();
+    let config = ConnectionConfig::<CustomChoices> {
+        qpack: QpackConfig {
+            encoder_table_capacity: VarInt::from_u32(128),
+            encoder_policy: NonClonePolicy,
+        },
+    };
+    let mut driver =
+        ConnectionDriver::<CustomChoices>::with_config(client_layer, Role::Client, config);
+    let control = server_layer.open_unidirectional();
+    control.write(&[0x00, 0x04, 0x03, 0x01, 0x40, 0xdc]);
+    for _ in 0..30 {
+        let polled = Pin::new(&mut driver).poll(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(polled, Poll::Pending);
+    }
+    let _local_control = server_layer.accept_unidirectional().expect("control");
+    let local_encoder = server_layer.accept_unidirectional().expect("encoder");
+    // Negotiated capacity = min(220, 128) = 128 -> SetDynamicTableCapacity(128) = [0x3f, 0x61].
+    assert_eq!(local_encoder.read_available(), [0x02, 0x3f, 0x61]);
+}

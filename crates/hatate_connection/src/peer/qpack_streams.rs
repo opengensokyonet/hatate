@@ -17,6 +17,7 @@ use sakuya_var_int::VarIntField;
 use super::{PeerStream, code_or_closed};
 use crate::{
     codeless::CodelessReceiveStream,
+    config::ConnectionChoices,
     error::ConnectionError,
     qpack_table::EntryBytes,
     quic::QuicLayer,
@@ -28,15 +29,15 @@ use crate::{
 /// the table allows, the one SETTINGS told the peer.
 ///
 /// [RFC 9204 §4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.3
-pub(super) async fn read_encoder<Y, W>(
+pub(super) async fn read_encoder<T, W>(
     host: &mut impl LentAccess<Family = W>,
-    mut stream: QpackEncoderStream<CodelessReceiveStream<Y::ReceiveStream>>,
+    mut stream: QpackEncoderStream<CodelessReceiveStream<<T::Layer as QuicLayer>::ReceiveStream>>,
 ) -> Result<(), ConnectionError>
 where
-    Y: QuicLayer + 'static,
+    T: ConnectionChoices,
     W: CallFamily<
-            C = PeerStream<Y>,
-            K = PeerUnidirectional<Y>,
+            C = PeerStream<T>,
+            K = PeerUnidirectional<T>,
             Q: Composition<Priority = WakePriority>,
         >,
 {
@@ -64,15 +65,15 @@ where
 /// endpoint's encoder what the decoder has received ([RFC 9204 §4.4]).
 ///
 /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
-pub(super) async fn read_decoder<Y, W>(
+pub(super) async fn read_decoder<T, W>(
     host: &mut impl LentAccess<Family = W>,
-    mut stream: QpackDecoderStream<CodelessReceiveStream<Y::ReceiveStream>>,
+    mut stream: QpackDecoderStream<CodelessReceiveStream<<T::Layer as QuicLayer>::ReceiveStream>>,
 ) -> Result<(), ConnectionError>
 where
-    Y: QuicLayer + 'static,
+    T: ConnectionChoices,
     W: CallFamily<
-            C = PeerStream<Y>,
-            K = PeerUnidirectional<Y>,
+            C = PeerStream<T>,
+            K = PeerUnidirectional<T>,
             Q: Composition<Priority = WakePriority>,
         >,
 {
