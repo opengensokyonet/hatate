@@ -15,20 +15,38 @@ use std::{
 use bytes::{Buf as _, Bytes};
 use common::{request_headers, response_headers};
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, Data, Headers, LayerChoices, RequestStreamFrame,
-    RequestStreamReader, RequestStreamWriter, SharedConnectionDriver,
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, DynamicTablePolicy, Headers,
+    InsertCandidate, LayerChoices, QpackConfig, RequestStreamFrame, RequestStreamReader,
+    RequestStreamWriter, SharedConnectionDriver,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_wire::Role;
 use iku_semantics::method::Method;
 use nitori_io::ReadChunkHostExt as _;
+use sakuya_var_int::VarInt;
 
 fn assert_send<T: Send>(_: &T) {}
 
 type Shared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
 type Reader = RequestStreamReader<Shared>;
 type Writer = RequestStreamWriter<Shared>;
+
+#[derive(Clone, Default)]
+struct CustomSendPolicy {
+    seen: usize,
+}
+
+impl DynamicTablePolicy for CustomSendPolicy {
+    fn should_insert(&mut self, _candidate: InsertCandidate<'_>) -> bool {
+        self.seen += 1;
+        self.seen >= 2
+    }
+}
+
+type CustomShared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer, CustomSendPolicy>>>>;
+type CustomReader = RequestStreamReader<CustomShared>;
+type CustomWriter = RequestStreamWriter<CustomShared>;
 
 #[test]
 fn the_driver_of_a_connection_is_send() {
@@ -187,4 +205,46 @@ fn a_client_and_a_server_on_two_threads_exchange_a_request_and_a_response() {
     };
     assert_eq!(common::status_of(response.clone()), 200);
     assert_eq!(content, b"world");
+}
+
+#[test]
+fn connection_with_config_and_custom_send_policy_is_send() {
+    let (_, server) = memory_layers();
+    let config: ConnectionConfig<LayerChoices<MemoryLayer, CustomSendPolicy>> = ConnectionConfig {
+        qpack: QpackConfig {
+            encoder_table_capacity: VarInt::from_u32(1024),
+            encoder_policy: CustomSendPolicy::default(),
+        },
+    };
+    let mut driver = ConnectionDriver::with_config(server, Role::Server, config.clone());
+    assert_send(&driver);
+    let _ = Pin::new(&mut driver).poll(&mut Context::from_waker(Waker::noop()));
+    assert_send(&driver);
+
+    let (_, server2) = memory_layers();
+    let shared: CustomShared = Arc::new(Mutex::new(ConnectionDriver::with_config(
+        server2,
+        Role::Server,
+        config,
+    )));
+    let shared_driver = SharedConnectionDriver::new(shared.clone());
+    assert_send(&shared_driver);
+    let handle = ConnectionHandle::new(shared);
+    assert_send(&handle);
+    assert_send(&handle.accept_request());
+    assert_send(&handle.open_request());
+
+    fn takes_custom_ends(stream: BidirectionalStream<CustomReader, CustomWriter>) {
+        let BidirectionalStream {
+            receive: mut reader,
+            send: mut writer,
+        } = stream;
+        assert_send(&reader);
+        assert_send(&writer);
+        assert_send(&reader.next_frame());
+        let headers: Headers = request_headers(Method::GET, "/", &[]);
+        assert_send(&writer.write_headers(&headers));
+        assert_send(&writer.write_data(Bytes::from_static(b"payload")));
+    }
+    let _ = takes_custom_ends;
 }

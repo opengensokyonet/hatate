@@ -19,9 +19,12 @@
 use bytes::{Bytes, BytesMut};
 use hatate_connection::HeadersKind;
 use hatate_connection::test_support::{HeadersOutcome, decode_headers, encode_headers};
-use hatate_qpack::section::{
-    AbsoluteIndex, DynamicEntry, DynamicTable, EmptyTable, InsertCount, SectionPrefix,
-    SectionStatus, read_section,
+use hatate_qpack::{
+    field_line::FieldLine as WireFieldLine,
+    section::{
+        AbsoluteIndex, DynamicEntry, DynamicTable, EmptyTable, InsertCount, SectionPrefix,
+        SectionStatus, read_section,
+    },
 };
 use libfuzzer_sys::fuzz_target;
 use nitori_codec::host::DecodeHostExt as _;
@@ -76,10 +79,38 @@ fn table_from(mode: u8, data: &[u8]) -> Option<(Table, &[u8])> {
     Some((table, data))
 }
 
-/// The size of the section `payload` as RFC 9114 §4.2.2 counts it, with each
-/// line counted as the section reader of QPACK decodes it, or `None` where
-/// a line does not decode or the section is blocked.
-fn independent_size<T: DynamicTable<Bytes = Bytes>>(payload: &[u8], table: &T) -> Option<u128> {
+struct WireFieldInfo {
+    name: Vec<u8>,
+    never_index: bool,
+}
+
+fn is_never_index<S, H>(line: &WireFieldLine<S, H>) -> bool {
+    matches!(
+        line,
+        WireFieldLine::LiteralWithNameReference {
+            never_index: true,
+            ..
+        } | WireFieldLine::LiteralWithLiteralName {
+            never_index: true,
+            ..
+        }
+    )
+}
+
+fn is_default_sensitive(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"authorization" | b"proxy-authorization" | b"cookie" | b"set-cookie"
+    )
+}
+
+/// The size of the section `payload` as RFC 9114 §4.2.2 counts it and each
+/// non-pseudo field's wire `(name, never_index)` flag, or `None` where a line
+/// does not decode or the section is blocked.
+fn independent_inspect<T: DynamicTable<Bytes = Bytes>>(
+    payload: &[u8],
+    table: &T,
+) -> Option<(u128, Vec<WireFieldInfo>)> {
     let mut rest = payload;
     let prefix = rest.sync_decode_unpin::<SectionPrefix>().ok()?;
     let SectionStatus::Ready(section) =
@@ -88,11 +119,30 @@ fn independent_size<T: DynamicTable<Bytes = Bytes>>(payload: &[u8], table: &T) -
         return None;
     };
     let mut size = 0u128;
+    let mut regular_lines = Vec::new();
     for field in section.fields {
         let field = field.ok()?;
-        size += (field.name.as_ref().len() + field.value.as_ref().len() + 32) as u128;
+        let name = field.name.as_ref();
+        size += (name.len() + field.value.as_ref().len() + 32) as u128;
+        if !name.starts_with(b":") {
+            regular_lines.push(WireFieldInfo {
+                name: name.to_vec(),
+                never_index: is_never_index(&field.line),
+            });
+        }
     }
-    Some(size)
+    Some((size, regular_lines))
+}
+
+fn sample_indexing(never: bool) -> hatate_connection::Headers {
+    let first_byte = if never { 0x31 } else { 0x21 };
+    let wire = Bytes::copy_from_slice(&[0x00, 0x00, first_byte, b'x', 0x01, b'v']);
+    let HeadersOutcome::Ready { headers, .. } =
+        decode_headers(HeadersKind::Trailers, wire, usize::MAX, &EmptyTable)
+    else {
+        panic!("sample trailers must decode");
+    };
+    headers
 }
 
 fn check(
@@ -109,7 +159,7 @@ fn check(
         HeadersOutcome::Malformed { .. } => None,
         _ => return,
     };
-    let size = independent_size(payload, table)
+    let (size, wire_regular) = independent_inspect(payload, table)
         .expect("headers were read from a section that does not decode");
     assert!(size <= limit as u128, "size {size} over limit {limit}");
     let Some(headers) = headers else {
@@ -117,15 +167,63 @@ fn check(
     };
     assert_eq!(headers.pseudo.kind(), kind);
 
+    let never_indexing = sample_indexing(true).fields.iter().next().unwrap().indexing;
+    let allow_indexing = sample_indexing(false)
+        .fields
+        .iter()
+        .next()
+        .unwrap()
+        .indexing;
+    assert_eq!(headers.fields.len(), wire_regular.len());
+    for (decoded_line, wire_info) in headers.fields.iter().zip(&wire_regular) {
+        let expected = if wire_info.never_index || is_default_sensitive(&wire_info.name) {
+            never_indexing
+        } else {
+            allow_indexing
+        };
+        assert_eq!(decoded_line.indexing, expected);
+    }
+
     let mut written = BytesMut::new();
     encode_headers(&headers, &mut written);
     let written = written.freeze();
+    let (_, written_regular) = independent_inspect(&written, &EmptyTable)
+        .expect("encoded headers must decode against empty table");
+    assert_eq!(written_regular.len(), headers.fields.len());
+    for (decoded_line, written_info) in headers.fields.iter().zip(&written_regular) {
+        assert_eq!(
+            written_info.never_index,
+            decoded_line.indexing == never_indexing
+        );
+    }
     match decode_headers(kind, written.clone(), usize::MAX, &EmptyTable) {
         HeadersOutcome::Ready {
             headers: again,
             required_insert_count: 0,
         } => assert_eq!(again, headers),
         other => panic!("written headers {headers:?} read as {other:?} from {written:?}"),
+    }
+
+    // Explicitly marking all fields as `Never` must survive `encode_headers` -> `decode_headers`
+    // and force `never_index = true` on every non-pseudo wire field line.
+    if !headers.fields.is_empty() {
+        let mut all_never = headers;
+        for line in all_never.fields.iter_mut() {
+            line.indexing = never_indexing;
+        }
+        let mut never_written = BytesMut::new();
+        encode_headers(&all_never, &mut never_written);
+        let never_written = never_written.freeze();
+        let (_, never_wire) = independent_inspect(&never_written, &EmptyTable)
+            .expect("never-indexed headers must decode against empty table");
+        assert!(never_wire.iter().all(|info| info.never_index));
+        match decode_headers(kind, never_written.clone(), usize::MAX, &EmptyTable) {
+            HeadersOutcome::Ready {
+                headers: decoded_never,
+                required_insert_count: 0,
+            } => assert_eq!(decoded_never, all_never),
+            other => panic!("never headers read as {other:?} from {never_written:?}"),
+        }
     }
 }
 

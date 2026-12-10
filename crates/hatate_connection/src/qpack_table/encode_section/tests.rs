@@ -385,6 +385,42 @@ fn no_insert_and_never_respect_policy_and_indexing_rules() {
         panic!("expected ready");
     };
     assert_eq!(headers, expected_decoded);
+
+    // The Never line did not evict or invalidate the existing `(x-known, one)` entry:
+    // a subsequent Allow section still hits the dynamic table index.
+    let followup = trailers_with(&[("x-known", "one", FieldIndexing::Allow)]);
+    let followup_wire = encode_to_bytes(tables.encode_headers(stream(8), &followup));
+    let (_, followup_ric, followup_lines) = parse_wire_lines(followup_wire, &decoder);
+    assert_eq!(followup_ric, InsertCount::new(1));
+    assert!(matches!(
+        followup_lines[0],
+        WireFieldLine::Indexed {
+            index: TableIndex::Relative { .. }
+        }
+    ));
+}
+
+#[test]
+fn zero_capacity_never_inserts_and_emits_zero_ric() {
+    let (mut tables, decoder, seen) = setup_tables(0);
+    let headers = get_headers(&[
+        ("user-agent", "hatate/1.0", FieldIndexing::Allow),
+        ("accept", "*/*", FieldIndexing::Allow),
+    ]);
+    let payload = tables.encode_headers(stream(0), &headers);
+    assert_eq!(payload.prefix(), SectionPrefix::default());
+    assert_eq!(tables.encoder.inserted(), InsertCount::ZERO);
+    assert!(seen.borrow().is_empty());
+
+    let wire = encode_to_bytes(payload);
+    let HeadersOutcome::Ready {
+        headers: decoded,
+        required_insert_count: 0,
+    } = decode_headers(HeadersKind::Request, wire, 16384, &decoder)
+    else {
+        panic!("expected ready with RIC 0");
+    };
+    assert_eq!(decoded, headers);
 }
 
 #[test]

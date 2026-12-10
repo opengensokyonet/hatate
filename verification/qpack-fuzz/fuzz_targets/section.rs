@@ -20,8 +20,8 @@ use hatate_qpack::{
     integer::{self, PrefixedInt},
     section::{
         AbsoluteIndex, DecodeSectionPrefixError, DynamicEntry, DynamicTable, EmptyTable,
-        FieldSectionPayload, Fields, InsertCount, PrefixError, Section, SectionPrefix,
-        SectionStatus, read_section,
+        EncodeSectionPrefixError, FieldSectionPayload, Fields, InsertCount, PrefixError, Section,
+        SectionPrefix, SectionStatus, read_section,
     },
 };
 use libfuzzer_sys::fuzz_target;
@@ -333,8 +333,86 @@ fn check(table: &Table, literal: usize, total: usize, wire: &[u8]) {
         required,
         base,
     };
-    let Section { fields, .. } = section;
-    walk(fields, rest, &context, literal, total);
+    let Section { fields, prefix, .. } = section;
+    let walked = walk(fields, rest, &context, literal, total);
+    let complete = walked.accepted == rest.len()
+        && walked
+            .rows
+            .iter()
+            .all(|line| context.resolve(line).is_some());
+    let payload = FieldSectionPayload::new(prefix, walked.rows).unwrap();
+    let expected_len = payload.known_len();
+    let mut written = Vec::new();
+    written.sync_encode_unpin(payload).unwrap();
+    assert_eq!(written.len() as u64, expected_len);
+    if complete {
+        assert_eq!(written, wire);
+    }
+}
+
+fn check_prefix_encode_roundtrip(table: &Table, required_byte: u8, base_byte: u8) {
+    let max_cap = table.max_capacity();
+    let max_entries = table.max_capacity / 32;
+
+    // Zero RIC round-trip is valid for any capacity.
+    let zero_base = u64::from(base_byte);
+    let zero_prefix =
+        SectionPrefix::encode(InsertCount::ZERO, InsertCount::new(zero_base), max_cap).unwrap();
+    assert!(!zero_prefix.is_negative());
+    let mut zero_bytes = Vec::new();
+    let zero_expected_len = zero_prefix.known_len();
+    zero_bytes.sync_encode_unpin(zero_prefix).unwrap();
+    assert_eq!(zero_bytes.len() as u64, zero_expected_len);
+    let SectionStatus::Ready(zero_sec) =
+        read_section::<_, BytesMut, _>(zero_prefix, &[][..], table, 0, 0).unwrap()
+    else {
+        panic!("RIC=0 must never block");
+    };
+    assert_eq!(zero_sec.required_insert_count, InsertCount::ZERO);
+    assert_eq!(zero_sec.base, InsertCount::new(zero_base));
+
+    if max_entries == 0 {
+        assert!(matches!(
+            SectionPrefix::encode(InsertCount::new(1), InsertCount::new(1), max_cap),
+            Err(EncodeSectionPrefixError { .. })
+        ));
+        return;
+    }
+
+    let min_in_window = table.total().saturating_sub(max_entries - 1).max(1);
+    let max_in_window = table.total() + max_entries;
+    let ric = min_in_window + u64::from(required_byte) % (max_in_window - min_in_window + 1);
+    let base = if base_byte & 1 == 0 {
+        ric + u64::from(base_byte >> 1)
+    } else {
+        ric - 1 - (u64::from(base_byte >> 1) % ric)
+    };
+    let encoded =
+        SectionPrefix::encode(InsertCount::new(ric), InsertCount::new(base), max_cap).unwrap();
+    assert_eq!(encoded.is_negative(), base < ric);
+    let mut bytes = Vec::new();
+    let expected_len = encoded.known_len();
+    bytes.sync_encode_unpin(encoded).unwrap();
+    assert_eq!(bytes.len() as u64, expected_len);
+    let status = read_section::<_, BytesMut, _>(encoded, &[][..], table, 0, 0).unwrap();
+    if ric <= table.total() {
+        let SectionStatus::Ready(sec) = status else {
+            panic!(
+                "in-range RIC={ric} <= total={} must be ready",
+                table.total()
+            );
+        };
+        assert_eq!(sec.required_insert_count.get(), ric);
+        assert_eq!(sec.base.get(), base);
+    } else {
+        let SectionStatus::Blocked {
+            required_insert_count,
+        } = status
+        else {
+            panic!("future RIC={ric} > total={} must block", table.total());
+        };
+        assert_eq!(required_insert_count.get(), ric);
+    }
 }
 
 /// A table described by the start of `data`, and the rest of `data`.
@@ -371,6 +449,7 @@ fn dynamic_mode(mode: u8, literal: usize, total: usize, data: &[u8]) {
     let [required, base, lines @ ..] = data else {
         return;
     };
+    check_prefix_encode_roundtrip(&table, *required, *base);
     // A Required Insert Count from below the table's insertions to above
     // them, and a Base around it.
     let required = u64::from(*required) % (table.total() + 8);

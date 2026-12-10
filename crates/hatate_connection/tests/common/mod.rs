@@ -2,6 +2,7 @@
 //! peer sends.
 #![allow(dead_code, reason = "each test file uses some of the helpers")]
 pub mod qpack;
+pub mod spy;
 use std::{
     cell::RefCell,
     future::Future,
