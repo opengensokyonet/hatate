@@ -360,6 +360,13 @@ fn a_connection_that_ended_is_what_fails_the_write() {
         matches!(error, WriteRequestStreamError::ConnectionEnded { .. }),
         "{error:?}"
     );
+    let error = rig
+        .run(open.writer.write_headers(&trailers(&[("x-t", "v")])))
+        .unwrap_err();
+    assert!(
+        matches!(error, WriteRequestStreamError::ConnectionEnded { .. }),
+        "{error:?}"
+    );
     let error = open.writer.finish().unwrap_err();
     assert!(
         matches!(error, FinishRequestStreamError::ConnectionEnded { .. }),
@@ -375,7 +382,7 @@ fn the_client_tells_the_reader_of_the_response_the_method_of_its_request() {
         let mut head = response(200, &[("content-length", "10")]);
         head.fields = fields(&[("content-length", "10")]);
         let mut bytes = BytesMut::new();
-        encode_headers(&head, &mut bytes);
+        crate::headers::encode_headers(&head, &mut bytes);
         let mut frame = vec![0x01, u8::try_from(bytes.len()).unwrap()];
         frame.extend(bytes);
         frame

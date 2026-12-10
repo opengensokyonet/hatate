@@ -47,18 +47,23 @@ use snafu::{ResultExt, Snafu};
 // ([`decode_request_head_after_prefix`] and the like), and the writers encode
 // the parts of a head ([`encode_request_headers`] and the like). What takes a
 // whole payload, or a whole head, is for the tests of this module.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use request::encode_request_headers;
 pub(crate) use request::{
     ReceivedRequestHead, check_request_headers, decode_request_head_after_prefix,
-    encode_request_headers,
 };
 #[cfg(test)]
 pub(crate) use request::{decode_request_head, encode_request_head};
+pub(crate) use response::decode_response_head_after_prefix;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use response::encode_response_headers;
 #[cfg(test)]
 pub(crate) use response::{decode_response_head, encode_response_head};
-pub(crate) use response::{decode_response_head_after_prefix, encode_response_headers};
 #[cfg(test)]
 pub(crate) use trailers::decode_trailers;
-pub(crate) use trailers::{decode_trailers_after_prefix, encode_trailers};
+pub(crate) use trailers::decode_trailers_after_prefix;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use trailers::encode_trailers;
 
 /// A field section read against the dynamic table, as the head or the
 /// trailers of a message: its value if the table has the entries the section

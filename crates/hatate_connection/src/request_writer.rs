@@ -24,7 +24,7 @@ mod error;
 #[cfg(test)]
 mod tests;
 
-use bytes::BytesMut;
+use hatate_qpack::section::EncodeFieldSectionError;
 use hatate_wire::{
     Role,
     error_code::ErrorCode,
@@ -46,31 +46,34 @@ pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequ
 
 use crate::{
     Headers, LayerOf, PseudoHeaders, SharedConnection,
-    headers::encode_headers,
+    error::ConnectionEndedError,
     message::{SendEnd, SendFailure},
     method_slot::MethodSlot,
     quic::{QuicLayer, SendError, SendStream, StreamId},
 };
 
-/// Why encoding a frame whose payload is bytes in memory failed, as a failure
-/// of writing to the sending end: the failure of the layer is kept.
-fn send_failure<W>(error: EncodeFrameError<W, WriteAllError<W>>) -> SendFailure<W> {
+/// Why encoding a HEADERS frame whose payload is a [`FieldSectionPayload`]
+/// failed, as a failure of writing to the sending end: the failure of the
+/// layer is kept.
+fn send_failure<W>(error: EncodeFrameError<W, EncodeFieldSectionError<W>>) -> SendFailure<W> {
     match error {
         EncodeFrameError::Type { source } | EncodeFrameError::Length { source } => {
             var_int_failure(source)
         }
         EncodeFrameError::Payload {
-            source: WriteAllError::Receiver { source, .. },
-        } => SendFailure::Stream(source),
-        // The sending end accepted nothing from a nonempty remainder, which a
-        // sending end does not do: the frame is cut short, and nothing is
-        // known of the stream.
-        EncodeFrameError::Payload {
-            source: WriteAllError::WriteZero { .. },
-        } => SendFailure::Abandoned,
-        // invariant: the bytes in memory are as long as the length they told.
+            source:
+                EncodeFieldSectionError::Prefix { source }
+                | EncodeFieldSectionError::Line { source, .. },
+        } => match source {
+            WriteAllError::Receiver { source, .. } => SendFailure::Stream(source),
+            // The sending end accepted nothing from a nonempty remainder, which a
+            // sending end does not do: the frame is cut short, and nothing is
+            // known of the stream.
+            WriteAllError::WriteZero { .. } => SendFailure::Abandoned,
+        },
+        // invariant: the field section writes as many bytes as the length it told.
         EncodeFrameError::ShortPayload { .. } => {
-            unreachable!("bytes in memory write as many bytes as they are long")
+            unreachable!("a field section writes as many bytes as it is long")
         }
     }
 }
@@ -242,13 +245,15 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
 
     /// Writes a HEADERS frame: the head of the message, an informational
     /// response before it, or its trailers. The field section is encoded
-    /// with QPACK in the static table only, which needs no instruction on the
-    /// encoder stream.
+    /// with QPACK against the connection's encoder dynamic table, streaming
+    /// the section payload directly into the frame without buffering an
+    /// intermediate byte vector.
     ///
     /// # Errors
     ///
     /// [`WriteRequestStreamError`]: the frame breaks a rule and is not
-    /// written, or the stream cannot be written, or the writer was abandoned.
+    /// written, the connection has ended, the stream cannot be written, or the
+    /// writer was abandoned.
     pub async fn write_headers(
         &mut self,
         headers: &Headers,
@@ -265,12 +270,18 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             // comes, which may be before this write completes.
             slot.set_class(method_class(pseudo));
         }
-        let mut section = BytesMut::new();
-        encode_headers(headers, &mut section);
-        // invariant: HEADERS is a type of HTTP/3, and a field section in
-        // memory is far shorter than 2^62.
-        let frame = Frame::new(Http3FrameType::Headers, section.freeze())
-            .expect("a field section in memory makes a HEADERS frame");
+        let payload = self
+            .shared
+            .with(|driver| driver.encode_headers(self.id, headers))
+            .map_err(|end| ConnectionEndedError { end })?;
+        let frame = Frame::new(Http3FrameType::Headers, payload).map_err(|error| match error {
+            NewFrameError::Length { source } => match source {},
+            NewFrameError::TooLong { length } => WriteRequestStreamError::PayloadTooLong { length },
+            // invariant: HEADERS is a type of HTTP/3, not of HTTP/2.
+            NewFrameError::Http2Type { .. } => {
+                unreachable!("HEADERS is not a frame type of HTTP/2")
+            }
+        })?;
         let stream = self
             .send
             .begin()

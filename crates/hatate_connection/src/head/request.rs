@@ -1,7 +1,9 @@
 //! The head of a request: RFC 9114 §4.3.1, the CONNECT method of §4.4, and
 //! the extended CONNECT of RFC 9220 §3 (RFC 8441 §4).
 
-use super::section::{Lines, MessageKind, PseudoFields, Section, read_section_after_prefix};
+#[cfg(any(test, feature = "test-support"))]
+use super::section::Lines;
+use super::section::{MessageKind, PseudoFields, Section, read_section_after_prefix};
 use super::{
     AuthorityHostMismatchSnafu, ConnectWithPathSnafu, ConnectWithSchemeSnafu,
     ConnectWithoutAuthoritySnafu, DecodeHeadError, Decoded, EmptyPathSnafu,
@@ -11,7 +13,9 @@ use super::{
     TeOtherThanTrailersSnafu, check_content_length,
 };
 use crate::headers::RequestPseudoHeaders;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+#[cfg(any(test, feature = "test-support"))]
+use bytes::BytesMut;
 use hatate_qpack::section::{DynamicTable, SectionPrefix};
 use iku_semantics::field::FieldSection;
 use iku_semantics::head::RequestHead;
@@ -288,6 +292,7 @@ pub(crate) fn encode_request_head(head: &RequestHead, output: &mut BytesMut) {
 
 /// Writes the head a request's pseudo-header fields and fields make as the
 /// payload of a HEADERS frame, in the order of [`encode_request_head`].
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_request_headers(
     pseudo: &RequestPseudoHeaders,
     fields: &FieldSection,
@@ -344,6 +349,7 @@ pub(crate) fn encode_request_headers(
 }
 
 /// The pseudo-header fields of a request head that is written.
+#[cfg(any(test, feature = "test-support"))]
 struct RequestLines<'a> {
     method: &'a [u8],
     protocol: Option<&'a [u8]>,
@@ -352,6 +358,7 @@ struct RequestLines<'a> {
     path: Option<&'a [u8]>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn write_request(pseudo: &RequestLines<'_>, fields: &FieldSection, output: &mut BytesMut) {
     let mut lines = Lines::new();
     lines.pseudo(b":method", pseudo.method);

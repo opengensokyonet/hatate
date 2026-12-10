@@ -93,10 +93,12 @@ fn a_request_head_is_written_with_its_pseudo_header_fields_first() {
     let mut open = rig.writer(Role::Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     // `:method: GET`, `:scheme: https`, `:path: /` are static entries 17, 23
-    // and 1, and `:authority` is a literal after the name of entry 0.
-    let mut expected = vec![0x01, 0x12, 0x00, 0x00, 0xd1, 0xd7, 0x50, 0x0b];
-    expected.extend(b"example.com");
-    expected.push(0xc1);
+    // and 1, and `:authority` is a Huffman-encoded literal after the name of
+    // entry 0.
+    let expected = [
+        0x01, 0x0f, 0x00, 0x00, 0xd1, 0xd7, 0x50, 0x88, 0x2f, 0x91, 0xd3, 0x5d, 0x05, 0x5c, 0x87,
+        0xa7, 0xc1,
+    ];
     assert_eq!(open.written(), expected);
 }
 
@@ -131,7 +133,7 @@ fn the_other_forms_of_a_request_are_written_and_read_back() {
 }
 
 /// As [`read_back`] for a server that enabled the extended CONNECT.
-fn read_back_with_extended_connect(rig: &mut Rig, bytes: &[u8]) -> Vec<Seen> {
+pub(super) fn read_back_with_extended_connect(rig: &mut Rig, bytes: &[u8]) -> Vec<Seen> {
     let (mut reader, peer) = rig.reader_on(Role::Server, bytes);
     reader.enable_extended_connect();
     peer.end();

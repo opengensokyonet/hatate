@@ -55,13 +55,6 @@ impl EncoderInstructions {
 
     /// Whether a new field section may emit dynamic table insertions without
     /// piling up behind an unopened stream or an in-flight write.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "checked by the dynamic field section encoder in stage 3b"
-        )
-    )]
     pub(crate) fn can_insert(&self) -> bool {
         matches!(self.writer, Writer::Waiting(_)) && self.pending.is_empty()
     }
@@ -89,13 +82,6 @@ impl EncoderInstructions {
 
     /// Appends a batch of encoded encoder instruction octets and wakes the
     /// writer task if it is waiting.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by the dynamic field section encoder in stage 3b"
-        )
-    )]
     pub(crate) fn push_batch(&mut self, octets: Vec<u8>) {
         if octets.is_empty() {
             return;

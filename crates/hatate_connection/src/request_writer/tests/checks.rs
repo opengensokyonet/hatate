@@ -275,9 +275,9 @@ fn a_request_with_a_protocol_needs_the_peer_to_have_enabled_it() {
     rig.run(open.writer.write_headers(&extended_connect()))
         .unwrap();
     let written = open.written();
-    assert!(
-        written.windows(9).any(|window| window == b"websocket"),
-        "{written:?}"
+    assert_eq!(
+        frames::read_back_with_extended_connect(&mut rig, &written),
+        [Seen::Headers(extended_connect())]
     );
 }
 

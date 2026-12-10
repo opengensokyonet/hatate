@@ -1,0 +1,546 @@
+use alloc::{rc::Rc, vec::Vec};
+use core::cell::RefCell;
+use core::task::{Context, Poll, Waker};
+
+use bytes::{Bytes, BytesMut};
+use hatate_qpack::{
+    decoder_instruction::{
+        DecoderInstruction, Increment, InsertCountIncrement, SectionAcknowledgment,
+        StreamId as InstructionStreamId,
+    },
+    encoder_instruction::{EncoderStream, EncoderStreamLimits},
+    field_line::{FieldLine as WireFieldLine, TableIndex},
+    integer::PrefixedField,
+    section::{
+        AbsoluteIndex, FieldSectionPayload, InsertCount, SectionPrefix, SectionStatus, read_section,
+    },
+};
+use iku_semantics::{
+    field::{FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue},
+    method::Method,
+    protocol::Protocol,
+    status::StatusCode,
+};
+use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_call::ReceiverAccess;
+use nitori_codec::host::{DecodeHostExt as _, EncodeHostExt as _};
+use nitori_io::{Read, ReadChunk, Value};
+use sakuya_var_int::VarInt;
+
+use super::*;
+use crate::{
+    Headers, HeadersKind, PseudoHeaders, RequestPseudoHeaders, ResponsePseudoHeaders,
+    policy::{DynamicTablePolicy, InsertCandidate},
+    qpack_table::decoder::{DecoderTable, EntryBytes},
+    test_support::{HeadersOutcome, decode_headers},
+};
+
+fn stream(id: u32) -> StreamId {
+    StreamId::new(VarInt::from_u32(id))
+}
+
+type SeenCandidates = Rc<RefCell<Vec<(Vec<u8>, Vec<u8>)>>>;
+
+#[derive(Clone, Debug, Default)]
+struct RecordingPolicy {
+    seen: SeenCandidates,
+    allow: bool,
+}
+
+impl RecordingPolicy {
+    fn allow_all() -> (Self, SeenCandidates) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        (
+            Self {
+                seen: seen.clone(),
+                allow: true,
+            },
+            seen,
+        )
+    }
+}
+
+impl DynamicTablePolicy for RecordingPolicy {
+    fn should_insert(&mut self, candidate: InsertCandidate<'_>) -> bool {
+        self.seen
+            .borrow_mut()
+            .push((candidate.name().to_vec(), candidate.value().to_vec()));
+        self.allow
+    }
+}
+
+#[nitori_call::call(sync)]
+async fn apply_encoder_bytes<F: ReadChunk<Metadata = ()>>(
+    bytes: &mut impl ReceiverAccess<Family = F>,
+    decoder: &mut DecoderTable,
+    peer_max: VarInt,
+) -> Result<(), crate::qpack_table::EncoderInstructionError>
+where
+    <F as Read>::Error: core::fmt::Debug,
+{
+    let mut stream = EncoderStream::new(bytes, EncoderStreamLimits::for_table_capacity(peer_max));
+    while let Some(instr) = stream
+        .next_instruction::<EntryBytes, Vec<u8>, (), _>()
+        .await
+        .unwrap()
+    {
+        decoder.apply(instr)?;
+    }
+    Ok(())
+}
+
+fn setup_tables(capacity: u32) -> (QpackTables<RecordingPolicy>, DecoderTable, SeenCandidates) {
+    let cap = VarInt::from_u32(capacity);
+    let (policy, seen) = RecordingPolicy::allow_all();
+    let mut tables = QpackTables::new(cap, policy);
+    tables.apply_peer_settings(cap);
+    // Simulate encoder stream open & initial SetDynamicTableCapacity written.
+    let cx = Context::from_waker(Waker::noop());
+    let mut decoder = DecoderTable::new(cap);
+    if let Poll::Ready(octets) = tables.poll_encoder_instruction_octets(&cx) {
+        Bytes::from(octets)
+            .sync_apply_encoder_bytes_unpin(&mut decoder, cap)
+            .unwrap();
+    }
+    tables.finish_encoder_instruction_write();
+    (tables, decoder, seen)
+}
+
+fn flush_encoder_instructions<P>(
+    tables: &mut QpackTables<P>,
+    decoder: &mut DecoderTable,
+    peer_max: VarInt,
+) -> Vec<u8> {
+    let cx = Context::from_waker(Waker::noop());
+    match tables.poll_encoder_instruction_octets(&cx) {
+        Poll::Ready(octets) => {
+            Bytes::from(octets.clone())
+                .sync_apply_encoder_bytes_unpin(decoder, peer_max)
+                .unwrap();
+            tables.finish_encoder_instruction_write();
+            octets
+        }
+        Poll::Pending => Vec::new(),
+    }
+}
+
+fn encode_to_bytes(payload: FieldSectionPayload<Bytes, Bytes>) -> Bytes {
+    let mut out = BytesMut::new();
+    out.sync_encode_unpin(payload).unwrap();
+    out.freeze()
+}
+
+fn parse_wire_lines(
+    wire: Bytes,
+    decoder: &DecoderTable,
+) -> (
+    SectionPrefix,
+    InsertCount,
+    Vec<WireFieldLine<Bytes, Vec<u8>>>,
+) {
+    let mut rest = wire;
+    let prefix = rest.sync_decode_unpin::<SectionPrefix>().unwrap();
+    let SectionStatus::Ready(section) =
+        read_section::<_, Vec<u8>, _>(prefix, rest, decoder, 16384, 16384).unwrap()
+    else {
+        panic!("zero-blocking section must not block");
+    };
+    let ric = section.required_insert_count;
+    let lines = section.fields.map(|r| r.unwrap().line).collect();
+    (prefix, ric, lines)
+}
+
+fn get_headers(extra: &[(&'static str, &'static str, FieldIndexing)]) -> Headers {
+    let mut fields = FieldSection::new();
+    for &(name, value, indexing) in extra {
+        fields.append(HttpFieldLine {
+            name: FieldName::from_static(name).unwrap(),
+            value: FieldValue::from_static(value).unwrap(),
+            indexing,
+        });
+    }
+    Headers {
+        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
+            method: Method::GET,
+            scheme: Scheme::HTTPS,
+            authority: Some(Authority::new(b"example.com").unwrap()),
+            path: PathAndQuery::from_static("/").unwrap(),
+        }),
+        fields,
+    }
+}
+
+fn trailers_with(extra: &[(&'static str, &'static str, FieldIndexing)]) -> Headers {
+    let mut fields = FieldSection::new();
+    for &(name, value, indexing) in extra {
+        fields.append(HttpFieldLine {
+            name: FieldName::from_static(name).unwrap(),
+            value: FieldValue::from_static(value).unwrap(),
+            indexing,
+        });
+    }
+    Headers {
+        pseudo: PseudoHeaders::Trailers,
+        fields,
+    }
+}
+
+#[test]
+fn inserts_for_future_sections_without_blocking_current_section_and_respects_backpressure() {
+    let (mut tables, mut decoder, _) = setup_tables(512);
+    let peer_max = VarInt::from_u32(512);
+    let headers = get_headers(&[("x-custom", "val", FieldIndexing::Allow)]);
+
+    // First section inserts `:authority: example.com` (0) and `x-custom: val` (1),
+    // but does NOT reference them (RIC == 0, zero blocking).
+    let payload1 = tables.encode_headers(stream(0), &headers);
+    assert_eq!(payload1.prefix(), SectionPrefix::default());
+    let wire1 = encode_to_bytes(payload1);
+    let HeadersOutcome::Ready {
+        headers: decoded1,
+        required_insert_count: 0,
+    } = decode_headers(HeadersKind::Request, wire1, 16384, &decoder)
+    else {
+        panic!("expected ready with RIC 0");
+    };
+    assert_eq!(decoded1, headers);
+    assert_eq!(tables.encoder.inserted(), InsertCount::new(2));
+
+    // Before the pending encoder batch is flushed, `can_insert()` is false
+    // (backpressure), so encoding another field emits no new insertions.
+    let other = trailers_with(&[("x-another", "v2", FieldIndexing::Allow)]);
+    let payload_bp = tables.encode_headers(stream(4), &other);
+    assert_eq!(payload_bp.prefix(), SectionPrefix::default());
+    assert_eq!(tables.encoder.inserted(), InsertCount::new(2));
+
+    // Flush encoder instructions to peer decoder and acknowledge via InsertCountIncrement(2).
+    let flushed = flush_encoder_instructions(&mut tables, &mut decoder, peer_max);
+    assert!(!flushed.is_empty());
+    tables
+        .encoder
+        .apply(&DecoderInstruction::InsertCountIncrement(
+            InsertCountIncrement {
+                increment: Value {
+                    value: PrefixedField::shortest(Increment::new(
+                        core::num::NonZeroU64::new(2).unwrap(),
+                    )),
+                    metadata: (),
+                },
+            },
+        ))
+        .unwrap();
+
+    // Now the next section hits both dynamic entries (`:authority` and `x-custom`)
+    // with relative indices and RIC = Base = 2.
+    let payload2 = tables.encode_headers(stream(8), &headers);
+    let wire2 = encode_to_bytes(payload2);
+    let (prefix2, ric2, lines2) = parse_wire_lines(wire2.clone(), &decoder);
+    assert_eq!(ric2, InsertCount::new(2));
+    assert!(!prefix2.is_negative());
+    assert_eq!(prefix2.delta_base().value().get(), 0);
+    assert!(matches!(
+        lines2[2],
+        WireFieldLine::Indexed {
+            index: TableIndex::Relative { .. }
+        }
+    ));
+    assert!(matches!(
+        lines2[4],
+        WireFieldLine::Indexed {
+            index: TableIndex::Relative { .. }
+        }
+    ));
+    let HeadersOutcome::Ready {
+        headers: decoded2,
+        required_insert_count: 2,
+    } = decode_headers(HeadersKind::Request, wire2, 16384, &decoder)
+    else {
+        panic!("expected ready with RIC 2");
+    };
+    assert_eq!(decoded2, headers);
+
+    // Acknowledge stream 8 via SectionAcknowledgment -> releases ref_counts.
+    tables
+        .encoder
+        .apply(&DecoderInstruction::SectionAcknowledgment(
+            SectionAcknowledgment {
+                stream_id: Value {
+                    value: PrefixedField::shortest(InstructionStreamId::new(VarInt::from_u32(8))),
+                    metadata: (),
+                },
+            },
+        ))
+        .unwrap();
+}
+
+#[test]
+fn no_insert_and_never_respect_policy_and_indexing_rules() {
+    let (mut tables, mut decoder, seen) = setup_tables(512);
+    let peer_max = VarInt::from_u32(512);
+
+    // Populate and acknowledge `x-known: one` (abs 0) and `x-name-only: a` (abs 1).
+    let seed = trailers_with(&[
+        ("x-known", "one", FieldIndexing::Allow),
+        ("x-name-only", "a", FieldIndexing::Allow),
+    ]);
+    let _ = tables.encode_headers(stream(0), &seed);
+    flush_encoder_instructions(&mut tables, &mut decoder, peer_max);
+    tables
+        .encoder
+        .apply(&DecoderInstruction::InsertCountIncrement(
+            InsertCountIncrement {
+                increment: Value {
+                    value: PrefixedField::shortest(Increment::new(
+                        core::num::NonZeroU64::new(2).unwrap(),
+                    )),
+                    metadata: (),
+                },
+            },
+        ))
+        .unwrap();
+    seen.borrow_mut().clear();
+
+    let mixed = trailers_with(&[
+        // NoInsert exact match -> uses DynamicIndexed!
+        ("x-known", "one", FieldIndexing::NoInsert),
+        // NoInsert fresh value -> must NOT insert or call policy, uses dynamic name ref, N=0.
+        ("x-name-only", "b", FieldIndexing::NoInsert),
+        // NoInsert brand new -> must NOT insert or call policy, literal name, N=0.
+        ("x-fresh-noinsert", "v", FieldIndexing::NoInsert),
+        // Never exact match in static table (cookie: "") -> must NOT use Indexed, N=1!
+        ("cookie", "", FieldIndexing::Never),
+        // Never exact match in dynamic table (x-known: one) -> must NOT use DynamicIndexed;
+        // uses dynamic name ref (abs 0) with N=1!
+        ("x-known", "one", FieldIndexing::Never),
+        // Never brand new -> must NOT insert or call policy, literal name with N=1!
+        ("x-never", "secret", FieldIndexing::Never),
+    ]);
+
+    let payload = tables.encode_headers(stream(4), &mixed);
+    assert!(
+        seen.borrow().is_empty(),
+        "NoInsert and Never must never consult policy"
+    );
+    assert_eq!(tables.encoder.inserted(), InsertCount::new(2));
+
+    let wire = encode_to_bytes(payload);
+    let (_, ric, lines) = parse_wire_lines(wire.clone(), &decoder);
+    assert_eq!(ric, InsertCount::new(2));
+    assert!(matches!(
+        lines[0],
+        WireFieldLine::Indexed {
+            index: TableIndex::Relative { .. }
+        }
+    ));
+    assert!(matches!(
+        lines[1],
+        WireFieldLine::LiteralWithNameReference {
+            never_index: false,
+            name: TableIndex::Relative { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        lines[2],
+        WireFieldLine::LiteralWithLiteralName {
+            never_index: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        lines[3],
+        WireFieldLine::LiteralWithNameReference {
+            never_index: true,
+            name: TableIndex::Static { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        lines[4],
+        WireFieldLine::LiteralWithNameReference {
+            never_index: true,
+            name: TableIndex::Relative { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        lines[5],
+        WireFieldLine::LiteralWithLiteralName {
+            never_index: true,
+            ..
+        }
+    ));
+
+    let expected_decoded = trailers_with(&[
+        ("x-known", "one", FieldIndexing::Allow),
+        ("x-name-only", "b", FieldIndexing::Allow),
+        ("x-fresh-noinsert", "v", FieldIndexing::Allow),
+        ("cookie", "", FieldIndexing::Never),
+        ("x-known", "one", FieldIndexing::Never),
+        ("x-never", "secret", FieldIndexing::Never),
+    ]);
+    let HeadersOutcome::Ready { headers, .. } =
+        decode_headers(HeadersKind::Trailers, wire, 16384, &decoder)
+    else {
+        panic!("expected ready");
+    };
+    assert_eq!(headers, expected_decoded);
+}
+
+#[test]
+fn repeated_reference_in_same_section_retains_once_and_blocks_eviction_in_same_section() {
+    // Each `x-a: 1` is 3 + 1 + 32 = 36 bytes; capacity 72 holds 2 entries.
+    let (mut tables, mut decoder, _) = setup_tables(72);
+    let peer_max = VarInt::from_u32(72);
+
+    let seed = trailers_with(&[
+        ("x-a", "1", FieldIndexing::Allow),
+        ("x-b", "2", FieldIndexing::Allow),
+    ]);
+    let _ = tables.encode_headers(stream(0), &seed);
+    flush_encoder_instructions(&mut tables, &mut decoder, peer_max);
+    tables
+        .encoder
+        .apply(&DecoderInstruction::InsertCountIncrement(
+            InsertCountIncrement {
+                increment: Value {
+                    value: PrefixedField::shortest(Increment::new(
+                        core::num::NonZeroU64::new(2).unwrap(),
+                    )),
+                    metadata: (),
+                },
+            },
+        ))
+        .unwrap();
+
+    // This section references abs 0 (`x-a: 1`) TWICE, and also has a third
+    // `Allow` field (`x-c: 3`) that would need to evict abs 0! Because abs 0 was
+    // retained on the first hit, `try_insert("x-c", "3")` must NOT evict it.
+    let headers = trailers_with(&[
+        ("x-a", "1", FieldIndexing::Allow),
+        ("x-a", "1", FieldIndexing::Allow),
+        ("x-c", "3", FieldIndexing::Allow),
+    ]);
+    let payload = tables.encode_headers(stream(4), &headers);
+    assert_eq!(
+        tables.encoder.inserted(),
+        InsertCount::new(2),
+        "retained entry abs 0 blocks eviction within the same section"
+    );
+    assert!(tables.encoder.has_exact(b"x-a", b"1"));
+
+    let wire = encode_to_bytes(payload);
+    let HeadersOutcome::Ready {
+        headers: decoded,
+        required_insert_count: 1,
+    } = decode_headers(HeadersKind::Trailers, wire, 16384, &decoder)
+    else {
+        panic!("expected ready with RIC 1");
+    };
+    assert_eq!(decoded, headers);
+
+    // One SectionAcknowledgment on stream 4 releases the single retention,
+    // after which a new insertion can evict abs 0.
+    tables
+        .encoder
+        .apply(&DecoderInstruction::SectionAcknowledgment(
+            SectionAcknowledgment {
+                stream_id: Value {
+                    value: PrefixedField::shortest(InstructionStreamId::new(VarInt::from_u32(4))),
+                    metadata: (),
+                },
+            },
+        ))
+        .unwrap();
+    assert!(tables.encoder.try_insert(b"x-c", b"3", true).is_some());
+    assert!(!tables.encoder.has_exact(b"x-a", b"1"));
+}
+
+#[test]
+fn flattened_pseudo_headers_match_all_request_and_response_forms() {
+    let (mut tables, decoder, _) = setup_tables(0);
+    let forms = [
+        get_headers(&[("accept", "*/*", FieldIndexing::Allow)]),
+        Headers {
+            pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Asterisk {
+                scheme: Scheme::HTTPS,
+                authority: Some(Authority::new(b"example.com").unwrap()),
+            }),
+            fields: FieldSection::new(),
+        },
+        Headers {
+            pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Connect {
+                authority: Authority::new(b"example.com:443").unwrap(),
+            }),
+            fields: FieldSection::new(),
+        },
+        Headers {
+            pseudo: PseudoHeaders::Request(RequestPseudoHeaders::ExtendedConnect {
+                protocol: Protocol::from_static("websocket").unwrap(),
+                scheme: Scheme::HTTPS,
+                authority: Some(Authority::new(b"example.com").unwrap()),
+                path: PathAndQuery::from_static("/chat").unwrap(),
+            }),
+            fields: FieldSection::new(),
+        },
+        Headers {
+            pseudo: PseudoHeaders::Response(ResponsePseudoHeaders {
+                status: StatusCode::new(200).unwrap(),
+            }),
+            fields: FieldSection::new(),
+        },
+    ];
+    for (idx, headers) in forms.iter().enumerate() {
+        let kind = headers.pseudo.kind();
+        let payload = tables.encode_headers(stream((idx as u32) * 4), headers);
+        let wire = encode_to_bytes(payload);
+        let HeadersOutcome::Ready {
+            headers: decoded,
+            required_insert_count: 0,
+        } = decode_headers(kind, wire, 16384, &decoder)
+        else {
+            panic!("expected ready for form {idx}");
+        };
+        assert_eq!(&decoded, headers);
+    }
+}
+
+#[test]
+fn reference_to_oldest_entry_only_requires_one_more_than_its_index() {
+    let (mut tables, mut decoder, _) = setup_tables(512);
+    let peer_max = VarInt::from_u32(512);
+    let seed = trailers_with(&[
+        ("x-0", "v0", FieldIndexing::Allow),
+        ("x-1", "v1", FieldIndexing::Allow),
+    ]);
+    let _ = tables.encode_headers(stream(0), &seed);
+    flush_encoder_instructions(&mut tables, &mut decoder, peer_max);
+    tables
+        .encoder
+        .apply(&DecoderInstruction::InsertCountIncrement(
+            InsertCountIncrement {
+                increment: Value {
+                    value: PrefixedField::shortest(Increment::new(
+                        core::num::NonZeroU64::new(2).unwrap(),
+                    )),
+                    metadata: (),
+                },
+            },
+        ))
+        .unwrap();
+
+    // Only references entry 0 (even though entry 1 is also known_received):
+    // RIC == 1, Base == 1, relative index == 1 - 1 - 0 == 0.
+    let only_zero = trailers_with(&[("x-0", "v0", FieldIndexing::Allow)]);
+    let payload = tables.encode_headers(stream(4), &only_zero);
+    let wire = encode_to_bytes(payload);
+    let (_, ric, lines) = parse_wire_lines(wire.clone(), &decoder);
+    assert_eq!(ric, InsertCount::new(1));
+    assert!(matches!(
+        lines[0],
+        WireFieldLine::Indexed {
+            index: TableIndex::Relative { index }
+        } if index.value().get() == 0
+    ));
+    let _ = AbsoluteIndex::ZERO;
+}

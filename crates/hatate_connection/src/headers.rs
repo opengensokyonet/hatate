@@ -14,9 +14,12 @@
 //! [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 //! [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
 //! [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
+use alloc::vec::Vec;
+use bytes::Bytes;
+#[cfg(any(test, feature = "test-support"))]
 use bytes::BytesMut;
 use iku_semantics::{
-    field::FieldSection,
+    field::{FieldIndexing, FieldSection},
     head::{RequestHead, RequestHeadError, ResponseHead},
     host::{HostField, HostFieldError},
     method::Method,
@@ -352,8 +355,106 @@ impl From<&ResponseHead> for Headers {
     }
 }
 
+/// A field entry flattened from [`Headers`]: pseudo-header fields first (with
+/// [`FieldIndexing::Allow`]), followed by the regular fields with their
+/// configured indexing policy.
+pub(crate) struct FlattenedField {
+    pub(crate) name: Bytes,
+    pub(crate) value: Bytes,
+    pub(crate) indexing: FieldIndexing,
+}
+
+/// Flattens `headers` into ordered field entries matching the wire order of
+/// [`encode_request_headers`](crate::head::encode_request_headers),
+/// [`encode_response_headers`](crate::head::encode_response_headers), and
+/// [`encode_trailers`](crate::head::encode_trailers): pseudo-headers first (with
+/// [`FieldIndexing::Allow`]), then `headers.fields`.
+pub(crate) fn flatten_headers(headers: &Headers) -> Vec<FlattenedField> {
+    let mut out = Vec::with_capacity(5 + headers.fields.len());
+    let mut push_pseudo = |name: &'static [u8], value: Bytes| {
+        out.push(FlattenedField {
+            name: Bytes::from_static(name),
+            value,
+            indexing: FieldIndexing::Allow,
+        });
+    };
+    match &headers.pseudo {
+        PseudoHeaders::Request(pseudo) => {
+            let (method, protocol, scheme, authority, path) = match pseudo {
+                RequestPseudoHeaders::Standard {
+                    method,
+                    scheme,
+                    authority,
+                    path,
+                } => (
+                    Bytes::copy_from_slice(method.as_bytes()),
+                    None,
+                    Some(scheme),
+                    authority.as_ref(),
+                    Some(Bytes::copy_from_slice(path.as_bytes())),
+                ),
+                RequestPseudoHeaders::Asterisk { scheme, authority } => (
+                    Bytes::from_static(b"OPTIONS"),
+                    None,
+                    Some(scheme),
+                    authority.as_ref(),
+                    Some(Bytes::from_static(b"*")),
+                ),
+                RequestPseudoHeaders::Connect { authority } => (
+                    Bytes::from_static(b"CONNECT"),
+                    None,
+                    None,
+                    Some(authority),
+                    None,
+                ),
+                RequestPseudoHeaders::ExtendedConnect {
+                    protocol,
+                    scheme,
+                    authority,
+                    path,
+                } => (
+                    Bytes::from_static(b"CONNECT"),
+                    Some(Bytes::copy_from_slice(protocol.as_bytes())),
+                    Some(scheme),
+                    authority.as_ref(),
+                    Some(Bytes::copy_from_slice(path.as_bytes())),
+                ),
+            };
+            push_pseudo(b":method", method);
+            if let Some(protocol) = protocol {
+                push_pseudo(b":protocol", protocol);
+            }
+            if let Some(scheme) = scheme {
+                push_pseudo(b":scheme", Bytes::copy_from_slice(scheme.as_bytes()));
+            }
+            if let Some(authority) = authority {
+                push_pseudo(b":authority", authority.to_bytes());
+            }
+            if let Some(path) = path {
+                push_pseudo(b":path", path);
+            }
+        }
+        PseudoHeaders::Response(ResponsePseudoHeaders { status }) => {
+            push_pseudo(
+                b":status",
+                Bytes::copy_from_slice(&status.to_ascii_digits()),
+            );
+        }
+        PseudoHeaders::Trailers => {}
+    }
+    for line in headers.fields.iter() {
+        out.push(FlattenedField {
+            name: line.name.clone().into_bytes(),
+            value: line.value.clone().into_bytes(),
+            indexing: line.indexing,
+        });
+    }
+    out
+}
+
 /// Writes the headers as the payload of a HEADERS frame: the pseudo-header
 /// fields, then the fields as they are.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_headers(headers: &Headers, output: &mut BytesMut) {
     match &headers.pseudo {
         PseudoHeaders::Request(pseudo) => {

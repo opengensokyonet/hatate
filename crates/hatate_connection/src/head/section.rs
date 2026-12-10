@@ -9,17 +9,26 @@ use super::{
     ResponsePseudoHeaderInRequestSnafu, UnknownPseudoHeaderSnafu, UppercaseFieldNameSnafu,
 };
 use alloc::vec::Vec;
-use bytes::{Bytes, BytesMut};
-use hatate_qpack::field_line::{FieldLine, TableIndex};
-use hatate_qpack::integer::PrefixedField;
+use bytes::Bytes;
+#[cfg(any(test, feature = "test-support"))]
+use bytes::BytesMut;
+use hatate_qpack::field_line::FieldLine;
 use hatate_qpack::section::{
-    DynamicTable, Field, FieldBytes, FieldSectionPayload, ReadError, SectionPrefix, SectionStatus,
+    DynamicTable, Field, FieldBytes, ReadError, SectionPrefix, SectionStatus,
     read_section as read_qpack_section,
 };
-use hatate_qpack::static_table::{ENTRIES, Index};
-use hatate_qpack::string_literal::StringLiteral;
+#[cfg(any(test, feature = "test-support"))]
+use hatate_qpack::{
+    field_line::TableIndex,
+    integer::PrefixedField,
+    section::FieldSectionPayload,
+    static_table::{ENTRIES, Index},
+    string_literal::StringLiteral,
+};
 use iku_semantics::connection::is_connection_specific;
-use iku_semantics::field::{FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue};
+use iku_semantics::field::{
+    FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue,
+};
 use snafu::ResultExt;
 
 /// What a field section is the head or the trailers of, which decides the
@@ -193,7 +202,21 @@ fn accept_line(
     pseudo: &mut PseudoFields,
     fields: &mut FieldSection,
 ) -> Result<(), MalformedMessageError> {
-    let Field { name, value, .. } = field;
+    let Field {
+        line: wire_line,
+        name,
+        value,
+    } = field;
+    let never_index = matches!(
+        wire_line,
+        FieldLine::LiteralWithNameReference {
+            never_index: true,
+            ..
+        } | FieldLine::LiteralWithLiteralName {
+            never_index: true,
+            ..
+        }
+    );
     let (name, value) = (octets(name), octets(value));
     if name.first() == Some(&b':') {
         if kind == MessageKind::Trailers {
@@ -233,17 +256,28 @@ fn accept_line(
     if is_connection_specific(&name) && !te_of_request {
         return ConnectionSpecificFieldSnafu { line }.fail();
     }
-    fields.append(HttpFieldLine::with_default_indexing(name, value));
+    let http_line = if never_index {
+        HttpFieldLine {
+            name,
+            value,
+            indexing: FieldIndexing::Never,
+        }
+    } else {
+        HttpFieldLine::with_default_indexing(name, value)
+    };
+    fields.append(http_line);
     Ok(())
 }
 
 /// The field lines of a section that is being written, borrowed from the
 /// head that it is written from.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub(super) struct Lines<'a> {
     lines: Vec<FieldLine<&'a [u8], &'a [u8]>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl<'a> Lines<'a> {
     pub(super) fn new() -> Self {
         Self::default()
@@ -251,7 +285,8 @@ impl<'a> Lines<'a> {
 
     /// Adds a pseudo-header field.
     pub(super) fn pseudo(&mut self, name: &'static [u8], value: &'a [u8]) {
-        self.lines.push(field_line(name, value));
+        self.lines
+            .push(field_line(name, value, FieldIndexing::Allow));
     }
 
     /// Adds each field of `fields`, whose names are lowercase.
@@ -259,7 +294,7 @@ impl<'a> Lines<'a> {
         self.lines.extend(
             fields
                 .iter()
-                .map(|line| field_line(line.name.as_bytes(), line.value.as_bytes())),
+                .map(|line| field_line(line.name.as_bytes(), line.value.as_bytes(), line.indexing)),
         );
     }
 
@@ -274,37 +309,44 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// The shortest line that gives a field: its index in the static table if
-/// the table has the name and the value, else a literal value after the
-/// index of the name if the table has the name, else two literals. It is
-/// never indexed by the peer (N is 0) and it has no Huffman coding.
-fn field_line<'a>(name: &'a [u8], value: &'a [u8]) -> FieldLine<&'a [u8], &'a [u8]> {
+/// The shortest line that gives a field in static mode: its index in the static
+/// table if the table has the name and the value (and `indexing` is not
+/// [`FieldIndexing::Never`]), else a literal value after the index of the name
+/// if the table has the name, else two literals.
+#[cfg(any(test, feature = "test-support"))]
+fn field_line<'a>(
+    name: &'a [u8],
+    value: &'a [u8],
+    indexing: FieldIndexing,
+) -> FieldLine<&'a [u8], &'a [u8]> {
     let mut named = None;
     for (position, (entry_name, entry_value)) in ENTRIES.iter().enumerate() {
         if *entry_name != name {
             continue;
         }
-        if *entry_value == value {
+        if indexing != FieldIndexing::Never && *entry_value == value {
             return FieldLine::Indexed {
                 index: static_index(position),
             };
         }
         named.get_or_insert(position);
     }
+    let never_index = indexing == FieldIndexing::Never;
     match named {
         Some(position) => FieldLine::LiteralWithNameReference {
-            never_index: false,
+            never_index,
             name: static_index(position),
             value: literal(value),
         },
         None => FieldLine::LiteralWithLiteralName {
-            never_index: false,
+            never_index,
             name: literal(name),
             value: literal(value),
         },
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn static_index(position: usize) -> TableIndex {
     let index = Index::try_from(position as u64).expect("the position is in the table");
     TableIndex::Static {
@@ -312,6 +354,7 @@ fn static_index(position: usize) -> TableIndex {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn literal(octets: &[u8]) -> StringLiteral<&[u8], &[u8]> {
     StringLiteral::raw(octets).expect("the length of a slice is in the prefixed integer range")
 }

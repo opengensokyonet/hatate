@@ -24,12 +24,17 @@ use common::{
     read_frame, request_of, status_of, woken,
 };
 use hatate_connection::{
-    ReadRequestStreamError,
+    Headers, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders,
     error::{ConnectionEnd, ConnectionError},
     test_support::MemoryBidirectionalStream,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
-use iku_semantics::target::RequestTarget;
+use iku_semantics::{
+    field::{FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue},
+    method::Method,
+    target::RequestTarget,
+};
+use iku_uri::{Authority, PathAndQuery, Scheme};
 use sakuya_var_int::VarInt;
 
 const DECOMPRESSION_FAILED: ErrorCode = ErrorCode::new(VarInt::from_u32(0x0200));
@@ -589,4 +594,77 @@ fn trailers_that_wait_are_woken_by_the_end_of_the_connection() {
         reading_trailers.as_mut().poll(&mut cx),
         Poll::Ready(Err(ReadRequestStreamError::ConnectionEnded { .. }))
     ));
+}
+
+#[test]
+fn two_connections_exchange_dynamic_table_entries_and_preserve_never_index() {
+    let mut pair = common::pair();
+    let client = pair.client.handle();
+    let server = pair.server.handle();
+
+    let mut received: Vec<Headers> = Vec::new();
+    let make_req = |never_val: &'static str| {
+        let mut fields = FieldSection::new();
+        fields.append(HttpFieldLine {
+            name: FieldName::from_static("user-agent").unwrap(),
+            value: FieldValue::from_static("hatate-test/1.0").unwrap(),
+            indexing: FieldIndexing::Allow,
+        });
+        fields.append(HttpFieldLine {
+            name: FieldName::from_static("x-never-header").unwrap(),
+            value: FieldValue::from_static(never_val).unwrap(),
+            indexing: FieldIndexing::Never,
+        });
+        Headers {
+            pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
+                method: Method::GET,
+                scheme: Scheme::HTTPS,
+                authority: Some(Authority::new(b"example.com").unwrap()),
+                path: PathAndQuery::from_static("/").unwrap(),
+            }),
+            fields,
+        }
+    };
+    let req1 = make_req("secret-1");
+    let req2 = make_req("secret-2");
+
+    pair.run(vec![
+        Box::pin(async {
+            for _ in 0..2 {
+                let (mut reader, mut writer) = common::accept(&server).await;
+                let head = common::read_head(&mut reader).await;
+                received.push(head);
+                assert_eq!(read_frame(&mut reader).await.unwrap(), Seen::End);
+                writer
+                    .write_headers(&common::response_headers(200, &[]))
+                    .await
+                    .unwrap();
+                writer.finish().unwrap();
+            }
+        }),
+        Box::pin(async {
+            // Exchange SETTINGS and send first request (inserts `:authority` and
+            // `user-agent` into client's encoder dynamic table).
+            let (mut reader1, mut writer1) = common::open(&client).await;
+            writer1.write_headers(&req1).await.unwrap();
+            writer1.finish().unwrap();
+            let _ = common::read_head(&mut reader1).await;
+            assert_eq!(read_frame(&mut reader1).await.unwrap(), Seen::End);
+
+            // Yield enough turns so encoder instructions and decoder
+            // InsertCountIncrement / SectionAcknowledgment round-trip.
+            for _ in 0..10 {
+                common::yield_now().await;
+            }
+
+            // Second request can now reference acknowledged dynamic entries.
+            let (mut reader2, mut writer2) = common::open(&client).await;
+            writer2.write_headers(&req2).await.unwrap();
+            writer2.finish().unwrap();
+            let _ = common::read_head(&mut reader2).await;
+            assert_eq!(read_frame(&mut reader2).await.unwrap(), Seen::End);
+        }),
+    ]);
+
+    assert_eq!(received, [req1, req2]);
 }

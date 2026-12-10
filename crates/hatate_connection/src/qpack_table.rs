@@ -4,12 +4,16 @@
 //! encoder ([RFC 9204 §4.4]), and what this endpoint's encoder has sent.
 //!
 //! The decoder reads the field sections of the peer against its table
-//! ([`QpackTables::poll_decode`]); this endpoint's encoder uses the static
-//! table only, so its state records no entry.
+//! ([`QpackTables::poll_decode`]); this endpoint's encoder encodes outgoing
+//! sections against its acknowledged dynamic table entries and emits encoder
+//! instructions for future sections ([`QpackTables::encode_headers`]).
 //!
 //! - [`decoder`]: the dynamic table of the decoder and the instructions of
 //!   the peer's encoder that change it.
-//! - [`encoder`]: what the instructions of the peer's decoder refer to.
+//! - [`encoder`]: what the instructions of the peer's decoder refer to, and
+//!   this endpoint's dynamic table entries.
+//! - [`encode_section`]: encoding outgoing field sections against the
+//!   encoder's dynamic table.
 //! - [`blocked`]: the streams whose section waits for insertions.
 //! - [`instructions`]: the instructions of the decoder that wait to be
 //!   written.
@@ -19,6 +23,7 @@
 //! [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
 mod blocked;
 mod decoder;
+mod encode_section;
 mod encoder;
 mod encoder_instructions;
 mod instructions;

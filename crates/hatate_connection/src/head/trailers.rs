@@ -1,8 +1,12 @@
 //! A trailer section: RFC 9114 §4.1, §4.3.
 
-use super::section::{Lines, MessageKind, Section, read_section_after_prefix};
+#[cfg(any(test, feature = "test-support"))]
+use super::section::Lines;
+use super::section::{MessageKind, Section, read_section_after_prefix};
 use super::{DecodeHeadError, Decoded};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+#[cfg(any(test, feature = "test-support"))]
+use bytes::BytesMut;
 use hatate_qpack::section::{DynamicTable, SectionPrefix};
 use iku_semantics::field::FieldSection;
 
@@ -38,6 +42,7 @@ pub(crate) fn decode_trailers_after_prefix(
 
 /// Writes trailers as the payload of a HEADERS frame: the fields as they
 /// are.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_trailers(fields: &FieldSection, output: &mut BytesMut) {
     let mut lines = Lines::new();
     lines.fields(fields);

@@ -1,11 +1,15 @@
 //! The head of a response: RFC 9114 §4.3.2.
 
-use super::section::{Lines, MessageKind, PseudoFields, Section, read_section_after_prefix};
+#[cfg(any(test, feature = "test-support"))]
+use super::section::Lines;
+use super::section::{MessageKind, PseudoFields, Section, read_section_after_prefix};
 use super::{
     DecodeHeadError, Decoded, InvalidStatusSnafu, MalformedMessageError, MissingStatusSnafu,
     check_content_length,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+#[cfg(any(test, feature = "test-support"))]
+use bytes::BytesMut;
 use hatate_qpack::section::{DynamicTable, SectionPrefix};
 use iku_semantics::field::FieldSection;
 use iku_semantics::head::ResponseHead;
@@ -61,6 +65,7 @@ pub(crate) fn encode_response_head(head: &ResponseHead, output: &mut BytesMut) {
 
 /// Writes the head that the status and the fields make, as
 /// [`encode_response_head`] does.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_response_headers(
     status: StatusCode,
     fields: &FieldSection,

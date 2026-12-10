@@ -12,7 +12,7 @@ use alloc::{
     vec::Vec,
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use hatate_qpack::{
     decoder_instruction::DecoderInstruction,
     encoder_instruction::{
@@ -24,6 +24,7 @@ use hatate_qpack::{
     static_table,
     string_literal::StringLiteral,
 };
+use nitori_codec::{KnownLen, Widen};
 use nitori_io::Value;
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
@@ -125,10 +126,7 @@ impl<P> EncoderTable<P> {
     }
 
     /// Total number of entries inserted by this encoder.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the dynamic encoder in stage 3b")
-    )]
+    #[cfg(test)]
     pub(crate) const fn inserted(&self) -> InsertCount {
         self.inserted
     }
@@ -136,21 +134,20 @@ impl<P> EncoderTable<P> {
     /// The Known Received Count ([RFC 9204 §2.1.4]).
     ///
     /// [RFC 9204 §2.1.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.4
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the dynamic encoder in stage 3b")
-    )]
+    #[cfg(test)]
     pub(crate) const fn known_received(&self) -> InsertCount {
         self.known_received
     }
 
     /// Active dynamic table capacity negotiated with the peer.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the dynamic encoder in stage 3b")
-    )]
+    #[cfg(test)]
     pub(crate) const fn capacity(&self) -> VarInt {
         self.capacity
+    }
+
+    /// Peer's `SETTINGS_QPACK_MAX_TABLE_CAPACITY`, once received.
+    pub(crate) const fn peer_max_capacity(&self) -> Option<VarInt> {
+        self.peer_max_capacity
     }
 
     /// Occupied bytes currently in the dynamic table.
@@ -237,10 +234,6 @@ impl<P> EncoderTable<P> {
 
     /// Searches acknowledged entries (`abs_idx < known_received`) from newest
     /// to oldest for an exact `(name, value)` match.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the dynamic encoder in stage 3b")
-    )]
     pub(crate) fn find_known_exact(&self, name: &[u8], value: &[u8]) -> Option<AbsoluteIndex> {
         self.entries
             .iter()
@@ -255,10 +248,6 @@ impl<P> EncoderTable<P> {
 
     /// Searches acknowledged entries (`abs_idx < known_received`) from newest
     /// to oldest for a matching `name`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the dynamic encoder in stage 3b")
-    )]
     pub(crate) fn find_known_name(&self, name: &[u8]) -> Option<AbsoluteIndex> {
         self.entries
             .iter()
@@ -271,13 +260,6 @@ impl<P> EncoderTable<P> {
 
     /// Returns whether any entry currently in the dynamic table (including the
     /// unacknowledged range) matches `(name, value)`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by try_insert and the dynamic encoder in stage 3b"
-        )
-    )]
     pub(crate) fn has_exact(&self, name: &[u8], value: &[u8]) -> bool {
         self.entries
             .iter()
@@ -286,13 +268,6 @@ impl<P> EncoderTable<P> {
 
     /// Searches all live entries (including unacknowledged ones) from newest to
     /// oldest for a matching `name`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by try_insert and the dynamic encoder in stage 3b"
-        )
-    )]
     pub(crate) fn find_any_name(&self, name: &[u8]) -> Option<AbsoluteIndex> {
         self.entries
             .iter()
@@ -304,10 +279,6 @@ impl<P> EncoderTable<P> {
     /// Increments the reference count of `index` while encoding a field
     /// section, preventing subsequent insertions in the same section from
     /// evicting it before the section is finalized.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the dynamic encoder in stage 3b")
-    )]
     pub(crate) fn retain_entry(&mut self, index: AbsoluteIndex) {
         let Some(entry) = self.entry_mut(index) else {
             debug_assert!(false, "retained entry {index} missing from encoder table");
@@ -331,10 +302,6 @@ impl<P> EncoderTable<P> {
 
     /// Records an unacknowledged field section on `stream` whose referenced
     /// entries have already been retained via [`retain_entry`](Self::retain_entry).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the dynamic encoder in stage 3b")
-    )]
     pub(crate) fn record_outstanding(
         &mut self,
         stream: StreamId,
@@ -372,10 +339,6 @@ impl<P: DynamicTablePolicy> EncoderTable<P> {
     ///
     /// Returns the encoded instruction octets on success; returns `None` and
     /// leaves the table completely unmodified otherwise.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the dynamic encoder in stage 3b")
-    )]
     pub(crate) fn try_insert(
         &mut self,
         name: &[u8],
@@ -457,7 +420,7 @@ impl<P: DynamicTablePolicy> EncoderTable<P> {
         name: &'a [u8],
         value: &'a [u8],
     ) -> Option<EncoderInstruction<&'a [u8], &'a [u8], ()>> {
-        let encoded_value = plain(shortest_literal::<7>(value)?);
+        let encoded_value = plain(shortest_literal::<7, _>(value)?);
         if let Some(pos) = static_table::ENTRIES.iter().position(|(n, _)| *n == name) {
             let index = static_table::Index::try_from(pos as u64).ok()?;
             return Some(EncoderInstruction::InsertWithNameReference(
@@ -486,7 +449,7 @@ impl<P: DynamicTablePolicy> EncoderTable<P> {
         }
         Some(EncoderInstruction::InsertWithLiteralName(
             InsertWithLiteralName {
-                name: plain(shortest_literal::<5>(name)?),
+                name: plain(shortest_literal::<5, _>(name)?),
                 value: encoded_value,
             },
         ))
@@ -500,8 +463,13 @@ const fn plain<V>(value: V) -> Value<V, ()> {
     }
 }
 
-fn shortest_literal<const N: u8>(octets: &[u8]) -> Option<StringLiteral<&[u8], &[u8]>> {
-    let raw = StringLiteral::raw(octets).ok();
+/// Returns the shorter of raw vs Huffman string literal encoding for `octets`
+/// at prefix width `N` (keeping raw on ties).
+pub(super) fn shortest_literal<const N: u8, B>(octets: B) -> Option<StringLiteral<B, B>>
+where
+    B: Buf + KnownLen<Length: Widen<u128>> + Clone,
+{
+    let raw = StringLiteral::raw(octets.clone()).ok();
     let huffman = StringLiteral::huffman(octets).ok();
     match (raw, huffman) {
         (Some(raw), Some(huffman)) => {

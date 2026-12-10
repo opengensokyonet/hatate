@@ -8,7 +8,8 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
-use hatate_qpack::section::SectionPrefix;
+use bytes::Bytes;
+use hatate_qpack::section::{FieldSectionPayload, SectionPrefix};
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 
 use nitori_driver::{
@@ -28,7 +29,9 @@ use crate::{
     config::{ConnectionChoices, ConnectionConfig},
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     head::{DecodeHeadError, Decoded},
+    headers::Headers,
     peer::{__nitori_CallKind_PeerStream, PeerStream},
+    policy::DynamicTablePolicy,
     qpack_table::{DecodeFailure, DecoderTable, QpackTables},
     quic::{QuicLayer, StreamId},
     request::{__nitori_CallKind_ReadRequestStart, ReadRequestStart},
@@ -480,6 +483,26 @@ impl<T: ConnectionChoices> ConnectionDriver<T> {
                 tables.cancel_stream(closing, stream);
             }
         });
+    }
+
+    /// Encodes `headers` for `stream` against the connection's QPACK encoder
+    /// table, returning `Err(end)` without touching the table if the connection
+    /// has already ended.
+    pub(crate) fn encode_headers(
+        &mut self,
+        stream: StreamId,
+        headers: &Headers,
+    ) -> Result<FieldSectionPayload<Bytes, Bytes>, ConnectionEnd>
+    where
+        T::EncoderPolicy: DynamicTablePolicy,
+    {
+        if let Some(end) = &self.end {
+            return Err(end.clone());
+        }
+        Ok(self.enter(|view| {
+            ViewField::<QpackTables<T::EncoderPolicy>>::into_field(view)
+                .encode_headers(stream, headers)
+        }))
     }
 
     fn record(&mut self, record: impl FnOnce(&mut Closing)) {

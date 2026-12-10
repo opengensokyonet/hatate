@@ -8,10 +8,22 @@ use super::{
     DecodeHeadError, MalformedMessageError, encode_request_head, encode_response_head,
     encode_trailers,
 };
-use alloc::vec;
+use crate::{Headers, PseudoHeaders, test_support::encode_headers};
+use alloc::{vec, vec::Vec};
 use bytes::{Bytes, BytesMut};
+use hatate_qpack::field_line::{FieldLine as WireFieldLine, TableIndex};
+use hatate_qpack::integer::PrefixedField;
+use hatate_qpack::section::{
+    EmptyTable, FieldSectionPayload, SectionPrefix, SectionStatus, read_section,
+};
+use hatate_qpack::static_table::Index;
+use hatate_qpack::string_literal::StringLiteral;
 use hatate_wire::error_code::ErrorCodeOf;
 use hatate_wire_qpack::QpackErrorCode;
+use iku_semantics::field::{
+    FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue,
+};
+use nitori_codec::host::EncodeHostExt as _;
 
 const LIMIT: usize = 16384;
 
@@ -215,4 +227,134 @@ fn the_three_kinds_of_section_are_read_back_as_they_were_written() {
         decode_trailers(output.split().freeze(), LIMIT).unwrap(),
         trailers
     );
+}
+
+#[test]
+fn field_indexing_is_backfilled_from_wire_never_index_and_sensitive_defaults() {
+    // 1. Non-sensitive name with literal name N=1 -> Never.
+    // 2. Non-sensitive static name (content-type, static 44) with N=1 -> Never.
+    // 3. Non-sensitive name with literal name N=0 -> Allow.
+    // 4. Static indexed non-sensitive entry (accept-encoding: gzip, deflate, br, static 31) -> Allow.
+    // 5. Sensitive name (cookie, static 5) with N=0 -> Never.
+    // 6. Sensitive name (authorization) with literal name N=0 -> Never.
+    let lines: [WireFieldLine<&[u8], &[u8]>; 6] = [
+        WireFieldLine::LiteralWithLiteralName {
+            never_index: true,
+            name: StringLiteral::raw(&b"x-secret"[..]).unwrap(),
+            value: StringLiteral::raw(&b"v1"[..]).unwrap(),
+        },
+        WireFieldLine::LiteralWithNameReference {
+            never_index: true,
+            name: TableIndex::Static {
+                index: PrefixedField::shortest(Index::try_from(44).unwrap()),
+            },
+            value: StringLiteral::raw(&b"text/plain"[..]).unwrap(),
+        },
+        WireFieldLine::LiteralWithLiteralName {
+            never_index: false,
+            name: StringLiteral::raw(&b"x-plain"[..]).unwrap(),
+            value: StringLiteral::raw(&b"v2"[..]).unwrap(),
+        },
+        WireFieldLine::Indexed {
+            index: TableIndex::Static {
+                index: PrefixedField::shortest(Index::try_from(31).unwrap()),
+            },
+        },
+        WireFieldLine::LiteralWithNameReference {
+            never_index: false,
+            name: TableIndex::Static {
+                index: PrefixedField::shortest(Index::try_from(5).unwrap()),
+            },
+            value: StringLiteral::raw(&b"a=1"[..]).unwrap(),
+        },
+        WireFieldLine::LiteralWithLiteralName {
+            never_index: false,
+            name: StringLiteral::raw(&b"authorization"[..]).unwrap(),
+            value: StringLiteral::raw(&b"Bearer tok"[..]).unwrap(),
+        },
+    ];
+    let payload = FieldSectionPayload::new(SectionPrefix::default(), lines).unwrap();
+    let mut wire = BytesMut::new();
+    wire.sync_encode_unpin(payload).unwrap();
+
+    let decoded = decode_trailers(wire.freeze(), LIMIT).unwrap();
+    let indexings: Vec<_> = decoded.iter().map(|line| line.indexing).collect();
+    assert_eq!(
+        indexings,
+        [
+            FieldIndexing::Never,
+            FieldIndexing::Never,
+            FieldIndexing::Allow,
+            FieldIndexing::Allow,
+            FieldIndexing::Never,
+            FieldIndexing::Never,
+        ]
+    );
+}
+
+#[test]
+fn static_encoding_preserves_never_index_without_full_static_indexing() {
+    let mut section = FieldSection::new();
+    // Static exact match exists (content-length: 0 is static 4), yet Never must
+    // emit a literal with name reference and N=1, not an Indexed line.
+    section.append(HttpFieldLine {
+        name: FieldName::CONTENT_LENGTH,
+        value: FieldValue::from_static("0").unwrap(),
+        indexing: FieldIndexing::Never,
+    });
+    // Non-static name with Never.
+    section.append(HttpFieldLine {
+        name: FieldName::from_static("x-never").unwrap(),
+        value: FieldValue::from_static("secret").unwrap(),
+        indexing: FieldIndexing::Never,
+    });
+    // Normal Allow entry.
+    section.append(HttpFieldLine::with_default_indexing(
+        FieldName::from_static("x-allow").unwrap(),
+        FieldValue::from_static("public").unwrap(),
+    ));
+
+    let headers = Headers {
+        pseudo: PseudoHeaders::Trailers,
+        fields: section.clone(),
+    };
+    let mut out = BytesMut::new();
+    encode_headers(&headers, &mut out);
+    let wire = out.freeze();
+
+    // Verify wire representations directly.
+    let mut rest = wire.clone();
+    let prefix = super::section::read_prefix(&mut rest).unwrap();
+    let SectionStatus::Ready(qpack_section) =
+        read_section::<_, Vec<u8>, _>(prefix, rest, &EmptyTable, LIMIT, LIMIT).unwrap()
+    else {
+        panic!("empty table cannot block");
+    };
+    let wire_fields: Vec<_> = qpack_section.fields.map(|r| r.unwrap()).collect();
+    assert!(matches!(
+        wire_fields[0].line,
+        WireFieldLine::LiteralWithNameReference {
+            never_index: true,
+            name: TableIndex::Static { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        wire_fields[1].line,
+        WireFieldLine::LiteralWithLiteralName {
+            never_index: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        wire_fields[2].line,
+        WireFieldLine::LiteralWithLiteralName {
+            never_index: false,
+            ..
+        }
+    ));
+
+    // Round-trip preserves FieldIndexing::Never.
+    let decoded = decode_trailers(wire, LIMIT).unwrap();
+    assert_eq!(decoded, section);
 }
