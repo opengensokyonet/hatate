@@ -123,7 +123,7 @@ impl QpackTables {
         instruction: EncoderInstruction<EntryBytes, Vec<u8>, M>,
     ) -> Result<(), EncoderInstructionError> {
         self.decoder.apply(instruction)?;
-        self.blocked.wake_ready(self.decoder.total_inserts());
+        self.blocked.wake_ready(self.decoder.total_inserts().get());
         self.instructions.wake();
         Ok(())
     }
@@ -210,7 +210,7 @@ impl QpackTables {
                 required_insert_count,
             }) => match self
                 .blocked
-                .block(stream, required_insert_count, cx.waker())
+                .block(stream, required_insert_count.get(), cx.waker())
             {
                 Ok(()) => Poll::Pending,
                 Err(TooManyBlockedStreamsError { maximum }) => {
@@ -260,7 +260,7 @@ impl QpackTables {
     /// [`finish_instruction_write`](Self::finish_instruction_write): the
     /// instructions queued meanwhile are limited.
     pub(crate) fn poll_instruction_octets(&mut self, cx: &Context<'_>) -> Poll<Vec<u8>> {
-        let inserted = self.decoder.total_inserts();
+        let inserted = self.decoder.total_inserts().get();
         self.instructions.poll_octets(cx, inserted)
     }
 
@@ -384,7 +384,7 @@ mod tests {
             |_| -> Result<Decoded<()>, _> {
                 Err(DecodeHeadError::Prefix {
                     source: hatate_qpack::section::PrefixError::ImpossibleInsertCount {
-                        encoded_insert_count: 1,
+                        encoded_insert_count: PrefixedInt::from(1u8),
                     },
                 })
             },

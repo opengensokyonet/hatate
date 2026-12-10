@@ -225,9 +225,7 @@ const fn plain<V>(value: V) -> Value<V, ()> {
 
 /// `stream` as the instructions carry it.
 fn instruction_stream(stream: StreamId) -> InstructionStreamId {
-    // invariant: a stream identifier of QUIC is below 2^62, as the
-    // identifiers of the instructions are.
-    InstructionStreamId::try_from(stream.get().get()).expect("a stream identifier is below 2^62")
+    InstructionStreamId::new(stream.get())
 }
 
 /// Writes the instructions one after the other.

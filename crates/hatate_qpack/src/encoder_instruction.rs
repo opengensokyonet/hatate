@@ -29,6 +29,7 @@
 //! use hatate_qpack::string_literal::JoinedBytes;
 //! use nitori_call::{ReceiverAccess, call};
 //! use nitori_io::{Read, ReadChunk, Write};
+//! use sakuya_var_int::VarInt;
 //!
 //! #[call(sync)]
 //! async fn relay<F, G>(
@@ -40,7 +41,7 @@
 //!     <F as Read>::Error: Debug,
 //!     <G as Write<()>>::Error: Debug,
 //! {
-//!     let limits = EncoderStreamLimits::for_table_capacity(220);
+//!     let limits = EncoderStreamLimits::for_table_capacity(VarInt::from_u32(220));
 //!     let mut reader = EncoderStream::new(input, limits);
 //!     let mut writer = EncoderStream::new(output, limits);
 //!     while let Some(instruction) = reader
@@ -78,6 +79,7 @@ pub use stream::{
 
 use crate::{instruction::InstructionProgress, integer};
 use bytes::Bytes;
+use sakuya_var_int::VarInt;
 
 /// One encoder instruction (RFC 9204 §4.3). Its fields carry metadata
 /// when read and provide write options when written.
@@ -171,8 +173,8 @@ impl EncoderStreamLimits {
     /// Huffman literals, where each decoded octet takes at most 30 bits (RFC
     /// 7541 Appendix B) and each literal fills its last octet. It saturates
     /// at `usize::MAX`. The other instructions take one integer.
-    pub const fn for_table_capacity(capacity: u64) -> Self {
-        let room = capacity.saturating_sub(Self::ENTRY_OVERHEAD);
+    pub const fn for_table_capacity(capacity: VarInt) -> Self {
+        let room = capacity.get().saturating_sub(Self::ENTRY_OVERHEAD);
         let max_decoded_len = if room > usize::MAX as u64 {
             usize::MAX
         } else {
@@ -204,7 +206,7 @@ impl EncoderStreamLimits {
 /// whose name and value are both empty, is.
 impl Default for EncoderStreamLimits {
     fn default() -> Self {
-        Self::for_table_capacity(0)
+        Self::for_table_capacity(VarInt::ZERO)
     }
 }
 

@@ -7,7 +7,7 @@ use core::future::poll_fn;
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use iku_semantics::{
     connection::remove_connection_specific,
-    field::{FieldName, FieldSection, FieldValue},
+    field::{FieldLine, FieldName, FieldSection},
     head::RequestHead,
     target::RequestTarget,
     te::has_member_other_than_trailers,
@@ -36,14 +36,18 @@ use crate::{
 /// [RFC 9110 §7.6.1]: https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1
 /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
 pub(crate) fn remove_what_http3_does_not_carry(fields: &mut FieldSection, keep_te_trailers: bool) {
-    let te: Vec<FieldValue> = if keep_te_trailers && !has_member_other_than_trailers(fields) {
-        fields.get_all(&FieldName::TE).cloned().collect()
+    let te: Vec<FieldLine> = if keep_te_trailers && !has_member_other_than_trailers(fields) {
+        fields
+            .iter()
+            .filter(|line| line.name == FieldName::TE)
+            .cloned()
+            .collect()
     } else {
         Vec::new()
     };
     remove_connection_specific(fields);
-    for value in te {
-        fields.append(FieldName::TE, value);
+    for line in te {
+        fields.append(line);
     }
 }
 

@@ -1,25 +1,86 @@
-use super::{DynamicReferenceError, SectionPrefix};
-use crate::InsufficientCapacityError;
-use crate::field_line::{self, FieldLine, LineBuf, Part, Prepared, TableIndex};
-use bytes::{Buf, BufMut};
+use super::SectionPrefix;
+use crate::field_line::{self, FieldLine, Prepared};
+use alloc::vec::Vec;
+use bytes::{Buf, Bytes};
+use core::fmt;
+use nitori_call::ReceiverAccess;
+use nitori_codec::{EncodeInto, EncodeOn, EncodedLen, KnownLen};
+use nitori_io::{
+    Combine, Write,
+    calls::{WriteAllError, WriteAllExt as _},
+};
 use snafu::{ResultExt, Snafu};
 
-/// A static-mode field section could not be encoded.
-#[derive(Debug, Snafu)]
-pub enum WriteError {
-    /// The prefix needs a dynamic table: a nonzero Encoded Insert Count or
-    /// a set sign bit.
-    #[snafu(display("field section prefix refers to the dynamic table"))]
-    DynamicPrefix,
-    /// A field uses a relative or post-Base index.
-    #[snafu(display("dynamic reference in field {index}"))]
-    DynamicReference {
-        /// Zero-based position in the input.
-        index: usize,
-        /// Where the reference occurred.
-        source: DynamicReferenceError,
-    },
-    /// Could not prepare the selected representation of a field.
+/// A prepared QPACK field section payload ready to be encoded via
+/// `nitori_codec`.
+///
+/// [`FieldSectionPayload::new`] validates and measures `prefix` and every line
+/// upfront, including dynamic table references and nonzero or negative
+/// prefixes, and implements [`KnownLen`], [`EncodedLen`], and [`EncodeOn`].
+pub struct FieldSectionPayload<S = Bytes, H = Bytes> {
+    prefix: SectionPrefix,
+    lines: Vec<Prepared<S, H>>,
+    wire_len: u64,
+}
+
+impl<S, H> FieldSectionPayload<S, H> {
+    /// Validates and measures `prefix` and `lines`, returning a payload whose
+    /// encoded wire length is known upfront.
+    ///
+    /// Dynamic table references (`Relative` / `PostBase`) and nonzero or
+    /// negative section prefixes are permitted.
+    ///
+    /// # Errors
+    ///
+    /// [`FieldSectionPayloadError`] if preparing a line fails or the total wire
+    /// length exceeds `u64::MAX`.
+    pub fn new<I>(prefix: SectionPrefix, lines: I) -> Result<Self, FieldSectionPayloadError>
+    where
+        S: Buf,
+        H: Buf,
+        I: IntoIterator<Item = FieldLine<S, H>>,
+    {
+        let mut wire_len = prefix.known_len();
+        let iter = lines.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut prepared = Vec::with_capacity(lower);
+        for (index, line) in iter.enumerate() {
+            let field =
+                Prepared::new(line).context(field_section_payload_error::LineSnafu { index })?;
+            wire_len = u64::try_from(field.len)
+                .ok()
+                .and_then(|len| wire_len.checked_add(len))
+                .ok_or(FieldSectionPayloadError::TooLong)?;
+            prepared.push(field);
+        }
+        Ok(Self {
+            prefix,
+            lines: prepared,
+            wire_len,
+        })
+    }
+
+    /// The section prefix.
+    pub const fn prefix(&self) -> SectionPrefix {
+        self.prefix
+    }
+}
+
+impl<S, H> fmt::Debug for FieldSectionPayload<S, H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FieldSectionPayload")
+            .field("prefix", &self.prefix)
+            .field("line_count", &self.lines.len())
+            .field("wire_len", &self.wire_len)
+            .finish()
+    }
+}
+
+/// Preparing a [`FieldSectionPayload`] failed.
+#[derive(Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum FieldSectionPayloadError {
+    /// Could not prepare the selected representation of a field line.
     #[snafu(display("could not encode field {index}"))]
     Line {
         /// Zero-based position in the input.
@@ -27,172 +88,69 @@ pub enum WriteError {
         /// The field encoding failure.
         source: field_line::WriteError,
     },
-    /// Walked a second time to be written, `lines` gave at `index` a line
-    /// that no longer passes the checks or the length measured, or ended
-    /// there before the length measured: a clone of the iterator did not
-    /// give the same lines, or a literal's octets changed. The destination
-    /// holds the prefix and the lines before `index`.
-    #[snafu(display("field {index} changed between checking and writing"))]
-    LineChanged {
-        /// Zero-based position in the input.
-        index: usize,
-    },
-    /// The complete representation would not fit.
-    #[snafu(transparent)]
-    InsufficientCapacity {
-        /// Required wire length and available destination space.
-        source: InsufficientCapacityError,
-    },
+    /// The total encoded wire length exceeds `u64::MAX`.
+    #[snafu(display("encoded field section exceeds u64::MAX octets"))]
+    TooLong,
 }
 
-/// Write `prefix` followed by the caller's selected representations in
-/// order, each with the encoding details it carries. Validation and sizing
-/// of the prefix and all fields take place before the first write: a clone
-/// of `lines` is walked to check and measure the lines, and then `lines`
-/// itself to write them. Each walk consumes the lines it yields, so the
-/// iterator chooses what a walk costs: `Bytes` lines cloned
-/// (`lines.iter().cloned()`), or lines whose literals are borrowed
-/// (`lines.iter().map(FieldLine::from)`, from `&FieldLine`). On error the destination is unchanged, except
-/// after [`WriteError::LineChanged`].
-pub fn write_static_section<S, H, I>(
-    dst: &mut impl BufMut,
-    prefix: &SectionPrefix,
-    lines: I,
-) -> Result<(), WriteError>
+impl<S, H> KnownLen for FieldSectionPayload<S, H> {
+    fn known_len(&self) -> u64 {
+        self.wire_len
+    }
+}
+
+impl<S, H> EncodedLen for FieldSectionPayload<S, H> {
+    type Length = u64;
+    type LengthError = !;
+
+    async fn encoded_len(&mut self) -> Result<u64, !> {
+        Ok(self.wire_len)
+    }
+}
+
+impl<Sink, S, H> EncodeOn<Sink> for FieldSectionPayload<S, H>
 where
+    Sink: ReceiverAccess<Family: Write<(), Report: Combine>>,
     S: Buf,
     H: Buf,
-    I: IntoIterator<Item = FieldLine<S, H>>,
-    I::IntoIter: Clone,
 {
-    if prefix.encoded_insert_count().value().get() != 0 || prefix.is_negative() {
-        return Err(WriteError::DynamicPrefix);
-    }
-    // The sign bit is clear here.
-    let head = Prepared::<S, H>::from_parts(
-        Part::integer::<8, _>(0, prefix.encoded_insert_count())
-            .expect("the prefix checked its encoded insert count"),
-        Part::integer::<7, _>(0, prefix.delta_base()).expect("the prefix checked its delta base"),
-    );
-    let lines = lines.into_iter();
-    let mut required = head.len;
-    for (index, line) in lines.clone().enumerate() {
-        if let Some(source) = dynamic_reference(&line) {
-            return Err(WriteError::DynamicReference { index, source });
+    type Output = <Sink::Family as Write<()>>::Report;
+    type Error = EncodeFieldSectionError<<Sink::Family as Write<()>>::Error>;
+
+    async fn encode_on(self, sink: &mut Sink) -> Result<Self::Output, Self::Error> {
+        let mut report = self
+            .prefix
+            .encode_into(&mut *sink)
+            .await
+            .context(encode_field_section_error::PrefixSnafu)?;
+        for (index, field) in self.lines.into_iter().enumerate() {
+            let line_report = sink
+                .write_all(field.buf, ())
+                .await
+                .context(encode_field_section_error::LineSnafu { index })?;
+            report = report.combine(line_report);
         }
-        let field = Prepared::new(line).context(LineSnafu { index })?;
-        // Each line's length is below 2^66 octets, and there can be fewer
-        // than 2^64 lines, so the total fits a u128.
-        required += field.len;
-    }
-    InsufficientCapacityError::check(required, dst.remaining_mut())?;
-    // The check bounds the total by the destination's usize capacity. The
-    // section goes in one `put`: a segmented destination may report a more
-    // conservative capacity after its cursor moves.
-    let mut section = Rewalk::new(head.buf, lines, required as usize);
-    dst.put(&mut section);
-    let more = section.lines.next().is_some();
-    match section.changed {
-        Some(index) => Err(WriteError::LineChanged { index }),
-        None if more => Err(WriteError::LineChanged {
-            index: section.index,
-        }),
-        None => Ok(()),
+        Ok(report)
     }
 }
 
-/// The prefix and the lines of a section walked a second time, as one buffer
-/// of the length the first walk measured. A line that no longer passes the
-/// checks or fits what is left of that length, or an end of the lines before
-/// it, ends the buffer there and is recorded in `changed`.
-struct Rewalk<I, S, H> {
-    lines: I,
-    /// The position of the next line.
-    index: usize,
-    current: Option<LineBuf<S, H>>,
-    remaining: usize,
-    changed: Option<usize>,
-}
-
-impl<I: Iterator<Item = FieldLine<S, H>>, S: Buf, H: Buf> Rewalk<I, S, H> {
-    fn new(head: LineBuf<S, H>, lines: I, remaining: usize) -> Self {
-        let mut section = Self {
-            lines,
-            index: 0,
-            current: Some(head),
-            remaining,
-            changed: None,
-        };
-        section.settle();
-        section
-    }
-
-    // Keep a current buffer with octets left while octets remain.
-    fn settle(&mut self) {
-        while self.remaining > 0 && !self.current.as_ref().is_some_and(Buf::has_remaining) {
-            let field = self
-                .lines
-                .next()
-                .filter(|line| dynamic_reference(line).is_none())
-                .and_then(|line| Prepared::new(line).ok())
-                .filter(|field| field.len <= self.remaining as u128);
-            match field {
-                Some(field) => {
-                    self.current = Some(field.buf);
-                    self.index += 1;
-                }
-                None => {
-                    self.changed = Some(self.index);
-                    self.current = None;
-                    self.remaining = 0;
-                }
-            }
-        }
-    }
-}
-
-impl<I: Iterator<Item = FieldLine<S, H>>, S: Buf, H: Buf> Buf for Rewalk<I, S, H> {
-    fn remaining(&self) -> usize {
-        self.remaining
-    }
-
-    fn chunk(&self) -> &[u8] {
-        match &self.current {
-            Some(current) => current.chunk(),
-            None => &[],
-        }
-    }
-
-    fn advance(&mut self, mut count: usize) {
-        // invariant: only this module's `put` advances it, by at most a
-        // chunk it gave.
-        assert!(
-            count <= self.remaining,
-            "advance past the end of the section"
-        );
-        while count > 0 {
-            let Some(current) = self.current.as_mut() else {
-                break;
-            };
-            let step = count.min(current.remaining());
-            current.advance(step);
-            count -= step;
-            self.remaining -= step;
-            self.settle();
-        }
-    }
-}
-
-/// Where `line` refers to the dynamic table, if it does.
-fn dynamic_reference<S, H>(line: &FieldLine<S, H>) -> Option<DynamicReferenceError> {
-    match line {
-        FieldLine::Indexed {
-            index: TableIndex::Relative { .. } | TableIndex::PostBase { .. },
-        } => Some(DynamicReferenceError::Field),
-        FieldLine::LiteralWithNameReference {
-            name: TableIndex::Relative { .. } | TableIndex::PostBase { .. },
-            ..
-        } => Some(DynamicReferenceError::Name),
-        _ => None,
-    }
+/// Failures of writing a [`FieldSectionPayload`] into a sink whose failures are
+/// `W`; bytes accepted before the failure stay written.
+#[derive(Debug, Snafu)]
+#[snafu(module)]
+pub enum EncodeFieldSectionError<W> {
+    /// The field section prefix could not be written.
+    #[snafu(display("could not write field section prefix"))]
+    Prefix {
+        /// The failure of writing the prefix.
+        source: WriteAllError<W>,
+    },
+    /// A field line could not be written.
+    #[snafu(display("could not write field line {index}"))]
+    Line {
+        /// Zero-based position of the field line in the section.
+        index: usize,
+        /// The failure of writing the line.
+        source: WriteAllError<W>,
+    },
 }

@@ -187,13 +187,13 @@ pub const CONTROL_WITH_SETTINGS: [u8; 3] = [0x00, 0x04, 0x00];
 
 /// A field section of the fields given, in order.
 pub fn fields(list: &[(&'static str, &'static str)]) -> iku_semantics::field::FieldSection {
-    use iku_semantics::field::{FieldName, FieldSection, FieldValue};
+    use iku_semantics::field::{FieldLine, FieldName, FieldSection, FieldValue};
     let mut section = FieldSection::new();
     for &(name, value) in list {
-        section.append(
+        section.append(FieldLine::with_default_indexing(
             FieldName::from_static(name).unwrap(),
             FieldValue::from_static(value).unwrap(),
-        );
+        ));
     }
     section
 }

@@ -17,6 +17,7 @@ use hatate_qpack::{
     },
     integer::{PrefixedField, PrefixedInt},
 };
+use sakuya_var_int::VarInt;
 
 fn run<T>(future: impl core::future::Future<Output = T>) -> T {
     nitori_call::__private::run_sync(future)
@@ -42,7 +43,7 @@ fn a_table_capacity_gives_the_decoded_and_wire_limits_of_one_insertion() {
         (1000, 968, TWO_INTEGERS + 3630 + 1),
         (4096, 4064, TWO_INTEGERS + 15240 + 1),
     ] {
-        let limits = EncoderStreamLimits::for_table_capacity(capacity);
+        let limits = EncoderStreamLimits::for_table_capacity(VarInt::from_u32(capacity));
         assert_eq!(limits.max_decoded_len, decoded, "capacity {capacity}");
         assert_eq!(limits.max_wire_len, wire, "capacity {capacity}");
     }
@@ -52,9 +53,9 @@ fn a_table_capacity_gives_the_decoded_and_wire_limits_of_one_insertion() {
 fn the_wire_limit_holds_the_longest_insertion_of_a_capacity() {
     // Every capacity up to a few thousand, against the exact ceiling in
     // wider integers.
-    for capacity in 0..4200u64 {
-        let limits = EncoderStreamLimits::for_table_capacity(capacity);
-        let decoded = u128::from(capacity.saturating_sub(32));
+    for capacity in 0..4200u32 {
+        let limits = EncoderStreamLimits::for_table_capacity(VarInt::from_u32(capacity));
+        let decoded = u128::from(u64::from(capacity).saturating_sub(32));
         assert_eq!(limits.max_decoded_len as u128, decoded);
         let literals = if decoded == 0 {
             0
@@ -67,13 +68,15 @@ fn the_wire_limit_holds_the_longest_insertion_of_a_capacity() {
 
 #[test]
 fn huge_capacities_saturate() {
-    let huge = EncoderStreamLimits::for_table_capacity(u64::MAX);
-    assert_eq!(
-        huge.max_decoded_len,
-        usize::try_from(u64::MAX - 32).unwrap_or(usize::MAX)
-    );
-    assert_eq!(huge.max_wire_len, usize::MAX);
-    let edge = EncoderStreamLimits::for_table_capacity(u64::from(u32::MAX));
+    let huge = EncoderStreamLimits::for_table_capacity(VarInt::MAX);
+    let expected_decoded = usize::try_from(VarInt::MAX.get() - 32).unwrap_or(usize::MAX);
+    assert_eq!(huge.max_decoded_len, expected_decoded);
+    let expected_wire = usize::try_from(
+        u128::from(TWO_INTEGERS as u64) + (u128::from(VarInt::MAX.get() - 32) * 30).div_ceil(8) + 1,
+    )
+    .unwrap_or(usize::MAX);
+    assert_eq!(huge.max_wire_len, expected_wire);
+    let edge = EncoderStreamLimits::for_table_capacity(VarInt::from_u32(u32::MAX));
     assert_eq!(
         edge.max_decoded_len,
         usize::try_from(u64::from(u32::MAX) - 32).unwrap_or(usize::MAX)
@@ -93,7 +96,7 @@ fn the_defaults_are_those_of_a_table_of_capacity_0() {
     );
     assert_eq!(
         EncoderStreamLimits::default(),
-        EncoderStreamLimits::for_table_capacity(0)
+        EncoderStreamLimits::for_table_capacity(VarInt::ZERO)
     );
     // One prefixed integer takes at most 11 octets.
     assert_eq!(
@@ -274,7 +277,7 @@ fn the_wire_limit_of_a_capacity_admits_an_insertion_at_the_longest_huffman_wire(
     wire.push(0x80 | 12); // Huffman value, length 12
     wire.extend(&value_octets);
     // A capacity that leaves four decoded octets.
-    let limits = EncoderStreamLimits::for_table_capacity(36);
+    let limits = EncoderStreamLimits::for_table_capacity(VarInt::from_u32(36));
     assert_eq!(limits.max_decoded_len, 4);
     assert!(wire.len() <= limits.max_wire_len);
     // The two payloads are longer than one literal of four octets would be.
@@ -301,13 +304,18 @@ fn a_writer_checks_the_limits_of_a_capacity_before_writing() {
     };
     assert_eq!((insertion().wire_len(), insertion().decoded_len()), (18, 4));
     let mut output = Vec::new();
-    let mut stream = EncoderStream::new(&mut output, EncoderStreamLimits::for_table_capacity(35));
+    let mut stream = EncoderStream::new(
+        &mut output,
+        EncoderStreamLimits::for_table_capacity(VarInt::from_u32(35)),
+    );
     assert!(matches!(
         run(stream.write_instruction(insertion())),
         Err(EncodeEncoderInstructionError::DecodedLength { source })
             if source.length() == 4 && source.remaining() == 3
     ));
-    stream.set_limits(EncoderStreamLimits::for_table_capacity(36));
+    stream.set_limits(EncoderStreamLimits::for_table_capacity(VarInt::from_u32(
+        36,
+    )));
     run(stream.write_instruction(insertion())).unwrap();
     let mut expected = vec![0x64];
     expected.extend(coded(1));

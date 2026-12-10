@@ -29,7 +29,7 @@ fn fields(lines: &[(&'static str, &'static str)]) -> FieldSection {
     lines
         .iter()
         .map(|&(name, value)| {
-            (
+            iku_semantics::field::FieldLine::with_default_indexing(
                 FieldName::from_static(name).unwrap(),
                 FieldValue::from_static(value).unwrap(),
             )
@@ -297,7 +297,7 @@ fn the_fields_after_the_pseudo_header_fields_are_kept_in_order() {
     let names: Vec<_> = headers
         .fields
         .iter()
-        .map(|(name, _)| alloc::string::ToString::to_string(name))
+        .map(|line| alloc::string::ToString::to_string(&line.name))
         .collect();
     assert_eq!(names, ["b", "a", "b"]);
 }
@@ -306,7 +306,7 @@ fn names(headers: &Headers) -> Vec<Vec<u8>> {
     headers
         .fields
         .iter()
-        .map(|(name, _)| name.as_bytes().to_vec())
+        .map(|line| line.name.as_bytes().to_vec())
         .collect()
 }
 
@@ -318,10 +318,11 @@ fn request_head_with(
 ) -> RequestHead {
     let mut head = request_head(lines);
     for &(name, value) in extra {
-        head.fields_mut().append(
-            FieldName::from_static(name).unwrap(),
-            FieldValue::from_static(value).unwrap(),
-        );
+        head.fields_mut()
+            .append(iku_semantics::field::FieldLine::with_default_indexing(
+                FieldName::from_static(name).unwrap(),
+                FieldValue::from_static(value).unwrap(),
+            ));
     }
     head
 }

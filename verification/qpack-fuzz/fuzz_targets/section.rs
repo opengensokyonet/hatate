@@ -17,14 +17,19 @@
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::{
     field_line::{FieldLine, TableIndex, read_field_line},
-    integer,
+    integer::{self, PrefixedInt},
     section::{
-        DecodeSectionPrefixError, DynamicEntry, DynamicTable, EmptyTable, Fields, PrefixError,
-        Section, SectionPrefix, SectionStatus, read_section, write_static_section,
+        AbsoluteIndex, DecodeSectionPrefixError, DynamicEntry, DynamicTable, EmptyTable,
+        FieldSectionPayload, Fields, InsertCount, PrefixError, Section, SectionPrefix,
+        SectionStatus, read_section,
     },
 };
 use libfuzzer_sys::fuzz_target;
-use nitori_codec::host::DecodeHostExt as _;
+use nitori_codec::{
+    KnownLen as _,
+    host::{DecodeHostExt as _, EncodeHostExt as _},
+};
+use sakuya_var_int::VarInt;
 
 type Line<'a> = FieldLine<&'a [u8], BytesMut>;
 
@@ -74,16 +79,16 @@ impl Table {
 impl DynamicTable for Table {
     type Bytes = Bytes;
 
-    fn max_capacity(&self) -> u64 {
-        self.max_capacity
+    fn max_capacity(&self) -> VarInt {
+        VarInt::try_from(self.max_capacity).unwrap_or(VarInt::MAX)
     }
 
-    fn total_inserts(&self) -> u64 {
-        self.total()
+    fn total_inserts(&self) -> InsertCount {
+        InsertCount::new(self.total())
     }
 
-    fn entry(&self, absolute_index: u64) -> Option<DynamicEntry<Bytes>> {
-        let (name, value) = self.lookup(absolute_index)?;
+    fn entry(&self, absolute_index: AbsoluteIndex) -> Option<DynamicEntry<Bytes>> {
+        let (name, value) = self.lookup(absolute_index.get())?;
         Some(DynamicEntry {
             name: Bytes::copy_from_slice(name),
             value: Bytes::copy_from_slice(value),
@@ -285,7 +290,7 @@ fn check(table: &Table, literal: usize, total: usize, wire: &[u8]) {
     let Some(required) = expected_required(encoded, table) else {
         assert!(matches!(
             result,
-            Err(Failure::Prefix(PrefixError::ImpossibleInsertCount { encoded_insert_count })) if encoded_insert_count == encoded
+            Err(Failure::Prefix(PrefixError::ImpossibleInsertCount { encoded_insert_count })) if encoded_insert_count == PrefixedInt::from(encoded)
         ));
         return;
     };
@@ -313,7 +318,7 @@ fn check(table: &Table, literal: usize, total: usize, wire: &[u8]) {
             required_insert_count,
         } => {
             assert!(required > table.total());
-            assert_eq!(required_insert_count, required);
+            assert_eq!(required_insert_count, InsertCount::new(required));
             return;
         }
         SectionStatus::Ready(section) => section,
@@ -321,7 +326,7 @@ fn check(table: &Table, literal: usize, total: usize, wire: &[u8]) {
     assert!(required <= table.total());
     assert_eq!(
         (section.required_insert_count, section.base),
-        (required, base)
+        (InsertCount::new(required), InsertCount::new(base))
     );
     let context = Context {
         table,
@@ -413,7 +418,10 @@ fn empty_mode(literal: usize, total: usize, body: &[u8]) {
         assert!(fields.next().is_none());
         if complete {
             let mut written = Vec::new();
-            write_static_section(&mut written, &prefix, lines).unwrap();
+            let payload = FieldSectionPayload::new(prefix, lines).unwrap();
+            let expected_len = payload.known_len();
+            written.sync_encode_unpin(payload).unwrap();
+            assert_eq!(written.len() as u64, expected_len);
             assert_eq!(written, body);
         }
     }
@@ -432,7 +440,10 @@ fn empty_mode(literal: usize, total: usize, body: &[u8]) {
         panic!("the empty table blocked a section");
     };
     assert_eq!(prefix, SectionPrefix::default());
-    assert_eq!((required_insert_count, base), (0, 0));
+    assert_eq!(
+        (required_insert_count, base),
+        (InsertCount::ZERO, InsertCount::ZERO)
+    );
     // The independent table is the empty one.
     let context = Context {
         table: &empty,
@@ -445,26 +456,29 @@ fn empty_mode(literal: usize, total: usize, body: &[u8]) {
         .iter()
         .any(|line| context.resolve(line).is_none())
     {
-        // The writer takes no dynamic reference.
-        let mut dst = vec![0x77];
-        assert!(write_static_section(&mut dst, &prefix, walked.rows.clone()).is_err());
-        assert_eq!(dst, [0x77]);
+        let payload = FieldSectionPayload::new(prefix, walked.rows).unwrap();
+        let expected_len = payload.known_len();
+        let mut out = Vec::new();
+        out.sync_encode_unpin(payload).unwrap();
+        assert_eq!(out.len() as u64, expected_len);
         return;
     }
     // The accepted rows came from the start of `body`.
     let reference = &wire[..2 + walked.accepted];
     let mut dst = vec![0xaa; reference.len() - 1];
+    let short_payload =
+        FieldSectionPayload::new(prefix, walked.rows.iter().map(FieldLine::from)).unwrap();
     assert!(
-        write_static_section(
-            &mut dst.as_mut_slice(),
-            &prefix,
-            walked.rows.iter().map(FieldLine::from)
-        )
-        .is_err()
+        (&mut dst.as_mut_slice())
+            .sync_encode_unpin(short_payload)
+            .is_err()
     );
-    assert!(dst.iter().all(|b| *b == 0xaa));
+    assert_eq!(dst, &reference[..reference.len() - 1]);
     let mut exact = vec![0; reference.len()];
-    write_static_section(&mut exact.as_mut_slice(), &prefix, walked.rows).unwrap();
+    let exact_payload = FieldSectionPayload::new(prefix, walked.rows).unwrap();
+    (&mut exact.as_mut_slice())
+        .sync_encode_unpin(exact_payload)
+        .unwrap();
     assert_eq!(exact, reference);
 }
 

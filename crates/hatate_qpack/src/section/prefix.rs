@@ -2,12 +2,17 @@
 //! and the sign bit with Delta Base, and the Required Insert Count and Base
 //! that they stand for.
 
-use super::DynamicTable;
-use crate::integer::{self, PaddingError, PrefixedField};
+use super::{DynamicTable, InsertCount};
+use crate::integer::{self, PaddingError, PrefixedField, PrefixedInt};
 use core::ops::ControlFlow;
 use nitori_call::ReceiverAccess;
-use nitori_codec::DecodeOn;
-use nitori_io::{Read, calls::ReadArrayError, prelude::*};
+use nitori_codec::{DecodeOn, EncodeOn, EncodedLen, KnownLen};
+use nitori_io::{
+    Combine, Read, Write,
+    calls::{ReadArrayError, WriteAllError, WriteAllExt as _},
+    prelude::*,
+};
+use sakuya_var_int::VarInt;
 use snafu::{IntoError, ResultExt, Snafu};
 
 /// A field section prefix with the details of its encoding: Encoded Insert
@@ -53,6 +58,44 @@ impl SectionPrefix {
         })
     }
 
+    /// Encodes `required_insert_count` and `base` as a field section prefix
+    /// for a dynamic table with maximum capacity `max_capacity` (RFC 9204
+    /// §4.5.1.1, §4.5.1.2).
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeSectionPrefixError`] if `required_insert_count` is nonzero and
+    /// `max_capacity` is below 32 octets (allowing no dynamic table entries).
+    pub fn encode(
+        required_insert_count: InsertCount,
+        base: InsertCount,
+        max_capacity: VarInt,
+    ) -> Result<Self, EncodeSectionPrefixError> {
+        let encoded_insert_count = if required_insert_count.is_zero() {
+            0
+        } else {
+            let max_entries = max_capacity.get() / 32;
+            if max_entries == 0 {
+                return Err(EncodeSectionPrefixError {
+                    required_insert_count,
+                    max_capacity,
+                });
+            }
+            // `VarInt::MAX < 2^62`, so `max_entries < 2^57` and `2 * max_entries < 2^58`.
+            (required_insert_count.get() % (2 * max_entries)) + 1
+        };
+        let (negative, delta_base) = if base >= required_insert_count {
+            (false, base.get() - required_insert_count.get())
+        } else {
+            (true, required_insert_count.get() - base.get() - 1)
+        };
+        Ok(Self {
+            encoded_insert_count: PrefixedField::shortest(PrefixedInt::from(encoded_insert_count)),
+            negative,
+            delta_base: PrefixedField::shortest(PrefixedInt::from(delta_base)),
+        })
+    }
+
     /// The Encoded Insert Count.
     pub const fn encoded_insert_count(&self) -> PrefixedField {
         self.encoded_insert_count
@@ -66,6 +109,71 @@ impl SectionPrefix {
     /// The Delta Base.
     pub const fn delta_base(&self) -> PrefixedField {
         self.delta_base
+    }
+}
+
+/// A field section prefix cannot be encoded for the given Required Insert
+/// Count and table capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display(
+    "required insert count {required_insert_count} cannot be encoded when max capacity {} allows no dynamic table entries",
+    max_capacity.get()
+))]
+pub struct EncodeSectionPrefixError {
+    required_insert_count: InsertCount,
+    max_capacity: VarInt,
+}
+
+impl EncodeSectionPrefixError {
+    /// The Required Insert Count that could not be encoded.
+    pub const fn required_insert_count(&self) -> InsertCount {
+        self.required_insert_count
+    }
+
+    /// The dynamic table maximum capacity, which is below 32 octets.
+    pub const fn max_capacity(&self) -> VarInt {
+        self.max_capacity
+    }
+}
+
+impl KnownLen for SectionPrefix {
+    fn known_len(&self) -> u64 {
+        (self.encoded_insert_count.encoded_len::<8>() + self.delta_base.encoded_len::<7>()) as u64
+    }
+}
+
+impl EncodedLen for SectionPrefix {
+    type Length = u64;
+    type LengthError = !;
+
+    async fn encoded_len(&mut self) -> Result<u64, !> {
+        Ok(self.known_len())
+    }
+}
+
+impl<W> EncodeOn<W> for SectionPrefix
+where
+    W: ReceiverAccess<Family: Write<(), Report: Combine>>,
+{
+    type Output = <W::Family as Write<()>>::Report;
+    type Error = WriteAllError<<W::Family as Write<()>>::Error>;
+
+    async fn encode_on(self, sink: &mut W) -> Result<Self::Output, Self::Error> {
+        // invariant: `SectionPrefix` checks `encoded_insert_count` at 8 bits
+        // and `delta_base` at 7 bits when constructed or decoded.
+        let ric = integer::encode::<8, _>(0, self.encoded_insert_count)
+            .expect("the prefix checked its encoded insert count");
+        let sign = if self.negative { 0x80 } else { 0 };
+        let delta = integer::encode::<7, _>(sign, self.delta_base)
+            .expect("the prefix checked its delta base");
+        let mut bytes = [0u8; 2 * integer::MAX_ENCODED_LEN];
+        let ric_slice = ric.as_slice();
+        let delta_slice = delta.as_slice();
+        let ric_len = ric_slice.len();
+        let total_len = ric_len + delta_slice.len();
+        bytes[..ric_len].copy_from_slice(ric_slice);
+        bytes[ric_len..total_len].copy_from_slice(delta_slice);
+        sink.write_all(&bytes[..total_len], ()).await
     }
 }
 
@@ -194,7 +302,7 @@ pub enum PrefixError {
     ))]
     ImpossibleInsertCount {
         /// The Encoded Insert Count as read.
-        encoded_insert_count: u64,
+        encoded_insert_count: PrefixedInt,
     },
     /// The sign bit is set and Delta Base is not below the Required Insert
     /// Count, which would make Base negative (RFC 9204 §4.5.1.2).
@@ -203,9 +311,9 @@ pub enum PrefixError {
     ))]
     NegativeBase {
         /// The Required Insert Count that the Encoded Insert Count stands for.
-        required_insert_count: u64,
+        required_insert_count: InsertCount,
         /// The Delta Base as read.
-        delta_base: u64,
+        delta_base: PrefixedInt,
     },
     /// The sign bit is clear and the sum of the Required Insert Count and
     /// Delta Base is larger than a `u64`.
@@ -214,9 +322,9 @@ pub enum PrefixError {
     ))]
     BaseOverflow {
         /// The Required Insert Count that the Encoded Insert Count stands for.
-        required_insert_count: u64,
+        required_insert_count: InsertCount,
         /// The Delta Base as read.
-        delta_base: u64,
+        delta_base: PrefixedInt,
     },
 }
 
@@ -224,8 +332,8 @@ pub enum PrefixError {
 /// that it stands for.
 pub(super) struct Resolved {
     pub(super) prefix: SectionPrefix,
-    pub(super) required_insert_count: u64,
-    pub(super) base: u64,
+    pub(super) required_insert_count: InsertCount,
+    pub(super) base: InsertCount,
 }
 
 /// The Required Insert Count and Base that `prefix` stands for against
@@ -239,18 +347,21 @@ pub(super) fn resolve(
         negative,
         delta_base,
     } = prefix;
-    let encoded = encoded_insert_count.value().get();
-    let required_insert_count =
-        required_insert_count(encoded, table.max_capacity(), table.total_inserts()).ok_or(
-            PrefixError::ImpossibleInsertCount {
-                encoded_insert_count: encoded,
-            },
-        )?;
-    let delta = delta_base.value().get();
+    let encoded = encoded_insert_count.value();
+    let required_insert_count = required_insert_count(
+        encoded.get(),
+        table.max_capacity().get(),
+        table.total_inserts().get(),
+    )
+    .map(InsertCount::new)
+    .ok_or(PrefixError::ImpossibleInsertCount {
+        encoded_insert_count: encoded,
+    })?;
+    let delta = delta_base.value();
     let base = if negative {
         // The Base is the Required Insert Count less Delta Base less one.
         required_insert_count
-            .checked_sub(delta)
+            .checked_sub(delta.get())
             .and_then(|above_zero| above_zero.checked_sub(1))
             .ok_or(PrefixError::NegativeBase {
                 required_insert_count,
@@ -258,7 +369,7 @@ pub(super) fn resolve(
             })?
     } else {
         required_insert_count
-            .checked_add(delta)
+            .checked_add(delta.get())
             .ok_or(PrefixError::BaseOverflow {
                 required_insert_count,
                 delta_base: delta,
@@ -304,273 +415,4 @@ fn required_insert_count(encoded: u64, max_capacity: u64, total_inserts: u64) ->
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::integer::PrefixedInt;
-    use crate::section::{DynamicEntry, EmptyTable};
-    use alloc::vec::Vec;
-    use bytes::Bytes;
-    use nitori_codec::host::DecodeHostExt as _;
-    use nitori_io::calls::ReadArrayError;
-
-    /// How reading a prefix and working out what it stands for failed.
-    #[derive(Debug)]
-    enum Failure {
-        Decode(DecodeSectionPrefixError<!>),
-        Prefix(PrefixError),
-    }
-
-    /// Reads the prefix at the start of `src`, which loses its octets, and
-    /// resolves it against `table`.
-    fn read_prefix(src: &mut &[u8], table: &impl DynamicTable) -> Result<Resolved, Failure> {
-        let prefix = src
-            .sync_decode_unpin::<SectionPrefix>()
-            .map_err(Failure::Decode)?;
-        resolve(prefix, table).map_err(Failure::Prefix)
-    }
-
-    /// A table with these counts and no entries.
-    struct Counts {
-        max_capacity: u64,
-        total_inserts: u64,
-    }
-
-    impl DynamicTable for Counts {
-        type Bytes = Bytes;
-
-        fn max_capacity(&self) -> u64 {
-            self.max_capacity
-        }
-
-        fn total_inserts(&self) -> u64 {
-            self.total_inserts
-        }
-
-        fn entry(&self, _absolute_index: u64) -> Option<DynamicEntry<Bytes>> {
-            None
-        }
-    }
-
-    fn wire(encoded: u64, negative: bool, delta: u64) -> Vec<u8> {
-        let mut wire = Vec::new();
-        let shortest = |value: u64| PrefixedField::shortest(PrefixedInt::from(value));
-        integer::write::<8, _>(&mut wire, 0, shortest(encoded)).unwrap();
-        integer::write::<7, _>(&mut wire, if negative { 0x80 } else { 0 }, shortest(delta))
-            .unwrap();
-        wire
-    }
-
-    #[test]
-    fn accepts_nonnegative_base_and_stops_before_the_first_line() {
-        for delta in [0, 1, 126, 127, (1 << 62) - 1, u64::MAX] {
-            let delta_field = PrefixedField::shortest(PrefixedInt::from(delta));
-            let mut wire = Vec::from([0]);
-            integer::write::<7, _>(&mut wire, 0, delta_field).unwrap();
-            wire.push(0xd1);
-            let mut rest = wire.as_slice();
-            let resolved = read_prefix(&mut rest, &EmptyTable).unwrap();
-            assert_eq!(resolved.prefix.delta_base(), delta_field);
-            assert!(!resolved.prefix.is_negative());
-            assert_eq!((resolved.required_insert_count, resolved.base), (0, delta));
-            assert_eq!(rest, [0xd1]);
-        }
-        // Delta Base 127 with a redundant zero continuation.
-        let mut rest = &[0x00, 0x7f, 0x80, 0x00, 0xd1][..];
-        let resolved = read_prefix(&mut rest, &EmptyTable).unwrap();
-        assert_eq!(
-            resolved.prefix.delta_base(),
-            PrefixedField::new::<7>(PrefixedInt::from(127u8), 1).unwrap()
-        );
-        assert_eq!(rest, [0xd1]);
-    }
-
-    #[test]
-    fn an_empty_table_admits_only_the_zero_insert_count_and_a_nonnegative_base() {
-        for (wire, expected) in [(&[1, 0][..], 1), (&[0xff, 0, 0][..], 255)] {
-            assert!(matches!(
-                read_prefix(&mut &*wire, &EmptyTable),
-                Err(Failure::Prefix(PrefixError::ImpossibleInsertCount { encoded_insert_count })) if encoded_insert_count == expected
-            ));
-        }
-        for (wire, delta) in [(&[0, 0x80][..], 0), (&[0, 0xff, 0][..], 127)] {
-            assert!(matches!(
-                read_prefix(&mut &*wire, &EmptyTable),
-                Err(Failure::Prefix(PrefixError::NegativeBase { required_insert_count: 0, delta_base })) if delta_base == delta
-            ));
-        }
-    }
-
-    #[test]
-    fn identifies_truncation_and_integer_limits_at_the_correct_prefix_field() {
-        let read = |mut wire: &[u8]| read_prefix(&mut wire, &EmptyTable).map(|_| ());
-        let ended =
-            |source: &ReadArrayError<!>| matches!(source, ReadArrayError::Incomplete { .. });
-        assert!(matches!(
-            read(&[]),
-            Err(Failure::Decode(DecodeSectionPrefixError::InsertCountOctet { source }))
-                if ended(&source)
-        ));
-        assert!(matches!(
-            read(&[0xff]),
-            Err(Failure::Decode(DecodeSectionPrefixError::InsertCountOctet { source }))
-                if ended(&source)
-        ));
-        assert!(matches!(
-            read(&[0]),
-            Err(Failure::Decode(DecodeSectionPrefixError::DeltaBaseOctet { source }))
-                if ended(&source)
-        ));
-        assert!(matches!(
-            read(&[0, 0x7f]),
-            Err(Failure::Decode(DecodeSectionPrefixError::DeltaBaseOctet { source }))
-                if ended(&source)
-        ));
-        let mut wire = Vec::from([0xff]);
-        wire.extend_from_slice(&[0x80; 10]);
-        wire.push(0);
-        let mut rest = wire.as_slice();
-        assert!(matches!(
-            read_prefix(&mut rest, &EmptyTable),
-            Err(Failure::Decode(DecodeSectionPrefixError::InsertCount {
-                source: integer::ReadError::TooLong
-            }))
-        ));
-        assert_eq!(rest, [0]);
-        let mut wire = Vec::from([0, 0x7f]);
-        wire.extend_from_slice(&[0x80; 10]);
-        wire.push(0);
-        let mut rest = wire.as_slice();
-        assert!(matches!(
-            read_prefix(&mut rest, &EmptyTable),
-            Err(Failure::Decode(DecodeSectionPrefixError::DeltaBase {
-                source: integer::ReadError::TooLong
-            }))
-        ));
-        assert_eq!(rest, [0]);
-        // A digit past 64 bits.
-        let mut wire = Vec::from([0xff]);
-        wire.extend_from_slice(&[0xff; 9]);
-        wire.push(0x7f);
-        assert!(matches!(
-            read(&wire),
-            Err(Failure::Decode(DecodeSectionPrefixError::InsertCount {
-                source: integer::ReadError::Overflow
-            }))
-        ));
-    }
-
-    #[test]
-    fn construction_checks_each_integer_at_its_prefix_width() {
-        let zero = PrefixedField::shortest(PrefixedInt::ZERO);
-        assert_eq!(
-            SectionPrefix::new(zero, false, zero),
-            Ok(SectionPrefix::default())
-        );
-        // 200 fits in the eight-bit prefix but needs a continuation in seven bits.
-        let padded = PrefixedField::new::<7>(PrefixedInt::from(200u8), 1).unwrap();
-        assert!(SectionPrefix::new(zero, true, padded).is_ok());
-        let error = SectionPrefix::new(padded, false, zero).unwrap_err();
-        assert_eq!(error.prefix_bits(), 8);
-    }
-
-    #[test]
-    fn the_rfc_example_reconstructs_nine() {
-        // A 100-octet table holds three entries, so the count is encoded
-        // modulo six; ten insertions and an encoded 4 make 9 (§4.5.1.1).
-        assert_eq!(required_insert_count(4, 100, 10), Some(9));
-    }
-
-    #[test]
-    fn every_count_in_the_window_around_the_insertions_round_trips() {
-        // Three entries: the encoder wraps modulo 6 and may require up to
-        // three more than the decoder has received, or as little as one
-        // more than the decoder's insertions less three.
-        for total in 0..60u64 {
-            for required in total.saturating_sub(2).max(1)..=total + 3 {
-                let encoded = required % 6 + 1;
-                assert_eq!(
-                    required_insert_count(encoded, 96, total),
-                    Some(required),
-                    "{required} after {total} insertions"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn values_no_encoder_produces_are_refused() {
-        // Six is the full range for a table of three entries.
-        assert_eq!(required_insert_count(6, 96, 100), Some(101));
-        assert_eq!(required_insert_count(7, 96, 100), None);
-        // After no insertions the counts 1..=3 are encoded 2..=4. Zero is
-        // encoded only as zero, and 5 and 6 would stand for 4 and 5, which
-        // are past what three entries can hold.
-        assert_eq!(required_insert_count(1, 96, 0), None);
-        assert_eq!(required_insert_count(2, 96, 0), Some(1));
-        assert_eq!(required_insert_count(4, 96, 0), Some(3));
-        assert_eq!(required_insert_count(5, 96, 0), None);
-        assert_eq!(required_insert_count(6, 96, 0), None);
-        // With one wrap behind, the same encoded 1 stands for 6, not 0.
-        assert_eq!(required_insert_count(1, 96, 4), Some(6));
-        assert_eq!(required_insert_count(1, 96, 3), Some(6));
-        assert_eq!(required_insert_count(1, 96, 2), None);
-        // Below 32 octets of capacity there is no room for an entry, so
-        // only zero is encoded.
-        for capacity in [0, 31] {
-            assert_eq!(required_insert_count(0, capacity, 5), Some(0));
-            assert_eq!(required_insert_count(1, capacity, 5), None);
-        }
-        // One entry: the full range is 2.
-        assert_eq!(required_insert_count(1, 32, 5), Some(6));
-        assert_eq!(required_insert_count(2, 63, 5), Some(5));
-        assert_eq!(required_insert_count(3, 63, 5), None);
-        assert_eq!(required_insert_count(2, 64, 0), Some(1));
-    }
-
-    #[test]
-    fn counts_beyond_a_u64_are_refused() {
-        // Two entries: the full range is 4, and the largest value is 2^64 + 1.
-        assert_eq!(required_insert_count(1, 64, u64::MAX), None);
-        assert_eq!(required_insert_count(4, 64, u64::MAX), Some(u64::MAX));
-        assert_eq!(required_insert_count(u64::MAX, u64::MAX, 0), None);
-    }
-
-    #[test]
-    fn base_follows_the_sign_bit() {
-        // Two entries, two insertions: encoded 3 stands for 2.
-        let table = Counts {
-            max_capacity: 64,
-            total_inserts: 2,
-        };
-        let resolve = |encoded, negative, delta| {
-            let wire = wire(encoded, negative, delta);
-            read_prefix(&mut wire.as_slice(), &table)
-                .map(|resolved| (resolved.required_insert_count, resolved.base))
-        };
-        assert_eq!(resolve(3, false, 0).unwrap(), (2, 2));
-        assert_eq!(resolve(3, false, 5).unwrap(), (2, 7));
-        assert_eq!(resolve(3, true, 0).unwrap(), (2, 1));
-        assert_eq!(resolve(3, true, 1).unwrap(), (2, 0));
-        assert!(matches!(
-            resolve(3, true, 2),
-            Err(Failure::Prefix(PrefixError::NegativeBase {
-                required_insert_count: 2,
-                delta_base: 2
-            }))
-        ));
-        assert_eq!(resolve(3, false, u64::MAX - 2).unwrap(), (2, u64::MAX));
-        assert!(matches!(
-            resolve(3, false, u64::MAX - 1),
-            Err(Failure::Prefix(PrefixError::BaseOverflow {
-                required_insert_count: 2,
-                ..
-            }))
-        ));
-        assert!(matches!(
-            resolve(5, false, 0),
-            Err(Failure::Prefix(PrefixError::ImpossibleInsertCount {
-                encoded_insert_count: 5
-            }))
-        ));
-    }
-}
+mod tests;

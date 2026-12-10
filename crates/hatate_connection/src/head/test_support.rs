@@ -3,10 +3,11 @@
 use alloc::vec::Vec;
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::field_line::FieldLine;
-use hatate_qpack::section::{EmptyTable, SectionPrefix, write_static_section};
+use hatate_qpack::section::{EmptyTable, FieldSectionPayload, SectionPrefix};
 use hatate_qpack::string_literal::StringLiteral;
-use iku_semantics::field::{FieldName, FieldSection, FieldValue};
+use iku_semantics::field::{FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue};
 use iku_semantics::head::{RequestHead, ResponseHead};
+use nitori_codec::host::EncodeHostExt as _;
 
 use super::{DecodeHeadError, Decoded, MalformedMessageError};
 
@@ -23,12 +24,9 @@ pub(crate) fn section(lines: &[(&str, &str)]) -> Bytes {
             }
         });
     let mut output = BytesMut::new();
-    write_static_section(
-        &mut output,
-        &SectionPrefix::default(),
-        lines.collect::<Vec<_>>(),
-    )
-    .unwrap();
+    let payload =
+        FieldSectionPayload::new(SectionPrefix::default(), lines.collect::<Vec<_>>()).unwrap();
+    output.sync_encode_unpin(payload).unwrap();
     output.freeze()
 }
 
@@ -37,7 +35,7 @@ pub(super) fn fields(lines: &[(&'static str, &'static str)]) -> FieldSection {
     lines
         .iter()
         .map(|&(name, value)| {
-            (
+            HttpFieldLine::with_default_indexing(
                 FieldName::from_static(name).unwrap(),
                 FieldValue::from_static(value).unwrap(),
             )

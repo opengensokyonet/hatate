@@ -14,7 +14,7 @@ use crate::string_literal::StringLiteral;
 use crate::{static_table, string_literal};
 
 mod write;
-pub(crate) use write::{LineBuf, Part, Prepared};
+pub(crate) use write::Prepared;
 pub use write::{WriteError, write_field_line};
 
 /// A field line's reference, relative to its field section where applicable.
@@ -71,7 +71,7 @@ pub enum FieldLine<S = Bytes, H = Bytes> {
 /// The line with the octets of its literals borrowed as slices, keeping
 /// every detail of their encoding: to write a line held in storage such as
 /// `BytesMut` without copying its octets
-/// ([`write_static_section`](crate::section::write_static_section)).
+/// ([`FieldSectionPayload`](crate::section::FieldSectionPayload)).
 impl<'a, S: AsRef<[u8]>, H: AsRef<[u8]>> From<&'a FieldLine<S, H>>
     for FieldLine<&'a [u8], &'a [u8]>
 {

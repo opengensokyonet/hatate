@@ -20,10 +20,12 @@ use bytes::{Bytes, BytesMut};
 use hatate_connection::HeadersKind;
 use hatate_connection::test_support::{HeadersOutcome, decode_headers, encode_headers};
 use hatate_qpack::section::{
-    DynamicEntry, DynamicTable, EmptyTable, SectionPrefix, SectionStatus, read_section,
+    AbsoluteIndex, DynamicEntry, DynamicTable, EmptyTable, InsertCount, SectionPrefix,
+    SectionStatus, read_section,
 };
 use libfuzzer_sys::fuzz_target;
 use nitori_codec::host::DecodeHostExt as _;
+use sakuya_var_int::VarInt;
 
 /// A table from the input, with its entries in a plain vector.
 struct Table {
@@ -35,16 +37,16 @@ struct Table {
 impl DynamicTable for Table {
     type Bytes = Bytes;
 
-    fn max_capacity(&self) -> u64 {
-        self.max_capacity
+    fn max_capacity(&self) -> VarInt {
+        VarInt::try_from(self.max_capacity).unwrap_or(VarInt::MAX)
     }
 
-    fn total_inserts(&self) -> u64 {
-        self.evicted + self.entries.len() as u64
+    fn total_inserts(&self) -> InsertCount {
+        InsertCount::new(self.evicted + self.entries.len() as u64)
     }
 
-    fn entry(&self, absolute_index: u64) -> Option<DynamicEntry<Bytes>> {
-        let position = usize::try_from(absolute_index.checked_sub(self.evicted)?).ok()?;
+    fn entry(&self, absolute_index: AbsoluteIndex) -> Option<DynamicEntry<Bytes>> {
+        let position = usize::try_from(absolute_index.get().checked_sub(self.evicted)?).ok()?;
         let (name, value) = self.entries.get(position)?;
         Some(DynamicEntry {
             name: Bytes::copy_from_slice(name),

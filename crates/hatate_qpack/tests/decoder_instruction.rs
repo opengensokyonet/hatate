@@ -142,6 +142,18 @@ fn zero_increment_and_unrepresentable_stream_ids_are_distinct() {
     ));
     assert!(Increment::try_from(PrefixedInt::ZERO).is_err());
     assert_eq!(StreamId::try_from(1 << 62).unwrap_err().value(), 1 << 62);
+    assert_eq!(
+        StreamId::try_from(PrefixedInt::from(1u64 << 62))
+            .unwrap_err()
+            .value(),
+        1 << 62
+    );
+    let var = sakuya_var_int::VarInt::from_u32(42);
+    let id = StreamId::new(var);
+    assert_eq!(id.get(), var);
+    assert_eq!(StreamId::from(var), id);
+    assert_eq!(sakuya_var_int::VarInt::from(id), var);
+    assert_eq!(PrefixedInt::from(id), PrefixedInt::from(42u32));
     let too_large = PrefixedField::shortest(PrefixedInt::from(1u64 << 62));
     for acknowledgment in [true, false] {
         let mut wire = Vec::new();
@@ -202,7 +214,10 @@ fn continuation_truncation_and_nonminimal_length() {
         panic!("{read:?}");
     };
     assert_eq!(
-        (stream_id.value.value().get(), stream_id.value.padding()),
+        (
+            stream_id.value.value().get().get(),
+            stream_id.value.padding()
+        ),
         (127, 1)
     );
     assert_eq!(read.wire_len(), 3);
@@ -400,7 +415,7 @@ fn integer_state_and_budget_survive_pending_between_every_octet() {
         assert!(matches!(
             call.as_mut().poll(&mut cx),
             Poll::Ready(Ok(Some(D::SectionAcknowledgment(SectionAcknowledgment { stream_id }))))
-                if stream_id.value.value().get() == 127
+                if stream_id.value.value().get().get() == 127
         ));
     }
     assert_eq!(host.input, [0x48]);

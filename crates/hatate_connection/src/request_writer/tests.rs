@@ -71,7 +71,7 @@ pub(crate) fn fields(lines: &[(&'static str, &'static str)]) -> FieldSection {
     lines
         .iter()
         .map(|&(name, value)| {
-            (
+            iku_semantics::field::FieldLine::with_default_indexing(
                 FieldName::from_static(name).unwrap(),
                 FieldValue::from_static(value).unwrap(),
             )

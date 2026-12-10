@@ -13,13 +13,13 @@ use bytes::{Bytes, BytesMut};
 use hatate_qpack::field_line::{FieldLine, TableIndex};
 use hatate_qpack::integer::PrefixedField;
 use hatate_qpack::section::{
-    DynamicTable, Field, FieldBytes, ReadError, SectionPrefix, SectionStatus,
-    read_section as read_qpack_section, write_static_section,
+    DynamicTable, Field, FieldBytes, FieldSectionPayload, ReadError, SectionPrefix, SectionStatus,
+    read_section as read_qpack_section,
 };
 use hatate_qpack::static_table::{ENTRIES, Index};
 use hatate_qpack::string_literal::StringLiteral;
 use iku_semantics::connection::is_connection_specific;
-use iku_semantics::field::{FieldName, FieldSection, FieldValue};
+use iku_semantics::field::{FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue};
 use snafu::ResultExt;
 
 /// What a field section is the head or the trailers of, which decides the
@@ -136,11 +136,11 @@ pub(super) fn read_section_after_prefix(
                 required_insert_count,
             } => {
                 return Ok(Decoded::Blocked {
-                    required_insert_count,
+                    required_insert_count: required_insert_count.get(),
                 });
             }
         };
-    let required_insert_count = section.required_insert_count;
+    let required_insert_count = section.required_insert_count.get();
     let mut pseudo = PseudoFields::default();
     let mut fields = FieldSection::new();
     let mut malformed = None;
@@ -233,7 +233,7 @@ fn accept_line(
     if is_connection_specific(&name) && !te_of_request {
         return ConnectionSpecificFieldSnafu { line }.fail();
     }
-    fields.append(name, value);
+    fields.append(HttpFieldLine::with_default_indexing(name, value));
     Ok(())
 }
 
@@ -259,16 +259,18 @@ impl<'a> Lines<'a> {
         self.lines.extend(
             fields
                 .iter()
-                .map(|(name, value)| field_line(name.as_bytes(), value.as_bytes())),
+                .map(|line| field_line(line.name.as_bytes(), line.value.as_bytes())),
         );
     }
 
     /// Writes the section to `output`.
     pub(super) fn write(self, output: &mut BytesMut) {
-        // The lines hold no padding and no dynamic reference, and a
-        // `BytesMut` has room for what is written to it.
-        write_static_section(output, &SectionPrefix::default(), self.lines)
-            .expect("a section of valid lines fits a BytesMut");
+        use nitori_codec::host::EncodeHostExt as _;
+        let payload = FieldSectionPayload::new(SectionPrefix::default(), self.lines)
+            .expect("a section of valid lines fits u64::MAX");
+        output
+            .sync_encode_unpin(payload)
+            .expect("a BytesMut accepts all bytes written to it");
     }
 }
 

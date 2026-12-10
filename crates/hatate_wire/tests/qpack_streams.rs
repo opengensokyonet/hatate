@@ -62,11 +62,14 @@ fn int(value: u64) -> PrefixedField {
 fn the_encoder_stream_starts_with_the_limits_of_a_table_of_no_capacity() {
     let mut stream = QpackEncoderStream::new(&b""[..]);
     assert_eq!(stream.limits(), EncoderStreamLimits::default());
-    assert_eq!(stream.limits(), EncoderStreamLimits::for_table_capacity(0));
+    assert_eq!(
+        stream.limits(),
+        EncoderStreamLimits::for_table_capacity(sakuya_var_int::VarInt::ZERO)
+    );
     stream.set_max_table_capacity(table_capacity(4096));
     assert_eq!(
         stream.limits(),
-        EncoderStreamLimits::for_table_capacity(4096)
+        EncoderStreamLimits::for_table_capacity(sakuya_var_int::VarInt::from_u32(4096))
     );
 }
 

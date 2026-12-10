@@ -9,10 +9,11 @@ use hatate_qpack::{
     field_line::{FieldLine, TableIndex},
     integer::{self, PrefixedField, PrefixedInt},
     section::{
-        DynamicEntry, DynamicTable, Field, FieldBytes, PrefixError, ReadError, ReferenceError,
-        Section, SectionStatus,
+        AbsoluteIndex, DynamicEntry, DynamicTable, Field, FieldBytes, InsertCount, PrefixError,
+        ReadError, ReferenceError, Section, SectionStatus,
     },
 };
+use sakuya_var_int::VarInt;
 use std::collections::VecDeque;
 use support::{raw, read_whole};
 
@@ -20,7 +21,7 @@ use support::{raw, read_whole};
 /// entry takes its name and value and 32 octets, and an insertion evicts
 /// the oldest entries until it fits.
 struct ModelTable {
-    max_capacity: u64,
+    max_capacity: VarInt,
     capacity: u64,
     size: u64,
     /// The insertions that were evicted.
@@ -31,7 +32,7 @@ struct ModelTable {
 impl ModelTable {
     fn new(max_capacity: u64) -> Self {
         Self {
-            max_capacity,
+            max_capacity: VarInt::try_from(max_capacity).unwrap(),
             capacity: max_capacity,
             size: 0,
             evicted: 0,
@@ -64,16 +65,16 @@ impl ModelTable {
 impl DynamicTable for ModelTable {
     type Bytes = Bytes;
 
-    fn max_capacity(&self) -> u64 {
+    fn max_capacity(&self) -> VarInt {
         self.max_capacity
     }
 
-    fn total_inserts(&self) -> u64 {
-        self.evicted + self.entries.len() as u64
+    fn total_inserts(&self) -> InsertCount {
+        InsertCount::new(self.evicted + self.entries.len() as u64)
     }
 
-    fn entry(&self, absolute_index: u64) -> Option<DynamicEntry<Bytes>> {
-        let position = usize::try_from(absolute_index.checked_sub(self.evicted)?).ok()?;
+    fn entry(&self, absolute_index: AbsoluteIndex) -> Option<DynamicEntry<Bytes>> {
+        let position = usize::try_from(absolute_index.get().checked_sub(self.evicted)?).ok()?;
         let (name, value) = self.entries.get(position)?;
         Some(DynamicEntry {
             name: Bytes::from_static(name.as_bytes()),
@@ -86,7 +87,7 @@ type Row = Result<(String, String), ReadError>;
 
 /// What reading `wire` gives: its Required Insert Count and Base, and each
 /// field as text, or the failure that ended the section.
-fn read(table: &ModelTable, wire: &[u8]) -> (u64, u64, Vec<Row>) {
+fn read(table: &ModelTable, wire: &[u8]) -> (InsertCount, InsertCount, Vec<Row>) {
     let SectionStatus::Ready(Section {
         required_insert_count,
         base,
@@ -136,7 +137,7 @@ fn appendix_b2_reads_post_base_references() {
     let table = appendix_b2();
     // Stream 4: Required Insert Count = 2, Base = 0; two post-Base lines.
     let (required, base, rows) = read(&table, &[0x03, 0x81, 0x10, 0x11]);
-    assert_eq!((required, base), (2, 0));
+    assert_eq!((required, base), (InsertCount::new(2), InsertCount::ZERO));
     assert_eq!(
         expect(rows),
         [
@@ -180,10 +181,13 @@ fn appendix_b4_reads_relative_and_static_references() {
     table.insert("custom-key", "custom-value");
     assert_eq!(table.size, 160);
     table.duplicate(0);
-    assert_eq!((table.size, table.total_inserts()), (217, 4));
+    assert_eq!(
+        (table.size, table.total_inserts()),
+        (217, InsertCount::new(4))
+    );
     // Stream 8: Required Insert Count = 4, Base = 4.
     let (required, base, rows) = read(&table, &[0x05, 0x00, 0x80, 0xc1, 0x81]);
-    assert_eq!((required, base), (4, 4));
+    assert_eq!((required, base), (InsertCount::new(4), InsertCount::new(4)));
     assert_eq!(
         expect(rows),
         [
@@ -203,11 +207,11 @@ fn appendix_b5_evicts_the_oldest_entry() {
     table.insert("custom-key", "custom-value2");
     assert_eq!(
         (table.size, table.evicted, table.total_inserts()),
-        (215, 1, 5)
+        (215, 1, InsertCount::new(5))
     );
     // Required Insert Count 5 is encoded 5 mod 12 + 1 = 6.
     let (required, base, rows) = read(&table, &[0x06, 0x00, 0x80, 0x82, 0x83]);
-    assert_eq!((required, base), (5, 5));
+    assert_eq!((required, base), (InsertCount::new(5), InsertCount::new(5)));
     assert_eq!(
         expect(rows),
         [
@@ -220,13 +224,17 @@ fn appendix_b5_evicts_the_oldest_entry() {
     let (_, _, rows) = read(&table, &[0x06, 0x00, 0x84]);
     assert_eq!(
         reference_error(rows.into_iter().next().unwrap()),
-        ReferenceError::Evicted { absolute_index: 0 }
+        ReferenceError::Evicted {
+            absolute_index: AbsoluteIndex::ZERO
+        }
     );
     // The stream-4 section of B.2 is read against a table that lost it.
     let (_, _, rows) = read(&table, &[0x03, 0x81, 0x10, 0x11]);
     assert_eq!(
         reference_error(rows.into_iter().next().unwrap()),
-        ReferenceError::Evicted { absolute_index: 0 }
+        ReferenceError::Evicted {
+            absolute_index: AbsoluteIndex::ZERO
+        }
     );
 }
 
@@ -246,9 +254,9 @@ fn a_section_whose_entries_have_not_arrived_is_blocked() {
         } => Some(required_insert_count),
         SectionStatus::Ready(_) => None,
     };
-    assert_eq!(blocked(&table), Some(2));
+    assert_eq!(blocked(&table), Some(InsertCount::new(2)));
     table.insert(":authority", "www.example.com");
-    assert_eq!(blocked(&table), Some(2));
+    assert_eq!(blocked(&table), Some(InsertCount::new(2)));
     table.insert(":path", "/sample/path");
     assert_eq!(blocked(&table), None);
 }
@@ -261,17 +269,17 @@ fn a_bad_prefix_is_an_error_also_in_a_blocked_section() {
     assert!(matches!(
         error,
         Some(PrefixError::NegativeBase {
-            required_insert_count: 2,
-            delta_base: 2
-        })
+            required_insert_count,
+            delta_base
+        }) if required_insert_count == InsertCount::new(2) && delta_base == PrefixedInt::from(2u8)
     ));
     // The Encoded Insert Count 13 is beyond the full range of 12.
     let error = read_whole::<_, BytesMut, _>(&[0x0d, 0x00][..], &table, 64, 4096).err();
     assert!(matches!(
         error,
         Some(PrefixError::ImpossibleInsertCount {
-            encoded_insert_count: 13
-        })
+            encoded_insert_count
+        }) if encoded_insert_count == PrefixedInt::from(13u8)
     ));
 }
 
@@ -309,14 +317,14 @@ fn the_required_insert_count_wraps_around_the_encoded_range() {
                     assert!(required <= total, "{evicted} {required}");
                     assert_eq!(
                         (section.required_insert_count, section.base),
-                        (required, required)
+                        (InsertCount::new(required), InsertCount::new(required))
                     );
                 }
                 SectionStatus::Blocked {
                     required_insert_count,
                 } => {
                     assert!(required > total, "{evicted} {required}");
-                    assert_eq!(required_insert_count, required);
+                    assert_eq!(required_insert_count, InsertCount::new(required));
                 }
             }
         }
@@ -326,7 +334,10 @@ fn the_required_insert_count_wraps_around_the_encoded_range() {
             let mut wire = prefix(required);
             wire.push(0x80);
             let (count, base, rows) = read(&table, &wire);
-            assert_eq!((count, base), (required, required));
+            assert_eq!(
+                (count, base),
+                (InsertCount::new(required), InsertCount::new(required))
+            );
             let expected = [("a", "1"), ("b", "2"), ("c", "3")][(required - 1 - evicted) as usize];
             assert_eq!(expect(rows), [pair(expected.0, expected.1)]);
         }
@@ -340,13 +351,16 @@ fn each_failing_reference_has_its_own_error() {
     let table = old_table(1000);
     // Base = 1003 - 2 - 1 = 1000: post-Base 0 is `a`, relative 0 is 999.
     let (required, base, rows) = read(&table, &[0x08, 0x82, 0x10, 0x80]);
-    assert_eq!((required, base), (1003, 1000));
+    assert_eq!(
+        (required, base),
+        (InsertCount::new(1003), InsertCount::new(1000))
+    );
     let mut rows = rows.into_iter();
     assert_eq!(rows.next().unwrap().unwrap(), pair("a", "1"));
     assert_eq!(
         reference_error(rows.next().unwrap()),
         ReferenceError::Evicted {
-            absolute_index: 999
+            absolute_index: AbsoluteIndex::new(999)
         }
     );
     assert!(rows.next().is_none());
@@ -358,8 +372,8 @@ fn each_failing_reference_has_its_own_error() {
     assert_eq!(
         reference_error(rows.into_iter().next().unwrap()),
         ReferenceError::NotRequired {
-            absolute_index: 1003,
-            required_insert_count: 1003
+            absolute_index: AbsoluteIndex::new(1003),
+            required_insert_count: InsertCount::new(1003)
         }
     );
     // Base 1003 (Delta Base 0): relative index 3 is absolute 999, evicted.
@@ -367,17 +381,17 @@ fn each_failing_reference_has_its_own_error() {
     assert_eq!(
         reference_error(rows.into_iter().next().unwrap()),
         ReferenceError::Evicted {
-            absolute_index: 999
+            absolute_index: AbsoluteIndex::new(999)
         }
     );
     // Required Insert Count 0 and Base 0: no relative index is below Base.
     let (required, base, rows) = read(&table, &[0x00, 0x00, 0x80]);
-    assert_eq!((required, base), (0, 0));
+    assert_eq!((required, base), (InsertCount::ZERO, InsertCount::ZERO));
     assert_eq!(
         reference_error(rows.into_iter().next().unwrap()),
         ReferenceError::RelativeIndexOutOfRange {
             index: PrefixedInt::ZERO,
-            base: 0
+            base: InsertCount::ZERO
         }
     );
     // Relative index 5 from the same Base is absolute 997, evicted as well.
@@ -385,13 +399,13 @@ fn each_failing_reference_has_its_own_error() {
     assert_eq!(
         reference_error(rows.into_iter().next().unwrap()),
         ReferenceError::Evicted {
-            absolute_index: 997
+            absolute_index: AbsoluteIndex::new(997)
         }
     );
 }
 
 #[test]
-fn a_post_base_index_can_pass_the_range_of_a_u64() {
+fn a_post_base_index_can_overflow_u64() {
     // Required Insert Count 1003 and a Delta Base that makes Base u64::MAX.
     let table = old_table(1000);
     let mut wire = vec![0x08];
@@ -399,12 +413,15 @@ fn a_post_base_index_can_pass_the_range_of_a_u64() {
     integer::write::<7, _>(&mut wire, 0, delta).unwrap();
     wire.push(0x11);
     let (required, base, rows) = read(&table, &wire);
-    assert_eq!((required, base), (1003, u64::MAX));
+    assert_eq!(
+        (required, base),
+        (InsertCount::new(1003), InsertCount::new(u64::MAX))
+    );
     assert_eq!(
         reference_error(rows.into_iter().next().unwrap()),
-        ReferenceError::NotRequired {
-            absolute_index: u128::from(u64::MAX) + 1,
-            required_insert_count: 1003
+        ReferenceError::PostBaseOverflow {
+            index: PrefixedInt::from(1u8),
+            base: InsertCount::new(u64::MAX),
         }
     );
     // One more in the Delta Base overflows Base itself.
@@ -415,9 +432,9 @@ fn a_post_base_index_can_pass_the_range_of_a_u64() {
     assert!(matches!(
         error,
         Some(PrefixError::BaseOverflow {
-            required_insert_count: 1003,
+            required_insert_count,
             ..
-        })
+        }) if required_insert_count == InsertCount::new(1003)
     ));
 }
 
@@ -429,7 +446,7 @@ fn dynamic_names_take_a_literal_value_and_count_toward_the_size() {
     // reference to absolute index 0 with the value "hi".
     let wire = b"\x03\x80\x00\x05hello\x40\x02hi";
     let (required, base, rows) = read(&table, wire);
-    assert_eq!((required, base), (2, 1));
+    assert_eq!((required, base), (InsertCount::new(2), InsertCount::new(1)));
     assert_eq!(
         expect(rows),
         [pair(":path", "hello"), pair(":authority", "hi")]

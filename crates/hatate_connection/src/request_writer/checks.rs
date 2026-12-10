@@ -195,7 +195,8 @@ fn fields<W, L, E>(
     fields: &FieldSection,
     request: bool,
 ) -> Result<(), WriteRequestStreamError<W, L, E>> {
-    for (name, _) in fields.iter() {
+    for line in fields.iter() {
+        let name = &line.name;
         let allowed = request && *name == FieldName::TE && !has_member_other_than_trailers(fields);
         if is_connection_specific(name) && !allowed {
             return Err(WriteRequestStreamError::ConnectionSpecificField {

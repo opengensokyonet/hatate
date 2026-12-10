@@ -84,10 +84,10 @@ impl Pair {
 fn request(method: Method, content_length: Option<&'static str>) -> Headers {
     let mut fields = FieldSection::new();
     if let Some(length) = content_length {
-        fields.append(
+        fields.append(iku_semantics::field::FieldLine::with_default_indexing(
             iku_semantics::field::FieldName::from_static("content-length").unwrap(),
             iku_semantics::field::FieldValue::from_static(length).unwrap(),
-        );
+        ));
     }
     Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
@@ -103,10 +103,10 @@ fn request(method: Method, content_length: Option<&'static str>) -> Headers {
 fn response(status: u16, content_length: Option<&'static str>) -> Headers {
     let mut fields = FieldSection::new();
     if let Some(length) = content_length {
-        fields.append(
+        fields.append(iku_semantics::field::FieldLine::with_default_indexing(
             iku_semantics::field::FieldName::from_static("content-length").unwrap(),
             iku_semantics::field::FieldValue::from_static(length).unwrap(),
-        );
+        ));
     }
     Headers {
         pseudo: PseudoHeaders::Response(ResponsePseudoHeaders {

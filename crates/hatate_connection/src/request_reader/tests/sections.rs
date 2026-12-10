@@ -19,9 +19,10 @@ fn a_headers_frame_longer_than_the_field_section_limit_is_still_read() {
 fn a_field_section_within_the_limit_whose_encoding_is_longer_is_accepted() {
     use hatate_qpack::{
         field_line::FieldLine,
-        section::{SectionPrefix, write_static_section},
+        section::{FieldSectionPayload, SectionPrefix},
         string_literal::StringLiteral,
     };
+    use nitori_codec::host::EncodeHostExt as _;
     let mut rig = Rig::new();
     // A value of obs-text: each byte is 26 bits when Huffman-coded
     // (RFC 7541 Appendix B), so the payload is longer than the limit of the
@@ -47,7 +48,9 @@ fn a_field_section_within_the_limit_whose_encoding_is_longer_is_accepted() {
         value: StringLiteral::huffman(&value[..]).unwrap(),
     });
     let mut payload = bytes::BytesMut::new();
-    write_static_section(&mut payload, &SectionPrefix::default(), lines).unwrap();
+    payload
+        .sync_encode_unpin(FieldSectionPayload::new(SectionPrefix::default(), lines).unwrap())
+        .unwrap();
     let length = u32::try_from(payload.len()).unwrap();
     assert!(
         length > crate::MAXIMUM_FIELD_SECTION_SIZE

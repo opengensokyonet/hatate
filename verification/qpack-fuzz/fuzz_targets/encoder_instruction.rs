@@ -457,7 +457,7 @@ fuzz_target!(|data: &[u8]| {
     // or so.
     let limits = if mode & 1 != 0 {
         let capacity = (u64::from(*decoded) << 8 | u64::from(*wire)) << (exponent % 44);
-        EncoderStreamLimits::for_table_capacity(capacity)
+        EncoderStreamLimits::for_table_capacity(sakuya_var_int::VarInt::new(capacity).unwrap())
     } else {
         limits(usize::from(*wire), usize::from(*decoded))
     };

@@ -177,7 +177,7 @@ fn the_head_that_a_head_of_iku_makes_is_written_without_the_fields_http3_lacks()
     let names: Vec<_> = read
         .fields
         .iter()
-        .map(|(name, _)| name.as_bytes())
+        .map(|line| line.name.as_bytes())
         .collect();
     assert_eq!(names, [&b"content-type"[..], b"te"]);
 }

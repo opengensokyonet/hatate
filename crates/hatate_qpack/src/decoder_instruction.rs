@@ -22,40 +22,58 @@ use crate::{
     integer::{self, PrefixedInt},
 };
 use core::num::NonZeroU64;
+use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
 /// A QUIC stream ID (RFC 9000 §2.1), carried as a QPACK prefixed integer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StreamId(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StreamId(VarInt);
 
 impl StreamId {
-    /// Numeric stream identifier, at most 2^62 − 1.
-    pub const fn get(self) -> u64 {
+    /// A stream identifier from its variable-length integer value.
+    pub const fn new(value: VarInt) -> Self {
+        Self(value)
+    }
+
+    /// Stream identifier as a [`VarInt`], at most 2<sup>62</sup> − 1.
+    pub const fn get(self) -> VarInt {
         self.0
+    }
+}
+
+impl From<VarInt> for StreamId {
+    fn from(value: VarInt) -> Self {
+        Self(value)
+    }
+}
+
+impl From<StreamId> for VarInt {
+    fn from(id: StreamId) -> Self {
+        id.0
     }
 }
 
 impl TryFrom<u64> for StreamId {
     type Error = StreamIdError;
     fn try_from(value: u64) -> Result<Self, Self::Error> {
-        if value < 1 << 62 {
-            Ok(Self(value))
-        } else {
-            Err(StreamIdError { value })
-        }
+        VarInt::try_from(value)
+            .map(Self)
+            .map_err(|_| StreamIdError { value })
     }
 }
 
 impl TryFrom<PrefixedInt> for StreamId {
     type Error = StreamIdError;
     fn try_from(value: PrefixedInt) -> Result<Self, Self::Error> {
-        Self::try_from(value.get())
+        VarInt::try_from(value.get())
+            .map(Self)
+            .map_err(|_| StreamIdError { value: value.get() })
     }
 }
 
 impl From<StreamId> for PrefixedInt {
     fn from(id: StreamId) -> Self {
-        Self::from(id.0)
+        Self::from(id.0.get())
     }
 }
 

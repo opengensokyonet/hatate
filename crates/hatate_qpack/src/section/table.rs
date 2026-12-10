@@ -3,7 +3,9 @@
 //! The table's contents belong to whoever keeps the decoder's state. Reading
 //! a section needs only three things from it, which [`DynamicTable`] names.
 
+use super::{AbsoluteIndex, InsertCount};
 use bytes::Bytes;
+use sakuya_var_int::VarInt;
 
 /// The name and the value of one dynamic table entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,17 +32,17 @@ pub trait DynamicTable {
     /// the peer's encoder (SETTINGS_QPACK_MAX_TABLE_CAPACITY, RFC 9204
     /// §3.2.3, §5), the capacity from which a section's Required Insert
     /// Count is encoded (§4.5.1.1). It is not the table's current capacity.
-    fn max_capacity(&self) -> u64;
+    fn max_capacity(&self) -> VarInt;
 
     /// The total number of insertions the table has received, evicted
     /// entries included (TotalNumberOfInserts, RFC 9204 §4.5.1.1; the
     /// Insert Count, §3.2.4). A section whose Required Insert Count is
     /// larger than this is blocked (§2.1.2).
-    fn total_inserts(&self) -> u64;
+    fn total_inserts(&self) -> InsertCount;
 
     /// The entry with this absolute index, or `None` if the table has
     /// evicted it or has not received it.
-    fn entry(&self, absolute_index: u64) -> Option<DynamicEntry<Self::Bytes>>;
+    fn entry(&self, absolute_index: AbsoluteIndex) -> Option<DynamicEntry<Self::Bytes>>;
 }
 
 /// A table that can never hold an entry: its maximum capacity is zero (the
@@ -53,15 +55,15 @@ pub struct EmptyTable;
 impl DynamicTable for EmptyTable {
     type Bytes = Bytes;
 
-    fn max_capacity(&self) -> u64 {
-        0
+    fn max_capacity(&self) -> VarInt {
+        VarInt::ZERO
     }
 
-    fn total_inserts(&self) -> u64 {
-        0
+    fn total_inserts(&self) -> InsertCount {
+        InsertCount::ZERO
     }
 
-    fn entry(&self, _absolute_index: u64) -> Option<DynamicEntry<Bytes>> {
+    fn entry(&self, _absolute_index: AbsoluteIndex) -> Option<DynamicEntry<Bytes>> {
         None
     }
 }

@@ -21,9 +21,11 @@
 //! use bytes::BytesMut;
 //! use hatate_qpack::{
 //!     field_line::FieldLine,
-//!     section::{EmptyTable, SectionPrefix, SectionStatus, read_section, write_static_section},
+//!     section::{
+//!         EmptyTable, FieldSectionPayload, InsertCount, SectionPrefix, SectionStatus, read_section,
+//!     },
 //! };
-//! use nitori_codec::host::DecodeHostExt as _;
+//! use nitori_codec::host::{DecodeHostExt as _, EncodeHostExt as _};
 //!
 //! let payload = &[0, 0, 0xd1, 0xd7][..];
 //! // The prefix is read from the start of the bytes, which are left after it.
@@ -34,18 +36,23 @@
 //! else {
 //!     unreachable!("a section of an empty table is never blocked");
 //! };
-//! assert_eq!((section.required_insert_count, section.base), (0, 0));
+//! assert_eq!(
+//!     (section.required_insert_count, section.base),
+//!     (InsertCount::ZERO, InsertCount::ZERO)
+//! );
 //! let fields = section.fields.collect::<Result<Vec<_>, _>>()?;
 //! assert_eq!(fields[0].value.as_ref(), b"GET");
 //! assert_eq!(fields[1].value.as_ref(), b"https");
 //! let mut output = Vec::new();
 //! let lines = fields.iter().map(|field| FieldLine::from(&field.line));
-//! write_static_section(&mut output, &section.prefix, lines)?;
+//! let encoded = FieldSectionPayload::new(section.prefix, lines)?;
+//! output.sync_encode_unpin(encoded)?;
 //! assert_eq!(output, payload);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 mod budget;
+mod count;
 mod prefix;
 mod reference;
 mod table;
@@ -61,10 +68,11 @@ use nitori_io::SplitTo;
 use reference::References;
 use snafu::{ResultExt, Snafu};
 
-pub use prefix::{DecodeSectionPrefixError, PrefixError, SectionPrefix};
+pub use count::{AbsoluteIndex, InsertCount};
+pub use prefix::{DecodeSectionPrefixError, EncodeSectionPrefixError, PrefixError, SectionPrefix};
 pub use reference::ReferenceError;
 pub use table::{DynamicEntry, DynamicTable, EmptyTable};
-pub use write::{WriteError, write_static_section};
+pub use write::{EncodeFieldSectionError, FieldSectionPayload, FieldSectionPayloadError};
 
 /// Decoded name or value octets and their backing storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,18 +119,6 @@ pub struct Field<S, H, D> {
     pub name: FieldBytes<S, H, D>,
     /// Decoded field value.
     pub value: FieldBytes<S, H, D>,
-}
-
-/// A dynamic reference that a section cannot write: the writer takes only
-/// the static table and literals (RFC 9204 §4.5).
-#[derive(Debug, PartialEq, Eq, Snafu)]
-pub enum DynamicReferenceError {
-    /// A whole field referenced a dynamic entry.
-    #[snafu(display("indexed field refers to the dynamic table"))]
-    Field,
-    /// A literal field's name referenced a dynamic entry.
-    #[snafu(display("field name refers to the dynamic table"))]
-    Name,
 }
 
 /// Failure while iterating over a section with a valid prefix.
@@ -209,7 +205,7 @@ pub enum SectionStatus<'t, S, H, T: DynamicTable> {
     Blocked {
         /// The Required Insert Count of the section, which the table's
         /// insertions must reach.
-        required_insert_count: u64,
+        required_insert_count: InsertCount,
     },
 }
 
@@ -222,10 +218,10 @@ pub struct Section<'t, S, H, T: DynamicTable> {
     /// the largest absolute index of the dynamic entries that the section
     /// refers to, or zero if it refers to none (RFC 9204 §2.1.2, §4.5.1.1).
     /// A decoder acknowledges the section if it is not zero.
-    pub required_insert_count: u64,
+    pub required_insert_count: InsertCount,
     /// The Base that the prefix stands for, from which relative and post-Base
     /// indices count (RFC 9204 §4.5.1.2).
-    pub base: u64,
+    pub base: InsertCount,
     /// The fields after the prefix.
     pub fields: Fields<'t, S, H, T>,
 }

@@ -289,7 +289,7 @@ mod tests {
     fn an_interrupted_instruction_takes_precedence_over_eof() {
         let mut encoder = EncoderStream::new(
             &b"\xc0\x02x"[..],
-            EncoderStreamLimits::for_table_capacity(64),
+            EncoderStreamLimits::for_table_capacity(sakuya_var_int::VarInt::from_u32(64)),
         );
         assert!(matches!(
             run_sync(encoder.next_instruction::<CopiedBytes, Vec<u8>, (), _>()),

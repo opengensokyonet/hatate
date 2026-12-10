@@ -260,9 +260,10 @@ impl<A> QpackEncoderStream<A> {
     /// ([`EncoderStreamLimits::for_table_capacity`]). An instruction begun
     /// before keeps the limits it began with.
     pub fn set_max_table_capacity(&mut self, capacity: QpackMaxTableCapacity) {
-        let octets = u64::from(capacity.value().get());
         self.stream
-            .set_limits(EncoderStreamLimits::for_table_capacity(octets));
+            .set_limits(EncoderStreamLimits::for_table_capacity(
+                capacity.value().get(),
+            ));
     }
 
     /// Read one instruction with the merged metadata of each field.

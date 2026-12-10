@@ -15,7 +15,7 @@ use alloc::{collections::VecDeque, vec::Vec};
 use bytes::{Buf, Bytes};
 use hatate_qpack::{
     encoder_instruction::{EncoderInstruction, NameReference},
-    section::{DynamicEntry, DynamicTable},
+    section::{AbsoluteIndex, DynamicEntry, DynamicTable, InsertCount},
     string_literal::{LiteralBytes, StringLiteral},
 };
 use sakuya_var_int::VarInt;
@@ -253,18 +253,18 @@ fn literal_bytes(literal: StringLiteral<EntryBytes, Vec<u8>>) -> Bytes {
 impl DynamicTable for DecoderTable {
     type Bytes = Bytes;
 
-    fn max_capacity(&self) -> u64 {
-        self.maximum_capacity.get()
+    fn max_capacity(&self) -> VarInt {
+        self.maximum_capacity
     }
 
-    fn total_inserts(&self) -> u64 {
-        self.inserted
+    fn total_inserts(&self) -> InsertCount {
+        InsertCount::new(self.inserted)
     }
 
-    fn entry(&self, absolute_index: u64) -> Option<DynamicEntry<Bytes>> {
+    fn entry(&self, absolute_index: AbsoluteIndex) -> Option<DynamicEntry<Bytes>> {
         // The entries are the last `entries.len()` of the insertions.
         let oldest = self.inserted - self.entries.len() as u64;
-        let offset = usize::try_from(absolute_index.checked_sub(oldest)?).ok()?;
+        let offset = usize::try_from(absolute_index.get().checked_sub(oldest)?).ok()?;
         let entry = self.entries.get(offset)?;
         Some(DynamicEntry {
             name: entry.name.clone(),
@@ -285,7 +285,9 @@ mod tests {
     }
 
     fn name_at(table: &DecoderTable, absolute_index: u64) -> Option<Bytes> {
-        table.entry(absolute_index).map(|entry| entry.name)
+        table
+            .entry(AbsoluteIndex::new(absolute_index))
+            .map(|entry| entry.name)
     }
 
     #[test]
@@ -311,8 +313,8 @@ mod tests {
             })
         );
         assert_eq!(table.set_capacity(0), Ok(()));
-        assert_eq!(table.total_inserts(), 0);
-        assert_eq!(table.max_capacity(), 0);
+        assert_eq!(table.total_inserts(), InsertCount::ZERO);
+        assert_eq!(table.max_capacity(), VarInt::ZERO);
     }
 
     #[test]
@@ -329,14 +331,14 @@ mod tests {
         assert_eq!(name_at(&table, 1).as_deref(), Some(&b"c"[..]));
         assert_eq!(name_at(&table, 2).as_deref(), Some(&b"e"[..]));
         assert_eq!(name_at(&table, 3), None, "not received");
-        assert_eq!(table.total_inserts(), 3);
+        assert_eq!(table.total_inserts(), InsertCount::new(3));
         // Lowering the capacity evicts down to it.
         table.set_capacity(34).unwrap();
         assert_eq!(name_at(&table, 1), None);
         assert_eq!(name_at(&table, 2).as_deref(), Some(&b"e"[..]));
         assert_eq!(
             table.total_inserts(),
-            3,
+            InsertCount::new(3),
             "evicting does not undo insertions"
         );
     }
@@ -359,9 +361,9 @@ mod tests {
         let mut table = DecoderTable::new(VarInt::from_u32(100));
         table.set_capacity(40).unwrap();
         table.insert(entry("a", "b")).unwrap();
-        let held = table.entry(0).unwrap();
+        let held = table.entry(AbsoluteIndex::ZERO).unwrap();
         table.insert(entry("c", "d")).unwrap();
-        assert!(table.entry(0).is_none());
+        assert!(table.entry(AbsoluteIndex::ZERO).is_none());
         assert_eq!(held.name.as_ref(), b"a");
         assert_eq!(held.value.as_ref(), b"b");
     }

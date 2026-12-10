@@ -1,5 +1,6 @@
 //! Dynamic table references in a field line (RFC 9204 §3.2.4–§3.2.6).
 
+use super::count::{AbsoluteIndex, InsertCount};
 use super::table::{DynamicEntry, DynamicTable};
 use crate::integer::PrefixedInt;
 use snafu::Snafu;
@@ -14,25 +15,33 @@ pub enum ReferenceError {
         /// The relative index as read.
         index: PrefixedInt,
         /// The Base of the section.
-        base: u64,
+        base: InsertCount,
+    },
+    /// A post-Base index added to Base overflows `u64`.
+    #[snafu(display("post-base index {index} with base {base} overflows u64"))]
+    PostBaseOverflow {
+        /// The post-Base index as read.
+        index: PrefixedInt,
+        /// The Base of the section.
+        base: InsertCount,
     },
     /// The entry's absolute index is not below the section's Required Insert
     /// Count, so the section did not declare that it needs the entry
-    /// (RFC 9204 §2.2.3). It can be beyond a `u64` for a post-Base index.
+    /// (RFC 9204 §2.2.3).
     #[snafu(display(
         "absolute index {absolute_index} is not below required insert count {required_insert_count}"
     ))]
     NotRequired {
         /// The absolute index of the entry.
-        absolute_index: u128,
+        absolute_index: AbsoluteIndex,
         /// The Required Insert Count of the section.
-        required_insert_count: u64,
+        required_insert_count: InsertCount,
     },
     /// The table has evicted the entry (RFC 9204 §2.2.3).
     #[snafu(display("dynamic table entry {absolute_index} has been evicted"))]
     Evicted {
         /// The absolute index of the entry.
-        absolute_index: u64,
+        absolute_index: AbsoluteIndex,
     },
 }
 
@@ -40,8 +49,8 @@ pub enum ReferenceError {
 /// against.
 pub(super) struct References<'t, T> {
     pub(super) table: &'t T,
-    pub(super) required_insert_count: u64,
-    pub(super) base: u64,
+    pub(super) required_insert_count: InsertCount,
+    pub(super) base: InsertCount,
 }
 
 impl<T: DynamicTable> References<'_, T> {
@@ -53,13 +62,15 @@ impl<T: DynamicTable> References<'_, T> {
     ) -> Result<DynamicEntry<T::Bytes>, ReferenceError> {
         let absolute = self
             .base
+            .get()
             .checked_sub(index.get())
             .and_then(|above_zero| above_zero.checked_sub(1))
+            .map(AbsoluteIndex::new)
             .ok_or(ReferenceError::RelativeIndexOutOfRange {
                 index,
                 base: self.base,
             })?;
-        self.absolute(u128::from(absolute))
+        self.absolute(absolute)
     }
 
     /// The entry that a post-Base index refers to: absolute index
@@ -68,20 +79,30 @@ impl<T: DynamicTable> References<'_, T> {
         &self,
         index: PrefixedInt,
     ) -> Result<DynamicEntry<T::Bytes>, ReferenceError> {
-        self.absolute(u128::from(self.base) + u128::from(index.get()))
+        let absolute = self
+            .base
+            .get()
+            .checked_add(index.get())
+            .map(AbsoluteIndex::new)
+            .ok_or(ReferenceError::PostBaseOverflow {
+                index,
+                base: self.base,
+            })?;
+        self.absolute(absolute)
     }
 
-    fn absolute(&self, absolute_index: u128) -> Result<DynamicEntry<T::Bytes>, ReferenceError> {
-        // A value below the Required Insert Count fits a `u64`.
-        let absolute = u64::try_from(absolute_index)
-            .ok()
-            .filter(|&absolute| absolute < self.required_insert_count)
-            .ok_or(ReferenceError::NotRequired {
+    fn absolute(
+        &self,
+        absolute_index: AbsoluteIndex,
+    ) -> Result<DynamicEntry<T::Bytes>, ReferenceError> {
+        if !absolute_index.is_before(self.required_insert_count) {
+            return Err(ReferenceError::NotRequired {
                 absolute_index,
                 required_insert_count: self.required_insert_count,
-            })?;
-        self.table.entry(absolute).ok_or(ReferenceError::Evicted {
-            absolute_index: absolute,
-        })
+            });
+        }
+        self.table
+            .entry(absolute_index)
+            .ok_or(ReferenceError::Evicted { absolute_index })
     }
 }

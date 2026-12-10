@@ -778,7 +778,7 @@ fn the_two_qpack_streams_end_only_as_a_closed_critical_stream() {
     };
     assert_eq!(increment.increment.value.value().get().get(), 5);
     assert_eq!(increment.increment.value.padding(), 0);
-    assert_eq!(cancellation.stream_id.value.value().get(), 1);
+    assert_eq!(cancellation.stream_id.value.value().get().get(), 1);
     assert_eq!(cancellation.stream_id.value.padding(), 0);
     assert_eq!(end, End::Closed);
     let mut input = PacedSlice::new(&[0x03]);

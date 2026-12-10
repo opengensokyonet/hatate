@@ -153,7 +153,7 @@ impl<S: Buf, H: Buf> Buf for Part<S, H> {
 }
 
 /// A representation's integer or literal head and its optional value literal.
-pub(crate) type LineBuf<S, H> = Chain<Part<S, H>, Part<S, H>>;
+type LineBuf<S, H> = Chain<Part<S, H>, Part<S, H>>;
 
 // The validated octets of one representation and their exact count, so that
 // a whole-section writer can measure every line before writing any of them.
