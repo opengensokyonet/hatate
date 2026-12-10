@@ -15,17 +15,21 @@ use hatate_qpack::{
     static_table,
     string_literal::StringLiteral,
 };
+use hatate_wire::frame::{Frame, Http3FrameType, NewFrameError};
 use iku_semantics::field::FieldIndexing;
 
 use super::{
     QpackTables,
-    encoder::{EncoderTable, shortest_literal},
+    encoder::{EncoderTable, SectionToken, shortest_literal},
 };
 use crate::{
     headers::{FlattenedField, Headers, flatten_headers},
     policy::DynamicTablePolicy,
     quic::StreamId,
 };
+
+/// An HTTP/3 `HEADERS` frame wrapping a prepared [`FieldSectionPayload`].
+pub(crate) type HeadersFrame = Frame<Http3FrameType, FieldSectionPayload<Bytes, Bytes>>;
 
 /// Intermediate field representation before `Base` (`Required Insert Count`) is
 /// finalized for the section.
@@ -90,15 +94,17 @@ impl PendingLine {
 }
 
 impl<P: DynamicTablePolicy> QpackTables<P> {
-    /// Encodes `headers` for `stream` into a [`FieldSectionPayload`] using
-    /// static and acknowledged dynamic table entries, emitting at most one
-    /// insertion batch onto the encoder instruction stream for unblocked
-    /// future sections.
+    /// Encodes `headers` for `stream` into a HEADERS [`Frame`] using static and
+    /// acknowledged dynamic table entries, emitting at most one insertion batch
+    /// onto the encoder instruction stream for unblocked future sections.
+    ///
+    /// On [`Frame::new`] failure (`TooLong`), releases any retained entries
+    /// without recording an outstanding section or pushing encoder instructions.
     pub(crate) fn encode_headers(
         &mut self,
         stream: StreamId,
         headers: &Headers,
-    ) -> FieldSectionPayload<Bytes, Bytes> {
+    ) -> Result<(HeadersFrame, Option<SectionToken>), u64> {
         let allow_insert = self.encoder_instructions.can_insert();
         let mut insert_batch = Vec::new();
         let mut referenced = Vec::new();
@@ -145,12 +151,27 @@ impl<P: DynamicTablePolicy> QpackTables<P> {
             .into_iter()
             .map(|pending| pending.into_field_line(base));
         let payload = FieldSectionPayload::new(prefix, lines).expect("all encoded lines are valid");
-        self.encoder
+        let frame = match Frame::new(Http3FrameType::Headers, payload) {
+            Ok(frame) => frame,
+            Err(NewFrameError::Length { source }) => match source {},
+            Err(NewFrameError::TooLong { length }) => {
+                for abs_idx in referenced {
+                    self.encoder.release_entry(abs_idx);
+                }
+                return Err(length);
+            }
+            // invariant: HEADERS is a type of HTTP/3, not of HTTP/2.
+            Err(NewFrameError::Http2Type { .. }) => {
+                unreachable!("HEADERS is not a frame type of HTTP/2")
+            }
+        };
+        let token = self
+            .encoder
             .record_outstanding(stream, required_insert_count, referenced);
         if !insert_batch.is_empty() {
             self.encoder_instructions.push_batch(insert_batch);
         }
-        payload
+        Ok((frame, token))
     }
 
     fn encode_field(

@@ -65,9 +65,7 @@ impl TryFrom<u64> for StreamId {
 impl TryFrom<PrefixedInt> for StreamId {
     type Error = StreamIdError;
     fn try_from(value: PrefixedInt) -> Result<Self, Self::Error> {
-        VarInt::try_from(value.get())
-            .map(Self)
-            .map_err(|_| StreamIdError { value: value.get() })
+        Self::try_from(value.get())
     }
 }
 

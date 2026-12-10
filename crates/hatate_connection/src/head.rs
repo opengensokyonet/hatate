@@ -3,12 +3,14 @@
 //! and written back from them ([RFC 9114 §4]).
 //!
 //! A section is read against the dynamic table of the decoder, which the
-//! caller gives, and written in the static mode of `hatate_qpack`: this
-//! endpoint's encoder refers to the static table only, so the prefix is zero
-//! and the lines are literals or static references. What is read is checked
-//! against the rules of RFC 9114 §4.1.2 that a single section can break; the
-//! rules that relate the message to its stream (the length of the content,
-//! the order of the frames) belong to the readers of the stream.
+//! caller gives. Production connections encode outgoing sections dynamically
+//! through [`QpackTables`](crate::qpack_table::QpackTables); the encoding
+//! helpers in this module (used by tests and `test_support`) write in the
+//! static mode of `hatate_qpack`, referring to the static table only so the
+//! prefix is zero and the lines are literals or static references. What is
+//! read is checked against the rules of RFC 9114 §4.1.2 that a single section
+//! can break; the rules that relate the message to its stream (the length of
+//! the content, the order of the frames) belong to the readers of the stream.
 //!
 //! - [`request`]: a request head, with the rules of RFC 9114 §4.3.1, §4.4 and
 //!   RFC 9220 §3.

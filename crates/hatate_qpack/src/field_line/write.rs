@@ -53,7 +53,7 @@ pub fn write_field_line<S: Buf, H: Buf>(
 }
 
 /// One prefixed integer and, for a literal, the payload that follows it.
-pub(crate) struct Part<S, H> {
+struct Part<S, H> {
     prefix: Encoded,
     at: u8,
     payload: Payload<S, H>,
@@ -67,7 +67,7 @@ enum Payload<S, H> {
 }
 
 impl<S: Buf, H: Buf> Part<S, H> {
-    pub(crate) fn integer<const N: u8, T: Copy + Into<PrefixedInt>>(
+    fn integer<const N: u8, T: Copy + Into<PrefixedInt>>(
         flags: u8,
         field: PrefixedField<T>,
     ) -> Result<Self, PaddingError> {
@@ -101,7 +101,7 @@ impl<S: Buf, H: Buf> Part<S, H> {
         Ok(part)
     }
 
-    pub(crate) fn empty() -> Self {
+    fn empty() -> Self {
         Self {
             prefix: Encoded::EMPTY,
             at: 0,
@@ -158,12 +158,26 @@ type LineBuf<S, H> = Chain<Part<S, H>, Part<S, H>>;
 // The validated octets of one representation and their exact count, so that
 // a whole-section writer can measure every line before writing any of them.
 pub(crate) struct Prepared<S, H> {
-    pub(crate) buf: LineBuf<S, H>,
+    buf: LineBuf<S, H>,
     pub(crate) len: u128,
 }
 
+impl<S: Buf, H: Buf> Buf for Prepared<S, H> {
+    fn remaining(&self) -> usize {
+        self.buf.remaining()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.buf.chunk()
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.buf.advance(count);
+    }
+}
+
 impl<S: Buf, H: Buf> Prepared<S, H> {
-    pub(crate) fn from_parts(head: Part<S, H>, value: Part<S, H>) -> Self {
+    fn from_parts(head: Part<S, H>, value: Part<S, H>) -> Self {
         Self {
             len: head.len + value.len,
             buf: head.chain(value),
@@ -215,7 +229,7 @@ impl<S: Buf, H: Buf> Prepared<S, H> {
 /// Submit all measured representations in one `BufMut` operation. A
 /// segmented destination may report a more conservative capacity after its
 /// cursor moves.
-pub(crate) fn transfer<B: Buf>(
+fn transfer<B: Buf>(
     dst: &mut impl BufMut,
     required: u128,
     bufs: impl Iterator<Item = B>,
@@ -227,14 +241,14 @@ pub(crate) fn transfer<B: Buf>(
 }
 
 /// Consecutive buffers as one, with their total length known in advance.
-pub(crate) struct Sequence<I, B> {
+struct Sequence<I, B> {
     current: Option<B>,
     rest: I,
     remaining: usize,
 }
 
 impl<B: Buf, I: Iterator<Item = B>> Sequence<I, B> {
-    pub(crate) fn new(mut bufs: I, remaining: usize) -> Self {
+    fn new(mut bufs: I, remaining: usize) -> Self {
         let current = bufs.next();
         let mut sequence = Self {
             current,

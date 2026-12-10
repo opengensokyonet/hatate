@@ -9,6 +9,14 @@
 //! without growing an unbounded queue or deadlocking on QUIC stream flow
 //! control.
 //!
+//! This batch does not query QUIC stream flow-control credit directly (an
+//! intentional deviation from the [RFC 9204 §2.1.3] SHOULD) because
+//! [`QuicLayer`](crate::quic::QuicLayer) does not yet expose an API to query or
+//! reserve flow-control credit; single in-flight batch backpressure together
+//! with `EncoderStreamLimits` bounds queued instructions and prevents
+//! unbounded buffering or flow-control deadlock.
+//!
+//! [RFC 9204 §2.1.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.3
 //! [RFC 9204 §4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.3
 use alloc::vec::Vec;
 use core::task::{Context, Poll, Waker};

@@ -20,6 +20,10 @@ use snafu::{IntoError, ResultExt, Snafu};
 ///
 /// The default is the zero prefix `00 00`.
 ///
+/// [`SectionPrefix::encode`] constructs a prefix from a Required Insert Count,
+/// Base, and dynamic table maximum capacity. The prefix reports its wire length
+/// via [`KnownLen`] and [`EncodedLen`], and is written via [`EncodeOn`].
+///
 /// It is read from a byte source with [`DecodeOn`], one octet at a time, so
 /// that a section can be read from a stream that gives its payload in
 /// pieces; read it from a section in memory with `sync_decode` of
@@ -294,7 +298,7 @@ pub enum PrefixError {
     /// The Encoded Insert Count is a value that a conformant encoder could
     /// not have produced for the table: it is larger than twice the number
     /// of entries that the maximum capacity holds (so every nonzero value is
-    /// when the maximum capacity is below 64), it stands for no count that
+    /// when the maximum capacity is below 32), it stands for no count that
     /// the table has reached or can reach next, it stands for zero, or the
     /// count it stands for is larger than a `u64` (RFC 9204 §4.5.1.1).
     #[snafu(display(

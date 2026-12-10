@@ -378,3 +378,31 @@ fn encode_round_trips_with_resolve_and_codec() {
         .unwrap();
     assert_eq!(decoded, padded);
 }
+
+#[test]
+fn varint_max_capacity_and_u64_max_insert_count_round_trip() {
+    let max_count = InsertCount::new(u64::MAX);
+    let table = Counts {
+        max_capacity: VarInt::MAX,
+        total_inserts: max_count,
+    };
+    for (ric, base) in [
+        (InsertCount::ZERO, max_count),
+        (max_count, InsertCount::ZERO),
+        (max_count, max_count.checked_sub(1).unwrap()),
+        (max_count, max_count),
+        (InsertCount::new(u64::MAX - 10), max_count),
+    ] {
+        let prefix = SectionPrefix::encode(ric, base, VarInt::MAX).unwrap();
+        let mut encoded = Vec::new();
+        encoded.sync_encode_unpin(prefix).unwrap();
+        assert_eq!(encoded.len() as u64, prefix.known_len());
+        let mut rest = encoded.as_slice();
+        let decoded = rest.sync_decode_unpin::<SectionPrefix>().unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(decoded, prefix);
+        let resolved = resolve(decoded, &table).unwrap();
+        assert_eq!(resolved.required_insert_count, ric);
+        assert_eq!(resolved.base, base);
+    }
+}

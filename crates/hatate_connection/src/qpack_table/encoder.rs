@@ -82,6 +82,11 @@ struct EncoderEntry {
     ref_count: usize,
 }
 
+/// Opaque monotonic token identifying an unacknowledged [`OutstandingSection`]
+/// so a failed or cancelled write only rolls back the section it registered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SectionToken(u64);
+
 /// An unacknowledged field section sent on a stream that references dynamic
 /// table entries ([RFC 9204 §2.1.1], [RFC 9204 §4.4.1]).
 ///
@@ -89,6 +94,7 @@ struct EncoderEntry {
 /// [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OutstandingSection {
+    token: SectionToken,
     required_insert_count: InsertCount,
     referenced: Vec<AbsoluteIndex>,
 }
@@ -104,6 +110,7 @@ pub(crate) struct EncoderTable<P> {
     entries: VecDeque<EncoderEntry>,
     inserted: InsertCount,
     known_received: InsertCount,
+    next_section_token: u64,
     outstanding: BTreeMap<StreamId, VecDeque<OutstandingSection>>,
     policy: P,
 }
@@ -120,6 +127,7 @@ impl<P> EncoderTable<P> {
             entries: VecDeque::new(),
             inserted: InsertCount::ZERO,
             known_received: InsertCount::ZERO,
+            next_section_token: 0,
             outstanding: BTreeMap::new(),
             policy,
         }
@@ -165,6 +173,7 @@ impl<P> EncoderTable<P> {
         &mut self,
         peer_max_table_capacity: VarInt,
     ) -> Option<VarInt> {
+        debug_assert!(self.peer_max_capacity.is_none());
         self.peer_max_capacity = Some(peer_max_table_capacity);
         let target = peer_max_table_capacity.min(self.configured_max_capacity);
         if target.get() >= MIN_USEFUL_CAPACITY {
@@ -302,26 +311,52 @@ impl<P> EncoderTable<P> {
 
     /// Records an unacknowledged field section on `stream` whose referenced
     /// entries have already been retained via [`retain_entry`](Self::retain_entry).
+    ///
+    /// Returns `Some(token)` when `required_insert_count` is nonzero so the
+    /// caller can roll back the entry via
+    /// [`rollback_outstanding`](Self::rollback_outstanding) if writing the
+    /// section fails or is cancelled.
     pub(crate) fn record_outstanding(
         &mut self,
         stream: StreamId,
         required_insert_count: InsertCount,
         referenced: Vec<AbsoluteIndex>,
-    ) {
+    ) -> Option<SectionToken> {
         if required_insert_count.is_zero() {
             debug_assert!(
                 referenced.is_empty(),
                 "zero Required Insert Count cannot reference dynamic entries"
             );
-            return;
+            return None;
         }
+        let token = SectionToken(self.next_section_token);
+        self.next_section_token += 1;
         self.outstanding
             .entry(stream)
             .or_default()
             .push_back(OutstandingSection {
+                token,
                 required_insert_count,
                 referenced,
             });
+        Some(token)
+    }
+
+    /// Rolls back the unacknowledged section identified by `token` on `stream`,
+    /// releasing its retained dynamic table entries if it has not already been
+    /// removed by a `StreamCancellation` instruction.
+    pub(crate) fn rollback_outstanding(&mut self, stream: StreamId, token: SectionToken) {
+        let Some(sections) = self.outstanding.get_mut(&stream) else {
+            return;
+        };
+        if let Some(section) = sections.pop_back_if(|section| section.token == token) {
+            if sections.is_empty() {
+                self.outstanding.remove(&stream);
+            }
+            for abs_idx in section.referenced {
+                self.release_entry(abs_idx);
+            }
+        }
     }
 
     fn entry_mut(&mut self, index: AbsoluteIndex) -> Option<&mut EncoderEntry> {

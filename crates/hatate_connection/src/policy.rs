@@ -99,9 +99,14 @@ impl<'a> InsertCandidate<'a> {
 ///
 /// The encoder consults [`should_insert`](Self::should_insert) only for fields
 /// whose indexing permits dynamic table insertion (`FieldIndexing::Allow` and
-/// pseudo-headers). Fields marked `NoInsert` or `Never` never call the policy.
+/// pseudo-headers), and only when the dynamic table and encoder stream
+/// currently have room for an immediate insertion. Fields marked `NoInsert` or
+/// `Never` never call the policy.
 pub trait DynamicTablePolicy {
     /// Returns `true` if `candidate` should be inserted into the dynamic table.
+    ///
+    /// Called only when the dynamic table and encoder stream currently have
+    /// capacity for an immediate insertion.
     fn should_insert(&mut self, candidate: InsertCandidate<'_>) -> bool;
 }
 

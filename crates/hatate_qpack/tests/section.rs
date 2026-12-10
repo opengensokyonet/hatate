@@ -2,8 +2,8 @@ mod support;
 
 use bytes::{Buf, Bytes, BytesMut};
 use core::{
-    pin::Pin,
-    task::{Context, Poll},
+    pin::{Pin, pin},
+    task::{Context, Poll, Waker},
 };
 use hatate_qpack::{
     field_line::{self, FieldLine, TableIndex},
@@ -14,13 +14,14 @@ use hatate_qpack::{
         PrefixError, ReadError, ReferenceError, Section, SectionPrefix, SectionStatus,
     },
     static_table::Index,
+    string_literal::StringLiteral,
 };
 use nitori_call::{Operation, Receivers, RootOperation, family_receiver};
 use nitori_codec::{
-    KnownLen as _,
+    EncodedLen as _, KnownLen as _,
     host::{DecodeHostExt, DecodeOperation, EncodeHostExt as _},
 };
-use nitori_io::{Write, WriteSegment, calls::WriteAllError};
+use nitori_io::{Combine, Write, WriteSegment, calls::WriteAllError};
 use sakuya_var_int::VarInt;
 use support::{huffman, raw, read_whole};
 
@@ -507,4 +508,141 @@ fn lines_cloned_borrowed_or_moved_write_the_same_section() {
     assert_eq!(by_iter[..2], [0, 0]);
     let again = encode_section(zero_prefix(), lines);
     assert_eq!(again, by_iter);
+}
+
+#[derive(Clone, Copy)]
+struct LargeBuf(usize);
+
+impl Buf for LargeBuf {
+    fn remaining(&self) -> usize {
+        self.0
+    }
+
+    fn chunk(&self) -> &[u8] {
+        &[]
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        self.0 -= cnt;
+    }
+}
+
+impl nitori_codec::EncodedLen for LargeBuf {
+    type Length = u64;
+    type LengthError = !;
+
+    async fn encoded_len(&mut self) -> Result<u64, !> {
+        Ok(self.0 as u64)
+    }
+}
+
+impl nitori_codec::KnownLen for LargeBuf {
+    fn known_len(&self) -> u64 {
+        self.0 as u64
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ChunkSum(usize);
+
+impl Combine for ChunkSum {
+    fn combine(self, other: Self) -> Self {
+        Self(self.0 + other.0)
+    }
+}
+
+struct ReportingSink {
+    bytes: Vec<u8>,
+}
+
+family_receiver!(impl [] for ReportingSink);
+
+impl Write<()> for ReportingSink {
+    type Error = !;
+    type Report = ChunkSum;
+
+    fn poll_write<'visit, Input: Buf + ?Sized>(
+        host: Pin<&mut Self::ReceiverView<'visit>>,
+        _cx: &mut Context<'_>,
+        input: &mut Input,
+        _options: &(),
+    ) -> Poll<Result<Option<WriteSegment<ChunkSum>>, !>>
+    where
+        Self: 'visit,
+    {
+        let this = host.get_pin_mut().get_mut();
+        if !input.has_remaining() {
+            return Poll::Ready(Ok(None));
+        }
+        let chunk = input.chunk();
+        let len = chunk.len().min(2);
+        this.bytes.extend_from_slice(&chunk[..len]);
+        input.advance(len);
+        Poll::Ready(Ok(Some(WriteSegment {
+            count: core::num::NonZeroUsize::new(len).unwrap(),
+            report: ChunkSum(len),
+        })))
+    }
+}
+
+#[test]
+fn payload_prefix_encoded_len_too_long_report_combine_and_unbounded_size_hint() {
+    let prefix = SectionPrefix::encode(
+        InsertCount::new(1),
+        InsertCount::new(1),
+        VarInt::from_u32(64),
+    )
+    .unwrap();
+    let mut payload = FieldSectionPayload::new(prefix, rows()).unwrap();
+    assert_eq!(payload.prefix(), prefix);
+    let expected_len = payload.known_len();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        pin!(payload.encoded_len()).poll(&mut cx),
+        Poll::Ready(Ok(expected_len))
+    );
+
+    let mut sink = ReportingSink { bytes: Vec::new() };
+    let report = sink.sync_encode_unpin(payload).unwrap();
+    assert_eq!(report, ChunkSum(sink.bytes.len()));
+    assert_eq!(sink.bytes.len() as u64, expected_len);
+
+    // Zero-allocation large stub Buf triggers FieldSectionPayloadError::TooLong.
+    let huge_line = FieldLine::<LargeBuf, &[u8]>::LiteralWithNameReference {
+        never_index: false,
+        name: static_index(1),
+        value: StringLiteral::raw(LargeBuf(usize::MAX)).unwrap(),
+    };
+    assert_eq!(
+        FieldSectionPayload::new(zero_prefix(), [huge_line]).unwrap_err(),
+        FieldSectionPayloadError::TooLong
+    );
+
+    // Unbounded size_hint on an invalid line does not panic and fails on index 0.
+    let bad_line = FieldLine::<&[u8], &[u8]>::Indexed {
+        index: TableIndex::Static {
+            index: PrefixedField::new::<4>(Index::try_from(20u64).unwrap(), 1).unwrap(),
+        },
+    };
+    assert!(matches!(
+        FieldSectionPayload::new(zero_prefix(), core::iter::repeat(bad_line)),
+        Err(FieldSectionPayloadError::Line {
+            index: 0,
+            source: field_line::WriteError::Index { .. }
+        })
+    ));
+
+    // Unbounded lower size_hint on a finite valid iterator also succeeds without over-allocating.
+    struct LyingHint<I>(I);
+    impl<I: Iterator> Iterator for LyingHint<I> {
+        type Item = I::Item;
+        fn next(&mut self) -> Option<Self::Item> {
+            self.0.next()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (usize::MAX, None)
+        }
+    }
+    let valid = FieldSectionPayload::new(zero_prefix(), LyingHint(rows().into_iter())).unwrap();
+    assert_eq!(valid.known_len(), 7);
 }

@@ -436,3 +436,198 @@ impl WithMethod for Headers {
         self
     }
 }
+
+#[test]
+fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_method_slot_unset() {
+    use alloc::rc::Rc;
+    use bytes::Buf;
+    use core::{
+        cell::RefCell,
+        future::Future,
+        pin::{Pin, pin},
+        task::{Context, Poll, Waker},
+    };
+    use nitori_call::family_receiver;
+    use nitori_io::WriteSegment;
+
+    use crate::{
+        ConnectionDriver, LayerChoices,
+        quic::{BidirectionalStream, LayerEnd, QuicLayer, SendStream, StreamId},
+        test_support::{
+            MemoryLayer, MemoryLayerError, MemoryLayerFuture, MemoryWriteError, memory_layers,
+        },
+    };
+
+    struct WriteZeroSendStream {
+        inner: MemorySendStream,
+        budget: usize,
+    }
+
+    family_receiver!(impl [] for WriteZeroSendStream);
+
+    impl nitori_io::Write<()> for WriteZeroSendStream {
+        type Error = MemoryWriteError;
+        type Report = ();
+
+        fn poll_write<'visit, B: Buf + ?Sized>(
+            host: Pin<&mut Self::ReceiverView<'visit>>,
+            cx: &mut Context<'_>,
+            src: &mut B,
+            metadata: &(),
+        ) -> Poll<Result<Option<WriteSegment<()>>, MemoryWriteError>>
+        where
+            Self: 'visit,
+        {
+            let this = host.get_pin_mut().get_mut();
+            if !src.has_remaining() {
+                return Poll::Ready(Ok(None));
+            }
+            if this.budget == 0 {
+                return Poll::Ready(Ok(None));
+            }
+            let take = src.chunk().len().min(this.budget);
+            let mut limited = &src.chunk()[..take];
+            let mut view = Pin::new(&mut this.inner).view();
+            let polled =
+                MemorySendStream::poll_write(Pin::new(&mut view), cx, &mut limited, metadata);
+            if let Poll::Ready(Ok(Some(ref seg))) = polled {
+                let wrote = seg.count.get();
+                src.advance(wrote);
+                this.budget -= wrote;
+            }
+            polled
+        }
+    }
+
+    impl SendStream for WriteZeroSendStream {
+        fn stream_id(&self) -> StreamId {
+            self.inner.stream_id()
+        }
+
+        fn finish(&mut self) -> Result<(), MemoryWriteError> {
+            self.inner.finish()
+        }
+
+        fn reset(&mut self, code: ErrorCode) {
+            self.inner.reset(code);
+        }
+    }
+
+    #[derive(Clone)]
+    struct WriteZeroLayer(MemoryLayer);
+
+    impl QuicLayer for WriteZeroLayer {
+        type Error = MemoryLayerError;
+        type ReceiveStream = MemoryReceiveStream;
+        type SendStream = WriteZeroSendStream;
+        type AcceptUnidirectional<'a> =
+            MemoryLayerFuture<'a, Result<MemoryReceiveStream, MemoryLayerError>>;
+        type OpenUnidirectional<'a> =
+            MemoryLayerFuture<'a, Result<WriteZeroSendStream, MemoryLayerError>>;
+        type AcceptBidirectional<'a> = MemoryLayerFuture<
+            'a,
+            Result<BidirectionalStream<MemoryReceiveStream, WriteZeroSendStream>, MemoryLayerError>,
+        >;
+        type OpenBidirectional<'a> = MemoryLayerFuture<
+            'a,
+            Result<BidirectionalStream<MemoryReceiveStream, WriteZeroSendStream>, MemoryLayerError>,
+        >;
+        type Ended<'a> = MemoryLayerFuture<'a, LayerEnd>;
+
+        fn accept_unidirectional(&self) -> Self::AcceptUnidirectional<'_> {
+            QuicLayer::accept_unidirectional(&self.0)
+        }
+
+        fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
+            unreachable!("not used by direct writer test")
+        }
+
+        fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_> {
+            unreachable!("not used by direct writer test")
+        }
+
+        fn open_bidirectional(&self) -> Self::OpenBidirectional<'_> {
+            unreachable!("not used by direct writer test")
+        }
+
+        fn close(&self, code: ErrorCode) {
+            self.0.close(code);
+        }
+
+        fn ended(&self) -> Self::Ended<'_> {
+            self.0.ended()
+        }
+    }
+
+    // 1. WriteZero after 1 byte cuts the HEADERS frame short: write_headers returns
+    // Interrupted, writer stays abandoned, and subsequent writes/finish return Interrupted.
+    let (own, peer) = memory_layers();
+    let driver = Rc::new(RefCell::new(
+        ConnectionDriver::<LayerChoices<WriteZeroLayer>>::new(
+            WriteZeroLayer(own.clone()),
+            Role::Client,
+        ),
+    ));
+    let MemoryBidirectionalStream {
+        receive: _own_recv,
+        send,
+    } = own.open_bidirectional();
+    let peer_stream = peer.accept_bidirectional().unwrap();
+    let limited = WriteZeroSendStream {
+        inner: send,
+        budget: 1,
+    };
+    let mut writer = RequestStreamWriter::new(driver.clone(), limited, Role::Client, None);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let head = get(&[]);
+    let err = match pin!(writer.write_headers(&head)).poll(&mut cx) {
+        Poll::Ready(Err(err)) => err,
+        other => panic!("expected WriteZero failure, got {other:?}"),
+    };
+    assert!(
+        matches!(err, WriteRequestStreamError::Interrupted),
+        "{err:?}"
+    );
+    assert!(writer.send.abandoned());
+    assert_eq!(peer_stream.receive.read_available().len(), 1);
+
+    let next_err = match pin!(writer.write_headers(&head)).poll(&mut cx) {
+        Poll::Ready(Err(err)) => err,
+        other => panic!("expected Interrupted on retry, got {other:?}"),
+    };
+    assert!(
+        matches!(next_err, WriteRequestStreamError::Interrupted),
+        "{next_err:?}"
+    );
+    let data_err = match pin!(writer.write_data(data(b"x"))).poll(&mut cx) {
+        Poll::Ready(Err(err)) => err,
+        other => panic!("expected Interrupted on write_data, got {other:?}"),
+    };
+    assert!(
+        matches!(data_err, WriteRequestStreamError::Interrupted),
+        "{data_err:?}"
+    );
+    assert!(matches!(
+        writer.finish(),
+        Err(FinishRequestStreamError::Interrupted)
+    ));
+
+    // 2. Failing before sending (ConnectionEnded) does not prematurely write MethodSlot.
+    let mut rig = Rig::new();
+    let slot = MethodSlot::new();
+    let mut open = rig.writer_sharing(Role::Client, Some(slot.clone()));
+    rig.own.close(ErrorCode::H3_NO_ERROR);
+    rig.settle();
+    let err = rig
+        .run(
+            open.writer
+                .write_headers(&get(&[]).with_method(Method::HEAD)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, WriteRequestStreamError::ConnectionEnded { .. }),
+        "{err:?}"
+    );
+    assert_eq!(slot.get(), None);
+}

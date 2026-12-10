@@ -8,8 +8,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
-use bytes::Bytes;
-use hatate_qpack::section::{FieldSectionPayload, SectionPrefix};
+use hatate_qpack::section::SectionPrefix;
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 
 use nitori_driver::{
@@ -31,8 +30,7 @@ use crate::{
     head::{DecodeHeadError, Decoded},
     headers::Headers,
     peer::{__nitori_CallKind_PeerStream, PeerStream},
-    policy::DynamicTablePolicy,
-    qpack_table::{DecodeFailure, DecoderTable, QpackTables},
+    qpack_table::{DecodeFailure, DecoderTable, HeadersFrame, QpackTables, SectionToken},
     quic::{QuicLayer, StreamId},
     request::{__nitori_CallKind_ReadRequestStart, ReadRequestStart},
     session::{
@@ -485,24 +483,34 @@ impl<T: ConnectionChoices> ConnectionDriver<T> {
         });
     }
 
-    /// Encodes `headers` for `stream` against the connection's QPACK encoder
-    /// table, returning `Err(end)` without touching the table if the connection
-    /// has already ended.
+    /// Encodes `headers` for `stream` into a HEADERS frame against the
+    /// connection's QPACK encoder table, returning `ConnectionEnded` without
+    /// touching the table if the connection has already ended, or
+    /// `PayloadTooLong` if the section exceeds the QUIC frame length limit.
     pub(crate) fn encode_headers(
         &mut self,
         stream: StreamId,
         headers: &Headers,
-    ) -> Result<FieldSectionPayload<Bytes, Bytes>, ConnectionEnd>
-    where
-        T::EncoderPolicy: DynamicTablePolicy,
-    {
+    ) -> Result<(HeadersFrame, Option<SectionToken>), EncodeHeadersError> {
         if let Some(end) = &self.end {
-            return Err(end.clone());
+            return Err(EncodeHeadersError::ConnectionEnded(end.clone()));
         }
-        Ok(self.enter(|view| {
+        self.enter(|view| {
             ViewField::<QpackTables<T::EncoderPolicy>>::into_field(view)
                 .encode_headers(stream, headers)
-        }))
+        })
+        .map_err(EncodeHeadersError::PayloadTooLong)
+    }
+
+    /// Rolls back an unacknowledged HEADERS section registered by
+    /// [`encode_headers`](Self::encode_headers) if writing the frame failed or
+    /// was cancelled. Safe to call after an earlier driver panic.
+    pub(crate) fn rollback_headers(&mut self, stream: StreamId, token: SectionToken) {
+        let _ = self.try_enter(|view| {
+            ViewField::<QpackTables<T::EncoderPolicy>>::into_field(view)
+                .encoder
+                .rollback_outstanding(stream, token);
+        });
     }
 
     fn record(&mut self, record: impl FnOnce(&mut Closing)) {
@@ -604,6 +612,15 @@ impl<T: ConnectionChoices> ConnectionDriver<T> {
             self.wake_applications();
         }
     }
+}
+
+/// Why encoding outgoing HEADERS into an HTTP/3 frame failed.
+#[derive(Debug)]
+pub(crate) enum EncodeHeadersError {
+    /// The connection had already ended.
+    ConnectionEnded(ConnectionEnd),
+    /// The encoded section length exceeded the QUIC frame length limit.
+    PayloadTooLong(u64),
 }
 
 /// Why a task of the application cannot open a request stream.

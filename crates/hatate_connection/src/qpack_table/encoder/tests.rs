@@ -92,19 +92,20 @@ fn the_encoder_has_inserted_nothing_to_be_known_received() {
 
 #[test]
 fn apply_peer_settings_negotiates_capacity_and_suppresses_below_32() {
-    let mut table = EncoderTable::new(VarInt::from_u32(1024), NameListPolicy::default());
+    let mut low = EncoderTable::new(VarInt::from_u32(1024), NameListPolicy::default());
     assert_eq!(
-        table.apply_peer_settings(VarInt::from_u32(31)),
+        low.apply_peer_settings(VarInt::from_u32(31)),
         None,
         "capacity below 32 cannot hold any entry"
     );
-    assert_eq!(table.capacity(), VarInt::ZERO);
+    assert_eq!(low.capacity(), VarInt::ZERO);
 
+    let mut negotiated = EncoderTable::new(VarInt::from_u32(1024), NameListPolicy::default());
     assert_eq!(
-        table.apply_peer_settings(VarInt::from_u32(4096)),
+        negotiated.apply_peer_settings(VarInt::from_u32(4096)),
         Some(VarInt::from_u32(1024))
     );
-    assert_eq!(table.capacity(), VarInt::from_u32(1024));
+    assert_eq!(negotiated.capacity(), VarInt::from_u32(1024));
 }
 
 #[test]
@@ -327,5 +328,49 @@ fn relative_name_reference_to_entry_evicted_by_same_insert_decodes_cleanly() {
     assert_eq!(
         decoder.entry(AbsoluteIndex::new(2)).unwrap().value.as_ref(),
         b"ccc"
+    );
+}
+
+#[test]
+fn rollback_outstanding_releases_only_matching_tail_and_ignores_cancelled_stream() {
+    // Capacity 70 holds two 34-byte entries ("a: 1" and "b: 2").
+    let mut encoder = allow_all_table(70);
+    assert!(encoder.try_insert(b"a", b"1", true).is_some()); // abs 0
+    assert!(encoder.try_insert(b"b", b"2", true).is_some()); // abs 1
+    encoder.apply(&increment(2)).unwrap();
+
+    // Stream 4 sends an informational 1xx section referencing abs 0, then tries
+    // a final section referencing abs 1 whose write fails and rolls back.
+    encoder.retain_entry(AbsoluteIndex::new(0));
+    let info_token = encoder
+        .record_outstanding(stream(4), InsertCount::new(1), vec![AbsoluteIndex::new(0)])
+        .unwrap();
+    encoder.retain_entry(AbsoluteIndex::new(1));
+    let failed_token = encoder
+        .record_outstanding(stream(4), InsertCount::new(2), vec![AbsoluteIndex::new(1)])
+        .unwrap();
+
+    // Rolling back with the wrong token does nothing.
+    encoder.rollback_outstanding(stream(4), info_token);
+    // Rolling back the failed tail pops only that section, keeping abs 0 retained.
+    encoder.rollback_outstanding(stream(4), failed_token);
+    assert!(encoder.try_insert(b"c", b"3", true).is_none());
+
+    // Acknowledging the surviving 1xx section releases abs 0 -> eviction succeeds.
+    encoder.apply(&ack(4)).unwrap();
+    assert!(encoder.try_insert(b"c", b"3", true).is_some());
+
+    // Stream 8 records an outstanding section, receives StreamCancellation first,
+    // and then runs rollback_outstanding: no double-release panic or underflow.
+    encoder.apply(&increment(1)).unwrap();
+    encoder.retain_entry(AbsoluteIndex::new(2));
+    let cancelled_token = encoder
+        .record_outstanding(stream(8), InsertCount::new(3), vec![AbsoluteIndex::new(2)])
+        .unwrap();
+    encoder.apply(&cancel(8)).unwrap();
+    encoder.rollback_outstanding(stream(8), cancelled_token);
+    assert_eq!(
+        encoder.apply(&ack(8)),
+        Err(DecoderInstructionError::NothingToAcknowledge)
     );
 }

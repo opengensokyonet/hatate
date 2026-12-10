@@ -43,7 +43,7 @@ impl<S, H> FieldSectionPayload<S, H> {
         let mut wire_len = prefix.known_len();
         let iter = lines.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut prepared = Vec::with_capacity(lower);
+        let mut prepared = Vec::with_capacity(lower.min(1024));
         for (index, line) in iter.enumerate() {
             let field =
                 Prepared::new(line).context(field_section_payload_error::LineSnafu { index })?;
@@ -125,7 +125,7 @@ where
             .context(encode_field_section_error::PrefixSnafu)?;
         for (index, field) in self.lines.into_iter().enumerate() {
             let line_report = sink
-                .write_all(field.buf, ())
+                .write_all(field, ())
                 .await
                 .context(encode_field_section_error::LineSnafu { index })?;
             report = report.combine(line_report);

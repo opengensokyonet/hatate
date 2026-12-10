@@ -617,7 +617,6 @@ fn a_host_failure_after_the_first_octet_interrupts_the_stream() {
         matches!(results[2], Err(ReadError::Interrupted)),
         "{results:?}"
     );
-    // And at the second octet of a later one.
     let mut host = Flaky::new(&wire, 3);
     let results = host.sync_sequence_unpin(11, 3);
     assert_eq!(results[0].as_ref().unwrap().as_ref(), Some(&ack(127)));
@@ -626,4 +625,41 @@ fn a_host_failure_after_the_first_octet_interrupts_the_stream() {
         matches!(results[2], Err(ReadError::Interrupted)),
         "{results:?}"
     );
+}
+
+#[test]
+fn varint_max_stream_id_and_u64_max_increment_round_trip() {
+    use sakuya_var_int::VarInt;
+
+    assert_eq!(
+        StreamId::try_from(VarInt::MAX.get()),
+        Ok(StreamId::new(VarInt::MAX))
+    );
+    assert_eq!(
+        StreamId::try_from(PrefixedInt::from(VarInt::MAX.get())),
+        Ok(StreamId::new(VarInt::MAX))
+    );
+    assert_eq!(StreamId::try_from(u64::MAX).unwrap_err().value(), u64::MAX);
+    assert_eq!(
+        StreamId::try_from(PrefixedInt::from(u64::MAX))
+            .unwrap_err()
+            .value(),
+        u64::MAX
+    );
+
+    let max_ack = ack(VarInt::MAX.get());
+    let max_cancel = cancel(VarInt::MAX.get());
+    let max_increment = increment(u64::MAX);
+    let instructions = vec![max_ack, max_cancel, max_increment];
+    let mut wire = Vec::new();
+    let written = wire.sync_put_each_unpin(instructions.clone(), 11);
+    assert!(written.iter().all(Result::is_ok), "{written:?}");
+
+    let mut input = wire.as_slice();
+    let results = input.sync_sequence_unpin(11, 4);
+    assert_eq!(results[0].as_ref().unwrap().as_ref(), Some(&max_ack));
+    assert_eq!(results[1].as_ref().unwrap().as_ref(), Some(&max_cancel));
+    assert_eq!(results[2].as_ref().unwrap().as_ref(), Some(&max_increment));
+    assert!(matches!(results[3], Ok(None)));
+    assert!(input.is_empty());
 }

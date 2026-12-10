@@ -4,7 +4,13 @@
 //! `FieldIndexing::{Allow, NoInsert, Never}` semantics.
 mod common;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    future::{Future, poll_fn},
+    pin::Pin,
+    rc::Rc,
+    task::Poll,
+};
 
 use bytes::Bytes;
 use common::{
@@ -348,9 +354,7 @@ fn zero_blocked_streams_concurrent_requests_never_block_and_later_hit_dynamic_ta
                         read_spy_end(&mut r).await;
                     }));
                 }
-                for fut in futs {
-                    fut.await;
-                }
+                join_all(futs).await;
 
                 // Deliver encoder instructions and let InsertCountIncrement reach client.
                 server_spy.set_delay_encoder_read(false);
@@ -376,9 +380,7 @@ fn zero_blocked_streams_concurrent_requests_never_block_and_later_hit_dynamic_ta
                         read_spy_end(&mut r).await;
                     }));
                 }
-                for fut in futs2 {
-                    fut.await;
-                }
+                join_all(futs2).await;
             }),
         ],
     );
@@ -681,4 +683,21 @@ fn no_insert_does_not_insert_but_reuses_existing_dynamic_entry() {
             index: TableIndex::Relative { .. }
         })
     ));
+}
+
+async fn join_all<F: Future<Output = ()>>(mut futs: Vec<Pin<Box<F>>>) {
+    poll_fn(|cx| {
+        let mut all_done = true;
+        for fut in &mut futs {
+            if matches!(fut.as_mut().poll(cx), Poll::Pending) {
+                all_done = false;
+            }
+        }
+        if all_done {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
 }

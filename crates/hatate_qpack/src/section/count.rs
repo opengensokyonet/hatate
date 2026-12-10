@@ -111,3 +111,44 @@ impl fmt::Display for AbsoluteIndex {
         fmt::Display::fmt(&self.0, f)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_count_and_absolute_index_boundaries() {
+        assert!(InsertCount::ZERO.is_zero());
+        assert_eq!(InsertCount::ZERO.get(), 0);
+        assert_eq!(InsertCount::ZERO.next(), Some(InsertCount::new(1)));
+        assert_eq!(InsertCount::ZERO.checked_sub(1), None);
+        assert_eq!(InsertCount::ZERO.checked_add(0), Some(InsertCount::ZERO));
+
+        let max_count = InsertCount::new(u64::MAX);
+        assert!(!max_count.is_zero());
+        assert_eq!(max_count.get(), u64::MAX);
+        assert_eq!(max_count.next(), None);
+        assert_eq!(max_count.checked_add(1), None);
+        assert_eq!(max_count.checked_sub(u64::MAX), Some(InsertCount::ZERO));
+
+        assert_eq!(
+            InsertCount::after(AbsoluteIndex::ZERO),
+            Some(InsertCount::new(1))
+        );
+        assert_eq!(
+            InsertCount::after(AbsoluteIndex::new(u64::MAX - 1)),
+            Some(max_count)
+        );
+        assert_eq!(InsertCount::after(AbsoluteIndex::new(u64::MAX)), None);
+
+        let max_index = AbsoluteIndex::new(u64::MAX);
+        assert_eq!(AbsoluteIndex::ZERO.checked_sub(1), None);
+        assert_eq!(max_index.checked_add(1), None);
+        assert_eq!(max_index.checked_sub(u64::MAX), Some(AbsoluteIndex::ZERO));
+
+        assert!(!AbsoluteIndex::ZERO.is_before(InsertCount::ZERO));
+        assert!(AbsoluteIndex::ZERO.is_before(InsertCount::new(1)));
+        assert!(AbsoluteIndex::new(u64::MAX - 1).is_before(max_count));
+        assert!(!max_index.is_before(max_count));
+    }
+}

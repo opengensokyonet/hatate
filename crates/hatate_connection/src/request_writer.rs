@@ -46,11 +46,44 @@ pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequ
 
 use crate::{
     Headers, LayerOf, PseudoHeaders, SharedConnection,
+    composition::EncodeHeadersError,
     error::ConnectionEndedError,
     message::{SendEnd, SendFailure},
     method_slot::MethodSlot,
+    qpack_table::SectionToken,
     quic::{QuicLayer, SendError, SendStream, StreamId},
 };
+
+/// Rolls back an outstanding dynamic-table section if `write_headers` fails or
+/// its future is dropped before completing the frame write.
+struct RollbackHeadersOnDrop<'a, S: SharedConnection> {
+    shared: &'a S,
+    stream: StreamId,
+    token: Option<SectionToken>,
+}
+
+impl<'a, S: SharedConnection> RollbackHeadersOnDrop<'a, S> {
+    const fn new(shared: &'a S, stream: StreamId, token: Option<SectionToken>) -> Self {
+        Self {
+            shared,
+            stream,
+            token,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.token = None;
+    }
+}
+
+impl<S: SharedConnection> Drop for RollbackHeadersOnDrop<'_, S> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.shared
+                .with(|driver| driver.rollback_headers(self.stream, token));
+        }
+    }
+}
 
 /// Why encoding a HEADERS frame whose payload is a [`FieldSectionPayload`]
 /// failed, as a failure of writing to the sending end: the failure of the
@@ -263,6 +296,20 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         }
         let request = self.method.as_ref().and_then(MethodSlot::get);
         let next = self.checks.headers(self.stage, headers, request)?;
+        let (frame, token) = self
+            .shared
+            .with(|driver| driver.encode_headers(self.id, headers))
+            .map_err(|error| match error {
+                EncodeHeadersError::ConnectionEnded(end) => ConnectionEndedError { end }.into(),
+                EncodeHeadersError::PayloadTooLong(length) => {
+                    WriteRequestStreamError::PayloadTooLong { length }
+                }
+            })?;
+        let mut rollback = RollbackHeadersOnDrop::new(&self.shared, self.id, token);
+        let stream = self
+            .send
+            .begin()
+            .map_err(|failure| failure.into_error::<_, WriteRequestStreamError<_>>(&self.shared))?;
         if let (Role::Client, PseudoHeaders::Request(pseudo), Some(slot)) =
             (self.role, &headers.pseudo, &self.method)
         {
@@ -270,32 +317,25 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             // comes, which may be before this write completes.
             slot.set_class(method_class(pseudo));
         }
-        let payload = self
-            .shared
-            .with(|driver| driver.encode_headers(self.id, headers))
-            .map_err(|end| ConnectionEndedError { end })?;
-        let frame = Frame::new(Http3FrameType::Headers, payload).map_err(|error| match error {
-            NewFrameError::Length { source } => match source {},
-            NewFrameError::TooLong { length } => WriteRequestStreamError::PayloadTooLong { length },
-            // invariant: HEADERS is a type of HTTP/3, not of HTTP/2.
-            NewFrameError::Http2Type { .. } => {
-                unreachable!("HEADERS is not a frame type of HTTP/2")
+        match stream.encode_unpin(frame).await {
+            Ok(_) => {
+                rollback.disarm();
+                // A section is written whole or not at all, as far as the
+                // writer is concerned: a write that fails leaves the stream
+                // unwritable, not the writer inside a frame.
+                self.send.complete();
+                self.stage = next;
+                Ok(())
             }
-        })?;
-        let stream = self
-            .send
-            .begin()
-            .map_err(|failure| failure.into_error::<_, WriteRequestStreamError<_>>(&self.shared))?;
-        let written = stream.encode_unpin(frame).await;
-        // A section is written whole or not at all, as far as the writer is
-        // concerned: a write that fails leaves the stream unwritable, not
-        // the writer inside a frame.
-        self.send.complete();
-        written.map_err(|error| {
-            send_failure(error).into_error::<_, WriteRequestStreamError<_>>(&self.shared)
-        })?;
-        self.stage = next;
-        Ok(())
+            Err(error) => {
+                let failure = send_failure(error);
+                // Keep the writer abandoned when `WriteZero` cut the frame short.
+                if !matches!(failure, SendFailure::Abandoned) {
+                    self.send.complete();
+                }
+                Err(failure.into_error::<_, WriteRequestStreamError<_>>(&self.shared))
+            }
+        }
     }
 
     /// Writes a DATA frame with `payload`: the length of the frame is the

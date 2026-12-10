@@ -124,6 +124,14 @@ fn flush_encoder_instructions<P>(
     }
 }
 
+fn encode_payload<P: DynamicTablePolicy>(
+    tables: &mut QpackTables<P>,
+    id: StreamId,
+    headers: &Headers,
+) -> FieldSectionPayload<Bytes, Bytes> {
+    tables.encode_headers(id, headers).unwrap().0.into_payload()
+}
+
 fn encode_to_bytes(payload: FieldSectionPayload<Bytes, Bytes>) -> Bytes {
     let mut out = BytesMut::new();
     out.sync_encode_unpin(payload).unwrap();
@@ -193,7 +201,7 @@ fn inserts_for_future_sections_without_blocking_current_section_and_respects_bac
 
     // First section inserts `:authority: example.com` (0) and `x-custom: val` (1),
     // but does NOT reference them (RIC == 0, zero blocking).
-    let payload1 = tables.encode_headers(stream(0), &headers);
+    let payload1 = encode_payload(&mut tables, stream(0), &headers);
     assert_eq!(payload1.prefix(), SectionPrefix::default());
     let wire1 = encode_to_bytes(payload1);
     let HeadersOutcome::Ready {
@@ -209,7 +217,7 @@ fn inserts_for_future_sections_without_blocking_current_section_and_respects_bac
     // Before the pending encoder batch is flushed, `can_insert()` is false
     // (backpressure), so encoding another field emits no new insertions.
     let other = trailers_with(&[("x-another", "v2", FieldIndexing::Allow)]);
-    let payload_bp = tables.encode_headers(stream(4), &other);
+    let payload_bp = encode_payload(&mut tables, stream(4), &other);
     assert_eq!(payload_bp.prefix(), SectionPrefix::default());
     assert_eq!(tables.encoder.inserted(), InsertCount::new(2));
 
@@ -232,7 +240,7 @@ fn inserts_for_future_sections_without_blocking_current_section_and_respects_bac
 
     // Now the next section hits both dynamic entries (`:authority` and `x-custom`)
     // with relative indices and RIC = Base = 2.
-    let payload2 = tables.encode_headers(stream(8), &headers);
+    let payload2 = encode_payload(&mut tables, stream(8), &headers);
     let wire2 = encode_to_bytes(payload2);
     let (prefix2, ric2, lines2) = parse_wire_lines(wire2.clone(), &decoder);
     assert_eq!(ric2, InsertCount::new(2));
@@ -316,7 +324,7 @@ fn no_insert_and_never_respect_policy_and_indexing_rules() {
         ("x-never", "secret", FieldIndexing::Never),
     ]);
 
-    let payload = tables.encode_headers(stream(4), &mixed);
+    let payload = encode_payload(&mut tables, stream(4), &mixed);
     assert!(
         seen.borrow().is_empty(),
         "NoInsert and Never must never consult policy"
@@ -389,7 +397,7 @@ fn no_insert_and_never_respect_policy_and_indexing_rules() {
     // The Never line did not evict or invalidate the existing `(x-known, one)` entry:
     // a subsequent Allow section still hits the dynamic table index.
     let followup = trailers_with(&[("x-known", "one", FieldIndexing::Allow)]);
-    let followup_wire = encode_to_bytes(tables.encode_headers(stream(8), &followup));
+    let followup_wire = encode_to_bytes(encode_payload(&mut tables, stream(8), &followup));
     let (_, followup_ric, followup_lines) = parse_wire_lines(followup_wire, &decoder);
     assert_eq!(followup_ric, InsertCount::new(1));
     assert!(matches!(
@@ -407,7 +415,7 @@ fn zero_capacity_never_inserts_and_emits_zero_ric() {
         ("user-agent", "hatate/1.0", FieldIndexing::Allow),
         ("accept", "*/*", FieldIndexing::Allow),
     ]);
-    let payload = tables.encode_headers(stream(0), &headers);
+    let payload = encode_payload(&mut tables, stream(0), &headers);
     assert_eq!(payload.prefix(), SectionPrefix::default());
     assert_eq!(tables.encoder.inserted(), InsertCount::ZERO);
     assert!(seen.borrow().is_empty());
@@ -457,7 +465,7 @@ fn repeated_reference_in_same_section_retains_once_and_blocks_eviction_in_same_s
         ("x-a", "1", FieldIndexing::Allow),
         ("x-c", "3", FieldIndexing::Allow),
     ]);
-    let payload = tables.encode_headers(stream(4), &headers);
+    let payload = encode_payload(&mut tables, stream(4), &headers);
     assert_eq!(
         tables.encoder.inserted(),
         InsertCount::new(2),
@@ -528,7 +536,7 @@ fn flattened_pseudo_headers_match_all_request_and_response_forms() {
     ];
     for (idx, headers) in forms.iter().enumerate() {
         let kind = headers.pseudo.kind();
-        let payload = tables.encode_headers(stream((idx as u32) * 4), headers);
+        let payload = encode_payload(&mut tables, stream((idx as u32) * 4), headers);
         let wire = encode_to_bytes(payload);
         let HeadersOutcome::Ready {
             headers: decoded,
@@ -568,7 +576,7 @@ fn reference_to_oldest_entry_only_requires_one_more_than_its_index() {
     // Only references entry 0 (even though entry 1 is also known_received):
     // RIC == 1, Base == 1, relative index == 1 - 1 - 0 == 0.
     let only_zero = trailers_with(&[("x-0", "v0", FieldIndexing::Allow)]);
-    let payload = tables.encode_headers(stream(4), &only_zero);
+    let payload = encode_payload(&mut tables, stream(4), &only_zero);
     let wire = encode_to_bytes(payload);
     let (_, ric, lines) = parse_wire_lines(wire.clone(), &decoder);
     assert_eq!(ric, InsertCount::new(1));

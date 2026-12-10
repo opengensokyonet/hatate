@@ -42,8 +42,9 @@ use sakuya_var_int::VarInt;
 use blocked::{BlockedStreams, TooManyBlockedStreamsError};
 pub use decoder::EncoderInstructionError;
 pub(crate) use decoder::{DecoderTable, EntryBytes};
+pub(crate) use encode_section::HeadersFrame;
 pub use encoder::DecoderInstructionError;
-use encoder::EncoderTable;
+pub(crate) use encoder::{EncoderTable, SectionToken};
 use encoder_instructions::EncoderInstructions;
 use instructions::DecoderInstructions;
 
