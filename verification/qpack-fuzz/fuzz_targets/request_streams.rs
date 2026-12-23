@@ -15,11 +15,10 @@ mod model;
 
 use std::{
     cell::{Cell, RefCell},
-    future::{Future, poll_fn},
+    future::Future,
     num::NonZeroUsize,
-    pin::{Pin, pin},
+    pin::Pin,
     rc::Rc,
-    task::Poll,
 };
 
 use bytes::Buf;
@@ -39,7 +38,7 @@ use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf as _},
 };
 use hatate_wire_extended_connect::EnableConnectProtocol;
-use hostile::{Endpoint, Input, Shared, frame, prefixed, var_int};
+use hostile::{Endpoint, Input, Shared, dropped, field_lines, frame, prefixed, var_int};
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
@@ -73,21 +72,6 @@ fn outcome(error: &ReadError) -> Outcome {
         ReadRequestStreamError::ConnectionEnded { .. } => Outcome::ConnectionEnded,
         error => Outcome::Breach(error.error_code().expect("an error with a code")),
     }
-}
-
-/// Polls `future` when it is woken, `polls` times, and drops it.
-async fn dropped<F: Future>(future: F, mut polls: u8) -> Option<F::Output> {
-    let mut future = pin!(future);
-    poll_fn(|cx| {
-        let polled = future.as_mut().poll(cx).map(Some);
-        polls -= 1;
-        if polls == 0 && polled.is_pending() {
-            Poll::Ready(None)
-        } else {
-            polled
-        }
-    })
-    .await
 }
 
 enum Reads<R: RequestStreamRole> {
@@ -422,12 +406,9 @@ fn section(lines: &[Line], required: u64) -> Vec<u8> {
         required => prefixed(0, 8, required % 256 + 1),
     };
     section.push(0);
-    for (name, value) in lines {
-        section.extend(prefixed(0x20, 3, name.len() as u64));
-        section.extend(name.bytes());
-        section.extend(prefixed(0, 7, value.len() as u64));
-        section.extend(value.bytes());
-    }
+    section.extend(field_lines(
+        lines.iter().map(|(name, value)| (*name, value.as_str())),
+    ));
     if required != 0 {
         // The entry that was inserted last of those it needs, `n: v`.
         section.push(0x80);

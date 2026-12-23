@@ -6,8 +6,8 @@
 
 use std::{
     cell::RefCell,
-    future::Future,
-    pin::Pin,
+    future::{Future, poll_fn},
+    pin::{Pin, pin},
     rc::Rc,
     sync::{
         Arc,
@@ -88,6 +88,33 @@ pub fn prefixed(first: u8, bits: u32, value: u64) -> Vec<u8> {
     octets
 }
 
+/// Field lines with literal names and values (RFC 9204 §4.5.6).
+pub fn field_lines<'a>(lines: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<u8> {
+    let mut octets = Vec::new();
+    for (name, value) in lines {
+        octets.extend(prefixed(0x20, 3, name.len() as u64));
+        octets.extend(name.bytes());
+        octets.extend(prefixed(0, 7, value.len() as u64));
+        octets.extend(value.bytes());
+    }
+    octets
+}
+
+/// Polls `future` when it is woken, `polls` times, and drops it.
+pub async fn dropped<F: Future>(future: F, mut polls: u8) -> Option<F::Output> {
+    let mut future = pin!(future);
+    poll_fn(|cx| {
+        let polled = future.as_mut().poll(cx).map(Some);
+        polls -= 1;
+        if polls == 0 && polled.is_pending() {
+            Poll::Ready(None)
+        } else {
+            polled
+        }
+    })
+    .await
+}
+
 /// Whether what it was given to was woken since it was polled last.
 pub struct Flag(AtomicBool);
 
@@ -130,6 +157,16 @@ type Task = Pin<Box<dyn Future<Output = ()>>>;
 /// far less work.
 const ROUNDS: usize = 100_000;
 
+/// Gives more tasks to an endpoint, from its tasks.
+#[derive(Clone, Default)]
+pub struct Spawner(Rc<RefCell<Vec<Task>>>);
+
+impl Spawner {
+    pub fn spawn(&self, task: impl Future<Output = ()> + 'static) {
+        self.0.borrow_mut().push(Box::pin(task));
+    }
+}
+
 /// The endpoint, and the tasks of its application.
 pub struct Endpoint<T: ConnectionComposition> {
     pub handle: ConnectionHandle<Shared<T>>,
@@ -137,6 +174,7 @@ pub struct Endpoint<T: ConnectionComposition> {
     layer: MemoryLayer,
     driver: Option<Woken<SharedConnectionDriver<Shared<T>>>>,
     tasks: Vec<Woken<Task>>,
+    pub spawner: Spawner,
     /// How the connection ended.
     pub end: Option<ConnectionEnd>,
 }
@@ -149,12 +187,13 @@ impl<T: ConnectionComposition> Endpoint<T> {
             layer,
             driver: Some(Woken::new(SharedConnectionDriver::new(shared))),
             tasks: Vec::new(),
+            spawner: Spawner::default(),
             end: None,
         }
     }
 
     pub fn spawn(&mut self, task: impl Future<Output = ()> + 'static) {
-        self.tasks.push(Woken::new(Box::pin(task)));
+        self.spawner.spawn(task);
     }
 
     /// How many tasks wait.
@@ -182,6 +221,9 @@ impl<T: ConnectionComposition> Endpoint<T> {
                     polled.is_pending()
                 }
             });
+            let spawned = core::mem::take(&mut *self.spawner.0.borrow_mut());
+            idle &= spawned.is_empty();
+            self.tasks.extend(spawned.into_iter().map(Woken::new));
             if idle {
                 return;
             }

@@ -1,0 +1,400 @@
+//! The application of a WebTransport session, which does what its script says.
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, VecDeque},
+    future::poll_fn,
+    num::NonZeroUsize,
+    rc::Rc,
+    task::{Poll, Waker},
+};
+
+use bytes::Buf;
+use hatate_connection::{
+    Client, ConnectionHandle, PseudoHeaders, RequestStreamRole, Server, quic::BidirectionalStream,
+};
+use hatate_connection_extended_connect::{Headers, RequestStreamFrame};
+use hatate_connection_web_transport::{
+    FinishCapsule as _, NextEventError, ReadCapsuleValueError, ReadResponseError, ResponseHeaders,
+    RunningSession, Session, SessionEvent, SessionReader, SessionState, SessionWriter,
+    SharedSession,
+};
+use hatate_wire::error_code::ErrorCode;
+use iku_pseudo_headers_extended_connect::ExtendedConnect;
+use iku_semantics::{
+    field::{FieldIndexing, FieldSection, WithIndexing},
+    protocol::Protocol,
+    status::StatusCode,
+};
+use iku_uri::{Authority, PathAndQuery, Scheme};
+use iku_web_transport::{ApplicationErrorMessage, CloseSession};
+use nitori_hetero::sum::Sum2;
+use nitori_io::ReadChunkHostExt as _;
+
+use crate::{
+    Connection,
+    hostile::{Spawner, dropped},
+    model::{self, End, Event, Fault},
+};
+
+type Sync = nitori_sync::RefCellSynchronization;
+
+/// How the application is done with the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Rejected,
+    /// The response could not be read, or had a field it must not have.
+    NoResponse,
+    Closed,
+    Malformed(Fault),
+    ReadFailed,
+    /// The application dropped a capsule.
+    Abandoned,
+    /// The application ended the session.
+    Local,
+}
+
+/// What the application got of a data stream.
+#[derive(Default, Debug)]
+pub struct Got {
+    pub octets: u64,
+    /// Whether it read to the end, or failed.
+    pub end: Option<bool>,
+}
+
+/// The responses that the application writes when it is told to.
+#[derive(Default)]
+pub struct Responses {
+    queue: VecDeque<u16>,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+pub enum Writer {
+    Server(SessionWriter<Connection, Server, Sync>),
+    Client(SessionWriter<Connection, Client, Sync>),
+}
+
+/// What the application and the target share.
+pub struct Common {
+    pub spawner: Spawner,
+    pub script: RefCell<VecDeque<u8>>,
+    /// The payloads of the DATA frames on the CONNECT stream, and its end.
+    pub content: RefCell<Vec<u8>>,
+    pub end: Cell<Option<End>>,
+    pub responses: RefCell<Responses>,
+    pub events: RefCell<Vec<Event>>,
+    pub outcome: Cell<Option<Outcome>>,
+    pub writer: RefCell<Option<Writer>>,
+    pub streams: RefCell<BTreeMap<u64, Got>>,
+    /// The streams on which the peer writes anything at all.
+    pub arbitrary: RefCell<Vec<u64>>,
+}
+
+impl Common {
+    fn script(&self) -> u8 {
+        self.script.borrow_mut().pop_front().unwrap_or(0)
+    }
+
+    fn is_arbitrary(&self, stream: u64) -> bool {
+        self.arbitrary.borrow().contains(&stream)
+    }
+
+    pub fn respond(&self, status: Option<u16>) {
+        let waker = {
+            let mut responses = self.responses.borrow_mut();
+            match status {
+                Some(status) => responses.queue.push_back(status),
+                None => responses.closed = true,
+            }
+            responses.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    async fn response(&self) -> Option<u16> {
+        poll_fn(|cx| {
+            let mut responses = self.responses.borrow_mut();
+            match responses.queue.pop_front() {
+                Some(status) => Poll::Ready(Some(status)),
+                None if responses.closed => Poll::Ready(None),
+                None => {
+                    responses.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+}
+
+/// The octet of a data stream at `position`, after its header.
+pub fn content(position: u64) -> u8 {
+    (position % 251) as u8
+}
+
+fn allow<T>(value: T) -> WithIndexing<T> {
+    WithIndexing {
+        value,
+        indexing: FieldIndexing::Allow,
+    }
+}
+
+pub async fn server(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
+    let Ok(BidirectionalStream { mut receive, send }) = handle.accept_request().await else {
+        return;
+    };
+    if common.is_arbitrary(receive.id().get().get()) {
+        return;
+    }
+    let head = receive.next_frame::<RequestStreamFrame<_>>().await;
+    let Ok(Some(RequestStreamFrame::Headers(_))) = head else {
+        return;
+    };
+    let session = Session::declare(BidirectionalStream { receive, send });
+    let mut session = session.expect("a request for a session");
+    accept(session.share(), &common);
+    while session.state() == SessionState::Declared {
+        let Some(status) = common.response().await else {
+            return;
+        };
+        let head = Headers {
+            pseudo: PseudoHeaders::Response(allow(StatusCode::new(status).unwrap())),
+            fields: FieldSection::new(),
+        };
+        let written = session.write_response(head).await;
+        assert_eq!(written.is_err(), status == 204, "{written:?}");
+    }
+    settled(session, common, Writer::Server).await;
+}
+
+pub async fn client(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
+    let head = Headers {
+        pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
+            method_indexing: FieldIndexing::Allow,
+            protocol: allow(Protocol::from_static("webtransport-h3").unwrap()),
+            scheme: allow(Scheme::HTTPS),
+            authority: Some(allow(Authority::new(b"a").unwrap())),
+            path: allow(PathAndQuery::ROOT),
+        })),
+        fields: FieldSection::new(),
+    };
+    let mut request = handle.open_request().await.expect("the connection is open");
+    request
+        .send
+        .write_headers(head)
+        .await
+        .expect("a valid head");
+    let mut session = Session::declare(request).expect("a request for a session");
+    accept(session.share(), &common);
+    while session.state() == SessionState::Declared {
+        match session.read_response::<ResponseHeaders>().await {
+            Ok(_) => {}
+            Err(ReadResponseError::Read { .. } | ReadResponseError::ForbiddenField { .. }) => {
+                common.outcome.set(Some(Outcome::NoResponse));
+                return;
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    settled(session, common, Writer::Client).await;
+}
+
+/// The handshake is over.
+async fn settled<R: RequestStreamRole>(
+    session: Session<Connection, R>,
+    common: Rc<Common>,
+    writer: fn(SessionWriter<Connection, R, Sync>) -> Writer,
+) {
+    if session.state() == SessionState::Rejected {
+        drop(session);
+        common.outcome.set(Some(Outcome::Rejected));
+        return;
+    }
+    let RunningSession {
+        session: _,
+        driver,
+        reader,
+        writer: end,
+    } = session.start::<Sync>().expect("the session is established");
+    *common.writer.borrow_mut() = Some(writer(end));
+    common.spawner.spawn(async {
+        driver.await;
+    });
+    let outcome = read_capsules(reader, &common).await;
+    common.outcome.set(Some(outcome));
+}
+
+async fn read_capsules<R: RequestStreamRole>(
+    mut reader: SessionReader<Connection, R, Sync>,
+    common: &Common,
+) -> Outcome {
+    let mut capsules = 0;
+    loop {
+        let step = common.script();
+        let event = if step & 1 == 0 {
+            reader.next_event().await
+        } else {
+            // A wait that is dropped loses nothing.
+            let Some(event) = dropped(reader.next_event(), (step >> 1 & 3) + 1).await else {
+                continue;
+            };
+            event
+        };
+        let mut capsule = match event {
+            Ok(SessionEvent::UninterpretedCapsuleReceived(capsule)) => capsule,
+            Ok(SessionEvent::DrainRequested(_)) => {
+                common.events.borrow_mut().push(Event::Drain);
+                continue;
+            }
+            Ok(SessionEvent::Closed(close)) => {
+                common.events.borrow_mut().push(Event::Closed {
+                    code: close.application_error_code(),
+                    message: close.application_error_message().to_owned(),
+                });
+                return Outcome::Closed;
+            }
+            Err(error) => {
+                return match error {
+                    NextEventError::Inactive { .. } => Outcome::Local,
+                    NextEventError::Read { .. } => Outcome::ReadFailed,
+                    error => Outcome::Malformed(match error {
+                        NextEventError::Truncated => Fault::Truncated,
+                        NextEventError::CloseSessionTooShort => Fault::CloseTooShort,
+                        NextEventError::CloseMessageTooLong { .. } => Fault::MessageTooLong,
+                        NextEventError::CloseMessageNotUtf8 { .. } => Fault::MessageNotUtf8,
+                        NextEventError::DrainSessionNotEmpty => Fault::DrainNotEmpty,
+                        NextEventError::MaxStreamDataProhibited => Fault::MaxStreamData,
+                        NextEventError::StreamDataBlockedProhibited => Fault::StreamDataBlocked,
+                        error => panic!("{error:?}"),
+                    }),
+                };
+            }
+        };
+        common.events.borrow_mut().push(Event::Capsule {
+            capsule_type: capsule.header.capsule_type().get().get(),
+            length: capsule.header.length().get(),
+        });
+        let reading = model::read(&common.content.borrow(), common.end.get());
+        let start = reading.values[capsules];
+        capsules += 1;
+        // Some of the value, with waits that are dropped, which lose nothing.
+        let mut taken = 0;
+        let mut left = usize::from(common.script());
+        let mut polls = common.script() & 3;
+        let mut over = false;
+        while let Some(most) = NonZeroUsize::new(left) {
+            let read = capsule.payload.read_chunk_unpin(most);
+            let read = if polls == 0 {
+                read.await
+            } else {
+                let read = dropped(read, polls).await;
+                polls -= 1;
+                match read {
+                    Some(read) => read,
+                    None => continue,
+                }
+            };
+            match read {
+                Ok(Some(segment)) => {
+                    let mut chunk = segment.chunk;
+                    let octets = chunk.copy_to_bytes(chunk.remaining());
+                    let position = start + taken;
+                    assert_eq!(
+                        octets,
+                        common.content.borrow()[position..position + octets.len()]
+                    );
+                    taken += octets.len();
+                    left -= octets.len();
+                }
+                Ok(None) => {
+                    assert_eq!(taken as u64, capsule.header.length().get());
+                    break;
+                }
+                // The reader is told why.
+                Err(ReadCapsuleValueError::Terminated { .. }) => {
+                    over = true;
+                    break;
+                }
+                Err(ReadCapsuleValueError::Read { .. }) => return Outcome::ReadFailed,
+            }
+        }
+        if common.script() & 7 == 7 && !over {
+            drop(capsule);
+            return Outcome::Abandoned;
+        }
+        capsule.finish();
+    }
+}
+
+/// Accepts data streams of the session, and reads each to its end.
+fn accept(session: SharedSession<Connection>, common: &Rc<Common>) {
+    let (streams, shared) = (session.clone(), common.clone());
+    common.spawner.spawn(async move {
+        while let Ok(stream) = streams.accept_unidirectional().await {
+            shared.spawner.spawn(read_stream(stream, shared.clone()));
+        }
+    });
+    let shared = common.clone();
+    common.spawner.spawn(async move {
+        while let Ok(stream) = session.accept_bidirectional().await {
+            let reading = read_stream(stream.receive, shared.clone());
+            shared.spawner.spawn(async move {
+                reading.await;
+                drop(stream.send);
+            });
+        }
+    });
+}
+
+async fn read_stream(
+    mut stream: hatate_connection_web_transport::Receive<Connection>,
+    common: Rc<Common>,
+) {
+    let id = stream.id().get().get();
+    let previous = common.streams.borrow_mut().insert(id, Got::default());
+    assert!(previous.is_none(), "the stream was given twice");
+    let arbitrary = common.is_arbitrary(id);
+    let most = NonZeroUsize::new(7).unwrap();
+    let end = loop {
+        match stream.read_chunk_unpin(most).await {
+            Ok(Some(segment)) => {
+                let mut chunk = segment.chunk;
+                let mut streams = common.streams.borrow_mut();
+                let got = &mut streams.get_mut(&id).unwrap().octets;
+                for octet in chunk.copy_to_bytes(chunk.remaining()) {
+                    assert!(arbitrary || octet == content(*got), "{octet} at {got}");
+                    *got += 1;
+                }
+            }
+            Ok(None) => break true,
+            Err(_) => break false,
+        }
+    };
+    common.streams.borrow_mut().get_mut(&id).unwrap().end = Some(end);
+}
+
+/// Ends the session from this side, or asks the peer to end it.
+pub async fn command<R: RequestStreamRole>(
+    mut writer: SessionWriter<Connection, R, Sync>,
+    kind: u8,
+) -> SessionWriter<Connection, R, Sync> {
+    // It fails when the session is over.
+    match kind {
+        0 => {
+            let message = ApplicationErrorMessage::new("bye".to_owned()).unwrap();
+            let _ = writer.close(&CloseSession::new(7, message)).await;
+        }
+        1 => {
+            let _ = writer.finish();
+        }
+        2 => {
+            let _ = writer.abort(ErrorCode::H3_REQUEST_CANCELLED);
+        }
+        _ => {
+            let _ = writer.request_drain().await;
+        }
+    }
+    writer
+}

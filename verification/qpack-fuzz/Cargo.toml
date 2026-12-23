@@ -16,13 +16,18 @@ nitori_bytes = { version = "0.0.0", git = "https://github.com/opengensokyonet/ni
 nitori_io = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
 nitori_call = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
 nitori_codec = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
+nitori_sync = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
 nitori_hetero = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
 hatate_qpack = { path = "../../crates/hatate_qpack" }
 hatate_wire = { path = "../../crates/hatate_wire", features = ["test-support"] }
 hatate_connection = { path = "../../crates/hatate_connection", features = ["test-support"] }
+hatate_connection_datagram = { path = "../../crates/hatate_connection_datagram" }
 hatate_connection_extended_connect = { path = "../../crates/hatate_connection_extended_connect" }
+hatate_connection_web_transport = { path = "../../crates/hatate_connection_web_transport" }
 hatate_wire_datagram = { path = "../../crates/hatate_wire_datagram" }
+hatate_wire_web_transport = { path = "../../crates/hatate_wire_web_transport" }
 hatate_wire_extended_connect = { path = "../../crates/hatate_wire_extended_connect" }
+iku_web_transport = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
 iku_pseudo_headers_extended_connect = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
 iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
 iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
@@ -117,6 +122,13 @@ bench = false
 [[bin]]
 name = "request_streams"
 path = "fuzz_targets/request_streams.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "web_transport"
+path = "fuzz_targets/web_transport.rs"
 test = false
 doc = false
 bench = false
