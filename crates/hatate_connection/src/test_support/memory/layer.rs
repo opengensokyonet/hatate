@@ -68,7 +68,7 @@ struct World {
     pipes: Vec<alloc::sync::Weak<Mutex<Pipe>>>,
     /// What each end may send in a datagram: for `guaranteed` the size of
     /// the paths, for `peer` what the peer takes.
-    datagram_limits: [DatagramFrameLimits; ENDS],
+    datagram_limits: [Option<DatagramFrameLimits>; ENDS],
     /// The datagrams that arrived at each end and it has not received yet.
     received_datagrams: [VecDeque<Bytes>; ENDS],
     /// How many datagrams each end keeps waiting, if there is a bound: one
@@ -113,7 +113,7 @@ impl Default for World {
             bidirectional_limit: Default::default(),
             next_write_limit: Default::default(),
             pipes: Vec::new(),
-            datagram_limits: [DATAGRAM_FRAME_LIMITS; ENDS],
+            datagram_limits: [Some(DATAGRAM_FRAME_LIMITS); ENDS],
             received_datagrams: Default::default(),
             datagram_queue_bound: Default::default(),
             dropped_datagrams: Default::default(),
@@ -347,11 +347,11 @@ impl MemoryLayer {
 
     /// Sets what this end may send in a datagram, as the peer's
     /// `max_datagram_frame_size` and the paths decide: `guaranteed` is what
-    /// fits every path, `peer` what the peer takes, 0 when it takes no
-    /// datagrams. Without a call, 1000 and 1200. A layer's limits do not
-    /// change while it lives: a test sets them before it sends.
-    pub fn set_datagram_frame_limits(&self, limits: DatagramFrameLimits) {
-        lock(&self.world).datagram_limits[self.end] = limits;
+    /// fits every path, `peer` what the peer takes. `None` is a peer that
+    /// takes no datagrams. Without a call, 1000 and 1200. A layer's limits do
+    /// not shrink while it lives: a test sets them before it sends.
+    pub fn set_datagram_frame_limits(&self, limits: impl Into<Option<DatagramFrameLimits>>) {
+        lock(&self.world).datagram_limits[self.end] = limits.into();
     }
 
     /// Models a local responder policy selected before stream creation.
@@ -361,8 +361,8 @@ impl MemoryLayer {
 
     /// Sets whether the peer of this end advertised `reset_stream_at`
     /// ([`ResetStreamAtLayer::peer_advertises_reset_stream_at`]). Without a
-    /// call, it did. A layer's answer does not change while it lives: a test
-    /// sets it before the layer is used.
+    /// call, it did. While a layer lives, the peer does not take that back: a
+    /// test sets it before the layer is used.
     pub fn set_peer_advertises_reset_stream_at(&self, advertised: bool) {
         lock(&self.world).peer_reset_stream_at[self.end] = advertised;
     }
@@ -640,8 +640,12 @@ impl DatagramLayer for MemoryLayer {
 
     type ReceiveDatagram<'a> = MemoryLayerFuture<'a, Result<Bytes, MemoryLayerError>>;
 
-    fn datagram_frame_limits(&self) -> DatagramFrameLimits {
-        lock(&self.world).datagram_limits[self.end]
+    fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, MemoryLayerError> {
+        let world = lock(&self.world);
+        if Self::over(&world, self.end) {
+            return Err(MemoryLayerError);
+        }
+        Ok(world.datagram_limits[self.end])
     }
 
     fn send_datagram(&self, payload: Bytes) -> Result<(), SendDatagramError<MemoryLayerError>> {
@@ -652,10 +656,9 @@ impl DatagramLayer for MemoryLayer {
                 error: MemoryLayerError,
             });
         }
-        let limit = world.datagram_limits[end].peer;
-        if limit == 0 {
+        let Some(DatagramFrameLimits { peer: limit, .. }) = world.datagram_limits[end] else {
             return Err(SendDatagramError::NotSupportedByPeer);
-        }
+        };
         if payload.len() > limit {
             return Err(SendDatagramError::TooLarge { limit });
         }
@@ -693,7 +696,11 @@ impl DatagramLayer for MemoryLayer {
 }
 
 impl ResetStreamAtLayer for MemoryLayer {
-    fn peer_advertises_reset_stream_at(&self) -> bool {
-        lock(&self.world).peer_reset_stream_at[self.end]
+    fn peer_advertises_reset_stream_at(&self) -> Result<bool, MemoryLayerError> {
+        let world = lock(&self.world);
+        if Self::over(&world, self.end) {
+            return Err(MemoryLayerError);
+        }
+        Ok(world.peer_reset_stream_at[self.end])
     }
 }

@@ -288,10 +288,10 @@ fn a_datagram_is_refused_for_each_of_the_four_reasons() {
     let (client, server) = memory_layers();
     assert_eq!(
         client.datagram_frame_limits(),
-        DatagramFrameLimits {
+        Ok(Some(DatagramFrameLimits {
             guaranteed: 1000,
             peer: 1200
-        }
+        }))
     );
     client.set_datagram_frame_limits(DatagramFrameLimits {
         guaranteed: 10,
@@ -299,13 +299,14 @@ fn a_datagram_is_refused_for_each_of_the_four_reasons() {
     });
     assert_eq!(
         client.datagram_frame_limits(),
-        DatagramFrameLimits {
+        Ok(Some(DatagramFrameLimits {
             guaranteed: 10,
             peer: 20
-        }
+        }))
     );
     // The limits are the sending end's: the server's stay.
-    assert_eq!(server.datagram_frame_limits().peer, 1200);
+    let limits = server.datagram_frame_limits().unwrap().unwrap();
+    assert_eq!(limits.peer, 1200);
     client.send_datagram(Bytes::from_static(&[0; 20])).unwrap();
     assert_eq!(
         client.send_datagram(Bytes::from_static(&[0; 21])),
@@ -320,10 +321,14 @@ fn a_datagram_is_refused_for_each_of_the_four_reasons() {
     client.set_datagram_send_queue_full(false);
     client.send_datagram(Bytes::from_static(b"x")).unwrap();
 
+    // Datagrams without a payload are taken still.
     client.set_datagram_frame_limits(DatagramFrameLimits {
         guaranteed: 0,
         peer: 0,
     });
+    client.send_datagram(Bytes::new()).unwrap();
+    client.set_datagram_frame_limits(None);
+    assert_eq!(client.datagram_frame_limits(), Ok(None));
     assert_eq!(
         client.send_datagram(Bytes::new()),
         Err(SendDatagramError::NotSupportedByPeer)
@@ -441,17 +446,34 @@ fn a_datagram_over_the_receive_queue_bound_is_dropped_and_counted() {
 }
 
 #[test]
+fn what_the_peer_supports_is_not_told_once_the_layer_ended() {
+    use crate::quic::ResetStreamAtLayer as _;
+
+    let (client, server) = memory_layers();
+    client.set_datagram_frame_limits(None);
+    client.set_peer_advertises_reset_stream_at(false);
+    QuicLayer::close(&server, ErrorCode::H3_NO_ERROR);
+    for layer in [client, server] {
+        assert_eq!(layer.datagram_frame_limits(), Err(MemoryLayerError));
+        assert_eq!(
+            layer.peer_advertises_reset_stream_at(),
+            Err(MemoryLayerError)
+        );
+    }
+}
+
+#[test]
 fn the_peer_advertises_reset_stream_at_unless_a_test_says_it_does_not() {
     use crate::quic::ResetStreamAtLayer as _;
     let (client, server) = memory_layers();
-    assert!(client.peer_advertises_reset_stream_at());
-    assert!(server.peer_advertises_reset_stream_at());
+    assert_eq!(client.peer_advertises_reset_stream_at(), Ok(true));
+    assert_eq!(server.peer_advertises_reset_stream_at(), Ok(true));
     client.set_peer_advertises_reset_stream_at(false);
-    assert!(!client.peer_advertises_reset_stream_at());
+    assert_eq!(client.peer_advertises_reset_stream_at(), Ok(false));
     // The answer is the end's own: the server's stays.
-    assert!(server.peer_advertises_reset_stream_at());
+    assert_eq!(server.peer_advertises_reset_stream_at(), Ok(true));
     client.set_peer_advertises_reset_stream_at(true);
-    assert!(client.peer_advertises_reset_stream_at());
+    assert_eq!(client.peer_advertises_reset_stream_at(), Ok(true));
 }
 
 mod abort;

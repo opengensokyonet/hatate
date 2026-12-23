@@ -82,10 +82,16 @@ impl<Y> Quic<Y> {
         self.role
     }
 
-    /// Read-only datagram frame limits advertised by the layer. For extensions;
-    /// not stable.
+    /// The datagram frame limits of the layer, `None` if the peer takes no
+    /// datagrams. For extensions; not stable.
+    ///
+    /// # Errors
+    ///
+    /// The layer has ended.
     #[doc(hidden)]
-    pub fn datagram_frame_limits(&self) -> crate::quic::DatagramFrameLimits
+    pub fn datagram_frame_limits(
+        &self,
+    ) -> Result<Option<crate::quic::DatagramFrameLimits>, Y::Error>
     where
         Y: crate::quic::DatagramLayer,
     {
@@ -94,8 +100,12 @@ impl<Y> Quic<Y> {
 
     /// Whether the peer advertised `reset_stream_at`. For extensions; not
     /// stable.
+    ///
+    /// # Errors
+    ///
+    /// The layer has ended.
     #[doc(hidden)]
-    pub fn peer_advertises_reset_stream_at(&self) -> bool
+    pub fn peer_advertises_reset_stream_at(&self) -> Result<bool, Y::Error>
     where
         Y: crate::quic::ResetStreamAtLayer,
     {

@@ -409,7 +409,7 @@ impl<K> Write<HeaderOptions> for Tracked<K> {
 impl DatagramLayer for MarkedLayer {
     type ReceivedDatagram = Bytes;
     type ReceiveDatagram<'a> = <MemoryLayer as DatagramLayer>::ReceiveDatagram<'a>;
-    fn datagram_frame_limits(&self) -> DatagramFrameLimits {
+    fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, Self::Error> {
         self.0.datagram_frame_limits()
     }
     fn send_datagram(&self, payload: Bytes) -> Result<(), SendDatagramError<Self::Error>> {
@@ -437,7 +437,7 @@ impl<K> PeerStopCode<MemoryWriteError> for Tracked<K> {
     }
 }
 impl ResetStreamAtLayer for MarkedLayer {
-    fn peer_advertises_reset_stream_at(&self) -> bool {
+    fn peer_advertises_reset_stream_at(&self) -> Result<bool, Self::Error> {
         self.0.peer_advertises_reset_stream_at()
     }
 }

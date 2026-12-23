@@ -110,36 +110,23 @@ impl<S: DatagramConnection> DatagramSender<S> {
     ) -> Result<Self, NoDatagramSemanticsError> {
         let connection = writer.connection_handle();
         let stream = writer.id();
-        let (limits, share) = lend_datagrams(
-            connection,
-            |loan| -> Result<_, NoDatagramSemanticsError> {
-                let (limits, attached) = match loan {
-                    ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
-                        datagrams.acquire(stream, || {
+        let share = lend_datagrams(connection, |loan| -> Result<_, NoDatagramSemanticsError> {
+            let attached = match loan {
+                ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
+                    datagrams.acquire(stream, || {
                         writer.request_abort_handle::<crate::StreamDatagramsRemains<LayerOf<S::Choices>>>(
                             crate::DatagramAuthority::grant(),
                         )
                     })?;
-                        (
-                            datagrams.layer().datagram_frame_limits(),
-                            datagrams.attached(stream),
-                        )
-                    }
-                    ConnectionLoan::Ended(ended) => {
-                        ended.kept.available(stream)?;
-                        (
-                            DatagramFrameLimits {
-                                guaranteed: 0,
-                                peer: 0,
-                            },
-                            ended.kept.attached(stream),
-                        )
-                    }
-                };
-                let share = Share::acquire(attached, StreamSide::Send, how);
-                Ok((limits, share))
-            },
-        )?;
+                    datagrams.attached(stream)
+                }
+                ConnectionLoan::Ended(ended) => {
+                    ended.kept.available(stream)?;
+                    ended.kept.attached(stream)
+                }
+            };
+            Ok(Share::acquire(attached, StreamSide::Send, how))
+        })?;
         Ok(DatagramSender {
             share,
             connection: connection.clone(),
@@ -151,7 +138,6 @@ impl<S: DatagramConnection> DatagramSender<S> {
                     // Quarter Stream ID.
                     .expect("a request stream has a Quarter Stream ID"),
             ),
-            limits,
         })
     }
 }
@@ -173,7 +159,6 @@ pub struct DatagramSender<S: DatagramConnection> {
     /// The Quarter Stream ID of the stream, in its shortest encoding, which
     /// begins each datagram.
     quarter_stream_id: VarIntField<QuarterStreamId>,
-    limits: DatagramFrameLimits,
 }
 
 impl<S: DatagramConnection> Drop for DatagramSender<S> {
@@ -191,7 +176,6 @@ impl<S: DatagramConnection> Clone for DatagramSender<S> {
             connection: self.connection.clone(),
             stream: self.stream,
             quarter_stream_id: self.quarter_stream_id,
-            limits: self.limits,
         }
     }
 }
@@ -218,8 +202,9 @@ impl<S: DatagramConnection> DatagramSender<S> {
     /// datagrams, the sending side of the stream is closed, the payload is
     /// larger than the peer takes ([`limits`](Self::limits)), or the layer
     /// did not take it. A peer that takes no datagram at all is the layer's
-    /// failure ([`SendDatagramError::NotSupportedByPeer`]), whatever the
-    /// size of the payload.
+    /// failure ([`SendDatagramError::NotSupportedByPeer`]), and so is a layer
+    /// that ended ([`SendDatagramError::LayerEnded`]), whatever the size of
+    /// the payload.
     ///
     /// [RFC 9221 §5.4]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.4
     /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
@@ -261,8 +246,13 @@ impl<S: DatagramConnection> DatagramSender<S> {
         layer: &LayerOf<S::Choices>,
         payload: &[u8],
     ) -> Result<(), SendHttpDatagramError<<LayerOf<S::Choices> as QuicLayer>::Error>> {
-        let peer = self.limits.peer;
-        if peer == 0 {
+        let limits =
+            layer
+                .datagram_frame_limits()
+                .map_err(|error| SendHttpDatagramError::Layer {
+                    source: SendDatagramError::LayerEnded { error },
+                })?;
+        let Some(DatagramFrameLimits { peer, .. }) = limits else {
             // No datagram is taken, whatever its size: the layer's own
             // failure, reported as it does ([RFC 9221 §3]).
             //
@@ -270,7 +260,7 @@ impl<S: DatagramConnection> DatagramSender<S> {
             return Err(SendHttpDatagramError::Layer {
                 source: SendDatagramError::NotSupportedByPeer,
             });
-        }
+        };
         let prefix = self.quarter_stream_id.encoded_len();
         let Some(len) = prefix.checked_add(payload.len()).filter(|&len| len <= peer) else {
             return Err(SendHttpDatagramError::TooLarge {
@@ -289,21 +279,44 @@ impl<S: DatagramConnection> DatagramSender<S> {
 
     /// How large the payload of an HTTP datagram of this stream may be: the
     /// limits of the layer ([`DatagramFrameLimits`]), less the Quarter Stream
-    /// ID that begins each datagram. Returns zero limits if taken after the
-    /// connection had already ended.
-    pub fn limits(&self) -> DatagramLimits {
-        let DatagramFrameLimits { guaranteed, peer } = self.limits;
+    /// ID that begins each datagram, or `None` if the peer takes no
+    /// datagrams. The layer is asked each time: what it says can still grow
+    /// during 0-RTT ([`datagram_frame_limits`]).
+    ///
+    /// [`datagram_frame_limits`]: hatate_connection::quic::DatagramLayer::datagram_frame_limits
+    ///
+    /// # Errors
+    ///
+    /// [`DatagramLimitsError`]: the connection or its layer has ended.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the limits, if any, and the failure on the layer"
+    )]
+    pub fn limits(
+        &self,
+    ) -> Result<
+        Option<DatagramLimits>,
+        DatagramLimitsError<<LayerOf<S::Choices> as QuicLayer>::Error>,
+    > {
+        let limits = lend_datagrams(&self.connection, |loan| match loan {
+            ConnectionLoan::Ended(ended) => Err(ConnectionEndedError { end: ended.end }.into()),
+            ConnectionLoan::Live(list_pat![datagrams, _, _]) => datagrams
+                .layer()
+                .datagram_frame_limits()
+                .map_err(|error| DatagramLimitsError::LayerEnded { error }),
+        })?;
         let prefix = self.quarter_stream_id.encoded_len();
-        DatagramLimits {
-            guaranteed: guaranteed.saturating_sub(prefix),
-            peer: peer.saturating_sub(prefix),
-        }
+        Ok(
+            limits.map(|DatagramFrameLimits { guaranteed, peer }| DatagramLimits {
+                guaranteed: guaranteed.saturating_sub(prefix),
+                peer: peer.saturating_sub(prefix),
+            }),
+        )
     }
 }
 
 /// How large the payload of an HTTP datagram of a request stream may be, in
-/// bytes ([`DatagramSender::limits`]): two values that stay as they are
-/// while the layer lives.
+/// bytes ([`DatagramSender::limits`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DatagramLimits {
     /// What fits every path in use, as
@@ -311,10 +324,28 @@ pub struct DatagramLimits {
     /// [`peer`](Self::peer).
     pub guaranteed: usize,
     /// What the peer takes: a larger payload is not sent
-    /// ([`SendHttpDatagramError::TooLarge`]). 0 when the peer takes no
-    /// datagram ([`SendHttpDatagramError::Layer`]), or none with this
-    /// Quarter Stream ID beyond the ID itself.
+    /// ([`SendHttpDatagramError::TooLarge`]). 0 when it takes nothing beyond
+    /// this Quarter Stream ID, or not even that, and then no payload is sent.
     pub peer: usize,
+}
+
+/// Why [`DatagramSender::limits`] cannot tell the limits. `E` is the layer's
+/// [`Error`](QuicLayer::Error).
+#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum DatagramLimitsError<E> {
+    /// The connection has ended.
+    #[snafu(transparent)]
+    ConnectionEnded {
+        /// That it ended, and how.
+        source: ConnectionEndedError,
+    },
+    /// The layer has ended, and the connection is about to.
+    #[snafu(display("the layer has ended"))]
+    LayerEnded {
+        /// Why the layer ended, as its other operations report it.
+        error: E,
+    },
 }
 
 /// Why [`DatagramSender::send`] did not send an HTTP datagram. `E` is the

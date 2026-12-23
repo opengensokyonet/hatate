@@ -13,8 +13,8 @@ use common::{
 use hatate_connection::{
     ConnectionComposition, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
     protocol::Fold,
-    quic::DatagramFrameLimits,
-    test_support::{MemoryLayer, memory_layers},
+    quic::{DatagramFrameLimits, QuicLayer},
+    test_support::{MemoryLayer, MemoryLayerError, memory_layers},
 };
 use hatate_connection_datagram::{Config as DatagramConfig, SendHttpDatagramError};
 use hatate_connection_extended_connect::{ConnectProtocolExt, RequestStreamFrame};
@@ -259,10 +259,7 @@ fn a_client_checks_what_webtransport_requires_of_the_server() {
     );
     assert_eq!(
         client_finds_missing(Locals::default(), Locals::default(), |client| {
-            client.layer.set_datagram_frame_limits(DatagramFrameLimits {
-                guaranteed: 0,
-                peer: 0,
-            });
+            client.layer.set_datagram_frame_limits(None);
         }),
         ServerRequirement::MaxDatagramFrameSize
     );
@@ -312,10 +309,7 @@ fn a_server_checks_what_webtransport_requires_of_the_client() {
     );
     assert_eq!(
         server_finds_missing(Locals::default(), |server| {
-            server.layer.set_datagram_frame_limits(DatagramFrameLimits {
-                guaranteed: 0,
-                peer: 0,
-            });
+            server.layer.set_datagram_frame_limits(None);
         }),
         ClientRequirement::MaxDatagramFrameSize
     );
@@ -325,6 +319,42 @@ fn a_server_checks_what_webtransport_requires_of_the_client() {
         }),
         ClientRequirement::ResetStreamAt
     );
+}
+
+#[test]
+fn a_peer_that_takes_only_empty_datagrams_meets_the_requirement() {
+    let (client, server) = default_pair();
+    for end in [&client, &server] {
+        end.layer.set_datagram_frame_limits(DatagramFrameLimits {
+            guaranteed: 0,
+            peer: 0,
+        });
+    }
+    let streams = request_streams(&client, &server, connect("/session"));
+    assert!(Session::declare(streams.client).is_ok());
+    assert!(Session::declare(streams.server).is_ok());
+}
+
+#[test]
+fn a_layer_that_ended_is_not_taken_for_a_peer_that_lacks_support() {
+    let (client, server) = default_pair();
+    let streams = request_streams(&client, &server, connect("/session"));
+    QuicLayer::close(&server.layer, ErrorCode::H3_NO_ERROR);
+    // The drivers have not run since.
+    assert!(matches!(
+        Session::declare(streams.client),
+        Err(DeclareSessionError::LayerEnded {
+            error: MemoryLayerError,
+            ..
+        })
+    ));
+    assert!(matches!(
+        Session::declare(streams.server),
+        Err(DeclareSessionError::LayerEnded {
+            error: MemoryLayerError,
+            ..
+        })
+    ));
 }
 
 #[test]

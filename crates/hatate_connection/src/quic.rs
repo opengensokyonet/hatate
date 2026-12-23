@@ -305,10 +305,20 @@ pub trait DatagramLayer: QuicLayer {
     where
         Self: 'a;
 
-    /// How large the payload of a datagram may be.
+    /// How large the payload of a datagram may be, or `None` if the peer takes
+    /// no datagrams: it did not advertise a `max_datagram_frame_size` other
+    /// than 0 ([RFC 9221 §3]).
     ///
-    /// The two values do not change while the layer lives.
-    fn datagram_frame_limits(&self) -> DatagramFrameLimits;
+    /// While the layer lives, a peer that takes datagrams goes on taking them,
+    /// and what it takes does not shrink. In the layer of a client's 0-RTT
+    /// data it can still grow, also from `None`, when the handshake completes.
+    ///
+    /// # Errors
+    ///
+    /// The layer has ended.
+    ///
+    /// [RFC 9221 §3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-3
+    fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, Self::Error>;
 
     /// Hands a datagram over to be sent, without waiting.
     ///
@@ -351,12 +361,18 @@ pub trait ResetStreamAtLayer: QuicLayer<SendStream: ResetStreamAt> {
     /// Whether the peer advertised the `reset_stream_at` transport parameter,
     /// which has no value: it takes RESET_STREAM_AT frames.
     ///
-    /// The answer does not change while the layer lives.
-    fn peer_advertises_reset_stream_at(&self) -> bool;
+    /// Once it is `true` it stays so while the layer lives. In the layer of a
+    /// client's 0-RTT data it can still turn `true`, when the handshake
+    /// completes.
+    ///
+    /// # Errors
+    ///
+    /// The layer has ended.
+    fn peer_advertises_reset_stream_at(&self) -> Result<bool, Self::Error>;
 }
 
 /// What the payload of a datagram may hold ([`DatagramLayer::datagram_frame_limits`]),
-/// in bytes: two values that stay as they are while the layer lives.
+/// in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DatagramFrameLimits {
     /// What fits every path in use: a datagram up to this size is not too
@@ -365,8 +381,8 @@ pub struct DatagramFrameLimits {
     /// path gives that size.
     pub guaranteed: usize,
     /// What the peer's `max_datagram_frame_size` allows ([RFC 9221 §3]): a
-    /// larger datagram is not taken. 0 when the peer does not take
-    /// datagrams.
+    /// larger datagram is not taken. 0 when the peer takes only datagrams
+    /// without a payload.
     ///
     /// The transport parameter counts the whole DATAGRAM frame, its type
     /// and its Length field with the payload; this is the payload alone,

@@ -23,8 +23,9 @@ use hatate_connection::{
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_connection_datagram::{
-    Config, DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _,
-    NoDatagramSemanticsError, Part, SendHttpDatagramError, StreamDatagramsRemains,
+    Config, DatagramDeclaration, DatagramLimitsError, DatagramReceiveExt as _,
+    DatagramSendExt as _, NoDatagramSemanticsError, Part, SendHttpDatagramError,
+    StreamDatagramsRemains,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::{
@@ -268,7 +269,14 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
     // Taking new sender/receiver after panic teardown does not panic either.
     let late_sender = client_writer.datagram_sender().unwrap();
     let late_receiver = client_reader.datagram_receiver().unwrap();
-    assert_eq!(late_sender.limits().peer, 0);
+    assert_eq!(
+        late_sender.limits(),
+        Err(DatagramLimitsError::ConnectionEnded {
+            source: ConnectionEndedError {
+                end: ConnectionEnd::Panicked
+            }
+        })
+    );
     assert_eq!(
         late_sender.send(Bytes::from_static(b"late")),
         Err(SendHttpDatagramError::ConnectionEnded {

@@ -241,7 +241,9 @@ pub use driver::DatagramDriverArgs;
 #[doc(hidden)]
 pub use receiver::delivery::{DeferredDatagrams, Delivery, DeliveryNeeds, read_response_with};
 pub use receiver::{DatagramReceiveExt, DatagramReceiver};
-pub use sender::{DatagramLimits, DatagramSendExt, DatagramSender, SendHttpDatagramError};
+pub use sender::{
+    DatagramLimits, DatagramLimitsError, DatagramSendExt, DatagramSender, SendHttpDatagramError,
+};
 pub use split::{DatagramParts, ReuniteDatagramsError, SplitDatagramsError, SplitStream};
 #[doc(hidden)]
 pub use streams::{DatagramAuthority, StreamDatagramsRemains};

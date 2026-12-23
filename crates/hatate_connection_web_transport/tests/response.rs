@@ -236,7 +236,7 @@ impl QuicLayer for LimitedLayer {
 impl DatagramLayer for LimitedLayer {
     type ReceivedDatagram = Bytes;
     type ReceiveDatagram<'a> = <MemoryLayer as DatagramLayer>::ReceiveDatagram<'a>;
-    fn datagram_frame_limits(&self) -> DatagramFrameLimits {
+    fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, Self::Error> {
         self.inner.datagram_frame_limits()
     }
     fn send_datagram(&self, payload: Bytes) -> Result<(), SendDatagramError<Self::Error>> {
@@ -247,7 +247,7 @@ impl DatagramLayer for LimitedLayer {
     }
 }
 impl ResetStreamAtLayer for LimitedLayer {
-    fn peer_advertises_reset_stream_at(&self) -> bool {
+    fn peer_advertises_reset_stream_at(&self) -> Result<bool, Self::Error> {
         self.inner.peer_advertises_reset_stream_at()
     }
 }

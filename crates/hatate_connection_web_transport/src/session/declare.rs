@@ -2,9 +2,9 @@ use core::fmt;
 use nitori_sync::IsExclusive;
 
 use hatate_connection::{
-    ConnectionLoan, RequestStreamRole,
+    ConnectionLoan, LayerOf, RequestStreamRole,
     error::ConnectionEndedError,
-    quic::{BidirectionalStream, DatagramLayer as _, ResetStreamAtLayer as _},
+    quic::{BidirectionalStream, DatagramLayer as _, QuicLayer, ResetStreamAtLayer as _},
 };
 use hatate_connection_datagram::{DatagramSendExt as _, DeferredDatagrams, TakeDatagramsError};
 use hatate_wire::{Role, error_code::ErrorCode};
@@ -63,8 +63,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// was reached, the `:scheme` of the request is not `https`
     /// or the request has no `:authority` ([draft §3.2]), the request included a field the Capsule Protocol
     /// forbids, the application declined or rejected HTTP datagrams,
-    /// another holder can operate either direction or its datagrams, or
-    /// the peer's SETTINGS have not arrived. A shared request retains
+    /// another holder can operate either direction or its datagrams,
+    /// the peer's SETTINGS have not arrived, or the layer ended. A shared request retains
     /// its queue and takes no session slot. The application
     /// can try again once the other copies have been released, provided
     /// the final response has not been reached.
@@ -147,8 +147,15 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 };
                 let wt_enabled = peer.find::<WtEnabled>().is_some_and(|s| s.enabled());
                 let h3_datagram = peer.find::<H3Datagram>().is_some_and(|s| s.enabled());
-                let max_datagram_frame_size = sessions.layer.datagram_frame_limits().peer > 0;
-                let reset_stream_at = sessions.layer.peer_advertises_reset_stream_at();
+                let max_datagram_frame_size = sessions
+                    .layer
+                    .datagram_frame_limits()
+                    .map_err(Refusal::LayerEnded)?
+                    .is_some();
+                let reset_stream_at = sessions
+                    .layer
+                    .peer_advertises_reset_stream_at()
+                    .map_err(Refusal::LayerEnded)?;
                 match role {
                     Role::Client => {
                         let enable_connect_protocol = peer
@@ -216,6 +223,11 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 }
                 Refusal::SharedRequest => error::SharedRequestSnafu { request }.build(),
                 Refusal::SettingsPending => error::SettingsPendingSnafu { request }.build(),
+                Refusal::LayerEnded(layer) => error::LayerEndedSnafu {
+                    error: layer,
+                    request,
+                }
+                .build(),
                 Refusal::ServerRequirementNotMet(requirement) => {
                     error::ServerRequirementNotMetSnafu {
                         requirement,
@@ -295,8 +307,9 @@ fn abort<S: WebTransportConnection, R: RequestStreamRole>(request: Request<S, R>
     writer.reset(code);
 }
 
-/// Why a declaration failed, as the driver finds it.
-enum Refusal {
+/// Why a declaration failed, as the driver finds it. `E` is the layer's
+/// [`Error`](QuicLayer::Error).
+enum Refusal<E> {
     ConnectionEnded(ConnectionEndedError),
     NotExtendedConnect,
     FinalResponseReached,
@@ -306,6 +319,7 @@ enum Refusal {
     DatagramsDeclined(TakeDatagramsError),
     SharedRequest,
     SettingsPending,
+    LayerEnded(E),
     ServerRequirementNotMet(ServerRequirement),
     ClientRequirementNotMet(ClientRequirement),
     AnotherSession(Role),
@@ -474,6 +488,16 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         /// The two ends of the stream.
         request: Request<S, R>,
     },
+    /// The layer has ended, and the connection is about to: whether the peer
+    /// meets the requirements of WebTransport is not told any more. Neither
+    /// end was reset or stopped by this call.
+    #[snafu(display("the layer has ended"))]
+    LayerEnded {
+        /// Why the layer ended, as its other operations report it.
+        error: <LayerOf<S::Choices> as QuicLayer>::Error,
+        /// The two ends of the stream.
+        request: Request<S, R>,
+    },
     /// A client found the server's SETTINGS or transport parameters short
     /// of what WebTransport requires: it does not establish a session
     /// ([draft §3.1]), and may close the connection with
@@ -561,6 +585,10 @@ impl<S: WebTransportConnection, R: RequestStreamRole> fmt::Debug for DeclareSess
             Self::SettingsPending { .. } => {
                 f.debug_struct("SettingsPending").finish_non_exhaustive()
             }
+            Self::LayerEnded { error, .. } => f
+                .debug_struct("LayerEnded")
+                .field("error", error)
+                .finish_non_exhaustive(),
             Self::ServerRequirementNotMet { requirement, .. } => f
                 .debug_struct("ServerRequirementNotMet")
                 .field("requirement", requirement)

@@ -29,15 +29,18 @@ use hatate_connection::{
     Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Headers,
     Http, LayerChoices, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
     RequestStreamReader, RequestStreamWriter, Server,
-    error::ConnectionEndedError,
+    error::{ConnectionEnd, ConnectionEndedError},
     frame::IntoHeaders,
     protocol::{PartLocals, Selected, SendRequest},
-    quic::{BidirectionalStream, DatagramFrameLimits, DatagramLayer as _, SendDatagramError},
-    test_support::{MemoryLayer, memory_layers},
+    quic::{
+        BidirectionalStream, DatagramFrameLimits, DatagramLayer as _, LayerEnd, QuicLayer,
+        SendDatagramError,
+    },
+    test_support::{MemoryLayer, MemoryLayerError, memory_layers},
 };
 use hatate_connection_datagram::{
-    Config, DatagramDeclaration, DatagramLimits, DatagramReceiveExt as _, DatagramSendExt as _,
-    DatagramSender, Part, QueueBounds, SendHttpDatagramError,
+    Config, DatagramDeclaration, DatagramLimits, DatagramLimitsError, DatagramReceiveExt as _,
+    DatagramSendExt as _, DatagramSender, Part, QueueBounds, SendHttpDatagramError,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::{
@@ -286,13 +289,14 @@ where
     assert_eq!(bytes(received), b"");
 
     // The Quarter Stream ID of the stream 0 takes one byte.
-    let DatagramFrameLimits { guaranteed, peer } = client.layer.datagram_frame_limits();
+    let DatagramFrameLimits { guaranteed, peer } =
+        client.layer.datagram_frame_limits().unwrap().unwrap();
     assert_eq!(
-        client_sender.limits(),
-        DatagramLimits {
+        client_sender.limits().ok().flatten(),
+        Some(DatagramLimits {
             guaranteed: guaranteed - 1,
             peer: peer - 1,
-        }
+        })
     );
 }
 
@@ -498,10 +502,10 @@ fn a_payload_larger_than_the_peer_takes_is_not_sent() {
     receiver.declare(DatagramDeclaration::Use).unwrap();
     assert_eq!(
         sender.limits(),
-        DatagramLimits {
+        Ok(Some(DatagramLimits {
             guaranteed: 9,
             peer: 19,
-        }
+        }))
     );
     assert_eq!(
         sender.send(Bytes::from_static(&[7; 20])),
@@ -615,17 +619,54 @@ fn a_datagram_of_a_request_waiting_to_be_accepted_waits_for_it() {
 #[test]
 fn a_peer_that_takes_no_datagram_is_reported_by_the_layer_whatever_the_size() {
     let (client, server) = default_pair();
-    client.layer.set_datagram_frame_limits(DatagramFrameLimits {
-        guaranteed: 0,
-        peer: 0,
-    });
+    client.layer.set_datagram_frame_limits(None);
     let streams = request_streams(&client, &server, request());
     let sender = declared_sender(&streams.client_writer);
+    assert_eq!(sender.limits(), Ok(None));
     for payload in [&b"x"[..], b""] {
         assert_eq!(
             sender.send(Bytes::from_static(payload)),
             Err(SendHttpDatagramError::Layer {
                 source: SendDatagramError::NotSupportedByPeer,
+            })
+        );
+    }
+}
+
+#[test]
+fn the_limits_are_not_told_once_the_layer_or_the_connection_ended() {
+    let (client, server) = default_pair();
+    let streams = request_streams(&client, &server, request());
+    let sender = declared_sender(&streams.client_writer);
+    assert!(matches!(sender.limits(), Ok(Some(_))));
+    QuicLayer::close(&server.layer, ErrorCode::H3_NO_ERROR);
+    // The driver has not run since.
+    assert_eq!(
+        sender.limits(),
+        Err(DatagramLimitsError::LayerEnded {
+            error: MemoryLayerError
+        })
+    );
+    // Even of a payload larger than the peer took.
+    assert_eq!(
+        sender.send(Bytes::from_static(&[0; 2000])),
+        Err(SendHttpDatagramError::Layer {
+            source: SendDatagramError::LayerEnded {
+                error: MemoryLayerError
+            },
+        })
+    );
+    client.poll_driver();
+    let late = streams.client_writer.datagram_sender().unwrap();
+    for sender in [sender, late] {
+        assert_eq!(
+            sender.limits(),
+            Err(DatagramLimitsError::ConnectionEnded {
+                source: ConnectionEndedError {
+                    end: ConnectionEnd::LayerEnded {
+                        end: LayerEnd::ConnectionClosed
+                    }
+                }
             })
         );
     }
@@ -643,7 +684,7 @@ fn a_payload_that_does_not_fit_with_its_quarter_stream_id_is_too_large() {
     let sender = declared_sender(&streams.client_writer);
     let receiver = streams.server_reader.datagram_receiver().unwrap();
     receiver.declare(DatagramDeclaration::Use).unwrap();
-    assert_eq!(sender.limits().peer, 0);
+    assert_eq!(sender.limits().unwrap().unwrap().peer, 0);
     assert_eq!(
         sender.send(Bytes::from_static(b"x")),
         Err(SendHttpDatagramError::TooLarge { limit: 0 })
