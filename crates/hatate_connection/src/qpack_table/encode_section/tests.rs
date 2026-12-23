@@ -129,16 +129,15 @@ fn flush_encoder_instructions<P, S: EncoderStore>(
     peer_max: VarInt,
 ) -> Vec<u8> {
     let cx = Context::from_waker(Waker::noop());
-    match tables.poll_encoder_instruction_octets(&cx) {
-        Poll::Ready(octets) => {
-            Bytes::from(octets.clone())
-                .sync_apply_encoder_bytes_unpin(decoder, peer_max)
-                .unwrap();
-            tables.finish_encoder_instruction_write();
-            octets
-        }
-        Poll::Pending => Vec::new(),
+    let mut written = Vec::new();
+    while let Poll::Ready(octets) = tables.poll_encoder_instruction_octets(&cx) {
+        written.extend_from_slice(&octets);
+        Bytes::from(octets)
+            .sync_apply_encoder_bytes_unpin(decoder, peer_max)
+            .unwrap();
+        tables.finish_encoder_instruction_write();
     }
+    written
 }
 
 fn encode_payload<P: DynamicTablePolicy, S: EncoderStore>(

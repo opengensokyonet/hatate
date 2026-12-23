@@ -18,7 +18,7 @@
 //!
 //! [RFC 9204 §2.1.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.3
 //! [RFC 9204 §4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.3
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
 use core::task::{Context, Poll, Waker};
 
 use hatate_qpack::{
@@ -38,18 +38,30 @@ use crate::wakes::Wakes;
 #[derive(Debug)]
 enum Writer {
     /// The encoder stream has not been opened yet, or the writer call has
-    /// taken a batch of octets and has not finished writing it.
-    Busy,
+    /// taken an instruction and has not finished writing it.
+    Busy {
+        /// Whether what it writes is an insertion.
+        insertion: bool,
+    },
     /// The writer call is idle and waits for octets; the waker is kept until
     /// woken.
     Waiting(Option<Waker>),
 }
 
-/// Pending encoder instruction octets and flow-control backpressure state for
+/// An encoded instruction that waits to be written.
+#[derive(Debug)]
+struct Pending {
+    octets: Vec<u8>,
+    insertion: bool,
+}
+
+/// Pending encoder instructions and flow-control backpressure state for
 /// this endpoint's QPACK encoder stream.
 #[derive(Debug)]
 pub(crate) struct EncoderInstructions {
-    pending: Vec<u8>,
+    /// Each is written on its own: the peer may acknowledge an insertion as
+    /// soon as it is written, whatever follows it.
+    pending: VecDeque<Pending>,
     writer: Writer,
     wakes: Wakes,
 }
@@ -59,8 +71,8 @@ impl EncoderInstructions {
     /// encoder stream has been opened and its stream type written.
     pub(crate) const fn new(wakes: Wakes) -> Self {
         Self {
-            pending: Vec::new(),
-            writer: Writer::Busy,
+            pending: VecDeque::new(),
+            writer: Writer::Busy { insertion: false },
             wakes,
         }
     }
@@ -83,27 +95,38 @@ impl EncoderInstructions {
             });
         // SetDynamicTableCapacity has one prefixed integer and no literals, so
         // default limits always accommodate it and a Vec<u8> write never fails.
-        self.pending
+        let mut octets = Vec::new();
+        octets
             .sync_write_encoder_instruction_unpin(
                 instruction,
                 EncoderStreamLimits::for_table_capacity(capacity),
             )
             .expect("SetDynamicTableCapacity fits its limits and Vec takes every byte");
+        self.pending.push_back(Pending {
+            octets,
+            insertion: false,
+        });
         self.wake();
     }
 
-    /// Appends a batch of encoded encoder instruction octets and wakes the
+    /// Appends a batch of encoded insertions, each on its own, and wakes the
     /// writer task if it is waiting.
-    pub(crate) fn push_batch(&mut self, octets: Vec<u8>) {
-        if octets.is_empty() {
+    pub(crate) fn push_insertions(&mut self, batch: Vec<Vec<u8>>) {
+        if batch.is_empty() {
             return;
         }
-        if self.pending.is_empty() {
-            self.pending = octets;
-        } else {
-            self.pending.extend_from_slice(&octets);
-        }
+        self.pending.extend(batch.into_iter().map(|octets| Pending {
+            octets,
+            insertion: true,
+        }));
         self.wake();
+    }
+
+    /// How many insertions are not written to the last octet: the peer's
+    /// decoder cannot have received them.
+    pub(crate) fn unwritten_insertions(&self) -> usize {
+        let writing = matches!(self.writer, Writer::Busy { insertion: true });
+        self.pending.iter().filter(|next| next.insertion).count() + usize::from(writing)
     }
 
     pub(super) const fn wakes_mut(&mut self) -> &mut Wakes {
@@ -119,12 +142,12 @@ impl EncoderInstructions {
         }
     }
 
-    /// Returns the next batch of encoder instruction octets to write, marking
+    /// Returns the octets of the next encoder instruction to write, marking
     /// the writer busy until [`finish_write`](Self::finish_write) is called.
     pub(crate) fn poll_octets(&mut self, cx: &Context<'_>) -> Poll<Vec<u8>> {
-        if !self.pending.is_empty() {
-            self.writer = Writer::Busy;
-            return Poll::Ready(core::mem::take(&mut self.pending));
+        if let Some(Pending { octets, insertion }) = self.pending.pop_front() {
+            self.writer = Writer::Busy { insertion };
+            return Poll::Ready(octets);
         }
         match &mut self.writer {
             Writer::Waiting(Some(waker)) => waker.clone_from(cx.waker()),
@@ -188,14 +211,18 @@ mod tests {
         assert!(instr.can_insert());
 
         // Pushing a batch wakes the writer and blocks further inserts until written.
-        instr.push_batch(vec![0x41, b'x', 0x00]);
+        instr.push_insertions(vec![vec![0x41, b'x', 0x00], vec![0x41, b'y', 0x00]]);
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
         assert!(!instr.can_insert(), "pending bytes block new inserts");
+        assert_eq!(instr.unwritten_insertions(), 2);
 
-        assert_eq!(instr.poll_octets(&cx), Poll::Ready(vec![0x41, b'x', 0x00]));
-        assert!(!instr.can_insert(), "in-flight write blocks new inserts");
-
-        instr.finish_write();
+        for (octet, left) in [(b'x', 1), (b'y', 0)] {
+            assert_eq!(instr.poll_octets(&cx), Poll::Ready(vec![0x41, octet, 0x00]));
+            assert!(!instr.can_insert(), "in-flight write blocks new inserts");
+            assert_eq!(instr.unwritten_insertions(), left + 1);
+            instr.finish_write();
+            assert_eq!(instr.unwritten_insertions(), left);
+        }
         assert!(instr.can_insert());
     }
 
@@ -204,6 +231,7 @@ mod tests {
         let mut instr = EncoderInstructions::new(Wakes::default());
         instr.push_capacity(VarInt::from_u32(220));
         assert!(!instr.can_insert());
+        assert_eq!(instr.unwritten_insertions(), 0, "it inserts nothing");
 
         let waker = Waker::noop();
         let cx = Context::from_waker(waker);
@@ -224,7 +252,7 @@ mod tests {
         let cx = Context::from_waker(&waker);
         assert_eq!(instr.poll_octets(&cx), Poll::Pending);
 
-        instr.push_batch(Vec::new());
+        instr.push_insertions(Vec::new());
         assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
         assert!(instr.can_insert());
     }

@@ -108,20 +108,13 @@ pub enum DecoderInstructionError {
     ))]
     NothingToAcknowledge,
     /// An Insert Count Increment that raises the Known Received Count above
-    /// the number of entries this endpoint inserted ([RFC 9204 §4.4.3]).
-    ///
-    /// An entry counts once it is inserted, even while its instruction still
-    /// waits to be written to the encoder stream. RFC 9204 asks for a
-    /// connection error when an increment goes beyond what was sent, so also
-    /// for one that comes before the instruction is written; this endpoint
-    /// does not detect that case and accepts the increment. It harms only the
-    /// peer that sent it, which may then receive references to entries it does
-    /// not have yet.
+    /// the number of insertions this endpoint sent ([RFC 9204 §4.4.3]). One
+    /// counts as sent once the encoder stream took its instruction whole.
     ///
     /// [RFC 9204 §4.4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.3
-    #[snafu(display("an insert count increment beyond the {inserted} entries inserted"))]
+    #[snafu(display("an insert count increment beyond the {inserted} insertions sent"))]
     IncrementBeyondInserted {
-        /// How many entries were inserted.
+        /// How many insertions were sent.
         inserted: u64,
     },
 }
@@ -271,17 +264,29 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
         }
     }
 
-    /// Applies an instruction the peer's decoder sent ([RFC 9204 §4.4]).
+    /// [`apply_with_unsent`](Self::apply_with_unsent) once every insertion
+    /// is sent.
+    #[cfg(test)]
+    pub(crate) fn apply<M>(
+        &mut self,
+        instruction: &DecoderInstruction<M>,
+    ) -> Result<(), DecoderInstructionError> {
+        self.apply_with_unsent(instruction, 0)
+    }
+
+    /// Applies an instruction the peer's decoder sent ([RFC 9204 §4.4]) while
+    /// the last `unsent` insertions are not sent whole.
     ///
     /// # Errors
     ///
     /// [`DecoderInstructionError`] when the instruction refers to more than
-    /// was inserted or acknowledges a stream with no outstanding section.
+    /// was sent or acknowledges a stream with no outstanding section.
     ///
     /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
-    pub(crate) fn apply<M>(
+    pub(super) fn apply_with_unsent<M>(
         &mut self,
         instruction: &DecoderInstruction<M>,
+        unsent: usize,
     ) -> Result<(), DecoderInstructionError> {
         match instruction {
             DecoderInstruction::SectionAcknowledgment(ack) => {
@@ -327,14 +332,14 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
             }
             DecoderInstruction::InsertCountIncrement(increment) => {
                 let increment = increment.increment.value.value().get().get();
+                // invariant: only entries of this table wait to be sent.
+                let sent = self.inserted.get() - unsent as u64;
                 match self.known_received.checked_add(increment) {
-                    Some(known) if known <= self.inserted => {
+                    Some(known) if known.get() <= sent => {
                         self.known_received = known;
                         Ok(())
                     }
-                    _ => Err(DecoderInstructionError::IncrementBeyondInserted {
-                        inserted: self.inserted.get(),
-                    }),
+                    _ => Err(DecoderInstructionError::IncrementBeyondInserted { inserted: sent }),
                 }
             }
         }

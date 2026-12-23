@@ -198,9 +198,7 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
         let token = self
             .encoder
             .record_outstanding(stream, required_insert_count, referenced);
-        if !insert_batch.is_empty() {
-            self.encoder_instructions.push_batch(insert_batch);
-        }
+        self.encoder_instructions.push_insertions(insert_batch);
         Ok((frame, token))
     }
 
@@ -209,7 +207,7 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
         field: FlattenedField<N, V>,
         may_reference: bool,
         allow_insert: bool,
-        insert_batch: &mut Vec<u8>,
+        insert_batch: &mut Vec<Vec<u8>>,
         referenced: &mut Vec<AbsoluteIndex>,
     ) -> PendingLine {
         let FlattenedField {
@@ -248,7 +246,7 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
             && allow_insert
             && let Some(inserted) = self.encoder.try_insert(&name, &value, true)
         {
-            insert_batch.extend_from_slice(&inserted.instruction);
+            insert_batch.push(inserted.instruction);
         }
         self.encode_literal_name(
             false,

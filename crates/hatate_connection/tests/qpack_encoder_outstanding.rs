@@ -25,6 +25,9 @@ use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::status::StatusCode;
 use nitori_io::PollReadExt as _;
 
+/// QPACK_DECODER_STREAM_ERROR ([RFC 9204 §6]).
+const DECODER_STREAM_ERROR: ErrorCode = ErrorCode::new(sakuya_var_int::VarInt::from_u32(0x0202));
+
 /// A server whose peer offers a dynamic table and plays its decoder.
 struct Encoding {
     p: Played,
@@ -36,9 +39,15 @@ struct Encoding {
 
 /// The connection of a server whose peer's control stream is `control`.
 fn encoding(control: &[u8]) -> Encoding {
+    encoding_after(control, |_| {})
+}
+
+/// An [`encoding`] whose peer does `before` once its settings are there.
+fn encoding_after(control: &[u8], before: impl FnOnce(&mut Played)) -> Encoding {
     let mut p = played(Role::Server);
     let control = p.peer_stream(control);
     let decoder = p.peer_stream(&[0x03]);
+    before(&mut p);
     p.settle();
     let own_control = p.peer.accept_unidirectional().unwrap();
     let encoder = p.peer.accept_unidirectional().unwrap();
@@ -164,6 +173,73 @@ fn required_insert_count(frame: &[u8]) -> u8 {
     assert_eq!(frame[0], 0x01, "{frame:02x?}");
     assert_eq!(usize::from(frame[1]), frame.len() - 2, "{frame:02x?}");
     frame[2]
+}
+
+/// A connection whose encoder stream takes its type and the capacity of the
+/// table, and no instruction after those until the peer grants more.
+fn held_up() -> Encoding {
+    // SETTINGS_QPACK_MAX_TABLE_CAPACITY = 4096: the capacity takes three octets.
+    encoding_after(&[0x00, 0x04, 0x03, 0x01, 0x50, 0x00], |p| {
+        // The control stream opens first, and is not held up.
+        p.observer.limit_unidirectional_streams(1);
+        p.settle();
+        p.observer.limit_next_write(4);
+        p.observer.limit_unidirectional_streams(16);
+    })
+}
+
+#[test]
+fn an_increment_for_an_insertion_not_yet_written_fails_the_connection() {
+    let mut server = held_up();
+    server.answer("aa0");
+    assert!(server.encoder.read_available().is_empty());
+    server.decoder.write(&[0x01]);
+    assert!(server.p.settle(), "the peer cannot have received it");
+    assert_eq!(server.p.closed_with(), Some(DECODER_STREAM_ERROR));
+}
+
+#[test]
+fn an_increment_counts_each_insertion_once_it_is_written() {
+    // Both insertions of one section, in the form they take here.
+    let list = [("server", "aa0"), ("server", "aa1")];
+    let mut server = encoding(&[0x00, 0x04, 0x03, 0x01, 0x50, 0x00]);
+    let (_receive, mut writer) = server.request();
+    server.head(&mut writer, 200, &list);
+    server.p.settle();
+    let both = server.encoder.read_available().len();
+    assert_eq!(both % 2, 0, "two instructions of one length");
+
+    // The stream takes the first, and all of the second but an octet.
+    let mut server = held_up();
+    let (_receive, mut writer) = server.request();
+    server.head(&mut writer, 200, &list);
+    server.encoder.grant_write(both - 1);
+    assert!(!server.p.settle());
+    assert_eq!(server.encoder.read_available().len(), both - 1);
+    server.decoder.write(&[0x01]);
+    assert!(
+        !server.p.settle(),
+        "the first is written: {:?}",
+        server.p.end
+    );
+
+    server.decoder.write(&[0x01]);
+    assert!(server.p.settle(), "the second is not written whole");
+    assert_eq!(server.p.closed_with(), Some(DECODER_STREAM_ERROR));
+}
+
+#[test]
+fn an_insertion_held_up_is_acknowledged_once_it_is_written() {
+    let mut server = held_up();
+    server.answer("aa0");
+    server.encoder.grant_write(64);
+    assert!(!server.p.settle());
+    assert!(!server.encoder.read_available().is_empty());
+    server.decoder.write(&[0x01]);
+    assert!(!server.p.settle(), "{:?}", server.p.end);
+    let (receive, mut writer) = server.request();
+    server.head(&mut writer, 200, &[("server", "aa0")]);
+    assert_ne!(required_insert_count(&receive.read_available()), 0);
 }
 
 #[test]

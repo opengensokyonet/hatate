@@ -33,6 +33,7 @@ use core::task::{Context, Poll};
 
 use bytes::{Buf, Bytes};
 use hatate_qpack::{
+    decoder_instruction::DecoderInstruction,
     encoder_instruction::EncoderInstruction,
     section::{DynamicTable as _, SectionPrefix, SectionStatus, read_section},
 };
@@ -196,6 +197,20 @@ impl<P, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
     /// gave are written: the next field section may emit new insertions.
     pub(crate) fn finish_encoder_instruction_write(&mut self) {
         self.encoder_instructions.finish_write();
+    }
+
+    /// Applies an instruction the peer's decoder sent, which can acknowledge
+    /// only the insertions that were written to the encoder stream.
+    ///
+    /// # Errors
+    ///
+    /// [`DecoderInstructionError`] when the instruction does not fit.
+    pub(crate) fn apply_decoder_instruction<M>(
+        &mut self,
+        instruction: &DecoderInstruction<M>,
+    ) -> Result<(), DecoderInstructionError> {
+        let unsent = self.encoder_instructions.unwritten_insertions();
+        self.encoder.apply_with_unsent(instruction, unsent)
     }
 
     /// Applies an instruction the peer's encoder sent, and wakes what waits
