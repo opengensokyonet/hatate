@@ -275,7 +275,7 @@ fn the_lengths_of_the_data_frames_are_counted_against_the_content_length() {
 }
 
 #[test]
-fn a_response_to_head_or_without_content_has_no_length_to_count() {
+fn a_response_to_head_or_without_content_may_announce_a_length() {
     let mut rig = Rig::new();
     for status in ["204", "304"] {
         let bytes = response(status, &[("content-length", "10")]);
@@ -299,6 +299,48 @@ fn a_response_to_head_or_without_content_has_no_length_to_count() {
         rig.run(read_frame(&mut reader)),
         Err(ReadRequestStreamError::Malformed { .. })
     ));
+}
+
+#[test]
+fn a_response_without_content_has_no_octets_in_its_data_frames() {
+    let head = |status| {
+        // An informational response says nothing about the content.
+        let early = response("103", &[]);
+        [early, response(status, &[("content-length", "3")])].concat()
+    };
+    for (method, status, refused) in [
+        (Method::HEAD, "200", true),
+        (Method::GET, "204", true),
+        (Method::GET, "304", true),
+        (Method::GET, "200", false),
+        // The content of a tunnel is not that of the response.
+        (Method::CONNECT, "204", false),
+    ] {
+        let slot = RequestRecord::new();
+        slot.set(&method);
+        let mut rig = Rig::new();
+        let bytes = [head(status), data_frame(b""), data_frame(b"abc")].concat();
+        let (mut reader, raw) = rig.reader_on_sharing(Client, &bytes, &slot);
+        for _ in 0..2 {
+            let head = rig.run(read_frame(&mut reader)).unwrap();
+            assert!(matches!(head, Seen::Headers(_)));
+        }
+        let empty = rig.run(read_frame(&mut reader)).unwrap();
+        assert_eq!(empty, Seen::Data(Vec::new()));
+        let seen = rig.run(read_frame(&mut reader));
+        rig.settle();
+        if refused {
+            assert!(
+                matches!(seen, Err(ReadRequestStreamError::Malformed { .. })),
+                "{method:?} {status}: {seen:?}"
+            );
+            assert_eq!(raw.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+        } else {
+            assert_eq!(seen.unwrap(), Seen::Data(b"abc".to_vec()));
+            assert_eq!(raw.stopped(), None);
+        }
+        assert_eq!(rig.closed_with(), None);
+    }
 }
 
 #[test]

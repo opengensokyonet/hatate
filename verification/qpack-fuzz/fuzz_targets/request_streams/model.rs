@@ -130,6 +130,7 @@ pub fn malformed_line((name, value): &Line, request_head: bool) -> bool {
 pub struct Head {
     pub informational: bool,
     pub tunnel: bool,
+    /// How many octets the content has, if the head says it.
     pub announced: Option<u64>,
 }
 
@@ -176,8 +177,12 @@ pub fn read_head(lines: &[Line], role: Role, request: Request, extended: bool) -
             _ => Some(Head {
                 informational: false,
                 tunnel: false,
-                announced: announced
-                    .filter(|_| request != Request::Head && !matches!(status, 204 | 304)),
+                // No content (RFC 9110 §6.4.1), whatever the field says.
+                announced: if request == Request::Head || matches!(status, 204 | 304) {
+                    Some(0)
+                } else {
+                    announced
+                },
             }),
         };
     }

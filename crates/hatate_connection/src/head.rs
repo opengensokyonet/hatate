@@ -423,12 +423,14 @@ pub enum MalformedMessageError {
         length: u64,
     },
     /// The DATA frames carry another number of octets than the Content-Length
-    /// field of the message says (RFC 9114 §4.1.2). `received` counts, when
+    /// field of the message says (RFC 9114 §4.1.2), or any in a response that
+    /// is defined to have no content (RFC 9110 §6.4.1). `received` counts, when
     /// the frames carry more than announced, the whole of the frame that went
     /// over.
-    #[snafu(display("the content has {received} octets, and its Content-Length says {announced}"))]
+    #[snafu(display("the content has {received} octets, and not {announced}"))]
     ContentLengthMismatch {
-        /// The length the field gives.
+        /// The length the field gives, or 0 in a response that is defined to
+        /// have no content, whatever its field says.
         announced: u64,
         /// The octets the DATA frames carry.
         received: u64,

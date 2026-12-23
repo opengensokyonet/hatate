@@ -154,7 +154,9 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 ///   ([RFC 9114 §4.2.2]), and DATA frames whose lengths together are not the
 ///   Content-Length of the head ([RFC 9114 §4.1.2]; the frames count, and not
 ///   the bytes the application read) make the message malformed: the peer is
-///   stopped with H3_MESSAGE_ERROR;
+///   stopped with H3_MESSAGE_ERROR. A response to HEAD, and one with status 204
+///   or 304, has no content, whatever its Content-Length says ([RFC 9110
+///   §6.4.1]): any octet in DATA frames makes it malformed;
 /// - a field section that QPACK cannot decompress, or that blocks more
 ///   streams than the peer's encoder may leave, fails the connection
 ///   ([RFC 9204 §2.2.3], [RFC 9204 §2.1.2]).
@@ -201,6 +203,7 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// it loses nothing, and dropped after it, in the head, it abandons the
 /// reader.
 ///
+/// [RFC 9110 §6.4.1]: https://www.rfc-editor.org/rfc/rfc9110.html#section-6.4.1
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
