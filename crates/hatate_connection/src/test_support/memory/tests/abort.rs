@@ -1,6 +1,6 @@
 //! Giving up the reading, and what wakes the copies of an end.
 use super::*;
-use crate::quic::AbortReading;
+use crate::quic::{AbortReading, ResetReceived, ResetStreamAt};
 
 const GONE: ErrorCode = ErrorCode::H3_REQUEST_CANCELLED;
 const OTHER: ErrorCode = ErrorCode::H3_NO_ERROR;
@@ -157,4 +157,39 @@ fn a_reset_wakes_the_writes_of_every_other_copy() {
             Poll::Ready(Err(MemoryWriteError::Reset { code: GONE }))
         );
     }
+}
+
+#[test]
+fn a_wait_for_the_reset_reads_nothing_and_every_later_read_reports_it() {
+    let (client, server) = memory_layers();
+    let mut sender = client.open_unidirectional();
+    let mut reader = server.accept_unidirectional().unwrap();
+    write(&mut sender, b"abc").unwrap();
+    let (wakes, waker) = counting();
+    let mut cx = Context::from_waker(&waker);
+    assert!(reader.poll_reset_received(&mut cx).is_pending());
+    sender.reset(OTHER);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    let reset = MemoryReadError::Reset { code: OTHER };
+    for _ in 0..2 {
+        assert_eq!(reader.poll_reset_received(&mut cx), Poll::Ready(reset));
+    }
+    assert_eq!(read_now(&mut reader), Poll::Ready(Err(reset)));
+
+    // What a reset keeps is read before the reset is reported.
+    let mut kept = client.open_unidirectional();
+    let mut reader = server.accept_unidirectional().unwrap();
+    write(&mut kept, b"abc").unwrap();
+    kept.reset_stream_at(OTHER, VarInt::from_u32(2)).unwrap();
+    assert!(reader.poll_reset_received(&mut cx).is_pending());
+    assert_eq!(reader.read_available(), b"ab");
+    assert_eq!(reader.poll_reset_received(&mut cx), Poll::Ready(reset));
+
+    // The end of the stream is no failure.
+    let mut finished = client.open_unidirectional();
+    let mut reader = server.accept_unidirectional().unwrap();
+    finished.finish().unwrap();
+    assert!(reader.poll_reset_received(&mut cx).is_pending());
+    assert_eq!(read_now(&mut reader), Poll::Ready(Ok(None)));
+    assert!(reader.poll_reset_received(&mut cx).is_pending());
 }

@@ -1,13 +1,15 @@
 //! What an HTTP/3 connection asks of the ends of a QUIC stream. Each
 //! capability is a trait of its own, and [`ReceiveStream`] and [`SendStream`]
 //! are the ends that have what every connection needs.
+use core::task::{Context, Poll};
+
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use nitori_call::Receiver;
 use nitori_io::{Combine, Read, ReadChunk, Skip, Write};
 
 use super::StreamId;
 #[cfg(doc)]
-use super::{ReceiveError, SendError};
+use super::{ReceiveError, ResetStreamAt, SendError};
 
 /// An end of a stream that names it.
 pub trait StreamIdentity {
@@ -53,6 +55,29 @@ pub trait AbortReading {
     /// peer was asked to stop before, it is not asked again, so the code it
     /// sees can be another than `code`.
     fn abort_reading(&mut self, code: ErrorCode);
+}
+
+/// Wait for the peer to reset a receiving direction, without reading.
+///
+/// A read cannot wait for that while bytes are left to read: it gives the
+/// bytes. A reader that waits for something else, and leaves the bytes to the
+/// flow control of the transport meanwhile, learns of the reset from this.
+pub trait ResetReceived {
+    /// The failure of a read.
+    type Error;
+
+    /// Waits until the reads of the stream fail, because the peer reset it or
+    /// for another reason, and gives the failure. It reads nothing.
+    ///
+    /// While bytes are left that a reset keeps ([`ResetStreamAt`]), it goes
+    /// on waiting, as the reads give those bytes first. The end of the stream
+    /// is no failure: it waits then as well, without an end.
+    ///
+    /// The failure is not used up: the next read reports it too.
+    ///
+    /// The waker takes the place of the one of a read of the same handle that
+    /// waits, and a later read takes its place in turn.
+    fn poll_reset_received(&mut self, cx: &mut Context<'_>) -> Poll<Self::Error>;
 }
 
 /// Tells whether a failure `E` of a receiving end is the peer's reset, which
@@ -101,6 +126,7 @@ pub trait ReceiveStream:
     > + StreamIdentity
     + StopSending
     + AbortReading
+    + ResetReceived<Error = <<Self as Receiver>::Family as Read>::Error>
     + PeerResetCode<<<Self as Receiver>::Family as Read>::Error>
     + Unpin
 {
@@ -114,6 +140,7 @@ impl<S> ReceiveStream for S where
         > + StreamIdentity
         + StopSending
         + AbortReading
+        + ResetReceived<Error = <<S as Receiver>::Family as Read>::Error>
         + PeerResetCode<<<S as Receiver>::Family as Read>::Error>
         + Unpin
 {

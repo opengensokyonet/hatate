@@ -187,6 +187,24 @@ impl<S: ReceiveStream, P: Position> StoppedOnDrop<S, P> {
         self.stream.as_ref()?.position.offset()
     }
 
+    /// Waits until the reads of the stream fail, which is when the peer resets
+    /// it, and gives the failure
+    /// ([`ResetReceived`](crate::quic::ResetReceived)).
+    pub(crate) fn poll_reset_received(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<StreamReadError<<S::Family as Read>::Error>> {
+        match self.stream.as_mut() {
+            Some(stream) => stream
+                .stream
+                .poll_reset_received(cx)
+                .map(|source| StreamReadError { source }),
+            // invariant: the stream is absent only in `into_stream`, which
+            // consumes the value.
+            None => unreachable!("the stream is present until it is given up"),
+        }
+    }
+
     /// Stops the peer from sending with `code` now, and not when dropped.
     pub(crate) fn stop(mut self, code: ErrorCode) {
         self.stop_borrowed(code);

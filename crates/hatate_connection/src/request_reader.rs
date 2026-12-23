@@ -175,8 +175,9 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// A field section that refers to entries of the dynamic table that the
 /// peer's encoder has not sent yet is read as far as its prefix, which says
 /// what it needs, and then waits for the table in the read, with the rest of
-/// its payload still in the stream ([RFC 9204 §2.2.1]). The section is
-/// acknowledged to the peer's encoder once it is read ([RFC 9204 §4.4.1]).
+/// its payload still in the stream ([RFC 9204 §2.2.1]). If the peer resets the
+/// stream meanwhile, the read fails with it. The section is acknowledged to the
+/// peer's encoder once it is read ([RFC 9204 §4.4.1]).
 ///
 /// # Dropping
 ///

@@ -669,6 +669,13 @@ fn fin_has_no_header_but_explicit_empty_close_has_one() {
     assert!(value.application_error_message.metadata.offsets.is_empty());
 }
 
+impl hatate_connection::quic::ResetReceived for Marked {
+    type Error = MemoryReadError;
+
+    fn poll_reset_received(&mut self, cx: &mut Context<'_>) -> Poll<MemoryReadError> {
+        hatate_connection::quic::ResetReceived::poll_reset_received(&mut self.stream, cx)
+    }
+}
 impl hatate_connection::quic::PeerResetCode<MemoryReadError> for Marked {
     fn reset_code(error: &MemoryReadError) -> Option<ErrorCode> {
         <MemoryReceiveStream as hatate_connection::quic::PeerResetCode<_>>::reset_code(error)

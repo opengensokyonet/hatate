@@ -25,8 +25,8 @@ use snafu::Snafu;
 use super::locked::Locked;
 pub(super) use super::locked::lock;
 use crate::quic::{
-    AbortReading, FinishSending, PeerResetCode, PeerStopCode, ResetStream, ResetStreamAt,
-    StopSending, StreamId, StreamIdentity,
+    AbortReading, FinishSending, PeerResetCode, PeerStopCode, ResetReceived, ResetStream,
+    ResetStreamAt, StopSending, StreamId, StreamIdentity,
 };
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 
@@ -161,6 +161,13 @@ impl Pipe {
 
     /// What a read of the stream meets, if it cannot go on.
     pub(super) fn read_failure(&mut self) -> Option<MemoryReadError> {
+        let failure = self.failure()?;
+        self.end_read |= matches!(failure, MemoryReadError::Reset { .. });
+        Some(failure)
+    }
+
+    /// The failure that the next read reports, without reporting it.
+    fn failure(&self) -> Option<MemoryReadError> {
         if self.layer_closed {
             return Some(MemoryReadError::LayerClosed);
         }
@@ -175,7 +182,6 @@ impl Pipe {
             End::Reliable { code, .. } if self.data.is_empty() => code,
             _ => return None,
         };
-        self.end_read = true;
         Some(MemoryReadError::Reset { code })
     }
 
@@ -555,6 +561,19 @@ impl StopSending for MemoryReceiveStream {
 impl AbortReading for MemoryReceiveStream {
     fn abort_reading(&mut self, code: ErrorCode) {
         lock(&self.pipe).abandon(code);
+    }
+}
+
+impl ResetReceived for MemoryReceiveStream {
+    type Error = MemoryReadError;
+
+    fn poll_reset_received(&mut self, cx: &mut Context<'_>) -> Poll<MemoryReadError> {
+        let mut pipe = lock(&self.pipe);
+        if let Some(failure) = pipe.failure() {
+            return Poll::Ready(failure);
+        }
+        register(&mut pipe.readers, &self.copy, cx);
+        Poll::Pending
     }
 }
 

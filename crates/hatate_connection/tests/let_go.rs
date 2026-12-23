@@ -333,6 +333,9 @@ fn a_blocked_read_is_woken_or_let_go_outside_the_connection() {
         })));
         let mut reading = Box::pin(read_frame(&mut reader));
         assert!(probe(FIRST, reading.as_mut()).is_pending());
+        // The wait is for a reset of the stream too. A write takes the waker
+        // from the stream, which leaves the one of the connection the last.
+        raw.send.write(&[]);
         reset();
         match then {
             Blocked::Inserted => {

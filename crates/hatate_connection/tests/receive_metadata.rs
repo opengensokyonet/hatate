@@ -20,8 +20,8 @@ use hatate_connection::{
     ConnectionDriver, ConnectionHandle, Data, LayerChoices, ReleasedReceiveStream,
     RequestStreamFrame, RequestStreamReader, Server, SharedConnectionDriver,
     quic::{
-        AbortReading, BidirectionalStream, PeerResetCode, QuicLayer, StopSending, StreamId,
-        StreamIdentity,
+        AbortReading, BidirectionalStream, PeerResetCode, QuicLayer, ResetReceived, StopSending,
+        StreamId, StreamIdentity,
     },
     test_support::{
         MemoryLayer, MemoryReadError, MemoryReceiveStream, MemorySendStream, memory_layers,
@@ -148,6 +148,14 @@ impl StopSending for Marked {
 impl AbortReading for Marked {
     fn abort_reading(&mut self, code: ErrorCode) {
         self.0.abort_reading(code)
+    }
+}
+
+impl ResetReceived for Marked {
+    type Error = MemoryReadError;
+
+    fn poll_reset_received(&mut self, cx: &mut Context<'_>) -> Poll<MemoryReadError> {
+        self.0.poll_reset_received(cx)
     }
 }
 

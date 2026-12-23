@@ -3,9 +3,9 @@
 //! read any further while it waits ([RFC 9204 §2.2.1]).
 //!
 //! [RFC 9204 §2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.1
-use core::future::poll_fn;
+use core::{future::poll_fn, task::Poll};
 
-use hatate_qpack::section::{DecodeSectionPrefixError, SectionPrefix};
+use hatate_qpack::section::{DecodeSectionPrefixError, PrefixError, SectionPrefix};
 use hatate_wire::frame::{HeadersFrameType, codec::DecodeToEndError, payload::PayloadError};
 use nitori_call::OnReceiver;
 use nitori_io::{Value, calls::ReadArrayError};
@@ -18,7 +18,10 @@ use super::{
 use crate::{
     BuildHeaders, FrameHeader, HeadersKind, LayerOf, SharedConnection,
     error::{FieldSectionDecompressionError, StreamReadError},
-    head::{Built, DecodeHeadError, MalformedMessageError, ReceivedSection, read_received_section},
+    head::{
+        Built, DecodeHeadError, Decoded, MalformedMessageError, ReceivedSection,
+        read_received_section,
+    },
     message::{FieldSectionBytes, decode_section, maximum_payload_length},
     origins::{Reads, ReadsOf},
     protocol::{ReadRequest, Selected},
@@ -103,7 +106,8 @@ fn bytes_fault<H>(error: DecodeToEndError<PayloadError<H>>) -> Fault<H> {
 /// payload. A section whose Required Insert Count is more than the table has
 /// received is blocked: its stream is registered as such, and nothing more of
 /// the payload is read until the table has the insertions ([RFC 9204
-/// §2.2.1]); the connection fails when more streams are blocked than the
+/// §2.2.1]), or until the peer resets the stream, which is the failure of the
+/// read then. The connection fails when more streams are blocked than the
 /// peer's encoder may leave ([RFC 9204 §2.1.2]). Then the rest of the payload
 /// is read, and the decoder takes the prefix and the rest in one step
 /// that borrows the table: the section is acknowledged when it is read
@@ -152,14 +156,29 @@ where
             });
         }
     };
-    let ready =
-        poll_fn(|cx| shared.operate(|driver| driver.poll_section_ready(cx, stream, prefix.value)))
-            .await;
-    match ready {
-        Ok(Ok(())) => {}
-        Ok(Err(failure)) => return Err(failure.into()),
-        Err(_) => return Err(SectionFault::Ended),
-    }
+    // The payload is let go of for the wait, which reads nothing of it.
+    drop(payload);
+    let io = frames.io_mut();
+    let mut waited = false;
+    poll_fn(|cx| {
+        let table =
+            match shared.operate(|driver| driver.poll_section_ready(cx, stream, prefix.value)) {
+                Poll::Ready(Err(_)) => return Poll::Ready(Err(SectionFault::Ended)),
+                Poll::Ready(Ok(ready)) => Poll::Ready(ready.map_err(SectionFault::from)),
+                Poll::Pending => Poll::Pending,
+            };
+        // A section that waited is not decoded once the stream is reset, even
+        // if the insertions arrived as well: the request is gone.
+        if (waited || table.is_pending())
+            && let Poll::Ready(error) = io.poll_reset_received(cx)
+        {
+            return Poll::Ready(Err(SectionFault::Read(Fault::Stream(error))));
+        }
+        waited = true;
+        table
+    })
+    .await?;
+    let mut payload = frames.frame_ref().into_payload();
     let FieldSectionBytes { bytes, mut reads } = payload
         .decode_to_end::<FieldSectionBytes<ReadsOf<S::Choices>>, OnReceiver>()
         .await
@@ -174,6 +193,7 @@ where
         // invariant: decode_to_end consumed the whole frame payload.
         Err(_) => unreachable!("a complete field section ends its frame"),
     };
+    let encoded_insert_count = prefix.value.encoded_insert_count().value();
     let mut prefix = Some(prefix);
     match decode_section(
         shared,
@@ -202,9 +222,23 @@ where
                 reads: reads.marks(),
                 lines: lines.clone(),
             };
-            read_received_section::<B, Selected<S::Composition>, S::Choices>(
+            match read_received_section::<B, Selected<S::Composition>, S::Choices>(
                 input, kind, advertised, table, origins,
-            )
+            )? {
+                // The table had the insertions. That the prefix stands for
+                // more now means that the encoder made as many insertions as
+                // the maximum capacity has entries since, and so evicted what
+                // this section, which is not acknowledged, may refer to
+                // ([RFC 9204 §2.1.1]).
+                //
+                // [RFC 9204 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.1
+                Decoded::Blocked { .. } => Err(DecodeHeadError::Prefix {
+                    source: PrefixError::ImpossibleInsertCount {
+                        encoded_insert_count,
+                    },
+                }),
+                decoded => Ok(decoded),
+            }
         },
         complete,
     )

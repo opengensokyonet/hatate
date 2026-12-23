@@ -332,6 +332,12 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
         self.state.limit.remaining()
     }
 
+    /// The receiver or access, for what is not reading: a byte read from it
+    /// here is missing from the frames.
+    pub const fn io_mut(&mut self) -> &mut I {
+        self.io.get_mut()
+    }
+
     /// The receiver or access, giving up the stream and the poison state,
     /// wherever it is.
     pub fn into_io(self) -> I {

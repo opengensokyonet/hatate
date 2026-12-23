@@ -33,8 +33,8 @@ pub use shared::{
 };
 mod stream;
 pub use stream::{
-    AbortReading, FinishSending, PeerResetCode, PeerStopCode, ReceiveStream, ResetStream,
-    SendStream, StopSending, StreamIdentity,
+    AbortReading, FinishSending, PeerResetCode, PeerStopCode, ReceiveStream, ResetReceived,
+    ResetStream, SendStream, StopSending, StreamIdentity,
 };
 
 /// The identifier of a QUIC stream ([RFC 9000 §2.1]).

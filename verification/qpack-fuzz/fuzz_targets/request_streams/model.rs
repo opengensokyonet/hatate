@@ -318,8 +318,13 @@ impl Stream {
                     Some(Outcome::Malformed)
                 }
                 Item::TooLong => Some(Outcome::Malformed),
+                // A reset ends the wait for the table.
                 Item::Headers { required, .. } if *required > inserts => {
-                    reading.blocked = true;
+                    if matches!(self.items.last(), Some(Item::Reset)) {
+                        reading.outcome = Some(Outcome::Reset);
+                    } else {
+                        reading.blocked = true;
+                    }
                     return reading;
                 }
                 Item::Headers { whole: false, .. } => {

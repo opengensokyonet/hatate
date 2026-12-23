@@ -21,7 +21,7 @@ use hatate_connection::{
     protocol::StreamSide,
     quic::{
         AbortReading, BidirectionalStream, FinishSending, LayerEnd, PeerResetCode, QuicLayer,
-        ResetStream, StopSending, StreamId, StreamIdentity,
+        ResetReceived, ResetStream, StopSending, StreamId, StreamIdentity,
     },
     test_support::{
         MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture,
@@ -483,6 +483,14 @@ impl StopSending for SpyReceiveStream {
 impl AbortReading for SpyReceiveStream {
     fn abort_reading(&mut self, code: ErrorCode) {
         self.inner.abort_reading(code);
+    }
+}
+
+impl ResetReceived for SpyReceiveStream {
+    type Error = MemoryReadError;
+
+    fn poll_reset_received(&mut self, cx: &mut Context<'_>) -> Poll<MemoryReadError> {
+        self.inner.poll_reset_received(cx)
     }
 }
 

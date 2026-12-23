@@ -200,8 +200,8 @@ impl<K> AbortReading for Marked<K> {
 struct MarkedLayer(MemoryLayer);
 
 use hatate_connection::quic::{
-    AbortReading, Committed, CommittedEnd, FinishSending, PeerResetCode, PeerStopCode, ResetStream,
-    ResetStreamAt,
+    AbortReading, Committed, CommittedEnd, FinishSending, PeerResetCode, PeerStopCode,
+    ResetReceived, ResetStream, ResetStreamAt,
 };
 use hatate_connection::test_support::{MemoryResetError, MemoryWriteError};
 use nitori_io::{Write, WriteResult, WriteSegment};
@@ -417,6 +417,13 @@ impl DatagramLayer for MarkedLayer {
     }
     fn receive_datagram(&self) -> Self::ReceiveDatagram<'_> {
         self.0.receive_datagram()
+    }
+}
+impl<K> ResetReceived for Marked<K> {
+    type Error = MemoryReadError;
+
+    fn poll_reset_received(&mut self, cx: &mut Context<'_>) -> Poll<MemoryReadError> {
+        self.0.poll_reset_received(cx)
     }
 }
 impl<K> PeerResetCode<MemoryReadError> for Marked<K> {
