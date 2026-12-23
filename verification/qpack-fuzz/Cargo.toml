@@ -104,3 +104,10 @@ path = "fuzz_targets/encoder_dynamic.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "connection_streams"
+path = "fuzz_targets/connection_streams.rs"
+test = false
+doc = false
+bench = false
