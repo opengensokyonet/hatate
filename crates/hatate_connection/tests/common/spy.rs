@@ -484,6 +484,10 @@ impl AbortReading for SpyReceiveStream {
     fn abort_reading(&mut self, code: ErrorCode) {
         self.inner.abort_reading(code);
     }
+
+    fn reading_ended(&self) -> bool {
+        self.inner.reading_ended()
+    }
 }
 
 impl ResetReceived for SpyReceiveStream {

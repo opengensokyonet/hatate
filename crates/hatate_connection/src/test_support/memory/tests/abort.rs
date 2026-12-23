@@ -193,3 +193,51 @@ fn a_wait_for_the_reset_reads_nothing_and_every_later_read_reports_it() {
     assert_eq!(read_now(&mut reader), Poll::Ready(Ok(None)));
     assert!(reader.poll_reset_received(&mut cx).is_pending());
 }
+
+#[test]
+fn a_direction_is_over_once_its_reads_report_no_more() {
+    let (client, server) = memory_layers();
+    let mut sender = client.open_unidirectional();
+    let mut reader = shared(server.accept_unidirectional().unwrap());
+    let copy = reader.clone();
+    write(&mut sender, b"abc").unwrap();
+    sender.finish().unwrap();
+    reader.stop_sending(OTHER);
+    // The bytes that arrived are still to be read, and then the end.
+    assert!(!copy.reading_ended());
+    assert_eq!(read_now(&mut reader), Poll::Ready(Ok(Some(3))));
+    assert!(!copy.reading_ended());
+    assert_eq!(read_now(&mut reader), Poll::Ready(Ok(None)));
+    assert!(copy.reading_ended());
+
+    let sender = client.open_unidirectional();
+    let mut reader = shared(server.accept_unidirectional().unwrap());
+    let copy = reader.clone();
+    reader.abort_reading(GONE);
+    assert!(copy.reading_ended());
+    drop(sender);
+
+    let _sender = client.open_unidirectional();
+    let reader = server.accept_unidirectional().unwrap();
+    assert!(!reader.reading_ended());
+    QuicLayer::close(&server, OTHER);
+    assert!(reader.reading_ended());
+}
+
+#[test]
+fn a_direction_is_over_at_a_reset_once_no_kept_byte_is_left() {
+    let (client, server) = memory_layers();
+    let mut sender = client.open_unidirectional();
+    let reader = server.accept_unidirectional().unwrap();
+    write(&mut sender, b"abc").unwrap();
+    sender.reset(OTHER);
+    assert!(reader.reading_ended());
+
+    let mut sender = client.open_unidirectional();
+    let mut reader = server.accept_unidirectional().unwrap();
+    write(&mut sender, b"abc").unwrap();
+    sender.reset_stream_at(OTHER, VarInt::from_u32(2)).unwrap();
+    assert!(!reader.reading_ended());
+    assert_eq!(read_now(&mut reader), Poll::Ready(Ok(Some(2))));
+    assert!(reader.reading_ended());
+}

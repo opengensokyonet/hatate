@@ -693,4 +693,8 @@ impl hatate_connection::quic::AbortReading for Marked {
     fn abort_reading(&mut self, code: ErrorCode) {
         self.stream.abort_reading(code)
     }
+
+    fn reading_ended(&self) -> bool {
+        self.stream.reading_ended()
+    }
 }

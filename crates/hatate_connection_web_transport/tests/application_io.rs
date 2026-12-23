@@ -194,6 +194,10 @@ impl<K> AbortReading for Marked<K> {
     fn abort_reading(&mut self, code: ErrorCode) {
         self.0.abort_reading(code)
     }
+
+    fn reading_ended(&self) -> bool {
+        self.0.reading_ended()
+    }
 }
 
 #[derive(Clone)]

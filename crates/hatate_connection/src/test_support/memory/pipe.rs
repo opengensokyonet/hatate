@@ -131,6 +131,11 @@ impl Pipe {
         self.wake_reader();
     }
 
+    /// Whether a read reported the end, or the next one fails.
+    fn reading_ended(&self) -> bool {
+        self.end_read || self.failure().is_some()
+    }
+
     /// Whether the reader is at the end of a finished stream, which the
     /// caller reports.
     fn reads_end(&mut self) -> bool {
@@ -561,6 +566,10 @@ impl StopSending for MemoryReceiveStream {
 impl AbortReading for MemoryReceiveStream {
     fn abort_reading(&mut self, code: ErrorCode) {
         lock(&self.pipe).abandon(code);
+    }
+
+    fn reading_ended(&self) -> bool {
+        lock(&self.pipe).reading_ended()
     }
 }
 

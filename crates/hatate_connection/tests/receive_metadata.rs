@@ -149,6 +149,10 @@ impl AbortReading for Marked {
     fn abort_reading(&mut self, code: ErrorCode) {
         self.0.abort_reading(code)
     }
+
+    fn reading_ended(&self) -> bool {
+        self.0.reading_ended()
+    }
 }
 
 impl ResetReceived for Marked {
