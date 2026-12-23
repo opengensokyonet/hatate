@@ -75,6 +75,11 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// gives it both ends to send an HTTP error response if desired and
     /// close the stream with H3_MESSAGE_ERROR (RFC 9114 §4.1.2).
     ///
+    /// A server that did not itself send SETTINGS_WT_ENABLED and
+    /// SETTINGS_H3_DATAGRAM with the value 1 ([draft §3.1]) gets both ends back
+    /// unchanged as well, before it looks at what the client lacks: it can
+    /// answer the request.
+    ///
     /// If the peer lacks a required setting or transport parameter
     /// ([draft §3.1]), or the connection already has a session
     /// ([draft §5.1]), the result depends on the role. A client gets
@@ -107,6 +112,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         // outside the session loan and apply the error priority inside.
         let exclusive = request.receive.is_exclusive() && request.send.is_exclusive();
         let connection = request.send.connection_handle().clone();
+        let sent_wt_enabled = connection
+            .with_local_settings(|sent| sent.find::<WtEnabled>().is_some_and(|s| s.enabled()));
         let checked = lend_sessions(&connection, |loan| match loan {
             ConnectionLoan::Ended(ended) => Err(Refusal::ConnectionEnded(ConnectionEndedError {
                 end: ended.end,
@@ -184,6 +191,20 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                         }
                     }
                     Role::Server => {
+                        // [draft §3.1]: a server that supports WebTransport
+                        // sends these. Without them it does not offer it,
+                        // which is not the fault of the client.
+                        //
+                        // [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
+                        let unsent = [
+                            (sent_wt_enabled, ServerRequirement::WtEnabled),
+                            (sent_h3_datagram, ServerRequirement::H3Datagram),
+                        ]
+                        .into_iter()
+                        .find_map(|(sent, requirement)| (!sent).then_some(requirement));
+                        if let Some(requirement) = unsent {
+                            return Err(Refusal::ServerRequirementNotMet(requirement));
+                        }
                         let missing = [
                             (h3_datagram, ClientRequirement::H3Datagram),
                             (
@@ -326,7 +347,8 @@ enum Refusal<E> {
 }
 
 /// What WebTransport requires of a server, which a client checks before it
-/// declares a session ([draft §3.1]).
+/// declares a session ([draft §3.1]). A server checks its own
+/// SETTINGS_WT_ENABLED and SETTINGS_H3_DATAGRAM.
 ///
 /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -335,8 +357,8 @@ pub enum ServerRequirement {
     WtEnabled,
     /// SETTINGS_ENABLE_CONNECT_PROTOCOL with the value 1.
     EnableConnectProtocol,
-    /// SETTINGS_H3_DATAGRAM with the value 1, which the client sent as
-    /// well.
+    /// SETTINGS_H3_DATAGRAM with the value 1. A client that finds this did
+    /// not see it from the server, or did not send it itself.
     H3Datagram,
     /// A `max_datagram_frame_size` transport parameter above 0.
     MaxDatagramFrameSize,
@@ -371,7 +393,7 @@ impl fmt::Display for ServerRequirement {
         f.write_str(match self {
             Self::WtEnabled => "SETTINGS_WT_ENABLED with the value 1",
             Self::EnableConnectProtocol => "SETTINGS_ENABLE_CONNECT_PROTOCOL with the value 1",
-            Self::H3Datagram => "SETTINGS_H3_DATAGRAM with the value 1 from both endpoints",
+            Self::H3Datagram => "SETTINGS_H3_DATAGRAM with the value 1",
             Self::MaxDatagramFrameSize => "a max_datagram_frame_size transport parameter above 0",
             Self::ResetStreamAt => "the reset_stream_at transport parameter",
         })
@@ -498,18 +520,24 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         /// The two ends of the stream.
         request: Request<S, R>,
     },
-    /// A client found the server's SETTINGS or transport parameters short
-    /// of what WebTransport requires: it does not establish a session
-    /// ([draft §3.1]), and may close the connection with
-    /// [`WT_REQUIREMENTS_NOT_MET`](hatate_wire_web_transport::WT_REQUIREMENTS_NOT_MET).
+    /// The server's SETTINGS or transport parameters fall short of what
+    /// WebTransport requires, or a client did not send SETTINGS_H3_DATAGRAM
+    /// itself.
     ///
+    /// A server finds it of the SETTINGS it sent itself: it did not offer
+    /// WebTransport, and the application answers the request as it does others
+    /// that it does not support.
+    ///
+    /// A client does not establish a session then ([draft §3.1]), and may
+    /// close the connection with
+    /// [`WT_REQUIREMENTS_NOT_MET`](hatate_wire_web_transport::WT_REQUIREMENTS_NOT_MET).
     /// The request was sent already, which a client does not do with such a
     /// server: it checks them before it writes the head of the request
     /// ([`Session::declare`]). The application resets the stream it gets
     /// back, with H3_REQUEST_CANCELLED for one.
     ///
     /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
-    #[snafu(display("the server did not send {requirement}"))]
+    #[snafu(display("WebTransport is not available without {requirement}"))]
     ServerRequirementNotMet {
         /// The first requirement it does not meet, in the order of
         /// [`ServerRequirement`].

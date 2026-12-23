@@ -358,6 +358,58 @@ fn a_layer_that_ended_is_not_taken_for_a_peer_that_lacks_support() {
 }
 
 #[test]
+fn a_server_that_did_not_send_its_own_settings_declares_no_session() {
+    let without_h3_datagram = || Locals {
+        datagram: DatagramConfig {
+            h3_datagram: None,
+            ..DatagramConfig::default()
+        },
+        ..Locals::default()
+    };
+    let without_wt_enabled = |wt_enabled| Locals {
+        web_transport: Settings { wt_enabled },
+        ..Locals::default()
+    };
+    for (server, missing) in [
+        (without_wt_enabled(None), ServerRequirement::WtEnabled),
+        (
+            without_wt_enabled(Some(WtEnabled::new(false))),
+            ServerRequirement::WtEnabled,
+        ),
+        (without_h3_datagram(), ServerRequirement::H3Datagram),
+        (
+            Locals {
+                web_transport: Settings { wt_enabled: None },
+                ..without_h3_datagram()
+            },
+            ServerRequirement::WtEnabled,
+        ),
+    ] {
+        // What the client lacks as well is not looked at.
+        let (client, server) = pair(Locals::default(), server);
+        server.layer.set_peer_advertises_reset_stream_at(false);
+        let mut streams = request_streams(&client, &server, connect("/session"));
+        let Err(DeclareSessionError::ServerRequirementNotMet {
+            requirement,
+            mut request,
+        }) = Session::declare(streams.server)
+        else {
+            panic!("expected a missing setting of the server");
+        };
+        assert_eq!(requirement, missing);
+        // The request goes on, and the application can answer it.
+        let ends = [&client, &server];
+        complete(&ends, request.send.write_headers(response(501))).unwrap();
+        let read = complete(
+            &ends,
+            streams.client.receive.next_frame::<RequestStreamFrame<_>>(),
+        );
+        assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
+        assert!(streams.client.send.finish().is_ok());
+    }
+}
+
+#[test]
 fn a_server_does_not_require_wt_enabled_of_the_client() {
     for wt_enabled in [None, Some(WtEnabled::new(false))] {
         let client = Locals {
