@@ -39,7 +39,7 @@ use crate::{
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
     protocol::{FrameSetting, SettingList as Settings, StreamSide, streams::NotRequest},
     qpack_table::QpackTablesOf,
-    quic::{BidirectionalStream, QuicLayer, ReceiveStream, SendStream},
+    quic::{BidirectionalStream, QuicLayer, ResetStream, SendStream, StopSending, StreamIdentity},
     state::{CloseReason, Closing, Incoming, LocalSide, Quic},
     structure::{Connection, ConnectionAsk, ConnectionStart, WakePriority},
 };

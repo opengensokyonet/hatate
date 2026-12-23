@@ -10,7 +10,10 @@ use common::{
     qpack::{Peer, accepted, decoder_stream, headers_frame, opened_request, read_step, static_get},
     read_frame, read_head, request_of, response_headers, run,
 };
-use hatate_connection::{ReadRequestStreamError, quic::SendStream};
+use hatate_connection::{
+    ReadRequestStreamError,
+    quic::{ResetStream, StreamIdentity},
+};
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 use iku_semantics::method::Method;
 use sakuya_var_int::VarInt;

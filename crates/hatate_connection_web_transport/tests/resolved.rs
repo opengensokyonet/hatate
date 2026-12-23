@@ -8,7 +8,7 @@ use common::{
 };
 use common::{default_pair, response, write_response};
 use hatate_connection::{
-    quic::{DatagramLayer, SendStream},
+    quic::{DatagramLayer, ResetStream, StreamIdentity},
     test_support::MemorySendStream,
 };
 use hatate_connection_datagram::{DatagramReceiveExt as _, QueueBounds};
@@ -251,7 +251,7 @@ fn a_cutoff_wt_id_never_cancels_an_http_field_section() {
 #[test]
 fn lower_stream_datagram_waits_while_its_request_is_still_being_classified() {
     use common::wire_connect;
-    use hatate_connection::quic::{DatagramLayer, SendStream};
+    use hatate_connection::quic::{DatagramLayer, StreamIdentity};
 
     let (c, s) = default_pair();
     settle(&c, &s);

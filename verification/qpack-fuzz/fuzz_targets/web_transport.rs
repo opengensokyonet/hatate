@@ -26,7 +26,7 @@ use application::{Common, Ended, Outcome, Writer, client, command, content, serv
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, Http, LayerChoices,
     error::ConnectionEnd,
-    quic::SendStream as _,
+    quic::{ResetStream as _, StreamIdentity as _},
     test_support::{
         MemoryBidirectionalStream, MemoryLayer, MemoryReceiveStream, MemorySendStream,
         memory_layers,

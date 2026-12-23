@@ -163,9 +163,9 @@ impl<S: WebTransportConnection> SessionAddress<S> {
 
 /// Resets a new sending direction when it is dropped, for a header that the
 /// transport refuses or that wakes a task which panics.
-struct Unwritten<W: ResetStreamAt>(Option<W>);
+struct Unwritten<W: SendStream + ResetStreamAt>(Option<W>);
 
-impl<W: ResetStreamAt> Drop for Unwritten<W> {
+impl<W: SendStream + ResetStreamAt> Drop for Unwritten<W> {
     fn drop(&mut self) {
         if let Some(mut writer) = self.0.take() {
             Ending::Abandon.end(&mut writer);

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{EstablishedPair, complete, default_pair, establish, poll, settle};
-use hatate_connection::quic::{ReceiveStream, ResetStreamAt};
+use hatate_connection::quic::{ResetStreamAt, StopSending};
 use hatate_connection::test_support::{MemoryReadError, MemoryWriteError};
 use hatate_connection_web_transport::StreamError;
 use hatate_wire::error_code::ErrorCode;

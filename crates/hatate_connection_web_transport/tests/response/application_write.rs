@@ -371,7 +371,7 @@ impl<'a, A: ReceiverAccess<Family: Write<(), Report = ()>>> EncodeOn<&'a mut A> 
 
 #[test]
 fn writing_a_reply_keeps_the_read_error_that_ended_the_session() {
-    use hatate_connection::{WriteRequestStreamError, quic::SendStream as _};
+    use hatate_connection::{WriteRequestStreamError, quic::ResetStream as _};
     use hatate_connection_web_transport::ReadCapsuleValueError;
     use hatate_wire::error_code::ErrorCode;
     use iku_capsule::EncodeCapsuleError;

@@ -4,7 +4,7 @@ mod common;
 use bytes::Bytes;
 use common::{CLIENT_CONTROL, End, Wt, complete, poll, response, wire_connect, write_response};
 use hatate_connection::{
-    quic::{DatagramLayer, SendStream},
+    quic::{DatagramLayer, StreamIdentity},
     test_support::{MemoryReadError, memory_layers},
 };
 use hatate_connection_extended_connect::RequestStreamFrame;

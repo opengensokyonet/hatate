@@ -127,7 +127,7 @@ fn without_waker<W: Committed>(writer: &mut W) -> Poll<Result<quic::CommittedEnd
 /// nothing borrows the connection. An operation can come before that, and then
 /// ends the stream itself. Not inside the connection: the layer can wake a task
 /// at once.
-pub(super) fn catch_up<W: ResetStreamAt>(
+pub(super) fn catch_up<W: SendStream + ResetStreamAt>(
     header: HeaderState,
     asked: &mut Option<Ending>,
     writer: &mut W,
@@ -307,7 +307,7 @@ impl<S: WebTransportConnection> Send<S> {
         if let Err(source) = finished {
             // The session can have ended, and reset the stream, meanwhile.
             live?;
-            return Err(StreamError::classify(source, Layer::<S>::stop_code));
+            return Err(StreamError::classify(source, Writer::<S>::stop_code));
         }
         Ok(())
     }
@@ -371,7 +371,7 @@ pub(super) type WriteFailure<S, O> = <WriteFamily<S> as Write<O>>::Error;
 impl<S: WebTransportConnection, O> Write<O> for Send<S>
 where
     WriteFamily<S>: Write<O>,
-    Layer<S>: PeerStopCode<WriteFailure<S, O>>,
+    Writer<S>: PeerStopCode<WriteFailure<S, O>>,
 {
     type Error = StreamError<WriteFailure<S, O>>;
     type Report = <WriteFamily<S> as Write<O>>::Report;

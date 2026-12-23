@@ -56,7 +56,7 @@ impl Ending {
     /// The transport refuses the first two if the peer has acknowledged an end,
     /// or if a STOP_SENDING came before the header was whole, and it has reset
     /// the stream itself. Once more does nothing.
-    pub(super) fn end<W: ResetStreamAt>(self, writer: &mut W) {
+    pub(super) fn end<W: SendStream + ResetStreamAt>(self, writer: &mut W) {
         match self {
             Self::Finish => drop(writer.finish()),
             Self::Reset(code, header) => drop(writer.reset_stream_at(code, header)),
@@ -142,7 +142,7 @@ impl<W, O> Heading<W, O> {
     }
 }
 
-impl<W: ResetStreamAt, O> Heading<W, O> {
+impl<W: SendStream + ResetStreamAt, O> Heading<W, O> {
     /// Ends the stream as asked for, once the header is done.
     pub(super) fn end(&mut self) {
         let ending = match self.next {
@@ -166,7 +166,7 @@ impl<W: Committed + ResetStreamAt + Clone, O> Heading<W, O> {
 
 impl<W, O> Duty for Heading<W, O>
 where
-    W: ResetStreamAt<Family: Write<O>>,
+    W: SendStream<Family: Write<O>>,
 {
     /// Writes the rest of the header. What follows it is the caller's to do
     /// ([`end`](Self::end)). If the transport takes no more, that is a

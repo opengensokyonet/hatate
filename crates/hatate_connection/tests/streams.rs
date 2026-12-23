@@ -5,7 +5,7 @@ mod common;
 use common::{CONTROL_WITH_SETTINGS, Connection, played, settle};
 use hatate_connection::{
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
-    quic::{LayerEnd, SendStream},
+    quic::{LayerEnd, ResetStream},
     test_support::memory_layers,
 };
 use hatate_wire::{Role, error_code::ErrorCode};

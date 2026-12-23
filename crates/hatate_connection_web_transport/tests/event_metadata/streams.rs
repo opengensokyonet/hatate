@@ -94,7 +94,7 @@ fn the_reply_has_no_header_and_keeps_its_first_byte_at_zero() {
 
 #[test]
 fn a_bidirectional_stream_exchanges_bytes_while_a_capsule_type_is_incomplete() {
-    use hatate_connection::quic::SendStream as _;
+    use hatate_connection::quic::StreamIdentity as _;
 
     let mut rig = Rig::new();
     // Only the first half of the four-byte WT_DRAIN_SESSION type.

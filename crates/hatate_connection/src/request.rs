@@ -22,7 +22,7 @@ use start::{Refusal, Start, read_server_start, read_stream_start};
 use crate::{
     ConnectionComposition, LayerOf,
     qpack_table::QpackTablesOf,
-    quic::{QuicLayer, ReceiveStream, SendStream},
+    quic::{QuicLayer, ResetStream, StreamIdentity},
     state::{Closing, DispatchedRequest, Incoming, Layer, LocalSide},
     structure::{Connection, FinishStart, RequestStart, RequestStream, WakePriority},
 };
@@ -205,7 +205,7 @@ mod tests {
     use crate::{
         ConnectionDriver, LayerChoices,
         error::{ConnectionEnd, ConnectionError, FrameOrderError, SendGoawayError},
-        quic::{BidirectionalStream, SendStream, StreamId},
+        quic::{BidirectionalStream, StreamId, StreamIdentity},
         test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
     };
 
@@ -394,7 +394,7 @@ mod tests {
         // Before the first byte, and inside the head of the first frame.
         let reset_early = played.request(&[]);
         let mut sending = reset_early.send;
-        crate::quic::SendStream::reset(&mut sending, ErrorCode::H3_INTERNAL_ERROR);
+        crate::quic::ResetStream::reset(&mut sending, ErrorCode::H3_INTERNAL_ERROR);
         let reset_early = BidirectionalStream {
             receive: reset_early.receive,
             send: sending,

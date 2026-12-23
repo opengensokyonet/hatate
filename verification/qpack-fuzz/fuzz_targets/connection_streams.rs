@@ -20,7 +20,7 @@ use std::{
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, LayerChoices, ReadRequestStreamError, RequestStreamFrame,
     error::ConnectionEnd,
-    quic::SendStream as _,
+    quic::ResetStream as _,
     test_support::{MemoryLayer, MemoryReceiveStream, MemorySendStream, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode};

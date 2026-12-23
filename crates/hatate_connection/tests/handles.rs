@@ -18,7 +18,7 @@ use hatate_connection::{
     AcceptRequestError, CloseError, OpenRequestError, ReadRequestStreamError,
     WriteRequestStreamError,
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError},
-    quic::{LayerEnd, SendStream},
+    quic::{LayerEnd, StreamIdentity},
 };
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 use iku_semantics::method::Method;
@@ -510,7 +510,7 @@ fn a_goaway_frame_may_not_name_a_request_that_waits_to_be_accepted() {
         handle.send_goaway(four),
         Err(SendGoawayError::Accepted {
             id: four,
-            accepted: SendStream::stream_id(&second.send)
+            accepted: StreamIdentity::stream_id(&second.send)
         })
     );
     played.settle();
@@ -528,8 +528,8 @@ fn a_goaway_frame_may_not_name_a_request_that_waits_to_be_accepted() {
     assert_eq!(
         accepted,
         [
-            SendStream::stream_id(&first.send),
-            SendStream::stream_id(&second.send)
+            StreamIdentity::stream_id(&first.send),
+            StreamIdentity::stream_id(&second.send)
         ]
     );
 }

@@ -17,7 +17,7 @@ use common::{
     request_streams, response, settle, var_int, write_response,
 };
 use hatate_connection::{
-    quic::{SendStream, StreamId},
+    quic::{StreamId, StreamIdentity},
     test_support::{MemoryBidirectionalStream, MemorySendStream},
 };
 use hatate_connection_web_transport::Session;

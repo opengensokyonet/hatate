@@ -1,6 +1,6 @@
 //! Dropping a data-stream view must not replay any part of a frame.
 use super::{
-    Chosen, Full, History, PseudoHeaders, REQUEST, SendStream, Source, with_dynamic_request,
+    Chosen, Full, History, PseudoHeaders, REQUEST, Source, StreamIdentity, with_dynamic_request,
 };
 use nitori_io::{PollReadExt as _, calls::ReadToEndHostExt as _};
 use std::{

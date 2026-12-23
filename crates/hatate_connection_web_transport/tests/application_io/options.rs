@@ -1,9 +1,9 @@
 //! Only the shared send end supports application write options.
-use super::{MarkedLayer, Rig, SharedEnd, Tracked, Written, complete, poll};
+use super::{Rig, SharedEnd, Tracked, Written, complete, poll};
 use bytes::Buf;
 use hatate_connection::{
-    quic::{PeerStopCode, ReceiveStream as _},
-    test_support::{MemoryLayer, MemoryWriteError},
+    quic::{PeerStopCode, StopSending as _},
+    test_support::{MemorySendStream, MemoryWriteError},
 };
 use hatate_connection_web_transport::StreamError;
 use hatate_wire::error_code::ErrorCode;
@@ -37,9 +37,9 @@ struct TaggedError {
     source: MemoryWriteError,
 }
 
-impl PeerStopCode<TaggedError> for MarkedLayer {
+impl PeerStopCode<TaggedError> for Tracked<SharedEnd> {
     fn stop_code(error: &TaggedError) -> Option<ErrorCode> {
-        <MemoryLayer as PeerStopCode<MemoryWriteError>>::stop_code(&error.source)
+        <MemorySendStream as PeerStopCode<_>>::stop_code(&error.source)
     }
 }
 

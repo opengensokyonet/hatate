@@ -697,20 +697,3 @@ impl ResetStreamAtLayer for MemoryLayer {
         lock(&self.world).peer_reset_stream_at[self.end]
     }
 }
-
-impl crate::quic::PeerResetCode for MemoryLayer {
-    fn reset_code(error: &super::MemoryReadError) -> Option<ErrorCode> {
-        match error {
-            super::MemoryReadError::Reset { code } => Some(*code),
-            _ => None,
-        }
-    }
-}
-impl crate::quic::PeerStopCode<super::MemoryWriteError> for MemoryLayer {
-    fn stop_code(error: &super::MemoryWriteError) -> Option<ErrorCode> {
-        match error {
-            super::MemoryWriteError::Stopped { code } => Some(*code),
-            _ => None,
-        }
-    }
-}

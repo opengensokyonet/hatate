@@ -16,7 +16,10 @@ use super::*;
 use crate::{
     ConnectionDriver, LayerChoices,
     error::StreamWriteError,
-    quic::{BidirectionalStream, LayerEnd, QuicLayer, ReceiveStream as _, StreamId},
+    quic::{
+        BidirectionalStream, FinishSending, LayerEnd, QuicLayer, ResetStream, StopSending as _,
+        StreamId,
+    },
     test_support::{MemoryLayer, MemoryLayerError, MemoryLayerFuture, memory_layers},
 };
 
@@ -332,15 +335,21 @@ impl nitori_sync::IsExclusive for TrickleSendStream {
     }
 }
 
-impl crate::quic::SendStream for TrickleSendStream {
+impl StreamIdentity for TrickleSendStream {
     fn stream_id(&self) -> StreamId {
         self.inner.stream_id()
     }
+}
+
+impl FinishSending for TrickleSendStream {
+    type Error = MemoryWriteError;
 
     fn finish(&mut self) -> Result<(), MemoryWriteError> {
         self.inner.finish()
     }
+}
 
+impl ResetStream for TrickleSendStream {
     fn reset(&mut self, code: ErrorCode) {
         self.inner.reset(code);
     }

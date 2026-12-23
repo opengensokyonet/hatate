@@ -19,7 +19,10 @@ use common::{CONTROL_WITH_SETTINGS, poll_once, qpack::static_get};
 use hatate_connection::{
     ConnectionDriver, ConnectionHandle, Data, LayerChoices, ReleasedReceiveStream,
     RequestStreamFrame, RequestStreamReader, Server, SharedConnectionDriver,
-    quic::{BidirectionalStream, QuicLayer, ReceiveStream, StreamId},
+    quic::{
+        AbortReading, BidirectionalStream, PeerResetCode, QuicLayer, StopSending, StreamId,
+        StreamIdentity,
+    },
     test_support::{
         MemoryLayer, MemoryReadError, MemoryReceiveStream, MemorySendStream, memory_layers,
     },
@@ -130,12 +133,27 @@ impl nitori_sync::IsExclusive for Marked {
     }
 }
 
-impl ReceiveStream for Marked {
+impl StreamIdentity for Marked {
     fn stream_id(&self) -> StreamId {
         self.0.stream_id()
     }
+}
+
+impl StopSending for Marked {
     fn stop_sending(&mut self, code: ErrorCode) {
         self.0.stop_sending(code)
+    }
+}
+
+impl AbortReading for Marked {
+    fn abort_reading(&mut self, code: ErrorCode) {
+        self.0.abort_reading(code)
+    }
+}
+
+impl PeerResetCode<MemoryReadError> for Marked {
+    fn reset_code(error: &MemoryReadError) -> Option<ErrorCode> {
+        <MemoryReceiveStream as PeerResetCode<_>>::reset_code(error)
     }
 }
 

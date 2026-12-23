@@ -7,8 +7,8 @@ use hatate_connection::{
     driver_declarations::Wakes,
     protocol::streams::{Receive, StreamExtension},
     quic::{
-        BidirectionalStream, Metadata, QuicLayer, ReceiveStream, ResetStreamAt, ResetStreamAtLayer,
-        StreamId, WtLayer,
+        BidirectionalStream, Metadata, QuicLayer, ResetStreamAt, ResetStreamAtLayer, StopSending,
+        StreamId, StreamIdentity, WtLayer,
     },
 };
 use hatate_wire::{

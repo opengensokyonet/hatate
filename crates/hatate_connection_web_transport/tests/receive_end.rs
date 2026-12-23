@@ -222,7 +222,7 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
     if c.handle.end().is_some() {
         assert!(matches!(poll(accept.as_mut()), Poll::Ready(Err(_))));
     } else {
-        use hatate_connection::quic::SendStream as _;
+        use hatate_connection::quic::StreamIdentity as _;
         let Poll::Ready(Ok(single)) = poll(accept.as_mut()) else {
             panic!("missing single direction")
         };

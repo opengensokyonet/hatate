@@ -5,7 +5,7 @@ use common::{
     request_streams, response, write_response,
 };
 use hatate_connection::{
-    quic::{QuicLayer, ReceiveStream},
+    quic::{QuicLayer, StreamIdentity},
     test_support::MemoryLayerError,
 };
 use hatate_connection_web_transport::{

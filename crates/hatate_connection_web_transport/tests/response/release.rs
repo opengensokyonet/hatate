@@ -2,7 +2,7 @@
 use super::super::{Rig, SUCCESS, grant};
 use crate::common::{Signal, poll, response};
 use bytes::Bytes;
-use hatate_connection::quic::{DatagramLayer as _, SendStream as _};
+use hatate_connection::quic::{DatagramLayer as _, StreamIdentity as _};
 use hatate_connection_web_transport::{SessionState, StreamsEndedError};
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_io::prelude::*;

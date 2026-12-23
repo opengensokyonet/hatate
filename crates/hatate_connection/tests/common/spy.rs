@@ -19,7 +19,10 @@ use hatate_connection::{
     RequestStreamReader, RequestStreamRole, SharedConnectionDriver,
     error::ConnectionEnd,
     protocol::StreamSide,
-    quic::{BidirectionalStream, LayerEnd, QuicLayer, ReceiveStream, SendStream, StreamId},
+    quic::{
+        AbortReading, BidirectionalStream, FinishSending, LayerEnd, PeerResetCode, QuicLayer,
+        ResetStream, StopSending, StreamId, StreamIdentity,
+    },
     test_support::{
         MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture,
         MemoryReadError, MemoryReceiveStream, MemorySendStream, MemoryWriteError, memory_layers,
@@ -323,16 +326,22 @@ impl nitori_sync::IsExclusive for SpySendStream {
     }
 }
 
-impl SendStream for SpySendStream {
+impl StreamIdentity for SpySendStream {
     fn stream_id(&self) -> StreamId {
         self.inner.stream_id()
     }
+}
+
+impl FinishSending for SpySendStream {
+    type Error = MemoryWriteError;
 
     fn finish(&mut self) -> Result<(), MemoryWriteError> {
         SpyState::record_io(&self.state, self.stream_id());
         self.inner.finish()
     }
+}
 
+impl ResetStream for SpySendStream {
     fn reset(&mut self, code: ErrorCode) {
         self.inner.reset(code);
     }
@@ -459,13 +468,27 @@ impl nitori_sync::IsExclusive for SpyReceiveStream {
     }
 }
 
-impl ReceiveStream for SpyReceiveStream {
+impl StreamIdentity for SpyReceiveStream {
     fn stream_id(&self) -> StreamId {
         self.inner.stream_id()
     }
+}
 
+impl StopSending for SpyReceiveStream {
     fn stop_sending(&mut self, code: ErrorCode) {
         self.inner.stop_sending(code);
+    }
+}
+
+impl AbortReading for SpyReceiveStream {
+    fn abort_reading(&mut self, code: ErrorCode) {
+        self.inner.abort_reading(code);
+    }
+}
+
+impl PeerResetCode<MemoryReadError> for SpyReceiveStream {
+    fn reset_code(error: &MemoryReadError) -> Option<ErrorCode> {
+        <MemoryReceiveStream as PeerResetCode<_>>::reset_code(error)
     }
 }
 

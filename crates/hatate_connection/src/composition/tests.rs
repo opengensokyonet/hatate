@@ -11,7 +11,7 @@ use hatate_wire::error_code::ErrorCode;
 use super::*;
 use crate::{
     config::LayerChoices,
-    quic::SendStream,
+    quic::StreamIdentity,
     test_support::{MemoryLayer, MemorySendStream, memory_layers},
 };
 

@@ -3,7 +3,7 @@
 mod common;
 use common::{EstablishedPair, Signal, complete, poll};
 use hatate_connection::{
-    quic::{QuicLayer as _, ReceiveStream as _},
+    quic::{QuicLayer as _, StopSending as _},
     test_support::{MemoryReceiveStream, MemoryWriteError},
 };
 use hatate_connection_web_transport::{

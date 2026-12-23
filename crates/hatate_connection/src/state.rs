@@ -20,7 +20,7 @@ use crate::{
     error::{ConnectionEnd, ConnectionError, SendGoawayError},
     origins::CounterOf,
     protocol::{SettingList, streams::Wires},
-    quic::{Metadata, QuicLayer, SendStream as _, StreamId},
+    quic::{Metadata, QuicLayer, ResetStream as _, StreamId},
     wakes::Wakes,
 };
 

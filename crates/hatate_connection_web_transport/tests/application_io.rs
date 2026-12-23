@@ -18,8 +18,8 @@ use hatate_connection::Server;
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, Http,
     quic::{
-        BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream,
-        ResetStreamAtLayer, SendDatagramError, StreamId,
+        BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ResetStreamAtLayer,
+        SendDatagramError, StopSending, StreamId, StreamIdentity,
     },
     test_support::{
         MemoryLayer, MemoryReadError, MemoryReceiveStream, MemorySendStream, memory_layers,
@@ -178,16 +178,19 @@ impl<K> Skip for Marked<K> {
     }
 }
 
-impl<K> ReceiveStream for Marked<K> {
+impl<K> StreamIdentity for Marked<K> {
     fn stream_id(&self) -> StreamId {
         self.0.stream_id()
     }
+}
+
+impl<K> StopSending for Marked<K> {
     fn stop_sending(&mut self, code: ErrorCode) {
         self.0.stop_sending(code)
     }
 }
 
-impl AbortReading for Marked<SharedEnd> {
+impl<K> AbortReading for Marked<K> {
     fn abort_reading(&mut self, code: ErrorCode) {
         self.0.abort_reading(code)
     }
@@ -196,7 +199,10 @@ impl AbortReading for Marked<SharedEnd> {
 #[derive(Clone)]
 struct MarkedLayer(MemoryLayer);
 
-use hatate_connection::quic::{AbortReading, Committed, CommittedEnd, ResetStreamAt};
+use hatate_connection::quic::{
+    AbortReading, Committed, CommittedEnd, FinishSending, PeerResetCode, PeerStopCode, ResetStream,
+    ResetStreamAt,
+};
 use hatate_connection::test_support::{MemoryResetError, MemoryWriteError};
 use nitori_io::{Write, WriteResult, WriteSegment};
 use nitori_sync::{IntoShared, LocalShare, SendShare};
@@ -250,13 +256,21 @@ impl<K> Write<()> for Tracked<K> {
         })
     }
 }
-impl<K> hatate_connection::quic::SendStream for Tracked<K> {
+impl<K> StreamIdentity for Tracked<K> {
     fn stream_id(&self) -> StreamId {
         self.0.stream_id()
     }
+}
+
+impl<K> FinishSending for Tracked<K> {
+    type Error = MemoryWriteError;
+
     fn finish(&mut self) -> Result<(), MemoryWriteError> {
         self.0.finish()
     }
+}
+
+impl<K> ResetStream for Tracked<K> {
     fn reset(&mut self, code: ErrorCode) {
         self.0.reset(code)
     }
@@ -405,14 +419,14 @@ impl DatagramLayer for MarkedLayer {
         self.0.receive_datagram()
     }
 }
-impl hatate_connection::quic::PeerResetCode for MarkedLayer {
+impl<K> PeerResetCode<MemoryReadError> for Marked<K> {
     fn reset_code(error: &MemoryReadError) -> Option<ErrorCode> {
-        <MemoryLayer as hatate_connection::quic::PeerResetCode>::reset_code(error)
+        <MemoryReceiveStream as PeerResetCode<_>>::reset_code(error)
     }
 }
-impl hatate_connection::quic::PeerStopCode<MemoryWriteError> for MarkedLayer {
-    fn stop_code(error: &hatate_connection::test_support::MemoryWriteError) -> Option<ErrorCode> {
-        <MemoryLayer as hatate_connection::quic::PeerStopCode<MemoryWriteError>>::stop_code(error)
+impl<K> PeerStopCode<MemoryWriteError> for Tracked<K> {
+    fn stop_code(error: &MemoryWriteError) -> Option<ErrorCode> {
+        <MemorySendStream as PeerStopCode<_>>::stop_code(error)
     }
 }
 impl ResetStreamAtLayer for MarkedLayer {

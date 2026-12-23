@@ -50,7 +50,7 @@ impl<S, P> CodelessReceiveStream<S, P> {
 
 impl<S: ReceiveStream, P> CodelessReceiveStream<S, P> {
     /// Stops the peer from sending on the stream: see
-    /// [`ReceiveStream::stop_sending`].
+    /// [`StopSending::stop_sending`].
     pub(crate) fn stop_sending(&mut self, code: ErrorCode) {
         self.stream.stop_sending(code);
     }

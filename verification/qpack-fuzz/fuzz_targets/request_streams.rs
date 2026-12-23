@@ -28,7 +28,7 @@ use hatate_connection::{
     DataStreamReader, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError,
     RequestPseudoHeaders, RequestStreamReader, RequestStreamRole, Server,
     error::ConnectionEnd,
-    quic::{BidirectionalStream, SendStream as _},
+    quic::{BidirectionalStream, ResetStream as _},
     test_support::{
         MemoryLayer, MemoryReadError, MemoryReceiveStream, MemorySendStream, memory_layers,
     },

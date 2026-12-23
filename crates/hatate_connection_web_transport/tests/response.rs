@@ -24,8 +24,9 @@ use common::{CLIENT_CONTROL, poll, response, wire_connect};
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
     quic::{
-        BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream as _,
-        ResetStreamAtLayer, SendDatagramError, SendStream, StreamId,
+        BidirectionalStream, DatagramFrameLimits, DatagramLayer, FinishSending, QuicLayer,
+        ResetStream, ResetStreamAtLayer, SendDatagramError, StopSending as _, StreamId,
+        StreamIdentity,
     },
     test_support::{
         MemoryLayer, MemoryReceiveStream, MemorySendStream, MemoryWriteError, memory_layers,
@@ -129,15 +130,21 @@ impl IsExclusive for LimitedSend {
     }
 }
 
-impl SendStream for LimitedSend {
+impl StreamIdentity for LimitedSend {
     fn stream_id(&self) -> StreamId {
         self.inner.stream_id()
     }
+}
+
+impl FinishSending for LimitedSend {
+    type Error = MemoryWriteError;
 
     fn finish(&mut self) -> Result<(), MemoryWriteError> {
         self.inner.finish()
     }
+}
 
+impl ResetStream for LimitedSend {
     fn reset(&mut self, code: ErrorCode) {
         self.inner.reset(code);
     }
@@ -452,16 +459,9 @@ fn grant(window: &Window, bytes: usize) {
     waker.wake();
 }
 
-impl hatate_connection::quic::PeerResetCode for LimitedLayer {
-    fn reset_code(error: &hatate_connection::test_support::MemoryReadError) -> Option<ErrorCode> {
-        <MemoryLayer as hatate_connection::quic::PeerResetCode>::reset_code(error)
-    }
-}
-impl hatate_connection::quic::PeerStopCode<hatate_connection::test_support::MemoryWriteError>
-    for LimitedLayer
-{
-    fn stop_code(error: &hatate_connection::test_support::MemoryWriteError) -> Option<ErrorCode> {
-        <MemoryLayer as hatate_connection::quic::PeerStopCode<_>>::stop_code(error)
+impl hatate_connection::quic::PeerStopCode<MemoryWriteError> for LimitedSend {
+    fn stop_code(error: &MemoryWriteError) -> Option<ErrorCode> {
+        <MemorySendStream as hatate_connection::quic::PeerStopCode<_>>::stop_code(error)
     }
 }
 

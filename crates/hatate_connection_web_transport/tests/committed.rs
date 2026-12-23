@@ -407,7 +407,7 @@ fn an_ack_for_the_termination_reset_is_not_an_ack_for_the_cancelled_fin() {
 
 #[test]
 fn no_header_is_counted_again_in_the_responders_direction() {
-    use hatate_connection::quic::ReceiveStream;
+    use hatate_connection::quic::StreamIdentity;
     let pair = EstablishedPair::new();
     let raw = pair.client.layer.open_bidirectional();
     raw.send.write(&[0x40, 0x41, 0]);

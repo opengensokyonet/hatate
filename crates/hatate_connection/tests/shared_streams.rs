@@ -12,7 +12,7 @@ use hatate_connection::{
     ConnectionConfig, NameListPolicy, OpenRequestError,
     error::{ConnectionEnd, ConnectionError},
     protocol::StreamSide,
-    quic::{ReceiveStream, SendStream, StreamId},
+    quic::{StreamId, StreamIdentity},
     test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode};

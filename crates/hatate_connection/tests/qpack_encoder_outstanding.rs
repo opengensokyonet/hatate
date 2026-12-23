@@ -18,7 +18,7 @@ use common::{
 };
 use hatate_connection::{
     Headers, PseudoHeaders, Server,
-    quic::{BidirectionalStream, ReceiveStream as _, SendStream as _},
+    quic::{BidirectionalStream, StopSending as _, StreamIdentity as _},
     test_support::{MemoryReceiveStream, MemorySendStream},
 };
 use hatate_wire::{Role, error_code::ErrorCode};

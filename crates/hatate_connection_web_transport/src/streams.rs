@@ -12,9 +12,9 @@ use hatate_connection::{
     ConnectionHandle, ConnectionLoan, LayerOf, SharedConnection, StreamShareOf,
     driver_declarations::Wakes,
     quic::{
-        self, AbortReading, BidirectionalStream, Committed, Metadata, PeerResetCode, PeerStopCode,
-        PrefixOptions, QuicLayer, ReceiveStream, ResetStreamAt, SendStream, SharedRead,
-        SharedWrite, StreamId, WtLayer,
+        self, AbortReading, BidirectionalStream, Committed, FinishSending, Metadata, PeerResetCode,
+        PeerStopCode, PrefixOptions, QuicLayer, ReceiveStream, ResetStream, ResetStreamAt,
+        SendStream, SharedRead, SharedWrite, StopSending, StreamId, StreamIdentity, WtLayer,
     },
 };
 use hatate_wire::error_code::ErrorCode;

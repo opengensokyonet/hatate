@@ -3,7 +3,7 @@ use common::{
     EstablishedPair, complete, connect, default_pair, poll, read_response, request_streams,
     response, settle, write_response,
 };
-use hatate_connection::quic::ReceiveStream;
+use hatate_connection::quic::StreamIdentity;
 use hatate_connection_web_transport::Session;
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::StreamErrorCode;

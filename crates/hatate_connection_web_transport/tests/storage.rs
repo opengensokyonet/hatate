@@ -2,7 +2,7 @@
 //! header independently of the application and its data.
 mod common;
 use common::{EstablishedPair, complete, poll};
-use hatate_connection::quic::{ReceiveStream, SendStream};
+use hatate_connection::quic::{StopSending, StreamIdentity};
 use hatate_connection_web_transport::Commitment;
 use hatate_wire_web_transport::StreamErrorCode;
 use nitori_io::prelude::*;

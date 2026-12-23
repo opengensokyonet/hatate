@@ -5,7 +5,7 @@ use common::{
     write_response,
 };
 use hatate_connection::{
-    quic::SendStream,
+    quic::StreamIdentity,
     test_support::{MemoryBidirectionalStream, MemorySendStream, memory_layers},
 };
 use hatate_connection_web_transport::{Config, Session};

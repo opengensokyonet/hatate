@@ -12,7 +12,7 @@ use nitori_io::{
 use super::{Told, *};
 use crate::{
     error::StreamWriteError,
-    quic::{QuicLayer as _, ReceiveStream as _, SendStream as _},
+    quic::{FinishSending as _, QuicLayer as _, StopSending as _, StreamIdentity as _},
 };
 
 /// A payload that tells a length of 10 and writes `first` and then waits for
@@ -458,7 +458,10 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
 
     use crate::{
         ConnectionDriver, LayerChoices,
-        quic::{BidirectionalStream, LayerEnd, QuicLayer, SendStream, StreamId},
+        quic::{
+            BidirectionalStream, FinishSending, LayerEnd, QuicLayer, ResetStream, StreamId,
+            StreamIdentity,
+        },
         test_support::{
             MemoryLayer, MemoryLayerError, MemoryLayerFuture, MemoryWriteError, memory_layers,
         },
@@ -511,15 +514,21 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
         }
     }
 
-    impl SendStream for WriteZeroSendStream {
+    impl StreamIdentity for WriteZeroSendStream {
         fn stream_id(&self) -> StreamId {
             self.inner.stream_id()
         }
+    }
+
+    impl FinishSending for WriteZeroSendStream {
+        type Error = MemoryWriteError;
 
         fn finish(&mut self) -> Result<(), MemoryWriteError> {
             self.inner.finish()
         }
+    }
 
+    impl ResetStream for WriteZeroSendStream {
         fn reset(&mut self, code: ErrorCode) {
             self.inner.reset(code);
         }

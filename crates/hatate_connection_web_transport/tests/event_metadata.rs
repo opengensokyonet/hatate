@@ -21,8 +21,8 @@ use common::{CLIENT_CONTROL, Sync, data_frame, drive, poll, response, wire_conne
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices, Server,
     quic::{
-        BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream,
-        ResetStreamAtLayer, SendDatagramError, StreamId,
+        BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ResetStreamAtLayer,
+        SendDatagramError, StopSending, StreamId, StreamIdentity,
     },
     test_support::{
         MemoryBidirectionalStream, MemoryLayer, MemoryReadError, MemoryReceiveStream,
@@ -166,10 +166,13 @@ impl nitori_sync::IsExclusive for Marked {
     }
 }
 
-impl ReceiveStream for Marked {
+impl StreamIdentity for Marked {
     fn stream_id(&self) -> StreamId {
         self.stream.stream_id()
     }
+}
+
+impl StopSending for Marked {
     fn stop_sending(&mut self, code: ErrorCode) {
         self.stream.stop_sending(code)
     }
@@ -666,16 +669,9 @@ fn fin_has_no_header_but_explicit_empty_close_has_one() {
     assert!(value.application_error_message.metadata.offsets.is_empty());
 }
 
-impl hatate_connection::quic::PeerResetCode for MarkedLayer {
-    fn reset_code(error: &hatate_connection::test_support::MemoryReadError) -> Option<ErrorCode> {
-        <MemoryLayer as hatate_connection::quic::PeerResetCode>::reset_code(error)
-    }
-}
-impl hatate_connection::quic::PeerStopCode<hatate_connection::test_support::MemoryWriteError>
-    for MarkedLayer
-{
-    fn stop_code(error: &hatate_connection::test_support::MemoryWriteError) -> Option<ErrorCode> {
-        <MemoryLayer as hatate_connection::quic::PeerStopCode<_>>::stop_code(error)
+impl hatate_connection::quic::PeerResetCode<MemoryReadError> for Marked {
+    fn reset_code(error: &MemoryReadError) -> Option<ErrorCode> {
+        <MemoryReceiveStream as hatate_connection::quic::PeerResetCode<_>>::reset_code(error)
     }
 }
 

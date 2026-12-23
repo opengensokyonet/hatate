@@ -3,7 +3,7 @@
 mod common;
 
 use common::{CONTROL_WITH_SETTINGS, played};
-use hatate_connection::quic::SendStream;
+use hatate_connection::quic::ResetStream;
 use hatate_wire::{Role, error_code::ErrorCode};
 
 #[test]

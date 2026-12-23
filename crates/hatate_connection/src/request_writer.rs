@@ -51,7 +51,7 @@ use crate::{
     ConnectionHandle, Headers, LayerOf, PseudoHeaders, RequestStreamRole, Server, SharedConnection,
     message::{SendEnd, SendFailure},
     protocol::StreamSide,
-    quic::{QuicLayer, SendError, SendStream, StreamId},
+    quic::{QuicLayer, SendError, StreamId, StreamIdentity},
     request_record::{MethodClass, RequestRecord},
     waiting::Waiting,
 };
@@ -425,9 +425,11 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
     /// Ends the message: the stream is finished, and the peer reads it to its
     /// end ([RFC 9114 §4.1]).
     ///
-    /// It is synchronous for now, as [`SendStream::finish`] is: it returns
+    /// It is synchronous for now, as [`FinishSending::finish`] is: it returns
     /// once the transport has taken the end of the stream, and not when the
     /// peer has read it.
+    ///
+    /// [`FinishSending::finish`]: crate::quic::FinishSending::finish
     ///
     /// # Errors
     ///

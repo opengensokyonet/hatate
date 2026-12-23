@@ -6,7 +6,7 @@ mod common;
 use common::played;
 use hatate_connection::{
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
-    quic::{LayerEnd, ReceiveStream},
+    quic::{LayerEnd, StopSending},
 };
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 use sakuya_var_int::VarInt;

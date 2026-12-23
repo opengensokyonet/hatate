@@ -10,7 +10,7 @@ use common::{
 use hatate_connection::{
     ConnectionComposition, Http, LayerChoices, ReleasedReceiveStream,
     driver_declarations::{PeerUnidirectional, RequestStream},
-    quic::{SendStream as _, StreamId},
+    quic::{StreamId, StreamIdentity as _},
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_connection_extended_connect::RequestStreamFrame;

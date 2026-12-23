@@ -16,7 +16,7 @@ use hatate_connection::{
     DecodedField, DecoderOrigins, Insertion, PseudoHeaders, RangesOnly, ReceiveFrame,
     ReceivedFieldLine, ReceivedStart, RequestPseudoHeaders, RequestStreamFrame,
     RequestStreamReader, RequestStreamRole, Server, SharedConnectionDriver, WithReadSegments,
-    quic::{SendStream, StreamId},
+    quic::{StreamId, StreamIdentity},
     test_support::{MemorySendStream, memory_layers},
 };
 use hatate_qpack::{

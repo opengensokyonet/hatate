@@ -32,7 +32,7 @@ use crate::{
     error::{ConnectionEnd, ConnectionError, FrameOrderError},
     head::test_support::section,
     protocol::WireParts,
-    quic::ReceiveStream as _,
+    quic::StreamIdentity as _,
     test_support::{
         MemoryBidirectionalStream, MemoryLayer, MemoryReadError, MemoryReceiveStream,
         MemorySendStream, memory_layers,

@@ -24,7 +24,10 @@ use snafu::Snafu;
 
 use super::locked::Locked;
 pub(super) use super::locked::lock;
-use crate::quic::{AbortReading, ReceiveStream, ResetStreamAt, SendStream, StreamId};
+use crate::quic::{
+    AbortReading, FinishSending, PeerResetCode, PeerStopCode, ResetStream, ResetStreamAt,
+    StopSending, StreamId, StreamIdentity,
+};
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -537,11 +540,13 @@ impl Skip for MemoryReceiveStream {
     }
 }
 
-impl ReceiveStream for MemoryReceiveStream {
+impl StreamIdentity for MemoryReceiveStream {
     fn stream_id(&self) -> StreamId {
         self.id
     }
+}
 
+impl StopSending for MemoryReceiveStream {
     fn stop_sending(&mut self, code: ErrorCode) {
         lock(&self.pipe).stop(code);
     }
@@ -550,6 +555,15 @@ impl ReceiveStream for MemoryReceiveStream {
 impl AbortReading for MemoryReceiveStream {
     fn abort_reading(&mut self, code: ErrorCode) {
         lock(&self.pipe).abandon(code);
+    }
+}
+
+impl PeerResetCode<MemoryReadError> for MemoryReceiveStream {
+    fn reset_code(error: &MemoryReadError) -> Option<ErrorCode> {
+        match error {
+            MemoryReadError::Reset { code } => Some(*code),
+            _ => None,
+        }
     }
 }
 
@@ -720,10 +734,14 @@ impl Write<()> for MemorySendStream {
     }
 }
 
-impl SendStream for MemorySendStream {
+impl StreamIdentity for MemorySendStream {
     fn stream_id(&self) -> StreamId {
         self.id
     }
+}
+
+impl FinishSending for MemorySendStream {
+    type Error = MemoryWriteError;
 
     fn finish(&mut self) -> Result<(), MemoryWriteError> {
         let mut pipe = lock(&self.pipe);
@@ -733,7 +751,9 @@ impl SendStream for MemorySendStream {
         pipe.wake_writers();
         Ok(())
     }
+}
 
+impl ResetStream for MemorySendStream {
     fn reset(&mut self, code: ErrorCode) {
         let mut pipe = lock(&self.pipe);
         if pipe.acknowledged {
@@ -745,6 +765,15 @@ impl SendStream for MemorySendStream {
         pipe.end = End::Reset(code);
         pipe.wake_reader();
         pipe.wake_writers();
+    }
+}
+
+impl PeerStopCode<MemoryWriteError> for MemorySendStream {
+    fn stop_code(error: &MemoryWriteError) -> Option<ErrorCode> {
+        match error {
+            MemoryWriteError::Stopped { code } => Some(*code),
+            _ => None,
+        }
     }
 }
 
@@ -806,7 +835,7 @@ impl MemorySendStream {
     }
 
     /// Ends the stream without waiting, as the peer plays it in a test: the
-    /// reading end reads to its end. [`SendStream::finish`] does the same
+    /// reading end reads to its end. [`FinishSending::finish`] does the same
     /// from the end a connection holds, and fails once the stream is
     /// stopped.
     pub fn end(&self) {

@@ -29,7 +29,7 @@ use crate::{
     origins::{Cursor, EncoderOf},
     protocol::streams::{Dispatch, Extensions, SplitHttp, Tail, Wires},
     qpack_table::QpackTablesOf,
-    quic::{QuicLayer, ReceiveStream},
+    quic::{QuicLayer, StreamIdentity},
     state::{Closing, PeerSide},
     structure::{Connection, FinishStart, PeerStart, PeerUnidirectional, WakePriority},
 };

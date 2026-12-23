@@ -103,7 +103,7 @@ pub trait StreamExtension<Y: QuicLayer>: PartStart {
     /// Use the reset required for this kind of stream. No HTTP message has
     /// started on it, so there is no QPACK cancellation.
     fn interrupted_bidirectional(mut send: Y::SendStream) {
-        crate::quic::SendStream::reset(&mut send, ErrorCode::H3_REQUEST_CANCELLED);
+        crate::quic::ResetStream::reset(&mut send, ErrorCode::H3_REQUEST_CANCELLED);
     }
 }
 

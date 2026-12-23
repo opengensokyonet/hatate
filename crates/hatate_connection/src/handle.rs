@@ -16,7 +16,9 @@ use crate::{
     RequestStreamReader, RequestStreamWriter, Server, SharedConnection,
     composition::RequestLayerError,
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, SharedBidirectionalStreamError},
-    quic::{BidirectionalStream, QuicLayer as _, ReceiveStream as _, SendStream},
+    quic::{
+        BidirectionalStream, QuicLayer as _, ResetStream, StopSending as _, StreamIdentity as _,
+    },
     request_record::RequestRecord,
     shared::Operate as _,
     state::DispatchedRequest,

@@ -14,8 +14,8 @@ use sakuya_var_int::VarInt;
 
 use super::{layer::*, pipe::*};
 use crate::quic::{
-    DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream, SendDatagramError, SendStream,
-    StreamId,
+    DatagramFrameLimits, DatagramLayer, FinishSending, QuicLayer, ResetStream, SendDatagramError,
+    StopSending, StreamId, StreamIdentity,
 };
 use nitori_sync::IsExclusive;
 

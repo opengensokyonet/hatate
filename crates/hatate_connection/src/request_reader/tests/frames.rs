@@ -256,7 +256,7 @@ fn a_stream_the_peer_reset_is_a_failure_of_the_stream_and_no_more_is_read() {
 
 #[test]
 fn a_stream_the_peer_reset_gives_the_code_of_the_peer_through_the_source() {
-    use crate::{error::StreamReadError, quic::SendStream as _};
+    use crate::{error::StreamReadError, quic::ResetStream as _};
 
     let mut rig = Rig::new();
     let (mut reader, mut peer) = rig.reader_on(Client, &response("200", &[]));
@@ -285,7 +285,7 @@ fn a_stream_the_peer_reset_gives_the_code_of_the_peer_through_the_source() {
 fn a_stream_the_peer_reset_inside_a_payload_gives_the_code_of_the_peer_through_the_source() {
     use hatate_wire::frame::payload::PayloadError;
 
-    use crate::{error::StreamReadError, quic::SendStream as _};
+    use crate::{error::StreamReadError, quic::ResetStream as _};
 
     let mut rig = Rig::new();
     let (mut reader, mut peer) =

@@ -19,7 +19,7 @@ use crate::{
     origins::{EntryOf, Reads},
     protocol::StreamSide,
     qpack_table::{DecodeFailure, DecoderTable},
-    quic::{QuicLayer, SendError, SendStream, StreamId},
+    quic::{FinishSending, QuicLayer, ResetStream, SendError, StreamId, StreamIdentity},
     shared::Operate as _,
     waiting::Waiting,
 };

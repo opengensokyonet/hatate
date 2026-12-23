@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 
 use hatate_connection::{
-    quic::{ReceiveStream as _, SendStream as _},
+    quic::{ResetStream as _, StopSending as _},
     test_support::{MemoryBidirectionalStream, MemoryLayer, MemoryReadError, memory_layers},
 };
 use hatate_connection_web_transport::FinishCapsule as _;

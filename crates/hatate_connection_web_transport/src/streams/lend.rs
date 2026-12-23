@@ -56,7 +56,7 @@ impl<S: WebTransportConnection> Receive<S> {
             ReadPhase::End => return Poll::Ready(Ok(None)),
             ReadPhase::Failed => {
                 return operation(&mut self.io, cx)
-                    .map_err(|e| StreamError::classify(e, Layer::<S>::reset_code));
+                    .map_err(|e| StreamError::classify(e, Reader::<S>::reset_code));
             }
             ReadPhase::Open => {}
         }
@@ -107,7 +107,7 @@ impl<S: WebTransportConnection> Receive<S> {
                 }
             }
         }
-        result.map_err(|source| StreamError::classify(source, Layer::<S>::reset_code))
+        result.map_err(|source| StreamError::classify(source, Reader::<S>::reset_code))
     }
 }
 
@@ -162,7 +162,7 @@ impl<S: WebTransportConnection> Send<S> {
         operation: impl FnOnce(&mut Writer<S>, &mut Context<'_>) -> Poll<Result<R, E>>,
     ) -> Poll<Result<R, StreamError<E>>>
     where
-        Layer<S>: PeerStopCode<E>,
+        Writer<S>: PeerStopCode<E>,
     {
         let stream = self.id();
         let held = self.streams.on(|b| {
@@ -209,7 +209,7 @@ impl<S: WebTransportConnection> Send<S> {
             }));
         }
         result.map_err(|source| {
-            StreamError::classify(source, <Layer<S> as PeerStopCode<E>>::stop_code)
+            StreamError::classify(source, <Writer<S> as PeerStopCode<E>>::stop_code)
         })
     }
 }
@@ -217,7 +217,7 @@ impl<S: WebTransportConnection> Send<S> {
 impl<S: WebTransportConnection, O> WriteLent<O> for Send<S>
 where
     WriteFamily<S>: WriteLent<O>,
-    Layer<S>: PeerStopCode<WriteFailure<S, O>>,
+    Writer<S>: PeerStopCode<WriteFailure<S, O>>,
 {
     type Buffer<'l> = <WriteFamily<S> as WriteLent<O>>::Buffer<'l>;
     fn poll_write_lent<'v, T, A, F>(

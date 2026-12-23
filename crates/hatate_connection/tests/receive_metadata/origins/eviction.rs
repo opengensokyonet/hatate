@@ -1,7 +1,7 @@
 //! Origins survive both instructions that evict their own source.
 use super::{
     CONTROL_WITH_SETTINGS, Chosen, ConnectionDriver, ConnectionHandle, Full, History, Instruction,
-    LIMIT, MarkedLayer, QpackLine, Role, SendStream, SharedConnectionDriver, Source, StreamId,
+    LIMIT, MarkedLayer, QpackLine, Role, SharedConnectionDriver, Source, StreamId, StreamIdentity,
     Tracked, drive, memory_layers,
 };
 use hatate_qpack::field_line::TableIndex;
