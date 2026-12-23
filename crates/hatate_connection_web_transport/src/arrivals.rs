@@ -13,13 +13,14 @@ use hatate_connection::{
 };
 use hatate_wire::{
     error_code::ErrorCode,
+    settings::set::{SettingList, Settings},
     stream::class::{
         ClientInitiatedBidirectional, ClientInitiatedUnidirectional, ServerInitiatedBidirectional,
         ServerInitiatedUnidirectional,
     },
 };
 use hatate_wire_web_transport::{
-    BiStream, StreamParts, UniStream, WT_BUFFERED_STREAM_REJECTED, WT_SESSION_GONE,
+    BiStream, StreamParts, UniStream, WT_BUFFERED_STREAM_REJECTED, WT_SESSION_GONE, WtEnabled,
 };
 use sakuya_var_int::VarInt;
 
@@ -37,6 +38,9 @@ pub enum Arrived<Y: QuicLayer> {
 
 impl<Y: ResetStreamAtLayer> StreamExtension<Y> for Part {
     type Item = Arrived<Y>;
+    fn server_bidirectional<L: SettingList>(server: &Settings<L>) -> bool {
+        server.find::<WtEnabled>().is_some_and(|s| s.enabled())
+    }
     fn interrupted_bidirectional(mut send: Y::SendStream) {
         // The reverse direction carries no WT header or application bytes.
         let _ = send.reset_stream_at(ErrorCode::H3_STREAM_CREATION_ERROR, VarInt::ZERO);

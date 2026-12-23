@@ -20,6 +20,7 @@ use core::cell::Cell;
 use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{RequestFrameType, set::FrameSetOn},
+    settings::set::{SettingList, Settings},
     stream::{
         class::{
             ClientInitiatedBidirectional as CB, ClientInitiatedUnidirectional as CU,
@@ -99,6 +100,14 @@ pub trait StreamExtension<Y: QuicLayer>: PartStart {
     /// of inspecting a server stream or a stream above the GOAWAY limit.
     /// They still participate in all wire registries.
     const BIDIRECTIONAL: bool = true;
+    /// Whether the settings of a server give it the use of the bidirectional
+    /// streams it opens, by this part. Without that, one fails the connection
+    /// ([RFC 9114 §6.1]).
+    ///
+    /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
+    fn server_bidirectional<L: SettingList>(_server: &Settings<L>) -> bool {
+        false
+    }
     /// A recognized bidirectional start ended before its header was complete.
     /// Use the reset required for this kind of stream. No HTTP message has
     /// started on it, so there is no QPACK cancellation.
@@ -123,11 +132,17 @@ pub trait Layout<Y: QuicLayer>: List {
     type Table: List = <Self::Wires as List>::Prepended<hatate_wire::Part>;
     type Item: Sum + 'static;
     const ENABLED: bool;
+    /// Whether any part has the use of the server's bidirectional streams
+    /// ([`StreamExtension::server_bidirectional`]).
+    fn server_bidirectional<L: SettingList>(server: &Settings<L>) -> bool;
 }
 impl<Y: QuicLayer> Layout<Y> for List0 {
     type Wires = List0;
     type Item = Sum0;
     const ENABLED: bool = false;
+    fn server_bidirectional<L: SettingList>(_: &Settings<L>) -> bool {
+        false
+    }
 }
 
 type InputError<Y> = StreamReadError<ReceiveError<Y>>;
@@ -175,6 +190,9 @@ macro_rules! layout {
             type Wires = <T::Wires as List>::Prepended<$head::Wire>;
             type Item = <T::Item as Sum>::Prepended<$head::Item>;
             const ENABLED: bool = $head::BIDIRECTIONAL || T::ENABLED;
+            fn server_bidirectional<Of: SettingList>(server: &Settings<Of>) -> bool {
+                $head::server_bidirectional(server) || T::server_bidirectional(server)
+            }
         }
 
         impl<Y, Direction, L, $head, $($ty,)* $r, T> Dispatch<Y, Direction, L>

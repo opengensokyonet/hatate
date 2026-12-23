@@ -40,7 +40,7 @@ use crate::{
     protocol::{FrameSetting, SettingList as Settings, StreamSide, streams::NotRequest},
     qpack_table::QpackTablesOf,
     quic::{BidirectionalStream, QuicLayer, ResetStream, SendStream, StopSending, StreamIdentity},
-    state::{CloseReason, Closing, Incoming, LocalSide, Quic},
+    state::{CloseReason, Closing, Incoming, LocalSide, PeerSide, Quic},
     structure::{Connection, ConnectionAsk, ConnectionStart, WakePriority},
 };
 
@@ -510,6 +510,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Ac
                 Mut<Closing>,
                 Mut<QpackTablesOf<T::Choices>>,
                 Mut<Incoming<T>>,
+                Ref<PeerSide<T>>,
                 Requests<NodeRequest<Connection<T>, Connection<T>>>
             ],
             Fire<NotRequest>
@@ -533,8 +534,9 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Ac
 /// H3_REQUEST_REJECTED, so that it may send the request again elsewhere
 /// ([RFC 9114 §5.2], [RFC 9114 §4.1.1]), and its QPACK encoder is told that
 /// the stream is not read ([RFC 9204 §4.4.2]). Otherwise the connection adds a
-/// node to read the start of the stream. A client has no bidirectional stream to
-/// accept: a server that opens one is a failure of the connection
+/// node to read the start of the stream. A client has a bidirectional stream to
+/// accept only if the server's settings have come and enable an extension that
+/// uses it: without that, a server that opens one is a failure of the connection
 /// ([RFC 9114 §6.1]).
 ///
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
@@ -552,7 +554,7 @@ pub async fn accept_requests<
     let layer = host.with(|mut view| {
         view.needs()
             .reborrow()
-            .next(|list_pat![quic, _, _, _, _, _]| quic.layer.clone())
+            .next(|list_pat![quic, _, _, _, _, _, _]| quic.layer.clone())
             .0
     });
     while let Ok(stream) = layer.accept_bidirectional().await {
@@ -562,7 +564,7 @@ pub async fn accept_requests<
                 Err(error) => {
                     host.with(|mut view| {
                         let (retired, rest) = view.needs().reborrow().next(
-                            |list_pat![quic, _, closing, tables, incoming, _]| {
+                            |list_pat![quic, _, closing, tables, incoming, _, _]| {
                                 // A client-initiated stream can have outstanding
                                 // sections even if we have read none of its bytes
                                 // (RFC 9204 §2.2.2.2).
@@ -584,9 +586,13 @@ pub async fn accept_requests<
         host.with(|mut view| {
             let id = receive.stream_id();
             let (retired, rest) = view.needs().reborrow().next(
-                |list_pat![quic, local, closing, tables, incoming, requests]| {
+                |list_pat![quic, local, closing, tables, incoming, peer, requests]| {
+                    if quic.role == Role::Client && !server_bidirectional(peer) {
+                        closing.fail(ConnectionError::ServerBidirectionalStream);
+                        return false;
+                    }
                     let accepted = accepted_bidirectional::<T>(
-                        quic.role, local, closing, tables, requests, receive, send,
+                        local, closing, tables, requests, receive, send,
                     );
                     if quic.role == Role::Server {
                         if accepted {
@@ -606,10 +612,18 @@ pub async fn accept_requests<
     }
 }
 
-/// Deals with a bidirectional stream the peer opened, as an endpoint in
-/// `role`.
+/// Whether a client may take a bidirectional stream that the server opened: the
+/// server's settings enable an extension that uses it. Before they have come,
+/// the client has asked for nothing that the server would answer with one.
+fn server_bidirectional<T: ConnectionComposition>(peer: &PeerSide<T>) -> bool {
+    use crate::protocol::streams::{Extensions, Layout};
+    peer.settings()
+        .is_some_and(<Extensions<T> as Layout<crate::state::Layer<T>>>::server_bidirectional)
+}
+
+/// Deals with a bidirectional stream the peer opened, which this endpoint may
+/// take in its role.
 fn accepted_bidirectional<T: ConnectionComposition>(
-    role: Role,
     local: &LocalSide,
     closing: &mut Closing,
     tables: &mut QpackTablesOf<T::Choices>,
@@ -619,26 +633,18 @@ fn accepted_bidirectional<T: ConnectionComposition>(
 ) -> bool {
     use crate::protocol::streams::{Extensions, Layout};
     let routes = <Extensions<T> as Layout<crate::state::Layer<T>>>::ENABLED;
-    match role {
-        Role::Client if !routes => {
-            closing.fail(ConnectionError::ServerBidirectionalStream);
-            false
-        }
-        Role::Server | Role::Client => {
-            let id = receive.stream_id();
-            if !routes && local.rejects(id) {
-                receive.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
-                send.reset(ErrorCode::H3_REQUEST_REJECTED);
-                tables.cancel_stream(closing, id);
-                false
-            } else {
-                requests.push(NodeRequest::new(
-                    KeyAddress::here(),
-                    ConnectionAsk::Request { id, receive, send },
-                ));
-                true
-            }
-        }
+    let id = receive.stream_id();
+    if !routes && local.rejects(id) {
+        receive.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
+        send.reset(ErrorCode::H3_REQUEST_REJECTED);
+        tables.cancel_stream(closing, id);
+        false
+    } else {
+        requests.push(NodeRequest::new(
+            KeyAddress::here(),
+            ConnectionAsk::Request { id, receive, send },
+        ));
+        true
     }
 }
 
