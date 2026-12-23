@@ -20,8 +20,10 @@ nitori_hetero = { version = "0.0.0", git = "https://github.com/opengensokyonet/n
 hatate_qpack = { path = "../../crates/hatate_qpack" }
 hatate_wire = { path = "../../crates/hatate_wire", features = ["test-support"] }
 hatate_connection = { path = "../../crates/hatate_connection", features = ["test-support"] }
+hatate_connection_extended_connect = { path = "../../crates/hatate_connection_extended_connect" }
 hatate_wire_datagram = { path = "../../crates/hatate_wire_datagram" }
 hatate_wire_extended_connect = { path = "../../crates/hatate_wire_extended_connect" }
+iku_pseudo_headers_extended_connect = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
 iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
 iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
 sakuya_var_int = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "a903e9f2693ebed0d60f65b396763c8c0adde34a" }
@@ -108,6 +110,13 @@ bench = false
 [[bin]]
 name = "connection_streams"
 path = "fuzz_targets/connection_streams.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_streams"
+path = "fuzz_targets/request_streams.rs"
 test = false
 doc = false
 bench = false
