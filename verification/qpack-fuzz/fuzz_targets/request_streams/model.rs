@@ -78,8 +78,6 @@ pub enum Outcome {
 
     // Only of the application:
     ConnectionEnded,
-    /// The payload of a DATA frame failed, which says no reason.
-    Payload,
     Interrupted,
     Stopped,
     Dropped,
@@ -116,6 +114,8 @@ pub struct Stream {
     pub skipped: bool,
     /// A read was dropped where that abandons the reader.
     pub abandoned: bool,
+    /// The same, and the reader is certain to be abandoned.
+    pub lost: bool,
     pub outcome: Option<Outcome>,
 }
 
@@ -226,8 +226,21 @@ impl Stream {
             position: 0,
             skipped: false,
             abandoned: false,
+            lost: false,
             outcome: None,
         }
+    }
+
+    /// Whether a part of the head of a frame is what came last.
+    pub fn inside_a_head(&self) -> bool {
+        matches!(
+            self.items.last(),
+            Some(
+                Item::Headers { head: false, .. }
+                    | Item::Data { head: false, .. }
+                    | Item::Unknown { head: false, .. }
+            )
+        )
     }
 
     /// Reads what the peer sent, by the rules.
@@ -392,8 +405,13 @@ impl Stream {
         if self.unknown {
             return;
         }
+        let end = reading
+            .frames
+            .last()
+            .map_or(0, |(start, length)| start + length);
         while self.skipped && octets.first() != Some(&content(self.position)) {
             self.position += 1;
+            assert!(self.position < end, "octets that were not sent");
         }
         self.skipped = false;
         for octet in octets {

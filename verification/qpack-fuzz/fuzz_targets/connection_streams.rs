@@ -11,10 +11,14 @@
 
 mod hostile;
 
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+};
 
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, LayerChoices, RequestStreamFrame,
+    ConnectionConfig, ConnectionDriver, LayerChoices, ReadRequestStreamError, RequestStreamFrame,
     error::ConnectionEnd,
     quic::SendStream as _,
     test_support::{MemoryLayer, MemoryReceiveStream, MemorySendStream, memory_layers},
@@ -117,6 +121,8 @@ struct Peer {
     held: Option<MemoryReceiveStream>,
     /// How many streams were cancelled while it was held.
     cancelled: usize,
+    /// The most instructions for the requests that were read while it was held.
+    read: usize,
 }
 
 impl Peer {
@@ -146,15 +152,7 @@ impl Peer {
             2 => &mut self.encoder,
             _ => &mut self.decoder,
         };
-        if let Some(first) = kept {
-            if stream_type == 0 {
-                // The endpoint only sees which of the two is a second one when
-                // both have sent the header of their first frame.
-                stream.write(&frame(SETTINGS, &[]));
-                if !self.settings {
-                    first.write(&frame(SETTINGS, &[]));
-                }
-            }
+        if kept.is_some() {
             self.fail_h3(ErrorCode::H3_STREAM_CREATION_ERROR);
         } else {
             *kept = Some(stream);
@@ -298,11 +296,22 @@ impl Peer {
     fn instruct(&mut self, fits: bool, octets: Vec<u8>) -> Vec<u8> {
         if fits {
             let inserts = self.table.inserts;
+            let before = self.blocked.len();
             self.blocked.retain(|required| *required > inserts);
+            self.read(before - self.blocked.len());
         } else {
             self.fail(QPACK_ENCODER_STREAM_ERROR);
         }
         octets
+    }
+
+    /// The endpoint decodes the sections of `requests`: it acknowledges those
+    /// that refer to the table, and cancels the streams, since each task drops
+    /// the reader after the head.
+    fn read(&mut self, requests: usize) {
+        if self.held.is_some() {
+            self.read += 2 * requests;
+        }
     }
 
     /// The instruction for the decoder stream that `input` describes. The
@@ -348,8 +357,11 @@ impl Peer {
             if self.blocked.len() > BLOCKED_STREAMS {
                 self.fail(QPACK_DECOMPRESSION_FAILED);
             }
-        } else if required != 0 && self.table.entries.is_empty() {
-            self.fail(QPACK_DECOMPRESSION_FAILED);
+        } else {
+            if required != 0 && self.table.entries.is_empty() {
+                self.fail(QPACK_DECOMPRESSION_FAILED);
+            }
+            self.read(1);
         }
         frame(HEADERS, &section)
     }
@@ -411,6 +423,7 @@ fuzz_target!(|data: &[u8]| {
         blocked: Vec::new(),
         held: None,
         cancelled: 0,
+        read: 0,
     };
     if options & 2 != 0 {
         hold_decoder_stream(&mut endpoint, &own, &mut peer, options >> 4);
@@ -427,6 +440,8 @@ fuzz_target!(|data: &[u8]| {
         });
     }
     let acceptors = endpoint.waiting();
+    // How many requests gave neither a head nor a malformed one.
+    let failed = Rc::new(Cell::new(0));
 
     while !input.is_empty() && endpoint.end.is_none() {
         let operation = input.byte();
@@ -468,11 +483,7 @@ fuzz_target!(|data: &[u8]| {
             }
             12 => match cut % 4 {
                 0 => {
-                    let stream = peer.open(1);
-                    // The Push ID, and the frame that the endpoint waits for
-                    // before it looks at it.
-                    stream.write(&[0]);
-                    stream.write(&frame(HEADERS, &[]));
+                    peer.open(1);
                     peer.fail_h3(if role == Role::Server {
                         ErrorCode::H3_STREAM_CREATION_ERROR
                     } else {
@@ -546,22 +557,37 @@ fuzz_target!(|data: &[u8]| {
                 break;
             }
             for mut request in accepted {
+                let failed = failed.clone();
                 endpoint.spawn(async move {
-                    let _ = request.receive.next_frame::<RequestStreamFrame<_>>().await;
+                    let head = request.receive.next_frame::<RequestStreamFrame<_>>().await;
+                    // The entry it refers to can repeat a pseudo-header.
+                    if !matches!(
+                        head,
+                        Ok(Some(RequestStreamFrame::Headers(_)))
+                            | Err(ReadRequestStreamError::Malformed { .. })
+                    ) {
+                        failed.set(failed.get() + 1);
+                    }
                 });
             }
             endpoint.settle();
         }
-        if peer.cancelled > DECODER_BACKLOG {
+        if peer.cancelled + peer.read > DECODER_BACKLOG {
             // How many of them the write that is held up took is not modelled.
             peer.expected = Expected::Unknown;
         }
         if peer.cancelled > 2 * DECODER_BACKLOG {
-            assert!(endpoint.end.is_some(), "the instructions pile up");
+            // The step before left the connection open, and this one sent
+            // nothing else.
+            let Some(ConnectionEnd::Failed { error }) = &endpoint.end else {
+                panic!("the instructions pile up: {:?}", endpoint.end);
+            };
+            assert_eq!(error.code(), ErrorCode::H3_EXCESSIVE_LOAD);
         }
         match (peer.expected, &endpoint.end) {
             (Expected::Alive, end) => {
                 assert_eq!(*end, None);
+                assert_eq!(failed.get(), 0, "a section that is well-formed");
                 assert_eq!(endpoint.waiting(), acceptors + peer.blocked.len());
             }
             (Expected::Failed(code), Some(ConnectionEnd::Failed { error })) => {

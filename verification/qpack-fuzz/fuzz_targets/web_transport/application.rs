@@ -16,7 +16,7 @@ use hatate_connection_extended_connect::{Headers, RequestStreamFrame};
 use hatate_connection_web_transport::{
     FinishCapsule as _, NextEventError, ReadCapsuleValueError, ReadResponseError, ResponseHeaders,
     RunningSession, Session, SessionEvent, SessionReader, SessionState, SessionWriter,
-    SharedSession,
+    SharedSession, StreamError,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
@@ -53,12 +53,20 @@ pub enum Outcome {
     Local,
 }
 
+/// How the reading of a data stream ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    Finished,
+    Reset(ErrorCode),
+    /// With the session.
+    Gone,
+}
+
 /// What the application got of a data stream.
 #[derive(Default, Debug)]
 pub struct Got {
     pub octets: u64,
-    /// Whether it read to the end, or failed.
-    pub end: Option<bool>,
+    pub end: Option<Ended>,
 }
 
 /// The responses that the application writes when it is told to.
@@ -85,6 +93,8 @@ pub struct Common {
     pub events: RefCell<Vec<Event>>,
     pub outcome: Cell<Option<Outcome>>,
     pub writer: RefCell<Option<Writer>>,
+    /// The session, once it is declared.
+    pub session: RefCell<Option<SharedSession<Connection>>>,
     pub streams: RefCell<BTreeMap<u64, Got>>,
     /// The streams on which the peer writes anything at all.
     pub arbitrary: RefCell<Vec<u64>>,
@@ -330,6 +340,7 @@ async fn read_capsules<R: RequestStreamRole>(
 
 /// Accepts data streams of the session, and reads each to its end.
 fn accept(session: SharedSession<Connection>, common: &Rc<Common>) {
+    *common.session.borrow_mut() = Some(session.clone());
     let (streams, shared) = (session.clone(), common.clone());
     common.spawner.spawn(async move {
         while let Ok(stream) = streams.accept_unidirectional().await {
@@ -346,6 +357,16 @@ fn accept(session: SharedSession<Connection>, common: &Rc<Common>) {
             });
         }
     });
+}
+
+/// Opens a data stream, and reads it to its end.
+pub async fn open(common: Rc<Common>) {
+    let session = common.session.borrow().clone();
+    let session = session.expect("the session is declared");
+    if let Ok(stream) = session.open_bidirectional().await {
+        read_stream(stream.receive, common).await;
+        drop(stream.send);
+    }
 }
 
 async fn read_stream(
@@ -368,8 +389,11 @@ async fn read_stream(
                     *got += 1;
                 }
             }
-            Ok(None) => break true,
-            Err(_) => break false,
+            Ok(None) => break Ended::Finished,
+            Err(StreamError::Ended { .. }) => break Ended::Gone,
+            Err(error) => {
+                break Ended::Reset(error.peer_code().expect("the connection goes on"));
+            }
         }
     };
     common.streams.borrow_mut().get_mut(&id).unwrap().end = Some(end);

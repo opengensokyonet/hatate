@@ -198,7 +198,8 @@ impl<T: ConnectionComposition> Endpoint<T> {
 
     /// How many tasks wait.
     pub fn waiting(&self) -> usize {
-        self.tasks.len()
+        // What was spawned since the endpoint settled waits as well.
+        self.tasks.len() + self.spawner.0.borrow().len()
     }
 
     /// Runs what was woken until all of it waits.

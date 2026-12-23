@@ -2,7 +2,8 @@
 //! CONNECT stream, cut and joined in any way, its response, and data streams of
 //! this session and of others, before and after the session is established. One
 //! real endpoint runs the session in either role, and an application that
-//! reads capsules in part, drops waits and capsules, and ends the session.
+//! opens streams, reads capsules in part, drops waits and capsules, and ends
+//! the session.
 //!
 //! An independent reading of the capsules says what the application is told and
 //! how the session ends, and a model of the data streams which of them are
@@ -21,7 +22,7 @@ use std::{
     rc::Rc,
 };
 
-use application::{Common, Outcome, Writer, client, command, content, server};
+use application::{Common, Ended, Outcome, Writer, client, command, content, server};
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, Http, LayerChoices,
     error::ConnectionEnd,
@@ -98,6 +99,10 @@ struct Peer {
     phase: Phase,
     /// Whether the session was ever established.
     established: bool,
+    /// How the application is told that there is no session.
+    refusal: Option<Outcome>,
+    /// The response had a field that it must not have.
+    prohibited: bool,
     /// The application, or its response, ended the session.
     local: bool,
     bidirectional: u64,
@@ -198,10 +203,21 @@ impl Peer {
             if !self.local {
                 self.check_connect(abandoned, &reading);
             }
-        } else if outcome.is_some() {
-            self.advance(Phase::Over, false);
         } else {
-            self.advance(self.phase, false);
+            assert_eq!(outcome, self.refusal);
+            if self.prohibited && self.common.end.get().is_none() {
+                // The response is malformed (RFC 9114 §4.1.2).
+                let connect = self.connect.as_ref().expect("it had a response");
+                assert_eq!(connect.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+            }
+            self.advance(
+                if outcome.is_some() {
+                    Phase::Over
+                } else {
+                    self.phase
+                },
+                false,
+            );
         }
         if outcome.is_some() {
             assert_eq!(endpoint.waiting(), 0, "the end wakes every task");
@@ -254,13 +270,27 @@ impl Peer {
             Fate::GivenOrGone => {}
             Fate::Given => {
                 let got = got.expect("the stream was given");
-                if self.phase == Phase::Established {
-                    assert_eq!(got.end, stream.end);
-                    if stream.end != Some(false) {
-                        assert_eq!(got.octets, stream.octets);
+                match self.phase {
+                    // The application opened it, and reads nothing yet.
+                    Phase::Before => assert!(got.end.is_none() && got.octets == 0),
+                    Phase::Established => {
+                        let end = stream.end.map(|finished| {
+                            if finished {
+                                Ended::Finished
+                            } else {
+                                Ended::Reset(ErrorCode::H3_NO_ERROR)
+                            }
+                        });
+                        assert_eq!(got.end, end);
+                        if stream.end != Some(false) {
+                            assert_eq!(got.octets, stream.octets);
+                        }
                     }
+                    Phase::Over if stream.end.is_none() => {
+                        assert_eq!(got.end, Some(Ended::Gone));
+                    }
+                    Phase::Over => assert!(got.end.is_some()),
                 }
-                assert!(self.phase != Phase::Over || got.end.is_some());
             }
         }
         if stream.end.is_some() {
@@ -347,6 +377,7 @@ fuzz_target!(|data: &[u8]| {
         events: RefCell::default(),
         outcome: Cell::new(None),
         writer: RefCell::new(None),
+        session: RefCell::new(None),
         streams: RefCell::default(),
         arbitrary: RefCell::default(),
     });
@@ -368,6 +399,8 @@ fuzz_target!(|data: &[u8]| {
         id: 0,
         phase: Phase::Before,
         established: false,
+        refusal: None,
+        prohibited: false,
         local: false,
         bidirectional: 0,
         streams: Vec::new(),
@@ -406,6 +439,29 @@ fuzz_target!(|data: &[u8]| {
                 write(&mut endpoint, &stream.send, &frame(1, &section), cut);
                 peer.connect = Some(stream);
             }
+            // The application opens a stream, also before there is a response.
+            0 if peer.streams.len() < STREAMS && common.session.borrow().is_some() => {
+                endpoint.spawn(application::open(common.clone()));
+                endpoint.settle();
+                let Some(stream) = peer.layer.accept_bidirectional() else {
+                    // The phase is not followed after arbitrary bytes.
+                    assert!(peer.unknown || peer.phase == Phase::Over);
+                    continue;
+                };
+                let header = [var_int(0x41), var_int(peer.id)].concat();
+                let sent = stream.receive.read_available();
+                // Arbitrary bytes can have been a session of their own.
+                assert!(peer.unknown || sent == header, "{sent:?}");
+                peer.streams.push(DataStream {
+                    id: stream.send.stream_id().get().get(),
+                    send: stream.send,
+                    receive: Some(stream.receive),
+                    session: peer.id,
+                    octets: 0,
+                    end: None,
+                    fate: Fate::Given,
+                });
+            }
             1 => {
                 let statuses = [200, 200, 103, 404, 204];
                 let status = statuses[usize::from(operation >> 4) % statuses.len()];
@@ -415,6 +471,9 @@ fuzz_target!(|data: &[u8]| {
                 if role == Role::Server {
                     common.respond(Some(status));
                     peer.established = status == 200;
+                    if status == 404 {
+                        peer.refusal = Some(Outcome::Rejected);
+                    }
                 } else if open {
                     let text = status.to_string();
                     let mut lines = vec![(":status", text.as_str())];
@@ -426,6 +485,12 @@ fuzz_target!(|data: &[u8]| {
                     let connect = peer.connect.as_ref().unwrap().send.clone();
                     write(&mut endpoint, &connect, &frame(1, &section), cut & 0x7f);
                     peer.established = status == 200 && !prohibited;
+                    if prohibited && status == 200 {
+                        peer.refusal = Some(Outcome::NoResponse);
+                        peer.prohibited = true;
+                    } else if status != 200 && status != 103 {
+                        peer.refusal = Some(Outcome::Rejected);
+                    }
                 }
             }
             // Capsules, or anything at all in their place.
@@ -457,6 +522,9 @@ fuzz_target!(|data: &[u8]| {
                 };
                 if !open {
                     continue;
+                }
+                if role == Role::Client && !peer.established {
+                    peer.refusal.get_or_insert(Outcome::NoResponse);
                 }
                 if operation & 0x0f == 8 {
                     common.end.set(Some(End::Finished));

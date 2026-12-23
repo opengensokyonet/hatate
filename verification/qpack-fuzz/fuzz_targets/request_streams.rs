@@ -5,8 +5,9 @@
 //!
 //! The target makes the frames itself, and an independent reading of them says
 //! what the application gets (each octet of content by its position), and how
-//! the stream and the connection end. After arbitrary bytes the endpoint only
-//! has to end well or go on.
+//! the stream and the connection end. After arbitrary bytes on a stream the
+//! endpoint only has to end well or go on, and then with the other streams as
+//! before.
 #![no_main]
 
 mod hostile;
@@ -36,6 +37,7 @@ use hatate_connection_extended_connect::{Headers, Part, RequestStreamFrame, Sett
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf as _},
+    frame::payload::PayloadError,
 };
 use hatate_wire_extended_connect::EnableConnectProtocol;
 use hostile::{Endpoint, Input, Shared, dropped, field_lines, frame, prefixed, var_int};
@@ -195,6 +197,9 @@ async fn read<R: RequestStreamRole>(
                         let reading = reading();
                         let mut stream = stream.borrow_mut();
                         stream.abandoned |= stream.midway || stream.unknown || reading.blocked;
+                        // Inside of a section, or of the head of a frame. What
+                        // reads a data stream keeps what it read of either.
+                        stream.lost |= !streamed && (reading.blocked || stream.inside_a_head());
                         stream.skipped = true;
                     }
                     frame
@@ -236,10 +241,16 @@ async fn read<R: RequestStreamRole>(
                                     stream.borrow_mut().took(&octets, &reading);
                                 }
                                 Ok(None) => break,
-                                Err(_) => {
+                                Err(error) => {
                                     let again = reader.next().await.map(|_| ());
                                     assert!(again.is_err());
-                                    return Outcome::Payload;
+                                    return match error {
+                                        PayloadError::Truncated { .. } => {
+                                            Outcome::Breach(ErrorCode::H3_FRAME_ERROR)
+                                        }
+                                        PayloadError::Host { .. } => Outcome::Reset,
+                                        error => panic!("{error:?}"),
+                                    };
                                 }
                             }
                         }
@@ -578,8 +589,26 @@ fn accept(handle: ConnectionHandle<Connection>, accepted: Accepted) -> impl Futu
 /// Compares what the endpoint did with the reading of each stream.
 fn check(endpoint: &Endpoint<Selected>, streams: &[Raw], common: &Common) {
     let mut breaches = Vec::new();
+    if endpoint.end.is_some() && streams.iter().any(|raw| raw.stream.borrow().unknown) {
+        // What was sent on that stream may be why.
+        return;
+    }
     for raw in streams {
         let stream = raw.stream.borrow();
+        if stream.unknown {
+            continue;
+        }
+        assert!(
+            !stream.lost
+                || endpoint.end.is_some()
+                || matches!(
+                    stream.outcome,
+                    Some(Outcome::Interrupted | Outcome::Stopped | Outcome::Dropped)
+                ),
+            "{:?} after a read was lost: {:?}",
+            stream.outcome,
+            stream.items
+        );
         let mut expected = stream.read(common.inserts.get(), common.extended);
         match stream.outcome {
             Some(Outcome::Interrupted) => assert!(stream.abandoned, "no read was lost"),
@@ -593,7 +622,6 @@ fn check(endpoint: &Endpoint<Selected>, streams: &[Raw], common: &Common) {
                 }
                 match (expected.outcome, stream.outcome) {
                     (Some(Outcome::NoRequest), None) => {}
-                    (Some(Outcome::Reset), Some(Outcome::Payload)) => {}
                     (expected, found) => assert_eq!(found, expected, "{:?}", stream.items),
                 }
                 assert_eq!(stream.heads, expected.heads);
@@ -678,7 +706,6 @@ fuzz_target!(|data: &[u8]| {
     endpoint.settle();
 
     let mut streams: Vec<Raw> = Vec::new();
-    let mut arbitrary = false;
     while !input.is_empty() && endpoint.end.is_none() {
         let operation = input.byte();
         let number = usize::from(operation >> 4);
@@ -739,7 +766,6 @@ fuzz_target!(|data: &[u8]| {
                     3..=12 => write(&mut endpoint, raw, &mut input, &common, kind - 3),
                     13 | 14 => close(raw, kind == 14, &common),
                     _ => {
-                        arbitrary = true;
                         raw.stream.borrow_mut().unknown = true;
                         let count = usize::from(input.byte());
                         raw.send.write(input.bytes(count));
@@ -762,9 +788,7 @@ fuzz_target!(|data: &[u8]| {
                 });
             }
         }
-        if !arbitrary {
-            check(&endpoint, &streams, &common);
-        }
+        check(&endpoint, &streams, &common);
     }
     if endpoint.end.is_some() {
         assert_eq!(endpoint.waiting(), 0, "the end wakes every task");
