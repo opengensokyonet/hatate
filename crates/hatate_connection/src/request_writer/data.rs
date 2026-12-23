@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     Data, LayerOf, SharedConnection,
+    message::SendFailure,
     quic::{QuicLayer, SendError},
     waiting::Waiting,
 };
@@ -162,12 +163,16 @@ where
                     Err(
                         EncodeFrameError::Type { source } | EncodeFrameError::Length { source },
                     ) => {
-                        // The stream cannot be written any more.
-                        writer.send.complete();
-                        Err(var_int_failure(source)
-                            .into_error::<_, WriteRequestStreamError<_, _, E>>(
-                                writer.connection.shared(),
-                            ))
+                        let failure = var_int_failure(source);
+                        // WriteZero cut the frame short. Leave that writer
+                        // abandoned.
+                        if !matches!(failure, SendFailure::Abandoned) {
+                            // The stream cannot be written any more.
+                            writer.send.complete();
+                        }
+                        Err(failure.into_error::<_, WriteRequestStreamError<_, _, E>>(
+                            writer.connection.shared(),
+                        ))
                     }
                     Err(EncodeFrameError::ShortPayload { source }) => {
                         Err(WriteRequestStreamError::PayloadLength { source })

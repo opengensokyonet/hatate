@@ -448,7 +448,7 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
     use alloc::rc::Rc;
     use bytes::Buf;
     use core::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         future::Future,
         pin::{Pin, pin},
         task::{Context, Poll, Waker},
@@ -469,7 +469,7 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
 
     struct WriteZeroSendStream {
         inner: MemorySendStream,
-        budget: usize,
+        budget: Rc<Cell<usize>>,
     }
 
     family_receiver!(impl [] for WriteZeroSendStream);
@@ -491,10 +491,11 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
             if !src.has_remaining() {
                 return Poll::Ready(Ok(None));
             }
-            if this.budget == 0 {
+            let budget = this.budget.get();
+            if budget == 0 {
                 return Poll::Ready(Ok(None));
             }
-            let take = src.chunk().len().min(this.budget);
+            let take = src.chunk().len().min(budget);
             let mut limited = &src.chunk()[..take];
             let mut view = Pin::new(&mut this.inner).view();
             let polled =
@@ -502,7 +503,7 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
             if let Poll::Ready(Ok(Some(ref seg))) = polled {
                 let wrote = seg.count.get();
                 src.advance(wrote);
-                this.budget -= wrote;
+                this.budget.set(budget - wrote);
             }
             polled
         }
@@ -597,7 +598,7 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
     let peer_stream = peer.accept_bidirectional().unwrap();
     let limited = WriteZeroSendStream {
         inner: send,
-        budget: 1,
+        budget: Rc::new(Cell::new(1)),
     };
     let mut writer =
         RequestStreamWriter::new(driver.clone(), limited, Client, RequestRecord::new());
@@ -636,7 +637,43 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
         Err(FinishRequestStreamError::Interrupted)
     ));
 
-    // 2. Failing before sending (ConnectionEnded) does not prematurely write RequestRecord.
+    // 2. The same for the head of a DATA frame, after its type.
+    let MemoryBidirectionalStream {
+        receive: _own_recv,
+        send,
+    } = own.open_bidirectional();
+    let peer_stream = peer.accept_bidirectional().unwrap();
+    let budget = Rc::new(Cell::new(usize::MAX));
+    let limited = WriteZeroSendStream {
+        inner: send,
+        budget: budget.clone(),
+    };
+    let mut writer =
+        RequestStreamWriter::new(driver.clone(), limited, Client, RequestRecord::new());
+    assert!(matches!(
+        pin!(writer.write_headers(&head)).poll(&mut cx),
+        Poll::Ready(Ok(_))
+    ));
+    peer_stream.receive.read_available();
+    budget.set(1);
+    for _ in 0..2 {
+        let written = pin!(writer.write_data(data(b"x"))).poll(&mut cx);
+        assert!(
+            matches!(
+                written,
+                Poll::Ready(Err(WriteRequestStreamError::Interrupted))
+            ),
+            "{written:?}"
+        );
+        budget.set(usize::MAX);
+    }
+    assert!(matches!(
+        writer.finish(),
+        Err(FinishRequestStreamError::Interrupted)
+    ));
+    assert_eq!(peer_stream.receive.read_available(), [0x00]);
+
+    // 3. Failing before sending (ConnectionEnded) does not prematurely write RequestRecord.
     let mut rig = Rig::new();
     let slot = RequestRecord::new();
     let mut open = rig.writer_sharing(Client, slot.clone());
