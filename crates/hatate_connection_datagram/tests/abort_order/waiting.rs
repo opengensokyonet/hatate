@@ -3,7 +3,6 @@
 //! and grants no more room.
 use std::{
     num::NonZeroUsize,
-    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -29,7 +28,7 @@ use super::*;
 mod registered;
 
 #[derive(Default)]
-struct Wakes(AtomicUsize);
+pub(super) struct Wakes(pub(super) AtomicUsize);
 
 impl Wake for Wakes {
     fn wake(self: Arc<Self>) {
@@ -82,7 +81,7 @@ where
 
 /// A server that has read the head of a request without datagram semantics,
 /// and has room for `room` octets of the response.
-fn responding(room: usize) -> (Case, Stream<Server>, MemoryBidirectionalStream) {
+pub(super) fn responding(room: usize) -> (Case, Stream<Server>, MemoryBidirectionalStream) {
     let mut case = Case::new(Role::Server);
     let shared = case.shared.clone();
     let (stream, peer) = responding_on(&mut case, shared, room);
@@ -128,26 +127,20 @@ where
         .unwrap();
 }
 
-fn ok() -> Headers {
+pub(super) fn ok() -> Headers {
     Headers {
         pseudo: PseudoHeaders::Response(field(StatusCode::new(200).unwrap())),
         fields: FieldSection::new(),
     }
 }
 
-/// The reading direction was stopped, and the writing direction waits for
-/// its own end.
-fn assert_stopped(peer: &MemoryBidirectionalStream) {
+/// Both directions were aborted, whichever the application uses.
+pub(super) fn assert_both_aborted(peer: &MemoryBidirectionalStream) {
     assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
-    assert_eq!(peer.receive.reset_code(), None);
-}
-
-fn assert_reset(peer: &MemoryBidirectionalStream) {
-    assert_eq!(peer.send.stopped(), None);
     assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
 }
 
-const MOST: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+pub(super) const MOST: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 #[test]
 fn a_read_that_waits_for_a_frame_is_woken() {
@@ -172,7 +165,7 @@ fn a_read_that_waits_for_a_frame_is_woken() {
             matches!(read, Err(ReadRequestStreamError::DatagramWithoutSemantics)),
             "{bytes:?}"
         );
-        assert_stopped(&peer);
+        assert_both_aborted(&peer);
         assert!(matches!(
             poll(stream.receive.next_frame::<RequestStreamFrame<_>>()),
             Poll::Ready(Err(ReadRequestStreamError::Failed))
@@ -209,7 +202,7 @@ fn a_read_or_a_skip_that_waits_in_a_payload_is_woken() {
                 source: ReadRequestStreamError::DatagramWithoutSemantics
             })
         ));
-        assert_stopped(&peer);
+        assert_both_aborted(&peer);
         // The payload still says what it read.
         assert_eq!((payload.frame_length(), payload.remaining()), (5, 4));
     }
@@ -237,7 +230,7 @@ fn a_read_of_the_data_stream_that_waits_is_woken() {
             matches!(read, Err(ReadRequestStreamError::DatagramWithoutSemantics)),
             "{more:?}"
         );
-        assert_stopped(&peer);
+        assert_both_aborted(&peer);
     }
 }
 
@@ -251,7 +244,7 @@ fn a_write_that_waits_for_room_is_woken() {
             written,
             Err(WriteRequestStreamError::DatagramWithoutSemantics)
         ));
-        assert_reset(&peer);
+        assert_both_aborted(&peer);
         assert!(matches!(
             poll(stream.send.write_headers(ok())),
             Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
@@ -277,7 +270,7 @@ fn a_write_that_waits_for_room_is_woken() {
                     Err(WriteRequestStreamError::DatagramWithoutSemantics)
                 ));
             }
-            assert_reset(&peer);
+            assert_both_aborted(&peer);
             assert!(matches!(
                 poll(stream.send.write_data(*b"x")),
                 Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
@@ -297,7 +290,7 @@ fn a_write_that_waits_for_its_payload_is_woken() {
             written,
             Err(WriteRequestStreamError::DatagramWithoutSemantics)
         ));
-        assert_reset(&peer);
+        assert_both_aborted(&peer);
     }
 }
 

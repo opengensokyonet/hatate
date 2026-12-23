@@ -23,11 +23,11 @@ use crate::{
     ConnectionDriver, LayerOf, RequestStreamRole, Server, SharedConnection,
     composition::EncodeHeadersError,
     error::ConnectionEndedError,
-    message::SendFailure,
+    message::{Interrupted as _, SendFailure, SendFamily},
     protocol::WireRequest,
     protocol::{Selected, SendRequest, StreamSide},
     qpack_table::{HeadersFrame, SectionToken},
-    quic::{QuicLayer, SendError},
+    quic::SendError,
     request_role::{Head, Message as _},
     shared::Operate as _,
     waiting::Waiting,
@@ -388,9 +388,6 @@ impl<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders>
     }
 }
 
-type SendFamily<S> =
-    <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::SendStream as Receiver>::Family;
-
 pin_project_lite::pin_project! {
     /// Writes an encoded HEADERS frame. During a poll only the sending end
     /// is touched. Keep the rollback guard in this future, outside the call:
@@ -495,12 +492,7 @@ impl<S: SharedConnection> HeadersWritten<'_, S> {
     }
 
     pub fn into_result(self) -> Result<(), ErrorOf<S>> {
-        self.result.map_err(|failure| {
-            let writer = &self.write.writer;
-            match (failure, writer.send.aborted()) {
-                (SendFailure::Abandoned, Some(reason)) => WriteRequestStreamError::aborted(reason),
-                (failure, _) => failure.into_error(writer.connection.shared()),
-            }
-        })
+        let Self { write, result } = self;
+        result.map_err(|failure| write.writer.failed(failure))
     }
 }

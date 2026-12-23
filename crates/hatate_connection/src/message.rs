@@ -8,7 +8,7 @@ use core::{
     task::{Context, Poll},
 };
 use hatate_wire::error_code::ErrorCode;
-use nitori_call::ReceiverAccess;
+use nitori_call::{Receiver, ReceiverAccess};
 use nitori_codec::DecodeOn;
 use nitori_io::{Read, ReadExt as _};
 
@@ -19,8 +19,9 @@ use crate::{
     origins::{EntryOf, Reads},
     protocol::StreamSide,
     qpack_table::{DecodeFailure, DecoderTable},
-    quic::{FinishSending, QuicLayer, ResetStream, SendError, StreamId, StreamIdentity},
+    quic::{FinishSending, ResetStream, SendError, StreamId, StreamIdentity},
     shared::Operate as _,
+    state::RequestSendEnd,
     waiting::Waiting,
 };
 
@@ -44,18 +45,18 @@ pub(crate) enum SendFailure<W> {
 /// [`SendFailure::Abandoned`]. An end dropped neither finished nor reset is
 /// reset with H3_REQUEST_CANCELLED ([RFC 9114 §4.1.1]), or with
 /// H3_DATAGRAM_ERROR when a protocol part aborted the stream for an HTTP
-/// datagram and the abort was not carried out yet ([RFC 9297 §2]). Dropped,
+/// datagram and the writer did not see it yet ([RFC 9297 §2]). Dropped,
 /// it tells the protocol parts that the sending side closed, whatever became
-/// of the stream ([`CloseSendSideOnDrop`]).
+/// of the stream ([`CloseSideOnDrop`]).
 ///
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 pub(crate) struct SendEnd<S: SharedConnection> {
     pub(crate) request: crate::request_record::RequestRecord,
-    stream: Option<<LayerOf<S::Choices> as QuicLayer>::SendStream>,
+    stream: Option<SendStreamOf<S>>,
     state: SendEndState,
     /// Dropped after the stream, which the end resets first if it has it.
-    side: CloseSendSideOnDrop<S>,
+    side: CloseSideOnDrop<S>,
 }
 
 /// Where the writes of a [`SendEnd`] are.
@@ -78,11 +79,14 @@ pub(crate) fn connection_ended<S: SharedConnection>(shared: &S) -> Option<Connec
         .map(|end| ConnectionEndedError { end })
 }
 
-/// An error of an operation on a writer that has the variant for a write that
-/// was dropped before it completed: the one definition of that failure.
+/// An error of an operation on a writer that has the variants for a write that
+/// was dropped before it completed, and for a stream that a protocol part
+/// aborted: the one definition of those failures.
 pub(crate) trait Interrupted {
     /// The error of an operation on a writer abandoned by an earlier write.
     fn interrupted() -> Self;
+    /// The error of an operation on a writer whose stream was aborted.
+    fn aborted(reason: crate::protocol::RequestAbort) -> Self;
 }
 
 impl<W> SendFailure<W> {
@@ -104,8 +108,12 @@ impl<W> SendFailure<W> {
     }
 }
 
-/// The sending end of the layer of the connection `S`.
-type SendStreamOf<S> = <LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::SendStream;
+/// The sending end of a request stream of the connection `S`.
+pub(crate) type SendStreamOf<S> = RequestSendEnd<<S as SharedConnection>::Composition>;
+
+/// The receiver family of the sending end of a request stream of the
+/// connection `S`.
+pub(crate) type SendFamily<S> = <SendStreamOf<S> as Receiver>::Family;
 
 /// The failure of writing to the sending end of the layer of the connection
 /// `S`.
@@ -118,7 +126,7 @@ impl<S: SharedConnection> SendEnd<S> {
         shared: &S,
         request: crate::request_record::RequestRecord,
     ) -> Self {
-        let side = CloseSendSideOnDrop::new(shared, stream.stream_id());
+        let side = CloseSideOnDrop::new(shared, stream.stream_id(), StreamSide::Send);
         Self {
             request,
             stream: Some(stream),
@@ -191,21 +199,24 @@ impl<S: SharedConnection> SendEnd<S> {
     }
 
     /// Gives the stream up as it is, which is no longer the end's to reset
-    /// when it is dropped: `None` if it was finished or reset.
-    pub(crate) fn into_stream(mut self) -> Option<SendStreamOf<S>> {
-        self.stream.take()
+    /// when it is dropped, and its side, which is open: `None` if it was
+    /// finished or reset.
+    pub(crate) fn into_stream(mut self) -> Option<(SendStreamOf<S>, CloseSideOnDrop<S>)> {
+        let stream = self.stream.take()?;
+        Some((stream, self.side.take()))
     }
 
-    /// Ends what is written: the message is complete.
-    pub(crate) fn finish(mut self) -> Result<(), SendFailure<SendErrorOf<S>>> {
+    /// Ends what is written: the message is complete, and the end is only to
+    /// be dropped, whether this succeeds or not.
+    pub(crate) fn finish(&mut self) -> Result<(), SendFailure<SendErrorOf<S>>> {
         if self.state != SendEndState::Ready {
             return Err(SendFailure::Abandoned);
         }
         let stream = self
             .stream
             .as_mut()
-            // invariant: the stream is taken by the methods that consume the
-            // end, and this is one of them.
+            // invariant: the stream is taken by the methods after which the
+            // end is only dropped, and this is one of them.
             .expect("an end that is not consumed has its stream");
         match stream.finish() {
             Ok(()) => {
@@ -251,37 +262,56 @@ impl<S: SharedConnection> Drop for SendEnd<S> {
     }
 }
 
-/// Tells the protocol parts that track request streams that the sending
-/// side of a stream closed, and that the writer of the stream is released,
-/// when it is dropped
+/// Tells the connection that a side of a request stream closed, and that the
+/// application no longer holds that end of the stream, when it is dropped.
+/// The connection lets go of what it keeps of the end, and tells the protocol
+/// parts that track request streams
 /// ([`TrackRequestStreams::side_closed`](crate::protocol::TrackRequestStreams::side_closed),
-/// [`TrackRequestStreams::released`](crate::protocol::TrackRequestStreams::released)):
-/// the sending end of the stream holds one, and drops it with itself, which
-/// the writer does when it is dropped, or when a method that consumes it is
-/// done with it, whatever the method did to the stream. It holds the
-/// connection only when a part tracks.
-pub(crate) struct CloseSendSideOnDrop<S: SharedConnection> {
+/// [`TrackRequestStreams::released`](crate::protocol::TrackRequestStreams::released)).
+///
+/// The sending end of a writer holds one, and drops it with itself, which the
+/// writer does when it is dropped, or when a method that consumes it is done
+/// with it, whatever the method did to the stream; and so does an end that a
+/// reader or a writer gave up. It holds the connection only when a part
+/// tracks.
+pub struct CloseSideOnDrop<S: SharedConnection> {
     shared: Option<S>,
     stream: StreamId,
+    side: StreamSide,
 }
 
-impl<S: SharedConnection> CloseSendSideOnDrop<S> {
-    /// For the sending side of the request stream `stream`, which is open.
-    pub(crate) fn new(shared: &S, stream: StreamId) -> Self {
+impl<S: SharedConnection> CloseSideOnDrop<S> {
+    /// For the `side` of the request stream `stream`, which is open.
+    pub(crate) fn new(shared: &S, stream: StreamId, side: StreamSide) -> Self {
         Self {
             shared: ConnectionDriver::<S::Composition>::TRACKS.then(|| shared.clone()),
             stream,
+            side,
+        }
+    }
+
+    /// Moves this out: what stays tells nothing.
+    fn take(&mut self) -> Self {
+        Self {
+            shared: self.shared.take(),
+            ..*self
+        }
+    }
+
+    /// The side closed, though the end is still held.
+    pub(crate) fn close(&self) {
+        if let Some(shared) = &self.shared {
+            shared.operate(|driver| driver.request_side_closed(self.stream, self.side));
         }
     }
 }
 
-impl<S: SharedConnection> Drop for CloseSendSideOnDrop<S> {
+impl<S: SharedConnection> Drop for CloseSideOnDrop<S> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
-            let stream = self.stream;
             shared.operate(|driver| {
-                driver.request_side_closed(stream, StreamSide::Send);
-                driver.request_released(stream, StreamSide::Send);
+                driver.request_side_closed(self.stream, self.side);
+                driver.request_released(self.stream, self.side);
             });
         }
     }
@@ -395,6 +425,9 @@ pub(crate) struct CancelOnDrop<S: SharedConnection> {
     stream: StreamId,
     /// Whether dropping it tells the encoder.
     armed: bool,
+    /// Whether the reader has its stream, and did not give it up to the
+    /// application ([`hand_over`](Self::hand_over)).
+    holds: bool,
     /// The last read of a DATA payload that waited. The payload is polled
     /// through views, which do not tell when a read is dropped: its waker is
     /// taken back when the next read is over or begins, or with this.
@@ -408,6 +441,7 @@ impl<S: SharedConnection> CancelOnDrop<S> {
             shared,
             stream,
             armed: true,
+            holds: true,
             payload: Waiting::new(),
         }
     }
@@ -484,6 +518,18 @@ impl<S: SharedConnection> CancelOnDrop<S> {
         }
     }
 
+    /// The application takes the stream from the reader: tells the encoder,
+    /// and gives what tells of the receiving side from then on. The side stays
+    /// open. Dropping this tells nothing more.
+    pub(crate) fn hand_over(&mut self) -> CloseSideOnDrop<S> {
+        if core::mem::replace(&mut self.armed, false) {
+            let stream = self.stream;
+            self.shared.operate(|driver| driver.cancel_stream(stream));
+        }
+        self.holds = false;
+        CloseSideOnDrop::new(&self.shared, self.stream, StreamSide::Receive)
+    }
+
     /// The reading of the stream is given up now, though the reader is not
     /// dropped yet: tells the encoder, and removes the stream from the
     /// blocked ones, and tells the protocol parts that the receiving side
@@ -503,14 +549,16 @@ impl<S: SharedConnection> CancelOnDrop<S> {
 impl<S: SharedConnection> Drop for CancelOnDrop<S> {
     fn drop(&mut self) {
         let cancel = core::mem::replace(&mut self.armed, false);
-        if cancel || ConnectionDriver::<S::Composition>::TRACKS {
+        if cancel || (self.holds && ConnectionDriver::<S::Composition>::TRACKS) {
             let stream = self.stream;
             self.shared.operate(|driver| {
                 if cancel {
                     driver.cancel_stream(stream);
                     driver.request_side_closed(stream, StreamSide::Receive);
                 }
-                driver.request_released(stream, StreamSide::Receive);
+                if self.holds {
+                    driver.request_released(stream, StreamSide::Receive);
+                }
             });
         }
     }

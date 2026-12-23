@@ -7,7 +7,8 @@ use std::mem::swap;
 use bytes::Bytes;
 use common::{
     CLIENT_CONTROL, End, Locals, Request, Wt, bytes, complete, connect, default_pair, get,
-    read_response, request_streams, reset_code, response, settle, wire_connect, write_response,
+    read_response, request_streams, reset_code, response, settle, stop_code, wire_connect,
+    write_raw, write_response,
 };
 use hatate_connection::test_support::memory_layers;
 use hatate_connection_datagram::{
@@ -373,7 +374,7 @@ fn a_datagram_abort_stops_reads_of_a_borrowed_data_payload() {
         rx.declare(DatagramDeclaration::WithoutSemantics).unwrap();
         tx.send(Bytes::from_static(b"no semantics")).unwrap();
         settle(&client, &server);
-        let peer = streams.client.send.into_send_stream();
+        let mut peer = streams.client.send.into_send_stream();
         let result = match op {
             Operation::Read => {
                 let mut out = [0; 1];
@@ -399,7 +400,7 @@ fn a_datagram_abort_stops_reads_of_a_borrowed_data_payload() {
             poll(pin!(payload.read_chunk_unpin(NonZeroUsize::MIN))),
             Poll::Ready(Err(PayloadError::Failed))
         ));
-        assert_eq!(peer.stopped(), Some(H3_DATAGRAM_ERROR));
+        assert_eq!(stop_code(&mut peer), Some(H3_DATAGRAM_ERROR));
         assert!(reader.into_stream().is_none());
     }
 }
@@ -416,9 +417,9 @@ fn a_waiting_frame_payload_checks_the_abort_before_consuming_new_bytes() {
     let mut streams = request_streams(&client, &server, get());
     let rx = streams.server.receive.datagram_receiver().unwrap();
     assert_eq!(streams.client.send.id().get().get(), 0);
-    let peer = streams.client.send.into_send_stream();
+    let mut peer = streams.client.send.into_send_stream();
     // A DATA header with one byte outstanding.
-    peer.write(&[0, 1]);
+    write_raw(&mut peer, &[0, 1]);
     let Some(RequestStreamFrame::Data(Data(mut payload))) = complete(
         &[&client, &server],
         streams.server.receive.next_frame::<RequestStreamFrame<_>>(),
@@ -435,12 +436,11 @@ fn a_waiting_frame_payload_checks_the_abort_before_consuming_new_bytes() {
             .layer
             .send_datagram(Bytes::from_static(b"\x00late"))
             .unwrap();
-        settle(&client, &server);
-
-        // The transport supplies the wakeup. The pending call must see the
-        // abort before it can return the now available byte.
+        // The byte is available once the datagram arrives. The pending call
+        // must see the abort before it can return it.
+        write_raw(&mut peer, b"x");
         wake.take();
-        peer.write(b"x");
+        settle(&client, &server);
         assert!(wake.take());
         assert!(matches!(
             wake.poll(read.as_mut()),
@@ -450,7 +450,7 @@ fn a_waiting_frame_payload_checks_the_abort_before_consuming_new_bytes() {
         ));
     }
     assert_eq!(payload.remaining(), 1);
-    assert_eq!(peer.stopped(), Some(H3_DATAGRAM_ERROR));
+    assert_eq!(stop_code(&mut peer), Some(H3_DATAGRAM_ERROR));
     assert!(matches!(
         complete(
             &[&client, &server],
@@ -474,9 +474,9 @@ fn a_partial_data_header_cannot_delay_a_new_abort_on_either_read_path() {
         assert_eq!(streams.client.send.id().get().get(), 0);
         let rx = streams.server.receive.datagram_receiver().unwrap();
         let mut reader = pin!(streams.server.receive.into_data_stream_reader());
-        let peer = streams.client.send.into_send_stream();
+        let mut peer = streams.client.send.into_send_stream();
         // DATA, followed by the first byte of a two-byte Length.
-        peer.write(&[0, 0x40]);
+        write_raw(&mut peer, &[0, 0x40]);
         {
             let mut data = reader.as_mut().data_stream();
             assert!(poll(pin!(data.read_chunk_unpin(NonZeroUsize::MIN))).is_pending());
@@ -498,7 +498,7 @@ fn a_partial_data_header_cannot_delay_a_new_abort_on_either_read_path() {
             next,
             Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
         ));
-        assert_eq!(peer.stopped(), Some(H3_DATAGRAM_ERROR));
+        assert_eq!(stop_code(&mut peer), Some(H3_DATAGRAM_ERROR));
     }
 }
 

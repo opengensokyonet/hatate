@@ -17,12 +17,12 @@ use std::{
 use bytes::Buf;
 use hatate_connection::{
     Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Http,
-    LayerChoices, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, RequestStreamReader,
-    RequestStreamWriter, Server,
+    LayerChoices, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, RequestSendStream,
+    RequestStreamReader, RequestStreamWriter, Server, SharedConnection,
     error::StreamReadError,
     protocol::PartLocals,
     quic::BidirectionalStream,
-    test_support::{MemoryLayer, MemoryReadError, memory_layers},
+    test_support::{MemoryLayer, MemoryReadError, MemoryWriteError, memory_layers},
 };
 use hatate_connection_datagram::Config as DatagramConfig;
 use hatate_connection_extended_connect::{Headers, RequestStreamFrame};
@@ -48,7 +48,7 @@ use iku_semantics::{
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_codec::host::EncodeHostExt as _;
 use nitori_driver::nitori_hetero::{list::list, sum::Sum2};
-use nitori_io::AtEnd;
+use nitori_io::{AtEnd, calls::WriteAllError, prelude::*};
 
 /// HTTP/3 with extended CONNECT, HTTP Datagrams and WebTransport.
 pub struct Wt;
@@ -547,5 +547,27 @@ impl Signal {
     }
     pub fn poll<F: Future>(self: &Arc<Self>, task: Pin<&mut F>) -> Poll<F::Output> {
         task.poll(&mut Context::from_waker(&Waker::from(self.clone())))
+    }
+}
+
+/// Writes `bytes` at once to the stream of a writer that gave it up.
+pub fn write_raw<S: SharedConnection<Choices = LayerChoices<MemoryLayer>>>(
+    stream: &mut RequestSendStream<S>,
+    bytes: &'static [u8],
+) {
+    let written = poll(pin!(stream.write_all_unpin(bytes, ())));
+    assert!(matches!(written, Poll::Ready(Ok(_))));
+}
+
+/// The code with which the peer stopped `stream`, if it did.
+pub fn stop_code<S: SharedConnection<Choices = LayerChoices<MemoryLayer>>>(
+    stream: &mut RequestSendStream<S>,
+) -> Option<ErrorCode> {
+    match poll(pin!(stream.write_all_unpin(&[0][..], ()))) {
+        Poll::Ready(Err(WriteAllError::Receiver {
+            source: MemoryWriteError::Stopped { code },
+            ..
+        })) => Some(code),
+        _ => None,
     }
 }

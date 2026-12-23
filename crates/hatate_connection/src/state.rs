@@ -1,8 +1,13 @@
 //! The components of the connection node: what is shared among its calls
 //! and the nodes below it.
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
+    vec::Vec,
+};
 
 mod arrivals;
+mod request_ends;
 use core::task::{Context, Poll, Waker};
 
 use hatate_wire::{
@@ -12,6 +17,7 @@ use hatate_wire::{
     settings::set::Settings,
     stream::{FrameStream, kind::RequestStreamKind},
 };
+use nitori_codec::staged::MapIo as _;
 use nitori_driver::id::Numbered;
 
 use crate::{
@@ -19,7 +25,7 @@ use crate::{
     codeless::StoppedOnDrop,
     error::{ConnectionEnd, ConnectionError, SendGoawayError},
     origins::CounterOf,
-    protocol::{SettingList, streams::Wires},
+    protocol::{SettingList, StreamSide, request_ends::RequestEnds as _, streams::Wires},
     quic::{Metadata, QuicLayer, ResetStream as _, StreamId},
     wakes::Wakes,
 };
@@ -547,16 +553,38 @@ impl LocalSide {
     }
 }
 
+use request_ends::EndsOf;
+pub(crate) use request_ends::{KeptRequestEnd, KeptRequestEnds};
+pub use request_ends::{RequestReceiveEnd, RequestSendEnd};
+
 /// The QUIC layer and optional receive position selected by this connection.
 pub(crate) type Layer<T> = LayerOf<<T as ConnectionComposition>::Choices>;
 pub(crate) type PositionOf<T> = CounterOf<<T as ConnectionComposition>::Choices>;
-pub(crate) type RequestIo<T> = StoppedOnDrop<<Layer<T> as QuicLayer>::ReceiveStream, PositionOf<T>>;
+
+/// The receiving end of a request stream that the dispatch reads.
+type DispatchedIo<T> = StoppedOnDrop<<Layer<T> as QuicLayer>::ReceiveStream, PositionOf<T>>;
+/// The receiving end of a request stream that a reader reads.
+pub(crate) type RequestIo<T> = StoppedOnDrop<RequestReceiveEnd<T>, PositionOf<T>>;
 
 /// The frames of a request stream, at the first frame that the dispatch of the
 /// stream read: its type and its Length, not its payload. The receiving end
 /// stops the peer when it is dropped.
+pub(crate) type DispatchedFrames<T> =
+    FrameStream<Wires<T>, RequestStreamKind, DispatchedIo<T>, Metadata<Layer<T>>>;
+
+/// The frames of a request stream as a reader reads them.
 pub(crate) type RequestFrames<T> =
     FrameStream<Wires<T>, RequestStreamKind, RequestIo<T>, Metadata<Layer<T>>>;
+
+/// A request that the application takes over.
+pub(crate) struct AcceptedRequest<T: ConnectionComposition> {
+    /// The identifier of the stream.
+    pub(crate) id: StreamId,
+    /// The frames of the stream ([`DispatchedRequest::frames`]).
+    pub(crate) frames: RequestFrames<T>,
+    /// The sending end of the stream.
+    pub(crate) send: RequestSendEnd<T>,
+}
 
 /// A request stream the connection dispatched: what the application takes
 /// over, or what is turned away.
@@ -566,12 +594,32 @@ pub(crate) struct DispatchedRequest<T: ConnectionComposition> {
     /// The frames of the stream, at the first frame whose type is one of a
     /// request stream. Its payload is not read: the application's reader
     /// reads the frames from there.
-    pub(crate) frames: RequestFrames<T>,
+    pub(crate) frames: DispatchedFrames<T>,
     /// The sending end of the stream.
     pub(crate) send: <Layer<T> as QuicLayer>::SendStream,
 }
 
 impl<T: ConnectionComposition> DispatchedRequest<T> {
+    /// Hands the request over to the application, and gives what the
+    /// connection keeps of its ends.
+    pub(crate) fn accept(self) -> (AcceptedRequest<T>, KeptRequestEnds<T>) {
+        let Self { id, frames, send } = self;
+        let (send, kept_send) = EndsOf::<T>::send(send);
+        let mut kept_receive = None;
+        let frames = frames.map_io(|io| {
+            io.map_stream(|receive| {
+                let (receive, kept) = EndsOf::<T>::receive(receive);
+                kept_receive = kept;
+                receive
+            })
+        });
+        let kept = KeptRequestEnds {
+            receive: kept_receive,
+            send: kept_send,
+        };
+        (AcceptedRequest { id, frames, send }, kept)
+    }
+
     /// Turns the request away as one that was not processed, so that the
     /// client may send it again elsewhere: the stream is stopped and reset
     /// with H3_REQUEST_REJECTED ([RFC 9114 §4.1.1]).
@@ -605,6 +653,9 @@ pub struct Incoming<T: ConnectionComposition> {
     /// The highest stream of a request that was queued, if one was: the
     /// application has taken it, or it waits to be taken.
     dispatched: Option<StreamId>,
+    /// What the connection keeps of the ends of the requests that the
+    /// application holds, while a side of them is open.
+    held: BTreeMap<StreamId, KeptRequestEnds<T>>,
     wakes: Wakes,
 }
 
@@ -619,6 +670,7 @@ impl<T: ConnectionComposition> Incoming<T> {
             queue: VecDeque::new(),
             wakers: Vec::new(),
             dispatched: None,
+            held: BTreeMap::new(),
             arrivals: None,
         }
     }
@@ -647,6 +699,39 @@ impl<T: ConnectionComposition> Incoming<T> {
     #[doc(hidden)]
     pub fn pending(&self, stream: StreamId) -> bool {
         self.arrivals.as_ref().is_some_and(|p| p.pending(stream))
+    }
+
+    /// Keeps the shares of the ends of a request that the application took.
+    pub(crate) fn hold(&mut self, stream: StreamId, ends: KeptRequestEnds<T>) {
+        if !ends.is_empty() {
+            self.held.insert(stream, ends);
+        }
+    }
+
+    /// Takes out what is kept of a side of a request, if anything.
+    pub(crate) fn let_go(
+        &mut self,
+        stream: StreamId,
+        side: StreamSide,
+    ) -> Option<KeptRequestEnd<T>> {
+        let Entry::Occupied(mut held) = self.held.entry(stream) else {
+            return None;
+        };
+        let end = held.get_mut().take(side);
+        if held.get().is_empty() {
+            held.remove();
+        }
+        end
+    }
+
+    /// Whether the reading of a request that the application holds is over,
+    /// though its side was not closed: the application reads the stream
+    /// itself. For the driver parts of extensions; not stable.
+    #[doc(hidden)]
+    pub fn reading_ended(&self, stream: StreamId) -> bool {
+        self.held
+            .get(&stream)
+            .is_some_and(KeptRequestEnds::reading_ended)
     }
 
     /// The highest stream of a request that was dispatched, if one was: it

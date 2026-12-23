@@ -88,7 +88,7 @@ fn an_abort_just_before_a_read_leaves_its_waker_is_found() {
                     read,
                     Err(ReadRequestStreamError::DatagramWithoutSemantics)
                 ));
-                assert_stopped(&peer);
+                assert_both_aborted(&peer);
                 true
             })
         });
@@ -116,7 +116,7 @@ fn an_abort_just_before_a_payload_read_leaves_its_waker_is_found() {
                     source: ReadRequestStreamError::DatagramWithoutSemantics
                 })
             ));
-            assert_stopped(&peer);
+            assert_both_aborted(&peer);
             true
         })
     });
@@ -141,7 +141,7 @@ fn an_abort_just_before_a_data_stream_read_leaves_its_waker_is_found() {
                     read,
                     Err(ReadRequestStreamError::DatagramWithoutSemantics)
                 ));
-                assert_stopped(&peer);
+                assert_both_aborted(&peer);
                 true
             })
         });
@@ -197,7 +197,7 @@ fn an_abort_just_before_a_write_leaves_its_waker_is_found() {
             };
             aborted.is_some_and(|aborted| {
                 assert!(aborted);
-                assert_reset(&peer);
+                assert_both_aborted(&peer);
                 true
             })
         });
@@ -209,6 +209,71 @@ fn is_aborted<W, R, E>(written: Result<(), WriteRequestStreamError<W, R, E>>) ->
         written,
         Err(WriteRequestStreamError::DatagramWithoutSemantics)
     )
+}
+
+/// The frame was read before the abort: it is given, and the next read
+/// reports the abort.
+#[test]
+fn an_abort_as_a_head_is_decoded_leaves_the_head() {
+    let mut given = 0;
+    for borrow in 0.. {
+        let mut case = Case::new(Role::Client);
+        let shared = Interrupted {
+            shared: case.shared.clone(),
+            peer: Rc::new(case.peer.clone()),
+            left: Rc::default(),
+        };
+        let (mut stream, peer) = requesting_on(&mut case, shared.clone(), OK);
+        shared.left.set(Some(borrow));
+        let read = poll(stream.receive.next_frame::<RequestStreamFrame<_>>());
+        if shared.left.take().is_some() {
+            assert!(matches!(read, Poll::Ready(Ok(Some(_)))));
+            break;
+        }
+        assert_both_aborted(&peer);
+        let error = match read {
+            Poll::Ready(Ok(Some(_))) => {
+                given += 1;
+                poll(stream.receive.next_frame::<RequestStreamFrame<_>>()).map(Result::err)
+            }
+            other => other.map(Result::err),
+        };
+        assert!(matches!(
+            error,
+            Poll::Ready(Some(ReadRequestStreamError::DatagramWithoutSemantics))
+        ));
+    }
+    assert_ne!(given, 0, "decoding the head borrows the connection");
+}
+
+#[test]
+fn an_abort_amid_a_finish_is_found() {
+    let mut found = 0;
+    loop {
+        let mut case = Case::new(Role::Server);
+        let shared = Interrupted {
+            shared: case.shared.clone(),
+            peer: Rc::new(case.peer.clone()),
+            left: Rc::default(),
+        };
+        let (mut stream, peer) = responding_on(&mut case, shared.clone(), 64);
+        complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+        shared.left.set(Some(found));
+        let finished = stream.send.finish();
+        if shared.left.take().is_some() {
+            assert!(finished.is_ok());
+            break;
+        }
+        match finished {
+            Ok(()) => {}
+            Err(hatate_connection::FinishRequestStreamError::DatagramWithoutSemantics) => {
+                assert_both_aborted(&peer);
+            }
+            Err(error) => panic!("unexpected error: {error:?}"),
+        }
+        found += 1;
+    }
+    assert_ne!(found, 0, "finishing borrows the connection");
 }
 
 /// Polls `operation` once, which waits. `more` then lets it complete, or it
@@ -227,8 +292,10 @@ fn over<F: Future>(operation: F, more: Option<&dyn Fn()>) -> Arc<Wakes> {
     wakes
 }
 
-/// An abort does not wake the task of `wakes`.
-fn assert_forgotten(case: &mut Case, wakes: &Arc<Wakes>) {
+/// An abort does not wake the task of `wakes`, for which nothing waits: the
+/// layer drops the waker it had with `settle_layer`.
+fn assert_forgotten(case: &mut Case, wakes: &Arc<Wakes>, settle_layer: impl FnOnce()) {
+    settle_layer();
     let before = wakes.0.load(Ordering::Relaxed);
     case.receive_datagram();
     assert_eq!(wakes.0.load(Ordering::Relaxed), before);
@@ -243,7 +310,7 @@ fn the_waker_of_a_read_that_is_over_is_dropped() {
             stream.receive.next_frame::<RequestStreamFrame<_>>(),
             completes.then_some(&more),
         );
-        assert_forgotten(&mut case, &wakes);
+        assert_forgotten(&mut case, &wakes, more);
 
         // The data stream, at the head of the next frame.
         let (mut case, mut stream, peer) = requesting(OK);
@@ -255,7 +322,7 @@ fn the_waker_of_a_read_that_is_over_is_dropped() {
             over(data.as_mut().read_chunk(MOST), completes.then_some(&more))
         };
         if completes {
-            assert_forgotten(&mut case, &wakes);
+            assert_forgotten(&mut case, &wakes, || {});
         }
     }
 }
@@ -278,7 +345,7 @@ fn the_waker_of_a_payload_read_is_dropped_by_the_end_of_the_next_read() {
             more();
             assert!(poll(payload.read_chunk_unpin(MOST)).is_ready());
         }
-        assert_forgotten(&mut case, &wakes);
+        assert_forgotten(&mut case, &wakes, || {});
     }
 }
 
@@ -306,7 +373,7 @@ fn the_waker_of_a_write_that_is_over_is_dropped() {
         } else {
             OK.len() + 1
         };
-        let (mut case, mut stream, _peer) = responding(room);
+        let (mut case, mut stream, peer) = responding(room);
         if written != Written::Headers {
             complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
         }
@@ -320,7 +387,7 @@ fn the_waker_of_a_write_that_is_over_is_dropped() {
             }
             Written::Unmeasured => over(stream.send.write_data(silent(None)), None),
         };
-        assert_forgotten(&mut case, &wakes);
+        assert_forgotten(&mut case, &wakes, || peer.receive.grant_write(1));
     }
 }
 
@@ -372,8 +439,9 @@ fn a_declaration_of_no_semantics_wakes_both_ends_after_a_datagram() {
     receiver
         .declare(DatagramDeclaration::WithoutSemantics)
         .unwrap();
+    // By the connection, and by the stream that it aborted.
     for wakes in [&reading, &writing] {
-        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
     }
     assert!(matches!(
         poll(read),

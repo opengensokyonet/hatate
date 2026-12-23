@@ -257,9 +257,7 @@ impl<S: SharedConnection, R: RequestStreamRole> DataStreamReader<S, R> {
     /// head leaves the stream refusing reads, as a dropped
     /// [`next_frame`](Self::next_frame) does. The reader has no stream after
     /// it, and its reads fail with [`ReadRequestStreamError::Failed`].
-    pub fn take_stream(
-        self: Pin<&mut Self>,
-    ) -> Option<crate::protocol::streams::Released<S::Composition>> {
+    pub fn take_stream(self: Pin<&mut Self>) -> Option<crate::protocol::request_ends::Released<S>> {
         let mut this = self.project();
         this.slot.set(CallSlot::new());
         this.reader.stream.take_stream()

@@ -119,8 +119,8 @@ fn undecided_get_denial_and_arrival_meet_in_either_order() {
             poll(pin!(receiver.receive())),
             Poll::Ready(Err(crate::DatagramUseError::WithoutSemantics { .. }))
         ));
-        assert_eq!(opened.receive.reset_code(), None);
-        assert_eq!(opened.send.stopped(), None);
+        assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+        assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
         drop((sender, receiver));
         assert!(request.receive.is_exclusive());
         assert!(request.send.is_exclusive());
@@ -130,8 +130,6 @@ fn undecided_get_denial_and_arrival_meet_in_either_order() {
             read,
             Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
         ));
-        assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
-        assert_eq!(opened.receive.reset_code(), None);
         let written = poll(pin!(request.send.write_headers(final_response())));
         assert!(matches!(
             written,
@@ -225,17 +223,16 @@ fn undecided_a_detached_datagram_copy_can_deny_before_the_first_response() {
             assert_eq!(settle(&mut shared.borrow_mut()), None);
         }
         drop((sender, receiver));
+        assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+        assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
         assert!(matches!(
             poll(pin!(write.stream.write_headers(final_response()))),
             Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
         ));
-        assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
-        assert_eq!(opened.send.stopped(), None);
         assert!(matches!(
             poll(pin!(read.stream.next_frame::<RequestStreamFrame<_>>())),
             Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
         ));
-        assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
         assert_eq!(opened.receive.read_available(), Vec::<u8>::new());
         assert_eq!(settle(&mut shared.borrow_mut()), None);
     }

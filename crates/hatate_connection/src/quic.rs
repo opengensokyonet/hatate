@@ -27,6 +27,7 @@ use snafu::Snafu;
 use nitori_sync::IsExclusive;
 
 mod shared;
+pub(crate) use shared::SendReport;
 pub use shared::{
     Committed, CommittedEnd, PrefixOptions, RequirePrefix, ResetError, ResetStreamAt, SharedRead,
     SharedWrite, StreamCredit, StreamDirection, WtLayer,

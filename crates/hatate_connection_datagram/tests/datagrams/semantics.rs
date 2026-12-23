@@ -20,7 +20,7 @@ use super::{
 /// Reads `reader` until a read fails, and gives the code of the reset it
 /// failed with: the frames before it may not be read, as the layer drops
 /// what a reset stream had not delivered.
-fn reset_code_after_frames(
+pub(super) fn reset_code_after_frames(
     client: &End<Datagrams>,
     server: &End<Datagrams>,
     reader: &mut RequestStreamReader<Shared<Datagrams>, impl hatate_connection::RequestStreamRole>,
@@ -49,7 +49,7 @@ fn reset_code<E: core::fmt::Debug>(
 }
 
 /// The code of the STOP_SENDING that a write failed with.
-fn stop_code<L: core::fmt::Debug, E: core::fmt::Debug>(
+pub(super) fn stop_code<L: core::fmt::Debug, E: core::fmt::Debug>(
     written: Result<(), WriteRequestStreamError<MemoryWriteError, L, E>>,
 ) -> ErrorCode {
     match written {

@@ -453,7 +453,7 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
         pin::{Pin, pin},
         task::{Context, Poll, Waker},
     };
-    use nitori_call::family_receiver;
+    use nitori_call::{Receiver as _, family_receiver};
     use nitori_io::WriteSegment;
 
     use crate::{

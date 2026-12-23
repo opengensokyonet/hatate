@@ -1,10 +1,12 @@
 //! The in-memory pair of QUIC layers.
+mod interruption;
 mod layer;
 mod locked;
 mod pipe;
 #[cfg(test)]
 mod tests;
 
+pub use interruption::Interruption;
 pub use layer::{
     MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture, memory_layers,
 };

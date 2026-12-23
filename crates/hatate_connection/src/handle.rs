@@ -21,7 +21,7 @@ use crate::{
     },
     request_record::RequestRecord,
     shared::Operate as _,
-    state::DispatchedRequest,
+    state::{AcceptedRequest, KeptRequestEnds},
 };
 
 /// Why a request could not be accepted.
@@ -181,7 +181,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         if self.shared.operate(|driver| driver.role()) != Role::Server {
             return Err(AcceptRequestError::NotServer);
         }
-        let DispatchedRequest { id, frames, send } =
+        let AcceptedRequest { id, frames, send } =
             poll_fn(|cx| self.shared.operate(|driver| driver.poll_request(cx)))
                 .await
                 .map_err(|end| ConnectionEndedError { end })?;
@@ -257,10 +257,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             .shared
             .operate(|driver| driver.request_layer())
             .map_err(to_error)?;
-        let BidirectionalStream {
-            mut receive,
-            mut send,
-        } = match layer.open_bidirectional().await {
+        let BidirectionalStream { receive, send } = match layer.open_bidirectional().await {
             Ok(opened) => crate::exclusive::take_bidirectional(opened)?,
             Err(_) => {
                 // The layer ended: the connection completes soon.
@@ -274,18 +271,22 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         // [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
         let id = send.stream_id();
         // The application takes the stream over with this check.
-        let checked = self.shared.operate(|driver| {
-            let checked = driver.request_layer().map(drop);
-            if checked.is_ok() {
-                driver.request_delivered(id);
+        let taken = self.shared.operate(|driver| {
+            if let Err(error) = driver.request_layer() {
+                return Err((error, receive, send));
             }
-            checked
+            let (receive, send, ends) = KeptRequestEnds::share(receive, send);
+            driver.request_delivered(id, ends);
+            Ok((receive, send))
         });
-        if let Err(error) = checked {
-            receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
-            send.reset(ErrorCode::H3_REQUEST_CANCELLED);
-            return Err(to_error(error));
-        }
+        let (receive, send) = match taken {
+            Ok(taken) => taken,
+            Err((error, mut receive, mut send)) => {
+                receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
+                send.reset(ErrorCode::H3_REQUEST_CANCELLED);
+                return Err(to_error(error));
+            }
+        };
         let slot = RequestRecord::new();
         Ok(BidirectionalStream {
             receive: RequestStreamReader::unread(

@@ -311,7 +311,10 @@ pub use policy::{
     DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate, NameListPolicy,
     ReferenceCandidate, ReferenceKind,
 };
-pub use protocol::{ConnectionComposition, PartKeeps};
+pub use protocol::{
+    ConnectionComposition, PartKeeps,
+    request_ends::{RequestReceiveStream, RequestSendStream},
+};
 pub use qpack_table::EncoderEntryMeta;
 pub use request_reader::{
     BuildHeaders, Data, DataFrames, DataFramesSource, DataPayload, DataStream, DataStreamReader,

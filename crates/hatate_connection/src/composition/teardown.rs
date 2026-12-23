@@ -1,6 +1,7 @@
 //! Tree lifecycle, unwind detection, and clean or panicked teardown of a
 //! [`ConnectionDriver`](super::ConnectionDriver).
 
+use alloc::vec::Vec;
 use core::{
     mem,
     ops::{Deref, DerefMut},
@@ -14,9 +15,9 @@ use super::ConnectionDriver;
 use crate::{
     ConnectionComposition, LayerOf,
     error::ConnectionEnd,
-    protocol::{FindPartKept, PartKeeps, PartListKeeps, TrackRequestStreams},
+    protocol::{FindPartKept, PartKeeps, PartListKeeps, RequestAbort, TrackRequestStreams},
     quic::QuicLayer,
-    state::PeerSummary,
+    state::{KeptRequestEnd, PeerSummary},
     unwinding::Steps,
     wakes::Wakes,
 };
@@ -71,12 +72,30 @@ impl<T: ConnectionComposition> Drop for Released<T> {
 }
 
 /// What the connection keeps of that until the operation is over: dropping it
-/// closes the layer, drops the tree that ended, and wakes the tasks that wait,
-/// in this order. The parts keep theirs themselves.
+/// closes the layer, drops the tree that ended, lets go of the ends of requests,
+/// and wakes the tasks that wait, in this order. The parts keep theirs themselves.
 pub(super) struct Kept<T: ConnectionComposition> {
     layer: Option<Closed<LayerOf<T::Choices>>>,
     tree: Option<Driver<T::Driver>>,
+    /// The ends of requests to let go of, or to abort.
+    ends: Vec<EndLater<T>>,
     pub(super) wakes: Wakes,
+}
+
+/// An end of a request that the connection kept a share of. Dropping this
+/// aborts the end with the code, if there is one, and drops the share: the
+/// layer may wake tasks that wait on the stream, there and then.
+struct EndLater<T: ConnectionComposition> {
+    end: KeptRequestEnd<T>,
+    code: Option<ErrorCode>,
+}
+
+impl<T: ConnectionComposition> Drop for EndLater<T> {
+    fn drop(&mut self) {
+        if let Some(code) = self.code {
+            self.end.abort(code);
+        }
+    }
 }
 
 type PartsLater<T> = <<T as ConnectionComposition>::Protocol as TrackRequestStreams<T>>::Later;
@@ -103,6 +122,9 @@ impl<T: ConnectionComposition> Drop for Kept<T> {
         if let Some(tree) = self.tree.take() {
             steps.run(|| drop(tree));
         }
+        for end in mem::take(&mut self.ends) {
+            steps.run(|| drop(end));
+        }
         let wakes = mem::take(&mut self.wakes);
         steps.run(|| drop(wakes));
         steps.finish();
@@ -114,8 +136,23 @@ impl<T: ConnectionComposition> Kept<T> {
         Self {
             layer: None,
             tree: None,
+            ends: Vec::new(),
             wakes,
         }
+    }
+
+    /// Drops the connection's share of an end.
+    pub(super) fn let_go(&mut self, end: Option<KeptRequestEnd<T>>) {
+        self.ends
+            .extend(end.map(|end| EndLater { end, code: None }));
+    }
+
+    /// Aborts an end, and drops the connection's share of it.
+    pub(super) fn abort(&mut self, end: KeptRequestEnd<T>, reason: RequestAbort) {
+        self.ends.push(EndLater {
+            end,
+            code: Some(reason.code()),
+        });
     }
 
     /// What was put here so far.
@@ -125,6 +162,7 @@ impl<T: ConnectionComposition> Kept<T> {
         Self {
             layer: self.layer.take(),
             tree: self.tree.take(),
+            ends: mem::take(&mut self.ends),
             wakes,
         }
     }

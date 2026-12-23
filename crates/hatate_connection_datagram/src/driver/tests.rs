@@ -1,6 +1,6 @@
 //! The driver part in a connection: the settings it sends, the datagrams its
-//! call receives and keeps for the request streams, and the aborts the
-//! readers and writers carry out.
+//! call receives and keeps for the request streams, and the aborts that
+//! the connection carries out and the readers and writers report.
 use alloc::{rc::Rc, vec, vec::Vec};
 use core::{
     cell::RefCell,
@@ -299,21 +299,19 @@ fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
         .unwrap()
         .declare(DatagramDeclaration::WithoutSemantics)
         .unwrap();
+    assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+    assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     let written = poll(pin!(writer.write_headers(final_response())));
     assert!(matches!(
         written,
         Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
     ));
-    assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.receive.read_available(), Vec::<u8>::new());
-    // The reader carries the abort out at its next read.
-    assert_eq!(opened.send.stopped(), None);
     let read = poll(pin!(reader.next_frame::<RequestStreamFrame<_>>()));
     assert!(matches!(
         read,
         Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
     ));
-    assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     // The writer writes no more, and is not reset again.
     assert!(matches!(
         writer.finish(),
@@ -327,7 +325,7 @@ fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
 }
 
 #[test]
-fn a_datagram_after_the_final_response_aborts_at_the_next_operation() {
+fn a_datagram_after_the_final_response_aborts_at_once() {
     let (client, shared) = server(Config::default());
     let opened = open_request(&client);
     assert_eq!(settle(&mut shared.borrow_mut()), None);
@@ -350,7 +348,8 @@ fn a_datagram_after_the_final_response_aborts_at_the_next_operation() {
         .unwrap();
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
-    assert_eq!(opened.receive.reset_code(), None);
+    assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+    assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     let written = poll(pin!(
         writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body")))
     ));
@@ -358,7 +357,6 @@ fn a_datagram_after_the_final_response_aborts_at_the_next_operation() {
         written,
         Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
     ));
-    assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
 }
 
 #[test]
@@ -422,21 +420,21 @@ fn a_client_declaring_no_semantics_after_an_informational_response_aborts_both_e
     assert!(matches!(read, Poll::Ready(Ok(Some(_)))));
     assert_eq!(opened.send.stopped(), None);
 
-    // The declaration finds the early datagram. Each stream end handles
-    // its own notification at the next operation.
+    // The declaration finds the early datagram, and aborts both ends. The
+    // next operation of each says why.
     reader
         .datagram_receiver()
         .unwrap()
         .declare(DatagramDeclaration::WithoutSemantics)
         .unwrap();
+    assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
+    assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     opened.send.write(&status_frame(25));
     let read = poll(pin!(reader.next_frame::<RequestStreamFrame<_>>()));
     assert!(matches!(
         read,
         Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
     ));
-    assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
-    assert_eq!(opened.receive.reset_code(), None);
     let written = poll(pin!(
         writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body")))
     ));
@@ -444,12 +442,11 @@ fn a_client_declaring_no_semantics_after_an_informational_response_aborts_both_e
         written,
         Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
     ));
-    assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
 }
 
 /// A server whose request stream 0 was accepted and answered without
-/// datagram semantics, and then had a datagram: an abort waits for the
-/// reader and the writer to carry it out.
+/// datagram semantics, and then had a datagram: it was aborted, which the
+/// reader and the writer have not reported.
 fn aborted_after_the_response() -> (
     MemoryLayer,
     Shared,
@@ -479,13 +476,13 @@ fn aborted_after_the_response() -> (
         .unwrap();
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
-    assert_eq!(opened.receive.reset_code(), None);
-    assert_eq!(opened.send.stopped(), None);
+    assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+    assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     (client, shared, opened, reader, writer)
 }
 
 #[test]
-fn a_reader_and_a_writer_dropped_with_an_abort_to_carry_out_use_h3_datagram_error() {
+fn a_reader_and_a_writer_dropped_after_an_abort_leave_its_code() {
     let (_client, shared, opened, reader, writer) = aborted_after_the_response();
     drop(writer);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
@@ -495,7 +492,7 @@ fn a_reader_and_a_writer_dropped_with_an_abort_to_carry_out_use_h3_datagram_erro
 }
 
 #[test]
-fn reset_and_stop_sending_carry_an_abort_out_with_h3_datagram_error() {
+fn reset_and_stop_sending_after_an_abort_leave_its_code() {
     let (_client, shared, opened, mut reader, writer) = aborted_after_the_response();
     writer.reset(hatate_wire::error_code::ErrorCode::H3_REQUEST_REJECTED);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
@@ -506,7 +503,7 @@ fn reset_and_stop_sending_carry_an_abort_out_with_h3_datagram_error() {
 }
 
 #[test]
-fn giving_the_streams_up_carries_an_abort_out_with_h3_datagram_error() {
+fn giving_the_streams_up_after_an_abort_leaves_its_code() {
     let (_client, _shared, opened, reader, writer) = aborted_after_the_response();
     let _send = writer.into_send_stream();
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));

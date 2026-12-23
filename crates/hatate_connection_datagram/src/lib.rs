@@ -164,9 +164,12 @@
 //! A datagram for a request without semantics causes a request abort
 //! ([RFC 9297 §2]). If a datagram arrived earlier, the declaration
 //! triggers that abort. Otherwise the first datagram to arrive while
-//! the receiving side is open triggers it. The reader and writer carry
-//! out the abort separately with H3_DATAGRAM_ERROR at their next
-//! operation or on release. A read or write reports
+//! the receiving side is open triggers it. The connection then resets and
+//! stops the directions that are open with H3_DATAGRAM_ERROR, whether the
+//! application uses their ends, only holds them, or took them out of the
+//! reader and the writer. For that it shares the ends of the streams, which
+//! the QUIC layer has to support
+//! ([`IntoShared`](nitori_sync::IntoShared)). A read or write reports
 //! [`ReadRequestStreamError::DatagramWithoutSemantics`](hatate_connection::ReadRequestStreamError::DatagramWithoutSemantics)
 //! or [`WriteRequestStreamError::DatagramWithoutSemantics`](hatate_connection::WriteRequestStreamError::DatagramWithoutSemantics).
 //! A DATA payload already lent to the application checks for the abort
@@ -419,6 +422,9 @@ impl PartStart for Part {
     type Local = Config;
     type SettingsLocal = Option<H3Datagram>;
     type DriverArgs = DatagramDriverArgs;
+    /// A datagram for a request without semantics aborts the request, whether
+    /// or not the application uses its ends just then.
+    type RequestEnds = hatate_connection::protocol::request_ends::AbortableRequestEnds;
     fn local_slots(
         h3_datagram: Option<H3Datagram>,
         _role: Role,

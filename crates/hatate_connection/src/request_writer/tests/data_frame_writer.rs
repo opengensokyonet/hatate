@@ -9,7 +9,7 @@ use core::{
 };
 
 use bytes::Buf;
-use nitori_call::family_receiver;
+use nitori_call::{Receiver as _, family_receiver};
 use nitori_io::{WriteSegment, adapters::UnitWriteBuffer, prelude::*};
 
 use super::*;

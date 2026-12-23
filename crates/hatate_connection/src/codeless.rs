@@ -182,6 +182,25 @@ impl<S: ReceiveStream, P: Position> StoppedOnDrop<S, P> {
         }
     }
 
+    /// The same end over what `map` makes of the stream.
+    pub(crate) fn map_stream<T: ReceiveStream>(
+        mut self,
+        map: impl FnOnce(S) -> T,
+    ) -> StoppedOnDrop<T, P> {
+        StoppedOnDrop {
+            stream: self
+                .stream
+                .take()
+                .map(
+                    |CodelessReceiveStream { stream, position }| CodelessReceiveStream {
+                        stream: map(stream),
+                        position,
+                    },
+                ),
+            on_drop: self.on_drop.take(),
+        }
+    }
+
     /// The next octet's offset from the start of the stream, if tracked.
     pub(crate) fn position(&self) -> Option<u64> {
         self.stream.as_ref()?.position.offset()

@@ -411,7 +411,3 @@ impl<T: ConnectionComposition> Delivery<T> {
 }
 
 pub type Arrival<T, C> = StreamsOf<Tail<T>, Wires<T>, C, Layer<T>>;
-
-/// A released receive stream keeps the entire frame table of its connection.
-pub type Released<T> =
-    crate::ReleasedReceiveStream<<Layer<T> as QuicLayer>::ReceiveStream, Wires<T>>;

@@ -258,7 +258,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         tracked.semantics = Semantics::Without(notice);
         if received {
             self.unclaimed.extract(stream, |_, _| {});
-            tracked.abort(&mut self.wakes);
+            tracked.abort(stream, &mut self.aborts, &mut self.wakes);
         } else {
             // Receivers are finished, but an arriving datagram must
             // still be judged while the request stream is open.

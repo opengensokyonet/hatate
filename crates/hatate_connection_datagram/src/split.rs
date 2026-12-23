@@ -8,7 +8,7 @@ use hatate_connection::{
     RequestStreamRole, RequestStreamWriter, SharedConnection, WriteRequestStreamError,
     frame::{IntoHeaders, WriteFrame},
     protocol::{ReadRequest, Selected, SendRequest, StreamSide},
-    quic::{Metadata, QuicLayer, ReceiveError, SendError, StreamId},
+    quic::{Metadata, ReceiveError, SendError, StreamId},
 };
 use nitori_driver::nitori_hetero::list_pat;
 use snafu::Snafu;
@@ -183,9 +183,7 @@ impl<S: DatagramConnection, R: RequestStreamRole> SplitStream<RequestStreamReade
     }
 
     /// Releases the receiving end as [`RequestStreamReader::into_stream`] does.
-    pub fn into_stream(
-        self,
-    ) -> Option<hatate_connection::protocol::streams::Released<S::Composition>> {
+    pub fn into_stream(self) -> Option<hatate_connection::protocol::request_ends::Released<S>> {
         self.end.into_stream()
     }
 }
@@ -287,7 +285,7 @@ impl<S: DatagramConnection, R: RequestStreamRole> SplitStream<RequestStreamWrite
     }
 
     /// Releases the sending end as [`RequestStreamWriter::into_send_stream`] does.
-    pub fn into_send_stream(self) -> <LayerOf<S::Choices> as QuicLayer>::SendStream {
+    pub fn into_send_stream(self) -> hatate_connection::protocol::request_ends::ReleasedSend<S> {
         self.end.into_send_stream()
     }
 }

@@ -26,8 +26,8 @@ use sakuya_var_int::{VarInt, VarIntField};
 use super::{MessageWriter, RequestStreamWriter, WriteRequestStreamError};
 use crate::{
     LayerOf, SharedConnection,
-    message::SendFailure,
-    quic::{QuicLayer, SendError},
+    message::{Interrupted as _, SendFailure, SendFamily},
+    quic::SendError,
     waiting::Waiting,
 };
 
@@ -38,10 +38,6 @@ type SendErrorOf<S> = SendError<LayerOf<<S as SharedConnection>::Choices>>;
 /// The failure of writing a DATA frame through a [`DataFrameWriter`] of the
 /// connection `S`, and of flushing it.
 type DataFrameError<S> = WriteRequestStreamError<SendErrorOf<S>>;
-
-/// The receiver family of the sending end of the layer of the connection `S`.
-type SendFamily<S> =
-    <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::SendStream as Receiver>::Family;
 
 impl<S: SharedConnection, R: crate::RequestStreamRole> RequestStreamWriter<S, R> {
     /// The sink that writes each payload lent to it as one DATA frame,
@@ -321,7 +317,7 @@ impl<S: SharedConnection> MessageWriter<S> {
                 if frame.head_written == 0 {
                     self.send.complete();
                 }
-                SendFailure::Stream(source).into_error(self.connection.shared())
+                self.failed(SendFailure::Stream(source))
             }
         }))
     }

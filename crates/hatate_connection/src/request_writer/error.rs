@@ -213,19 +213,17 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     },
 }
 
-impl<W, L, E> WriteRequestStreamError<W, L, E> {
-    pub(super) fn aborted(reason: crate::protocol::RequestAbort) -> Self {
+impl<W, L, E> Interrupted for WriteRequestStreamError<W, L, E> {
+    fn interrupted() -> Self {
+        Self::Interrupted
+    }
+
+    fn aborted(reason: crate::protocol::RequestAbort) -> Self {
         match reason {
             crate::protocol::RequestAbort::DatagramWithoutSemantics => {
                 Self::DatagramWithoutSemantics
             }
         }
-    }
-}
-
-impl<W, L, E> Interrupted for WriteRequestStreamError<W, L, E> {
-    fn interrupted() -> Self {
-        Self::Interrupted
     }
 }
 
@@ -273,18 +271,16 @@ pub enum FinishRequestStreamError<W> {
     DatagramWithoutSemantics,
 }
 
-impl<W> FinishRequestStreamError<W> {
-    pub(super) fn aborted(reason: crate::protocol::RequestAbort) -> Self {
+impl<W> Interrupted for FinishRequestStreamError<W> {
+    fn interrupted() -> Self {
+        Self::Interrupted
+    }
+
+    fn aborted(reason: crate::protocol::RequestAbort) -> Self {
         match reason {
             crate::protocol::RequestAbort::DatagramWithoutSemantics => {
                 Self::DatagramWithoutSemantics
             }
         }
-    }
-}
-
-impl<W> Interrupted for FinishRequestStreamError<W> {
-    fn interrupted() -> Self {
-        Self::Interrupted
     }
 }

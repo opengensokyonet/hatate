@@ -3,7 +3,7 @@
 //! layer closing cannot mask a late STOP_SENDING or RESET_STREAM.
 use std::{
     cell::RefCell,
-    pin::pin,
+    pin::{Pin, pin},
     rc::Rc,
     task::{Context, Poll, Waker},
 };
@@ -146,25 +146,23 @@ impl Case {
             .declare(DatagramDeclaration::WithoutSemantics)
             .unwrap();
         let signals = || (peer.send.stopped(), peer.receive.reset_code());
-        assert_eq!(signals(), (None, None));
-        let expected = match first {
-            First::Neither => (None, None),
+        let aborted = (Some(H3_DATAGRAM_ERROR), Some(H3_DATAGRAM_ERROR));
+        assert_eq!(signals(), aborted);
+        match first {
+            First::Neither => {}
             First::Read => {
                 assert!(matches!(
                     poll(stream.receive.next_frame::<RequestStreamFrame<_>>()),
                     Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
                 ));
-                (Some(H3_DATAGRAM_ERROR), None)
             }
             First::Write => {
                 assert!(matches!(
                     poll(stream.send.write_data(*b"x")),
                     Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
                 ));
-                (None, Some(H3_DATAGRAM_ERROR))
             }
-        };
-        assert_eq!(signals(), expected);
+        }
 
         let handle = ConnectionHandle::new(self.shared);
         let cause = match end {
@@ -184,7 +182,7 @@ impl Case {
             }
         };
         assert_eq!(handle.end(), Some(cause.clone()));
-        assert_eq!(signals(), expected);
+        assert_eq!(signals(), aborted);
         if !matches!(first, First::Read) {
             assert!(matches!(
                 poll(stream.receive.next_frame::<RequestStreamFrame<_>>()),
@@ -199,7 +197,7 @@ impl Case {
                     if source.end == cause
             ));
         }
-        assert_eq!(signals(), expected);
+        assert_eq!(signals(), aborted);
     }
 }
 
@@ -218,7 +216,7 @@ where
 }
 
 #[test]
-fn teardown_cancels_pending_aborts_on_accepted_and_opened_requests() {
+fn an_end_that_did_not_report_its_abort_reports_the_end_of_the_connection() {
     for end in [End::Close, End::DriverDropped] {
         for first in [First::Neither, First::Read, First::Write] {
             let mut server = Case::new(Role::Server);
@@ -246,7 +244,7 @@ fn teardown_cancels_pending_aborts_on_accepted_and_opened_requests() {
 }
 
 #[test]
-fn each_end_applies_its_pending_abort_on_release() {
+fn a_release_after_an_abort_leaves_its_code() {
     let mut client = Case::new(Role::Client);
     let (mut stream, peer) = client.open(client.shared.clone());
     let receiver = stream.receive.datagram_receiver().unwrap();
@@ -256,15 +254,17 @@ fn each_end_applies_its_pending_abort_on_release() {
     receiver
         .declare(DatagramDeclaration::WithoutSemantics)
         .unwrap();
-    assert_eq!(peer.send.stopped(), None);
-    assert_eq!(peer.receive.reset_code(), None);
-    drop(stream.receive);
     assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
-    assert_eq!(peer.receive.reset_code(), None);
-    drop(stream.send);
+    assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+    drop(stream);
+    assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
 }
 
+#[path = "abort_order/amid.rs"]
+mod amid;
+#[path = "abort_order/handles.rs"]
+mod handles;
 #[path = "abort_order/let_go.rs"]
 mod let_go;
 #[path = "abort_order/waiting.rs"]

@@ -7,6 +7,8 @@
 //! it puts in SETTINGS and takes the parameters the host gives it.
 
 #[doc(hidden)]
+pub mod request_ends;
+#[doc(hidden)]
 pub mod streams;
 use crate::{
     ConnectionChoices, ConnectionDriver, Http, quic::StreamId, shared::Operate as _, wakes::Wakes,
@@ -41,6 +43,11 @@ pub trait ConnectionComposition: Sized + 'static {
         + PartListStart<
             Wires: SettingsOf<Settings: WireSettings<Setting: 'static, Slots: Unpin + 'static>>
                        + 'static,
+        > + request_ends::PartListRequestEnds<
+            Ends: request_ends::RequestEnds<
+                crate::LayerOf<Self::Choices>,
+                crate::StreamShareOf<Self::Choices>,
+            >,
         > + TrackRequestStreams<Self>
         + PartListKeeps<Self>
         + 'static;
@@ -125,6 +132,15 @@ pub trait PartStart {
     /// The arguments of the driver part this part brings, taken from
     /// [`Local`](Self::Local): `()` by default, for a part without one.
     type DriverArgs = ();
+    /// The ends of request streams this part needs: those of the QUIC layer by
+    /// default, or [`AbortableRequestEnds`](request_ends::AbortableRequestEnds)
+    /// for a part that aborts requests
+    /// ([`ConnectionDriver::abort_request_end`]), whose layer shares them.
+    /// Such a part sets [`TrackRequestStreams::TRACKS`]: without it the
+    /// connection does not learn when the application is done with an end,
+    /// and keeps nothing.
+    #[doc(hidden)]
+    type RequestEnds: request_ends::JoinRequestEnds = request_ends::ExclusiveRequestEnds;
     /// The slots of the setting types of [`Wire`](Self::Wire) for an endpoint
     /// in `role`: a `None` slot is left out of SETTINGS.
     fn local_slots(

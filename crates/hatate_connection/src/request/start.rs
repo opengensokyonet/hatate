@@ -6,7 +6,7 @@ use crate::{
     protocol::streams::{Arrival, Interrupted, RequestType, SplitHttp, Tail, Wires},
     quic::{Metadata, QuicLayer},
     request_reader::stop_on_drop,
-    state::{Layer, PositionOf, RequestFrames},
+    state::{DispatchedFrames, Layer, PositionOf},
 };
 use hatate_wire::{
     Role,
@@ -55,7 +55,7 @@ impl<T: ConnectionComposition> Refusal<T> {
     reason = "the caller dispatches the result immediately, boxing would allocate per HTTP request"
 )]
 pub(super) enum Start<T: ConnectionComposition> {
-    Request(RequestFrames<T>),
+    Request(DispatchedFrames<T>),
     Client(Arrival<T, ClientInitiatedBidirectional>),
     Server(Arrival<T, ServerInitiatedBidirectional>),
 }

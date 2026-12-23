@@ -22,8 +22,8 @@ use nitori_io::{ChunkSegment, Read, ReadChunk, ReadSegment, Skip, Write, WriteSe
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
-use super::locked::Locked;
 pub(super) use super::locked::lock;
+use super::{interruption::operation_begins, locked::Locked};
 use crate::quic::{
     AbortReading, FinishSending, PeerResetCode, PeerStopCode, ResetReceived, ResetStream,
     ResetStreamAt, StopSending, StreamId, StreamIdentity,
@@ -99,8 +99,9 @@ pub(super) struct Pipe {
     pub(super) layer_closed: bool,
     acknowledged: bool,
     observations: usize,
-    // Observe the lifetime of sending handles without holding one open.
+    // Observe the lifetime of the handles without holding one open.
     senders: alloc::sync::Weak<()>,
+    receivers: alloc::sync::Weak<()>,
     wake_during_poll: bool,
     observer: Option<Waker>,
     /// The tasks to wake once the pipe is not locked.
@@ -404,10 +405,12 @@ pub struct MemoryReceiveStream {
 
 impl MemoryReceiveStream {
     pub(super) fn new(id: StreamId, pipe: SharedPipe) -> Self {
+        let owners = Arc::new(());
+        lock(&pipe).receivers = Arc::downgrade(&owners);
         Self {
             id,
             pipe,
-            copy: Copied::new(Arc::new(())),
+            copy: Copied::new(owners),
         }
     }
 }
@@ -467,6 +470,7 @@ impl Read for MemoryReceiveStream {
         Self: 'visit,
     {
         let this = host.get_pin_mut().get_mut();
+        operation_begins();
         let mut pipe = lock(&this.pipe);
         if let Some(error) = pipe.read_failure() {
             return Poll::Ready(Err(error));
@@ -501,6 +505,7 @@ impl ReadChunk for MemoryReceiveStream {
         Self: 'visit,
     {
         let this = host.get_pin_mut().get_mut();
+        operation_begins();
         let mut pipe = lock(&this.pipe);
         if let Some(error) = pipe.read_failure() {
             return Poll::Ready(Err(error));
@@ -533,6 +538,7 @@ impl Skip for MemoryReceiveStream {
         Self: 'visit,
     {
         let this = host.get_pin_mut().get_mut();
+        operation_begins();
         let mut pipe = lock(&this.pipe);
         if let Some(error) = pipe.read_failure() {
             return Poll::Ready(Err(error));
@@ -739,6 +745,7 @@ impl Write<()> for MemorySendStream {
         if count == 0 {
             return Poll::Ready(Ok(None));
         }
+        operation_begins();
         let mut pipe = lock(&this.pipe);
         pipe.writable()?;
         let Some(count) = pipe.write_allowance(&this.copy, cx, count) else {
@@ -903,6 +910,12 @@ impl MemoryReceiveStream {
 }
 
 impl MemorySendStream {
+    /// Number of surviving handles on the opposite receiving end of this
+    /// direction.
+    pub fn receiving_handles(&self) -> usize {
+        lock(&self.pipe).receivers.strong_count()
+    }
+
     /// A loan for the test adapter. The lock protects only this direction.
     pub fn poll_test_loan<T, A, F>(
         &mut self,

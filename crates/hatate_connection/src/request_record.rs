@@ -144,9 +144,11 @@ struct Shared {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RequestRecord(Arc<Shared>);
 
-/// A protocol part can notify either end of this request that it must
-/// stop on its next operation. This grants no access to the stream, and does
-/// not wake an operation that waits: the part does, with the waker that
+/// A protocol part can notify either end of this request that it was
+/// aborted, which the next operation of the reader or the writer reports. This
+/// grants no access to the stream: the part has the connection abort it
+/// ([`ConnectionDriver::abort_request_end`]). Nor does it wake an operation
+/// that waits: the part does, with the waker that
 /// [`TrackRequestStreams::waits`](crate::protocol::TrackRequestStreams::waits)
 /// gave it.
 /// Dropping a handle cannot withdraw an abort left by another part.

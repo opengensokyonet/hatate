@@ -14,7 +14,7 @@ mod memory;
 
 pub use head::{HeadersFailure, HeadersOutcome, decode_headers, encode_headers};
 pub use memory::{
-    MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture, MemoryPrefixError,
-    MemoryReadError, MemoryReceiveStream, MemoryResetError, MemorySendStream, MemoryWriteError,
-    memory_layers,
+    Interruption, MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture,
+    MemoryPrefixError, MemoryReadError, MemoryReceiveStream, MemoryResetError, MemorySendStream,
+    MemoryWriteError, memory_layers,
 };

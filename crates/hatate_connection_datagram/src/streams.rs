@@ -80,6 +80,8 @@ pub struct StreamDatagrams<Y: DatagramLayer> {
     /// A sender submits a datagram through this layer while it still
     /// holds the connection operation that checked its sending side.
     layer: Y,
+    /// The sides of requests to abort once nothing borrows the connection.
+    aborts: Vec<(StreamId, StreamSide)>,
     wakes: Wakes,
 }
 
@@ -325,9 +327,15 @@ impl<D> TrackedStream<D> {
     }
 
     /// Aborts the stream, for a datagram without semantics: the datagrams
-    /// that came are dropped, and the reader and writer that still use their
-    /// sides carry the abort out, those that wait as soon as they are woken.
-    fn abort(&mut self, wakes: &mut Wakes) {
+    /// that came are dropped, and the connection aborts the sides that are
+    /// open, noted in `aborts`, once nothing borrows it. The reader and the writer
+    /// that hold them find why in the record of the request.
+    fn abort(
+        &mut self,
+        stream: StreamId,
+        aborts: &mut Vec<(StreamId, StreamSide)>,
+        wakes: &mut Wakes,
+    ) {
         self.queue.clear();
         let Semantics::Without(signal) = &self.semantics else {
             unreachable!("only a request without semantics can receive this abort")
@@ -339,6 +347,8 @@ impl<D> TrackedStream<D> {
             if *state == Side::Open {
                 *state = Side::Closed;
                 signal.abort(side, RequestAbort::DatagramWithoutSemantics);
+                aborts.push((stream, side));
+                wakes.note_later();
                 if let Some(waker) = self.ends.end_mut(side).take() {
                     wakes.wake(waker);
                 }
@@ -375,6 +385,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             lost_before_accept: BTreeSet::new(),
             bounds,
             layer,
+            aborts: Vec::new(),
             wakes,
         }
     }
@@ -399,6 +410,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         &mut self,
         datagram: Y::ReceivedDatagram,
         admit: impl Fn(StreamId) -> Admission,
+        reading_ended: impl Fn(StreamId) -> bool,
     ) -> Result<(), ReadDatagramError> {
         let datagram = read_datagram(datagram)?;
         if !self.bounds.sent_h3_datagram {
@@ -419,6 +431,10 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             //
             // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
             // [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+            if tracked.receive == Side::Open && reading_ended(stream) {
+                // The application read the stream to its end itself.
+                tracked.close(StreamSide::Receive, &mut self.wakes);
+            }
             if tracked.receive != Side::Open {
                 return Ok(());
             }
@@ -430,7 +446,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
                     }
                 }
                 Semantics::Without(_) => {
-                    tracked.abort(&mut self.wakes);
+                    tracked.abort(stream, &mut self.aborts, &mut self.wakes);
                     return Ok(());
                 }
                 Semantics::Declared { .. } => {
@@ -465,6 +481,11 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             },
         );
         Ok(())
+    }
+
+    /// The sides of requests to abort, noted since this was asked last.
+    pub(crate) fn take_aborts(&mut self) -> Vec<(StreamId, StreamSide)> {
+        core::mem::take(&mut self.aborts)
     }
 
     pub(crate) fn release_unclaimed(&mut self, stream: StreamId) {

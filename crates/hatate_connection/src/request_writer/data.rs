@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{
     Data, LayerOf, SharedConnection,
-    message::SendFailure,
-    quic::{QuicLayer, SendError},
+    message::{Interrupted as _, SendFailure, SendFamily},
+    quic::SendError,
     waiting::Waiting,
 };
 use core::{
@@ -22,9 +22,6 @@ use nitori_call::{
 };
 use nitori_codec::{EncodeInto, Widen, host::EncodeOperation};
 use nitori_io::{AtEnd, ExactLen};
-
-type SendFamily<S> =
-    <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::SendStream as Receiver>::Family;
 
 pub(super) trait WithWriter<S: SharedConnection> {
     fn with_writer<T>(&mut self, apply: impl FnOnce(&mut MessageWriter<S>) -> T) -> T;
@@ -170,16 +167,18 @@ where
                             // The stream cannot be written any more.
                             writer.send.complete();
                         }
-                        Err(failure.into_error::<_, WriteRequestStreamError<_, _, E>>(
-                            writer.connection.shared(),
-                        ))
+                        Err(writer.failed::<WriteRequestStreamError<_, _, E>>(failure))
                     }
-                    Err(EncodeFrameError::ShortPayload { source }) => {
-                        Err(WriteRequestStreamError::PayloadLength { source })
-                    }
-                    Err(EncodeFrameError::Payload { source }) => {
-                        Err(WriteRequestStreamError::Payload { source })
-                    }
+                    // An abort that came since the write looked for one
+                    // fails the payload as well.
+                    Err(EncodeFrameError::ShortPayload { source }) => Err(writer.aborted().map_or(
+                        WriteRequestStreamError::PayloadLength { source },
+                        WriteRequestStreamError::aborted,
+                    )),
+                    Err(EncodeFrameError::Payload { source }) => Err(writer.aborted().map_or(
+                        WriteRequestStreamError::Payload { source },
+                        WriteRequestStreamError::aborted,
+                    )),
                 },
             )
         })

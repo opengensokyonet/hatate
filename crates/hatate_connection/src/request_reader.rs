@@ -68,10 +68,13 @@ use crate::{
     error::StreamReadError,
     head::MalformedMessageError,
     message::{CancelOnDrop, connection_ended},
-    protocol::{ReadRequest, Selected, StreamSide},
-    quic::{QuicLayer, ReceiveError, StreamId},
+    protocol::{
+        ReadRequest, Selected, StreamSide,
+        request_ends::{Released, hand_receive},
+    },
+    quic::{ReceiveError, StreamId},
     request_record::RequestRecord,
-    state::RequestFrames,
+    state::{RequestFrames, RequestReceiveEnd},
 };
 use content::{Content, request_content, response_content};
 use fault::{Breach, Fault, StreamFault};
@@ -188,8 +191,8 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// peer's QPACK encoder that the stream is no longer read ([RFC 9204
 /// §4.4.2]). [`stop_sending`](Self::stop_sending) does it with the code the
 /// application chooses. A stream that a protocol part aborted for an HTTP
-/// datagram, and whose reader has not carried the abort out, is stopped with
-/// H3_DATAGRAM_ERROR instead, by both ([RFC 9297 §2]).
+/// datagram was stopped with H3_DATAGRAM_ERROR already, and neither changes
+/// that ([RFC 9297 §2]).
 ///
 /// # Cancellation
 ///
@@ -293,7 +296,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
         shared: S,
         id: StreamId,
         _role: R,
-        receive: <LayerOf<S::Choices> as QuicLayer>::ReceiveStream,
+        receive: RequestReceiveEnd<S::Composition>,
         request: RequestRecord,
     ) -> Self {
         let io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), stop_on_drop(R::ROLE));
@@ -446,6 +449,10 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// told that this endpoint no longer reads the stream, and so is not the
     /// one to acknowledge what comes on it. The peer is not stopped.
     ///
+    /// The stream is the one of the QUIC layer, or a
+    /// [`RequestReceiveStream`](crate::RequestReceiveStream) when the
+    /// composition has a part that aborts requests, such as HTTP Datagrams.
+    ///
     /// It is `None` when the reader has no stream any more: it was stopped,
     /// or it failed, or the stream ended. It is `None` as well when a read of
     /// the first frame was dropped in the middle of its head: the stream is
@@ -456,7 +463,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// with H3_DATAGRAM_ERROR ([RFC 9297 §2]), and `None`.
     ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-    pub fn into_stream(mut self) -> Option<crate::protocol::streams::Released<S::Composition>> {
+    pub fn into_stream(mut self) -> Option<Released<S>> {
         self.stream.take_stream()
     }
 }
@@ -475,7 +482,7 @@ impl<S: SharedConnection> MessageReader<S> {
     /// Gives the receiving end of the stream up, as
     /// [`RequestStreamReader::into_stream`] does, and keeps the reader, which
     /// has no stream after it.
-    fn take_stream(&mut self) -> Option<crate::protocol::streams::Released<S::Composition>> {
+    fn take_stream(&mut self) -> Option<Released<S>> {
         // An abort, or the end of the stream, during a DATA loan leaves the
         // stream in place.
         if self.stage == Stage::Failed {
@@ -484,20 +491,26 @@ impl<S: SharedConnection> MessageReader<S> {
         if self.aborted().is_some() {
             return None;
         }
-        self.cancellation.cancel_now();
         match core::mem::replace(&mut self.input, Input::Gone) {
-            Input::Unread(io) if io.check().is_err() => None,
-            Input::Unread(io) => Some(ReleasedReceiveStream::Unread(io.into_inner().into_stream())),
+            Input::Unread(io) if io.check().is_ok() => {
+                let side = self.cancellation.hand_over();
+                let stream = hand_receive::<S>(io.into_inner().into_stream(), side);
+                Some(ReleasedReceiveStream::Unread(stream))
+            }
             Input::First(frames) | Input::Frames(frames) => {
+                let side = self.cancellation.hand_over();
                 let FrameStreamParts { io, state } = frames.into_parts();
                 Some(ReleasedReceiveStream::Frames(FrameStream::from_parts(
                     FrameStreamParts {
-                        io: io.map_io(StoppedOnDrop::into_stream),
+                        io: io.map_io(|io| hand_receive::<S>(io.into_stream(), side)),
                         state,
                     },
                 )))
             }
-            Input::Gone => None,
+            Input::Unread(_) | Input::Gone => {
+                self.cancellation.cancel_now();
+                None
+            }
         }
     }
 
@@ -517,7 +530,11 @@ impl<S: SharedConnection> MessageReader<S> {
     fn read_failed(&mut self, fault: StreamFault<LayerOf<S::Choices>>) -> ReaderError<S> {
         match fault {
             Fault::Breach(breach) => self.fail_connection(breach),
-            Fault::Stream(source) => self.stream_failed(Some(source)),
+            // An abort that came since the read looked for one fails it.
+            Fault::Stream(source) => match self.cancellation.pending_abort(&self.request) {
+                Some(reason) => self.abort(reason),
+                None => self.stream_failed(Some(source)),
+            },
             Fault::Interrupted => self.interrupted(),
             Fault::Failed => self.stream_failed(None),
         }

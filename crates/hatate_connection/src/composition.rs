@@ -43,7 +43,7 @@ use crate::{
         __nitori_CallKind_SendEncoderInstructions, Accept, AcceptRequests, Closer, LocalStreams,
         SendDecoderInstructions, SendEncoderInstructions,
     },
-    state::{Closing, DispatchedRequest, Incoming, LocalSide, PeerSide, Quic},
+    state::{AcceptedRequest, Closing, Incoming, LocalSide, PeerSide, Quic},
     structure::{
         __nitori_HandleRequest_ConnectionHandler, __nitori_HandleRequest_PeerHandler,
         __nitori_HandleRequest_RequestHandler, Connection, ConnectionHandler, ConnectionStart,
@@ -55,6 +55,7 @@ use crate::{
 pub(crate) mod host;
 mod peer;
 mod qpack;
+mod request_ends;
 mod teardown;
 pub(crate) use teardown::Released;
 #[cfg(test)]
@@ -425,22 +426,6 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// the connection to tell the parts only then.
     pub(crate) const TRACKS: bool = <T::Protocol as TrackRequestStreams<T>>::TRACKS;
 
-    /// Tells the protocol parts that the application took over the request
-    /// stream `stream` ([`TrackRequestStreams::delivered`]).
-    pub(crate) fn request_delivered(&mut self, stream: StreamId) {
-        if Self::TRACKS {
-            <T::Protocol as TrackRequestStreams<T>>::delivered(self, stream);
-        }
-    }
-
-    /// Tells the protocol parts that `side` of the request stream `stream`
-    /// closed ([`TrackRequestStreams::side_closed`]).
-    pub(crate) fn request_side_closed(&mut self, stream: StreamId, side: StreamSide) {
-        if Self::TRACKS {
-            <T::Protocol as TrackRequestStreams<T>>::side_closed(self, stream, side);
-        }
-    }
-
     /// Tells the protocol parts that the application no longer holds the
     /// reader or the writer of the request stream `stream`, as `side` names
     /// it ([`TrackRequestStreams::released`]).
@@ -601,12 +586,13 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     pub(crate) fn poll_request(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<DispatchedRequest<T>, ConnectionEnd>> {
+    ) -> Poll<Result<AcceptedRequest<T>, ConnectionEnd>> {
         if let Some(polled) = self.try_enter(|core| core.incoming.poll_next(cx)) {
             return match polled {
                 Poll::Ready(request) => {
                     // The application takes it over now.
-                    self.request_delivered(request.id);
+                    let (request, ends) = request.accept();
+                    self.request_delivered(request.id, ends);
                     Poll::Ready(Ok(request))
                 }
                 Poll::Pending => Poll::Pending,
@@ -692,7 +678,7 @@ pub(crate) enum RequestLayerError {
 impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// The request stream queued first, without waiting, as the application
     /// takes it over.
-    pub(crate) fn take_request(&mut self) -> Option<DispatchedRequest<T>> {
+    pub(crate) fn take_request(&mut self) -> Option<AcceptedRequest<T>> {
         match self.poll_request(&mut Context::from_waker(core::task::Waker::noop())) {
             Poll::Ready(Ok(request)) => Some(request),
             Poll::Ready(Err(_)) | Poll::Pending => None,

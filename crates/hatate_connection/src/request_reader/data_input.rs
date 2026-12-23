@@ -19,13 +19,13 @@ use crate::{
     error::StreamReadError,
     message::CancelOnDrop,
     protocol::RequestAbort,
-    quic::{QuicLayer, ReceiveError},
+    quic::ReceiveError,
     request_record::RequestRecord,
-    state::{PositionOf, RequestIo},
+    state::{PositionOf, RequestIo, RequestReceiveEnd},
 };
 
 pub(super) type Source<S> = Codeless<
-    <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::ReceiveStream as Receiver>::Family,
+    <RequestReceiveEnd<<S as SharedConnection>::Composition> as Receiver>::Family,
     PositionOf<<S as SharedConnection>::Composition>,
 >;
 
@@ -107,7 +107,14 @@ impl<S: SharedConnection> DataInput<'_, S> {
                 self.cancellation
                     .fail_connection(Breach::Truncated.connection_error());
             }
-            Poll::Ready(_) => self.cancellation.payload_read(),
+            Poll::Ready(Ok(_)) => self.cancellation.payload_read(),
+            Poll::Ready(Err(_)) => {
+                self.cancellation.payload_read();
+                // An abort that came since the read looked for one fails it.
+                if let Some(reason) = self.cancellation.pending_abort(self.request) {
+                    return Poll::Ready(Err(self.abort(reason)));
+                }
+            }
             Poll::Pending => {
                 if let Some(reason) = self.cancellation.payload_waits(self.request, cx) {
                     return Poll::Ready(Err(self.abort(reason)));
@@ -137,7 +144,7 @@ impl<S: SharedConnection> Read for DataSource<S> {
         let this = view.get_mut();
         let room = destination.remaining_mut() > 0;
         let polled = <Source<S> as Read>::poll_read(pin!(this.source()?), cx, destination);
-        if room {
+        if room || matches!(polled, Poll::Ready(Err(_))) {
             this.read(cx, polled)
         } else {
             polled.map_err(Into::into)

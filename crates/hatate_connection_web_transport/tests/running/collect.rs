@@ -1,10 +1,11 @@
 //! Collect a single response field, including its original representation.
 use crate::common::{
-    Request, Wt, complete, connect, default_pair, get, poll, request_streams, response,
+    Request, Wt, complete, connect, default_pair, get, poll, request_streams, response, stop_code,
 };
 use bytes::Bytes;
 use hatate_connection::{
     BuildHeaders, PseudoHeaders, ReceivedFieldLine, ReleasedReceiveStream, RequestStreamRole,
+    test_support::MemoryReadError,
 };
 use hatate_connection_datagram::{
     DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _,
@@ -22,7 +23,7 @@ use iku_semantics::{
     status::StatusCode,
 };
 use iku_uri::Authority;
-use nitori_io::calls::ReadToEndHostExt as _;
+use nitori_io::{calls::ReadToEndHostExt as _, prelude::*};
 use std::pin::{Pin, pin};
 
 struct OneLine<const PROTOCOL_ONLY: bool> {
@@ -282,12 +283,19 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
     else {
         panic!("the server already read the CONNECT request")
     };
+    let mut stream = frames.into_io();
+    let mut left = Vec::new();
+    let read = poll(std::pin::pin!(
+        std::pin::Pin::new(&mut stream).read(&mut left)
+    ));
+    assert!(matches!(
+        read,
+        std::task::Poll::Ready(Err(MemoryReadError::Reset {
+            code: ErrorCode::H3_MESSAGE_ERROR
+        }))
+    ));
     assert_eq!(
-        frames.into_io().reset_code(),
-        Some(ErrorCode::H3_MESSAGE_ERROR)
-    );
-    assert_eq!(
-        request.server.send.into_send_stream().stopped(),
+        stop_code(&mut request.server.send.into_send_stream()),
         Some(ErrorCode::H3_MESSAGE_ERROR)
     );
 }

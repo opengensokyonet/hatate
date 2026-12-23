@@ -37,7 +37,7 @@ use hatate_wire::{
     error_code::ErrorCode,
     frame::codec::length_check::{FramePayloadSink, PayloadWriteLimit},
 };
-use nitori_call::{IntoReceiverAccess, ProvideAccess, Receiver, ReceiverAccess, ReceiverSlot};
+use nitori_call::{IntoReceiverAccess, ProvideAccess, ReceiverAccess, ReceiverSlot};
 use nitori_codec::{EncodeInto, Widen};
 use nitori_io::{AtEnd, ExactLen, calls::WriteAllError};
 use sakuya_var_int::stream::WriteVarIntError;
@@ -49,9 +49,13 @@ pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequ
 
 use crate::{
     ConnectionHandle, Headers, LayerOf, PseudoHeaders, RequestStreamRole, Server, SharedConnection,
-    message::{SendEnd, SendFailure},
-    protocol::StreamSide,
-    quic::{QuicLayer, SendError, StreamId, StreamIdentity},
+    error::{ConnectionEndedError, StreamWriteError},
+    message::{Interrupted, SendEnd, SendFailure, SendFamily, SendStreamOf},
+    protocol::{
+        StreamSide,
+        request_ends::{ReleasedSend, hand_send},
+    },
+    quic::{SendError, StreamId, StreamIdentity},
     request_record::{MethodClass, RequestRecord},
     waiting::Waiting,
 };
@@ -69,13 +73,8 @@ fn var_int_failure<W>(error: WriteVarIntError<W>) -> SendFailure<W> {
 
 /// What the payload of a DATA frame is written into: the sending end of the
 /// stream of a writer, held to the length of the frame.
-pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
-    &'a mut ReceiverSlot<
-        's,
-        <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::SendStream as Receiver>::Family,
-    >,
-    &'a mut PayloadWriteLimit,
->;
+pub type DataPayloadSink<'s, 'a, S> =
+    FramePayloadSink<&'a mut ReceiverSlot<'s, SendFamily<S>>, &'a mut PayloadWriteLimit>;
 
 /// The sending end of a request stream: what this endpoint sends on it, as
 /// frames ([RFC 9114 §4.1]).
@@ -170,9 +169,9 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 /// Dropped before [`finish`](Self::finish), the writer resets the stream
 /// with H3_REQUEST_CANCELLED: the message is not complete ([RFC 9114
 /// §4.1.1]). [`reset`](Self::reset) does it with the code the application
-/// chooses. A stream that a protocol part aborted for an HTTP datagram, and
-/// whose writer has not carried the abort out, is reset with
-/// H3_DATAGRAM_ERROR instead, by both ([RFC 9297 §2]).
+/// chooses. A stream that a protocol part aborted for an HTTP datagram was
+/// reset with H3_DATAGRAM_ERROR already, and neither changes that ([RFC 9297
+/// §2]).
 ///
 /// # Cancellation
 ///
@@ -230,12 +229,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
     ///
     /// The two ends share the method of the request. A client's writer
     /// publishes it, and a server's writer reads it.
-    pub(crate) fn new(
-        shared: S,
-        send: <LayerOf<S::Choices> as QuicLayer>::SendStream,
-        _role: R,
-        request: RequestRecord,
-    ) -> Self {
+    pub(crate) fn new(shared: S, send: SendStreamOf<S>, _role: R, request: RequestRecord) -> Self {
         let id = send.stream_id();
         Self {
             message: R::Outgoing::default(),
@@ -450,7 +444,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         }
         let MessageWriter {
             connection,
-            send,
+            mut send,
             stage,
             ..
         } = self.stream;
@@ -463,8 +457,20 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         if let Some(ended) = crate::message::connection_ended(connection.shared()) {
             return Err(ended.into());
         }
-        send.finish()
-            .map_err(|failure| failure.into_error(connection.shared()))
+        send.finish().map_err(|failure| {
+            // It may have failed because of an abort that came since. The end
+            // is dropped after this, which would take the abort.
+            match send
+                .request
+                .pending_abort(connection.shared(), StreamSide::Send)
+            {
+                Some(reason) => {
+                    send.abort(reason);
+                    FinishRequestStreamError::aborted(reason)
+                }
+                None => failure.into_error(connection.shared()),
+            }
+        })
     }
 
     /// Abandons the sending end of the stream with `code` ([RFC 9000 §3.5]),
@@ -481,22 +487,28 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
 
     /// Gives the sending end up as it is, which the connection no longer
     /// checks: the rest is written to it as raw bytes, with the frames, and
-    /// finished or reset by whoever holds it. The stream is not reset when
-    /// it is dropped.
+    /// finished or reset by whoever holds it. What becomes of the stream when
+    /// it is dropped is up to the QUIC layer.
     ///
     /// A writer that was abandoned gives the stream up inside a frame. A
     /// stream that a protocol part aborted for an HTTP datagram is given up
     /// reset with H3_DATAGRAM_ERROR ([RFC 9297 §2]).
     ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-    pub fn into_send_stream(mut self) -> <LayerOf<S::Choices> as QuicLayer>::SendStream {
+    ///
+    /// It is the sending end of the QUIC layer, or a
+    /// [`RequestSendStream`](crate::RequestSendStream) when the composition has
+    /// a part that aborts requests, such as HTTP Datagrams.
+    pub fn into_send_stream(mut self) -> ReleasedSend<S> {
         let _ = self.stream.aborted();
-        self.stream
+        let (stream, side) = self
+            .stream
             .send
             .into_stream()
             // invariant: the stream is taken by the methods that consume the
             // writer, and this is another one.
-            .expect("a writer that is not consumed has its stream")
+            .expect("a writer that is not consumed has its stream");
+        hand_send::<S>(stream, side)
     }
 }
 
@@ -522,6 +534,20 @@ impl<S: SharedConnection> MessageWriter<S> {
             .pending_abort(self.connection.shared(), StreamSide::Send)?;
         self.send.abort(reason);
         Some(reason)
+    }
+
+    /// The error of a write that failed with `failure`, which may be that of
+    /// an abort that came since the write looked for one.
+    fn failed<E>(&mut self, failure: SendFailure<SendError<LayerOf<S::Choices>>>) -> E
+    where
+        E: From<ConnectionEndedError>
+            + From<StreamWriteError<SendError<LayerOf<S::Choices>>>>
+            + Interrupted,
+    {
+        match self.aborted() {
+            Some(reason) => E::aborted(reason),
+            None => failure.into_error(self.connection.shared()),
+        }
     }
 
     /// A write waits: an abort wakes its task. This is the abort, carried

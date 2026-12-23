@@ -14,7 +14,7 @@ use hatate_connection::{
         Closing, Connection, ConnectionStart, Incoming, NotRequest, Quic, Wakes,
     },
     error::ConnectionError,
-    protocol::{FindPartKept, PartKeeps, StreamSide, TrackRequestStreams},
+    protocol::{FindPartKept, PartKeeps, RequestAbort, StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
 };
 use nitori_call::{LentAccess, call};
@@ -152,17 +152,21 @@ pub async fn receive_datagrams<
     while let Ok(datagram) = layer.receive_datagram().await {
         let failed = host.with(|mut view| {
             let list_pat![datagrams, quic, closing, incoming] = view.needs();
-            match datagrams.received(datagram, |stream| {
-                if quic.role() == hatate_wire::Role::Client {
-                    Admission::Unseen
-                } else if incoming.pending(stream) {
-                    Admission::Pending
-                } else if incoming.may_arrive(stream) {
-                    Admission::Unseen
-                } else {
-                    Admission::Retired
-                }
-            }) {
+            match datagrams.received(
+                datagram,
+                |stream| {
+                    if quic.role() == hatate_wire::Role::Client {
+                        Admission::Unseen
+                    } else if incoming.pending(stream) {
+                        Admission::Pending
+                    } else if incoming.may_arrive(stream) {
+                        Admission::Unseen
+                    } else {
+                        Admission::Retired
+                    }
+                },
+                |stream| incoming.reading_ended(stream),
+            ) {
                 Ok(()) => false,
                 Err(source) => {
                     closing.fail(ConnectionError::Datagram { source });
@@ -248,6 +252,14 @@ where
 
     fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
         with_datagrams(driver, |datagrams| datagrams.give_wakes(wakes));
+    }
+
+    fn collect_later(driver: &mut ConnectionDriver<T>, (): &mut ()) {
+        for (stream, side) in
+            with_datagrams(driver, StreamDatagrams::take_aborts).unwrap_or_default()
+        {
+            driver.abort_request_end(stream, side, RequestAbort::DatagramWithoutSemantics);
+        }
     }
 }
 

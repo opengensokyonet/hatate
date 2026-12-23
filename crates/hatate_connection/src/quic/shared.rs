@@ -22,7 +22,8 @@ pub type SharedRead<Y, R> = <<Y as QuicLayer>::ReceiveStream as IntoShared<R>>::
 pub type SharedWrite<Y, R> = <<Y as QuicLayer>::SendStream as IntoShared<R>>::Shared;
 
 /// What a write to a sending end of the layer `Y` reports.
-type SendReport<Y> = <<<Y as QuicLayer>::SendStream as Receiver>::Family as Write<()>>::Report;
+pub(crate) type SendReport<Y> =
+    <<<Y as QuicLayer>::SendStream as Receiver>::Family as Write<()>>::Report;
 
 /// Reset a sending direction while keeping a reliable prefix.
 pub trait ResetStreamAt {
