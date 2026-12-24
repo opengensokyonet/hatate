@@ -146,10 +146,10 @@ impl<S: DatagramConnection> DatagramSender<S> {
 /// each is handed to the layer whole, without waiting.
 ///
 /// It is cloned to send from more than one task; a clone sends for the same
-/// stream. It sends while the writer of the stream does: once the writer is
-/// finished, reset, given up or dropped, the sending side of the stream is
-/// closed, and so is the sender's
-/// ([`SendHttpDatagramError::SendSideClosed`]).
+/// stream. It sends while the sending side of the stream is open. Whoever
+/// holds the sending end closes it, the writer or the application that took
+/// the stream from it, by finishing, resetting or dropping it, and so does an
+/// abort ([`SendHttpDatagramError::SendSideClosed`]).
 ///
 /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
 pub struct DatagramSender<S: DatagramConnection> {
@@ -378,9 +378,9 @@ pub enum SendHttpDatagramError<E> {
     /// [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
     #[snafu(display("the endpoints did not both enable HTTP datagrams"))]
     NotNegotiated,
-    /// The sending side of the request stream is closed: its writer was
-    /// finished, reset, given up or dropped, or the stream was aborted. An
-    /// HTTP datagram is sent only while it is open ([RFC 9297 §2.1]).
+    /// The sending side of the request stream is closed: its sending end was
+    /// finished, reset or dropped, or the stream was aborted. An HTTP datagram
+    /// is sent only while it is open ([RFC 9297 §2.1]).
     ///
     /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
     #[snafu(display("the sending side of the request stream is closed"))]

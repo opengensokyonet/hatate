@@ -151,9 +151,10 @@ pub enum ReadRequestStreamError<E> {
     /// The application declared that this request has no HTTP datagram
     /// semantics, but a datagram arrived while its receiving direction was
     /// open ([RFC 9297 §2]). Either the declaration or a later arrival
-    /// can trigger the abort. The reader requests that the peer stop sending
-    /// with H3_DATAGRAM_ERROR when a waiting read is woken, on its next
-    /// operation or on drop. The opposite direction handles its own abort.
+    /// can trigger the abort. The connection then requests that the peer stop
+    /// sending with H3_DATAGRAM_ERROR at once if the receiving direction is
+    /// open, whoever holds it, and wakes a read that waits. It aborts the
+    /// opposite direction the same way.
     ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]
