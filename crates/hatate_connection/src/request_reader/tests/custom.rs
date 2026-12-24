@@ -327,6 +327,21 @@ fn a_builder_can_use_its_own_storage_and_complete_the_target_from_host() {
     }
 }
 
+/// The storage of the path can keep the two slashes apart.
+#[test]
+fn a_path_with_two_slashes_in_two_chunks_is_malformed() {
+    let mut rig = Rig::new();
+    let head = [(":method", "GET"), (":scheme", "coap"), (":path", "//")];
+    let (mut reader, _peer) = rig.reader_on(Server, &headers_frame(&section(&head)));
+    let result = rig.run(reader.next_frame::<Selected<_, MixedBuilder>>());
+    assert!(matches!(
+        result,
+        Err(ReadRequestStreamError::Malformed {
+            source: MalformedMessageError::DoubleSlashPath { .. }
+        })
+    ));
+}
+
 #[test]
 fn switching_protocols_never_finishes_a_custom_head() {
     struct NoFinish;

@@ -437,23 +437,38 @@ fn a_peer_setting_does_not_enable_extended_connect_for_a_base_server() {
 /// (RFC 3986 §3.3).
 #[test]
 fn a_path_that_starts_with_two_slashes_is_malformed_without_an_authority() {
-    let request = |more: &[(&str, &str)], path| {
-        let head = [(":method", "GET"), (":scheme", "coap"), (":path", path)];
+    let request_of = |scheme, more: &[(&str, &str)], path| {
+        let head = [(":method", "GET"), (":scheme", scheme), (":path", path)];
         headers_frame(&section(&[&head[..], more].concat()))
     };
-    for path in ["//", "//a", "//a?b"] {
-        let (rig, error, raw) = error_of(Role::Server, &request(&[], path));
+    let request = |more: &[(&str, &str)], path| request_of("coap", more, path);
+    // An empty Host field gives no authority, and is not what is reported.
+    for more in [&[][..], &[("host", "")]] {
+        for path in ["//", "//a", "//a?b"] {
+            let (rig, error, raw) = error_of(Role::Server, &request(more, path));
+            assert!(
+                matches!(
+                    error,
+                    ReadRequestStreamError::Malformed {
+                        source: MalformedMessageError::DoubleSlashPath { .. }
+                    }
+                ),
+                "{path} {error:?}"
+            );
+            assert_eq!(raw.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+            assert_eq!(rig.closed_with(), None);
+        }
+        // A scheme that needs an authority comes first.
+        let (_, error, _) = error_of(Role::Server, &request_of("https", more, "//a"));
         assert!(
             matches!(
                 error,
                 ReadRequestStreamError::Malformed {
-                    source: MalformedMessageError::DoubleSlashPath { .. }
+                    source: MalformedMessageError::SchemeWithoutAuthority { .. }
                 }
             ),
-            "{path} {error:?}"
+            "{error:?}"
         );
-        assert_eq!(raw.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
-        assert_eq!(rig.closed_with(), None);
     }
     // An authority, in either place, or a single slash makes it a target.
     let accepted = [

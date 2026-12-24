@@ -311,35 +311,57 @@ fn request_to(
 fn a_path_that_starts_with_two_slashes_is_refused_without_an_authority() {
     let mut rig = Rig::new();
     let mut open = rig.writer(Client);
-    let request = |authority: Option<&[u8]>| Headers {
+    let request = |scheme: &'static [u8], authority: Option<&[u8]>, extra| Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
             method: marked(Method::GET),
-            scheme: marked(Scheme::new(Bytes::from_static(b"coap")).unwrap()),
+            scheme: marked(Scheme::new(Bytes::from_static(scheme)).unwrap()),
             authority: authority.map(|text| marked(Authority::new(text).unwrap())),
             path: marked(PathAndQuery::from_static("//a").unwrap()),
         }),
-        fields: fields(&[]),
+        fields: fields(extra),
     };
-    refused!(
-        rig,
-        open,
-        request(None),
-        WriteRequestStreamError::Malformed {
-            source: MalformedMessageError::DoubleSlashPath { .. }
-        }
-    );
-    rig.run(open.writer.write_headers(&request(Some(b"example.com"))))
-        .unwrap();
+    // An empty Host field gives no authority, and is not what is reported.
+    for extra in [&[][..], &[("host", "")]] {
+        refused!(
+            rig,
+            open,
+            request(b"coap", None, extra),
+            WriteRequestStreamError::Malformed {
+                source: MalformedMessageError::DoubleSlashPath { .. }
+            }
+        );
+        // A scheme that needs an authority comes first.
+        refused!(
+            rig,
+            open,
+            request(b"https", None, extra),
+            WriteRequestStreamError::Malformed {
+                source: MalformedMessageError::SchemeWithoutAuthority { .. }
+            }
+        );
+    }
+    rig.run(
+        open.writer
+            .write_headers(&request(b"coap", Some(b"example.com"), &[])),
+    )
+    .unwrap();
+    assert!(!open.written().is_empty());
+    let mut open = rig.writer(Client);
+    rig.run(
+        open.writer
+            .write_headers(&request(b"coap", None, &[("host", "example.com")])),
+    )
+    .unwrap();
     assert!(!open.written().is_empty());
 }
 
 /// A request without a path.
-fn pathless(method: Method, scheme: &'static [u8]) -> Headers {
+fn pathless(method: Method, scheme: &'static [u8], authority: Option<&[u8]>) -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
             method: marked(method),
             scheme: marked(Scheme::new(Bytes::from_static(scheme)).unwrap()),
-            authority: Some(marked(Authority::new(b"example.com").unwrap())),
+            authority: authority.map(|text| marked(Authority::new(text).unwrap())),
             path: marked(PathAndQuery::EMPTY),
         }),
         fields: fields(&[]),
@@ -356,17 +378,23 @@ fn an_empty_path_is_refused_for_http_and_for_options() {
         (Method::OPTIONS, b"https"),
         (Method::OPTIONS, b"coap"),
     ] {
-        refused!(
-            rig,
-            open,
-            pathless(method, scheme),
-            WriteRequestStreamError::Malformed {
-                source: MalformedMessageError::EmptyPath
-            }
-        );
+        // A missing authority does not come first, as in the reader.
+        for authority in [Some(&b"example.com"[..]), None] {
+            refused!(
+                rig,
+                open,
+                pathless(method.clone(), scheme, authority),
+                WriteRequestStreamError::Malformed {
+                    source: MalformedMessageError::EmptyPath
+                }
+            );
+        }
     }
-    rig.run(open.writer.write_headers(&pathless(Method::GET, b"coap")))
-        .unwrap();
+    rig.run(
+        open.writer
+            .write_headers(&pathless(Method::GET, b"coap", Some(b"example.com"))),
+    )
+    .unwrap();
     assert!(!open.written().is_empty());
 }
 

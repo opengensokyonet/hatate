@@ -118,8 +118,9 @@ pub type DataPayloadSink<'s, 'a, S> =
 ///   holds: a Host field that is not valid, or that differs from
 ///   `:authority`; no `:authority` and no Host field in a request with the
 ///   scheme `http` or `https`; an empty Host field without `:authority`,
-///   whatever the scheme; a `:path` that starts with `//` in a request
-///   without an authority ([RFC 3986 §3.3]); an authority without a port in
+///   whatever the scheme; an empty `:path` in a request with the scheme
+///   `http` or `https` or the method OPTIONS; a `:path` that starts with
+///   `//` in a request without an authority ([RFC 3986 §3.3]); an authority without a port in
 ///   a CONNECT request ([RFC 9114 §4.3.1], [RFC 9114 §4.4]); a Content-Length field
 ///   that is not valid, in a request or a response ([RFC 9110 §8.6]); the
 ///   trailers do not have it checked, as the reader does not

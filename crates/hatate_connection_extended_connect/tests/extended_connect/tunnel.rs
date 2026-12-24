@@ -490,6 +490,25 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
             ],
             |error| matches!(error, MalformedMessageError::DoubleSlashPath { .. }),
         ),
+        (
+            &[
+                (b":method", b"CONNECT"),
+                (b":protocol", b"websocket"),
+                (b":scheme", b"foo"),
+                (b":path", b"//chat"),
+                (b"host", b""),
+            ],
+            |error| matches!(error, MalformedMessageError::DoubleSlashPath { .. }),
+        ),
+        (
+            &[
+                (b":method", b"CONNECT"),
+                (b":protocol", b"websocket"),
+                (b":scheme", b"https"),
+                (b":path", b"//chat"),
+            ],
+            |error| matches!(error, MalformedMessageError::SchemeWithoutAuthority { .. }),
+        ),
     ];
 
     let (peer, server) = memory_layers();
@@ -612,7 +631,7 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
 
 #[test]
 fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_authority() {
-    let request = |authority: Option<&'static [u8]>| Headers {
+    let request = |authority: Option<&'static [u8]>, host: Option<&'static str>| Headers {
         pseudo: PseudoHeaders::Request(Sum2::V1(
             iku_pseudo_headers_extended_connect::ExtendedConnect {
                 method_indexing: FieldIndexing::Allow,
@@ -622,7 +641,15 @@ fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_au
                 path: allow(PathAndQuery::from_static("//chat").unwrap()),
             },
         )),
-        fields: FieldSection::new(),
+        fields: host
+            .map(|text| {
+                FieldLine::with_default_indexing(
+                    FieldName::HOST,
+                    FieldValue::from_static(text).unwrap(),
+                )
+            })
+            .into_iter()
+            .collect(),
     };
     let (client, server) = memory_layers();
     let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
@@ -638,31 +665,35 @@ fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_au
             }
         }),
     );
-    let mut opened = drive(drivers, ch.open_request()).unwrap();
-    let refused = drive(drivers, opened.send.write_headers(request(None)));
-    assert!(
-        matches!(
-            refused,
-            Err(WriteRequestStreamError::Malformed {
-                source: MalformedMessageError::DoubleSlashPath { .. }
-            })
-        ),
-        "{refused:?}"
-    );
-    // The refused head wrote nothing, so the writer is still usable.
-    drive(
-        drivers,
-        opened.send.write_headers(request(Some(b"example.com"))),
-    )
-    .unwrap();
-    let mut accepted = drive(drivers, sh.accept_request()).unwrap();
-    let frame = drive(
-        drivers,
-        accepted.receive.next_frame::<RequestStreamFrame<_>>(),
-    )
-    .unwrap();
-    assert!(
-        matches!(frame, Some(RequestStreamFrame::Headers(_))),
-        "expected headers"
-    );
+    // The authority is in either place.
+    for (authority, host) in [
+        (Some(&b"example.com"[..]), None),
+        (None, Some("example.com")),
+    ] {
+        let mut opened = drive(drivers, ch.open_request()).unwrap();
+        for host in [None, Some("")] {
+            let refused = drive(drivers, opened.send.write_headers(request(None, host)));
+            assert!(
+                matches!(
+                    refused,
+                    Err(WriteRequestStreamError::Malformed {
+                        source: MalformedMessageError::DoubleSlashPath { .. }
+                    })
+                ),
+                "{refused:?}"
+            );
+        }
+        // The refused heads wrote nothing, so the writer is still usable.
+        drive(drivers, opened.send.write_headers(request(authority, host))).unwrap();
+        let mut accepted = drive(drivers, sh.accept_request()).unwrap();
+        let frame = drive(
+            drivers,
+            accepted.receive.next_frame::<RequestStreamFrame<_>>(),
+        )
+        .unwrap();
+        assert!(
+            matches!(frame, Some(RequestStreamFrame::Headers(_))),
+            "expected headers"
+        );
+    }
 }

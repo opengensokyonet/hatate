@@ -137,7 +137,13 @@ pub(crate) fn check_request_headers(
     fields: &FieldSection<impl iku_semantics::field::IndexedFieldLine>,
 ) -> Result<(), MalformedMessageError> {
     check_content_length(fields)?;
-    if is_options_without_path(pseudo) {
+    // As the reader does, before it asks for an authority.
+    let needs_path = matches!(
+        pseudo,
+        RequestPseudoHeaders::Standard { scheme, path, .. }
+            if scheme.value.is_http_or_https() && path.value.is_empty()
+    );
+    if needs_path || is_options_without_path(pseudo) {
         return Err(MalformedMessageError::EmptyPath);
     }
     let host = HostField::from_indexed_fields(fields).context(InvalidHostSnafu)?;
