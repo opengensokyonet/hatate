@@ -275,15 +275,20 @@ fn a_client_goaway_frame_names_a_push_id_and_is_kept_by_a_server() {
     assert_eq!(played.closed_with(), None);
 }
 
-/// A client whose peer's control stream carries SETTINGS and then `frame`.
-fn client_after_settings(frame: &[u8]) -> common::Played {
-    let mut played = played(Role::Client);
+/// An endpoint in `role` whose peer's control stream carries SETTINGS and then `frame`.
+fn after_settings(role: Role, frame: &[u8]) -> common::Played {
+    let mut played = played(role);
     let mut wire = CONTROL_WITH_SETTINGS.to_vec();
     wire.extend(frame);
     // Letting the stream go does not end it.
     let _control = played.peer_stream(&wire);
     played.settle();
     played
+}
+
+/// A client whose peer's control stream carries SETTINGS and then `frame`.
+fn client_after_settings(frame: &[u8]) -> common::Played {
+    after_settings(Role::Client, frame)
 }
 
 #[test]
@@ -308,6 +313,32 @@ fn a_settings_identifier_that_repeats_is_h3_settings_error() {
 }
 
 #[test]
+fn malformed_or_http2_settings_parameters_close_the_connection() {
+    for role in [Role::Client, Role::Server] {
+        // Identifiers reserved from HTTP/2 (RFC 9114 §7.2.4.1).
+        for identifier in [0x02, 0x03, 0x04, 0x05] {
+            let mut played = played(role);
+            let _control = played.peer_stream(&[0x00, 0x04, 0x02, identifier, 0x00]);
+            assert!(played.settle(), "{role:?} setting {identifier:#x}");
+            assert_eq!(
+                played.closed_with(),
+                Some(ErrorCode::H3_SETTINGS_ERROR),
+                "{role:?} setting {identifier:#x}"
+            );
+        }
+        // A parameter cut off after its identifier (RFC 9114 §7.1).
+        let mut played = played(role);
+        let _control = played.peer_stream(&[0x00, 0x04, 0x01, 0x06]);
+        assert!(played.settle(), "{role:?} truncated SETTINGS");
+        assert_eq!(
+            played.closed_with(),
+            Some(ErrorCode::H3_FRAME_ERROR),
+            "{role:?} truncated SETTINGS"
+        );
+    }
+}
+
+#[test]
 fn a_data_frame_or_an_http2_frame_on_the_control_stream_is_h3_frame_unexpected() {
     // DATA (0x00), and the HTTP/2 PRIORITY (0x02), PING (0x06),
     // WINDOW_UPDATE (0x08) and CONTINUATION (0x09), with empty payloads.
@@ -326,6 +357,30 @@ fn a_cancel_push_frame_whose_payload_is_not_a_push_id_is_h3_frame_error() {
     // CANCEL_PUSH with an empty payload.
     let played = client_after_settings(&[0x03, 0x00]);
     assert_eq!(played.closed_with(), Some(ErrorCode::H3_FRAME_ERROR));
+}
+
+#[test]
+fn a_goaway_or_max_push_id_frame_whose_payload_is_not_one_integer_is_h3_frame_error() {
+    // GOAWAY with an empty payload or trailing bytes (RFC 9114 §7.1, §7.2.6).
+    for role in [Role::Client, Role::Server] {
+        for frame in [&[0x07u8, 0x00][..], &[0x07u8, 0x02, 0x00, 0x00][..]] {
+            let played = after_settings(role, frame);
+            assert_eq!(
+                played.closed_with(),
+                Some(ErrorCode::H3_FRAME_ERROR),
+                "{role:?} GOAWAY {frame:?}"
+            );
+        }
+    }
+    // MAX_PUSH_ID with an empty payload or trailing bytes (RFC 9114 §7.1, §7.2.7).
+    for frame in [&[0x0du8, 0x00][..], &[0x0du8, 0x02, 0x00, 0x00][..]] {
+        let played = after_settings(Role::Server, frame);
+        assert_eq!(
+            played.closed_with(),
+            Some(ErrorCode::H3_FRAME_ERROR),
+            "Server MAX_PUSH_ID {frame:?}"
+        );
+    }
 }
 
 #[test]
