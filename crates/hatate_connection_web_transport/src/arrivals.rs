@@ -26,6 +26,8 @@ use sakuya_var_int::VarInt;
 
 use crate::{Part, SessionState};
 
+#[cfg(test)]
+mod tests;
 mod waiters;
 pub(crate) use waiters::{Registration, Ticket, Waiters};
 
@@ -105,6 +107,10 @@ impl<Y: ResetStreamAtLayer> Arrived<Y> {
     }
 }
 
+/// How many streams a queue keeps room for once the application took all of
+/// them.
+const KEPT_ROOM: usize = 8;
+
 /// Incoming streams of one direction, in classification order.
 pub(crate) struct IncomingQueue<Q> {
     queue: VecDeque<Q>,
@@ -125,6 +131,9 @@ impl<Q> IncomingQueue<Q> {
         w: &Waker,
     ) -> Poll<Q> {
         if deliver && let Some(item) = self.queue.pop_front() {
+            if self.queue.is_empty() {
+                self.queue.shrink_to(KEPT_ROOM);
+            }
             self.tasks.forget(key.take());
             return Poll::Ready(item);
         }
@@ -257,10 +266,10 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
         }
     }
     fn end_active(&mut self) {
-        for s in self.uni.queue.drain(..) {
+        for s in core::mem::take(&mut self.uni.queue) {
             self.live.reject(Arrived::Uni(s), WT_SESSION_GONE);
         }
-        for stream in self.bi.queue.drain(..) {
+        for stream in core::mem::take(&mut self.bi.queue) {
             self.live.reject(Arrived::Bi(stream), WT_SESSION_GONE);
         }
         self.live.end();
