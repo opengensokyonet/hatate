@@ -186,9 +186,9 @@ check "a path above the directory" \
   equal "$(get above --path-as-is "$origin/../certs/priv.key")" "404 3"
 check "a method that is not allowed" equal "$(get put --request PUT "$origin/1K")" "405 3"
 check "GET /bytes/0" equal "$(get none "$origin/bytes/0")" "200 3"
-: >"$work/empty"
+: >"$out/empty"
 check "POST /echo without content: status" \
-  equal "$(get echo-empty --data-binary "@$work/empty" "$origin/echo")" "200 3"
+  equal "$(get echo-empty --data-binary "@$out/empty" "$origin/echo")" "200 3"
 check "POST /echo without content: content" equal "$(wc -c <"$out/echo-empty")" 0
 check "POST /echo of 1 MiB: status" \
   equal "$(get echo --data-binary "@$www/1M" "$origin/echo")" "200 3"

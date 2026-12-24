@@ -79,6 +79,8 @@ verification/h3-interop/self-test.sh verification/h3-interop/target/release
 
 The self-test needs OpenSSL's `openssl` and a curl with HTTP/3, `/usr/bin/curl` unless `CURL` names another.
 
+Building the programs needs a C compiler and CMake for aws-lc-rs, as the tests of `hatate_quic_sakuya` do (see Development above).
+
 Neither `scripts/check.sh` nor CI builds this workspace, so build it and run its self-test after a change to an API it uses. Its lockfile is committed. A change of the pins of the Git dependencies in the root `Cargo.toml` also needs the same pins in `verification/h3-interop/Cargo.toml`, and its `Cargo.lock` updated.
 
 ## License
