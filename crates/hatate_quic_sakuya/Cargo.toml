@@ -1,0 +1,23 @@
+[package]
+name = "hatate_quic_sakuya"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The QUIC interface of hatate on an established layer of a sakuya connection"
+
+[dependencies]
+bytes.workspace = true
+hatate_connection.workspace = true
+hatate_wire.workspace = true
+nitori_call.workspace = true
+nitori_io.workspace = true
+nitori_sync = { workspace = true, features = ["std"] }
+pin-project-lite.workspace = true
+sakuya_connection.workspace = true
+sakuya_connection_datagram.workspace = true
+sakuya_connection_reset_stream_at.workspace = true
+sakuya_stream_v1.workspace = true
+sakuya_var_int.workspace = true
+sakuya_wire_v1.workspace = true
+snafu.workspace = true

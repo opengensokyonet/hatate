@@ -21,6 +21,8 @@ Each package documents itself in its crate documentation; `cargo doc --workspace
 | [`crates/hatate_connection_datagram`](crates/hatate_connection_datagram/src/lib.rs) | HTTP Datagrams on the request streams of a connection. | yes |
 | [`crates/hatate_connection_extended_connect`](crates/hatate_connection_extended_connect/src/lib.rs) | Extended CONNECT for a connection. | yes |
 | [`crates/hatate_connection_web_transport`](crates/hatate_connection_web_transport/src/lib.rs) | WebTransport sessions on a connection. | yes |
+| **QUIC** | | |
+| [`crates/hatate_quic_sakuya`](crates/hatate_quic_sakuya/src/lib.rs) | The QUIC interface of a connection on an established layer of a sakuya connection. | no |
 
 ## Specifications
 
@@ -38,7 +40,7 @@ hatate implements the following RFCs and Internet-Drafts in its own code. Specif
 
 Install [rustup](https://rustup.rs/) and Python 3. The repository pins `nightly-2026-12-22` with rustfmt, Clippy and the `x86_64-unknown-none` target in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Nightly language features are required: `impl_trait_in_assoc_type` in most packages, and also `associated_type_defaults` in `hatate_connection`. Packages remain unpublished (`publish = false`). The `no_std` packages are checked on `x86_64-unknown-none`.
 
-SNAFU is pinned to commit `03cb8d2e52a3b0b33a39cc3d4ce8a7075fa4ab58` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The nitori and iku packages and `sakuya_var_int` are also Git dependencies pinned to commits. Cargo fetches these sources automatically; no sibling checkout is needed.
+SNAFU is pinned to commit `03cb8d2e52a3b0b33a39cc3d4ce8a7075fa4ab58` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The nitori, iku and sakuya packages are also Git dependencies pinned to commits. Cargo fetches these sources automatically; no sibling checkout is needed.
 
 From the repository root:
 

@@ -5,6 +5,7 @@ members = [
     "crates/hatate_connection_extended_connect",
     "crates/hatate_connection_web_transport",
     "crates/hatate_qpack",
+    "crates/hatate_quic_sakuya",
     "crates/hatate_wire",
     "crates/hatate_wire_datagram",
     "crates/hatate_wire_extended_connect",
@@ -40,7 +41,12 @@ iku_semantics_extended_connect = { version = "0.0.0", git = "https://github.com/
 iku_structured_fields = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "468568a36caa8ad0596c03a987643ebfb2973e54", default-features = false }
 iku_web_transport = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "468568a36caa8ad0596c03a987643ebfb2973e54", default-features = false }
 iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "468568a36caa8ad0596c03a987643ebfb2973e54", default-features = false }
+sakuya_connection = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "3291f9d58f3105d2c648ec353a1853079a44847e" }
+sakuya_connection_datagram = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "3291f9d58f3105d2c648ec353a1853079a44847e" }
+sakuya_connection_reset_stream_at = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "3291f9d58f3105d2c648ec353a1853079a44847e" }
+sakuya_stream_v1 = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "3291f9d58f3105d2c648ec353a1853079a44847e" }
 sakuya_var_int = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "3291f9d58f3105d2c648ec353a1853079a44847e" }
+sakuya_wire_v1 = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "3291f9d58f3105d2c648ec353a1853079a44847e" }
 hatate_connection = { path = "crates/hatate_connection" }
 hatate_connection_datagram = { path = "crates/hatate_connection_datagram" }
 hatate_connection_extended_connect = { path = "crates/hatate_connection_extended_connect" }

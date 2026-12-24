@@ -3,10 +3,53 @@
 version = 4
 
 [[package]]
+name = "aho-corasick"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "cc"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
+]
+
+[[package]]
+name = "cfg-if"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "deranged"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+
+[[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "find-msvc-tools"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "futures-core"
@@ -29,7 +72,36 @@ dependencies = [
  "futures-core",
  "futures-task",
  "pin-project-lite",
+ "slab",
 ]
+
+[[package]]
+name = "generator"
+version = "0.8.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fea034181078c31c063a33da129bf8e36b8f9fbcf1441f5136e9c627a4c99a4"
+dependencies = [
+ "libc",
+ "log",
+ "windows-link 0.101.0",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "wasi",
+]
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hatate_connection"
@@ -136,6 +208,26 @@ dependencies = [
  "nitori_io",
  "pin-project-lite",
  "sakuya_var_int",
+ "snafu",
+]
+
+[[package]]
+name = "hatate_quic_sakuya"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "hatate_connection",
+ "hatate_wire",
+ "nitori_call",
+ "nitori_io",
+ "nitori_sync",
+ "pin-project-lite",
+ "sakuya_connection",
+ "sakuya_connection_datagram",
+ "sakuya_connection_reset_stream_at",
+ "sakuya_stream_v1",
+ "sakuya_var_int",
+ "sakuya_wire_v1",
  "snafu",
 ]
 
@@ -334,6 +426,71 @@ dependencies = [
 ]
 
 [[package]]
+name = "kasen_handshake"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/kasen?rev=7c953f4f1d22fc6723b7dc9b87aa663576931638#7c953f4f1d22fc6723b7dc9b87aa663576931638"
+dependencies = [
+ "bytes",
+ "hashbrown",
+ "nitori_bytes",
+ "nitori_call",
+ "nitori_crypto",
+ "nitori_io",
+ "nitori_sync",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "smallvec",
+ "snafu",
+ "time",
+]
+
+[[package]]
+name = "lazy_static"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "loom"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1611ddbf89dc6ae42cfbd51fc207836140130257646eab8d6d2fb16577db2d2"
+dependencies = [
+ "cfg-if",
+ "generator",
+ "scoped-tls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "matchers"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
+dependencies = [
+ "regex-automata",
+]
+
+[[package]]
+name = "memchr"
+version = "2.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
 name = "nitori_buffer"
 version = "0.0.0"
 source = "git+https://github.com/opengensokyonet/nitori?rev=ddb5d19bf969d50b612e8685971d13f6028bf379#ddb5d19bf969d50b612e8685971d13f6028bf379"
@@ -393,6 +550,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nitori_crypto"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=ddb5d19bf969d50b612e8685971d13f6028bf379#ddb5d19bf969d50b612e8685971d13f6028bf379"
+dependencies = [
+ "smallvec",
+ "snafu",
+ "zeroize",
+]
+
+[[package]]
 name = "nitori_driver"
 version = "0.0.0"
 source = "git+https://github.com/opengensokyonet/nitori?rev=ddb5d19bf969d50b612e8685971d13f6028bf379#ddb5d19bf969d50b612e8685971d13f6028bf379"
@@ -415,7 +582,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nitori_driver_timer"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=ddb5d19bf969d50b612e8685971d13f6028bf379#ddb5d19bf969d50b612e8685971d13f6028bf379"
+dependencies = [
+ "nitori_call",
+ "nitori_clock",
+ "nitori_driver",
+]
+
+[[package]]
 name = "nitori_hetero"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=ddb5d19bf969d50b612e8685971d13f6028bf379#ddb5d19bf969d50b612e8685971d13f6028bf379"
+
+[[package]]
+name = "nitori_id"
 version = "0.0.0"
 source = "git+https://github.com/opengensokyonet/nitori?rev=ddb5d19bf969d50b612e8685971d13f6028bf379#ddb5d19bf969d50b612e8685971d13f6028bf379"
 
@@ -441,10 +623,37 @@ version = "0.0.0"
 source = "git+https://github.com/opengensokyonet/nitori?rev=ddb5d19bf969d50b612e8685971d13f6028bf379#ddb5d19bf969d50b612e8685971d13f6028bf379"
 
 [[package]]
+name = "nu-ansi-term"
+version = "0.50.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "num-conv"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "once_cell"
+version = "1.21.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+
+[[package]]
+name = "powerfmt"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "proc-macro2"
@@ -465,6 +674,249 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-syntax"
+version = "0.8.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "ring"
+version = "0.17.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "getrandom",
+ "libc",
+ "untrusted",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.103.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "untrusted",
+]
+
+[[package]]
+name = "sakuya_connection"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "kasen_handshake",
+ "nitori_buffer",
+ "nitori_bytes",
+ "nitori_call",
+ "nitori_clock",
+ "nitori_crypto",
+ "nitori_driver",
+ "nitori_driver_timer",
+ "nitori_hetero",
+ "nitori_io",
+ "nitori_sync",
+ "sakuya_datagram_routing_v1",
+ "sakuya_link",
+ "sakuya_packet_protection_v1",
+ "sakuya_receive_buffer_paged",
+ "sakuya_recovery_v1",
+ "sakuya_stream_receive_buffer_fragmented",
+ "sakuya_stream_sets",
+ "sakuya_stream_v1",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_v1",
+ "smallvec",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_connection_datagram"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "nitori_bytes",
+ "nitori_driver",
+ "nitori_io",
+ "nitori_sync",
+ "sakuya_connection",
+ "sakuya_link",
+ "sakuya_recovery_v1",
+ "sakuya_stream_sets",
+ "sakuya_stream_v1",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_datagram",
+ "sakuya_wire_v1",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_connection_reset_stream_at"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "nitori_bytes",
+ "nitori_driver",
+ "nitori_io",
+ "sakuya_connection",
+ "sakuya_stream_reset_stream_at",
+ "sakuya_stream_sets",
+ "sakuya_stream_v1",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_reset_stream_at",
+ "sakuya_wire_v1",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_datagram_routing_v1"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "hashbrown",
+ "loom",
+ "nitori_id",
+ "sakuya_link",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_v1",
+ "smallvec",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_link"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "nitori_bytes",
+ "nitori_hetero",
+ "nitori_id",
+]
+
+[[package]]
+name = "sakuya_packet_protection_v1"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "kasen_handshake",
+ "nitori_crypto",
+ "sakuya_wire",
+ "sakuya_wire_v1",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_receive_buffer_paged"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "nitori_buffer",
+ "sakuya_stream_v1",
+ "sakuya_var_int",
+]
+
+[[package]]
+name = "sakuya_recovery_v1"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "sakuya_link",
+ "sakuya_wire_v1",
+ "smallvec",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_stream_receive_buffer_fragmented"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "sakuya_stream_v1",
+ "sakuya_var_int",
+ "sakuya_wire_v1",
+ "smallvec",
+]
+
+[[package]]
+name = "sakuya_stream_reset_stream_at"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "sakuya_stream_v1",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_reset_stream_at",
+ "sakuya_wire_v1",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_stream_sets"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "sakuya_stream_reset_stream_at",
+ "sakuya_stream_v1",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_reset_stream_at",
+ "sakuya_wire_v1",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_stream_v1"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "nitori_bytes",
+ "nitori_io",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_v1",
+ "smallvec",
+ "snafu",
+]
+
+[[package]]
 name = "sakuya_var_int"
 version = "0.0.0"
 source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
@@ -475,6 +927,96 @@ dependencies = [
  "nitori_io",
  "snafu",
 ]
+
+[[package]]
+name = "sakuya_wire"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "nitori_bytes",
+ "nitori_hetero",
+ "nitori_io",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_wire_datagram"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "either",
+ "nitori_bytes",
+ "nitori_io",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_v1",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_wire_reset_stream_at"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "nitori_bytes",
+ "nitori_io",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_v1",
+ "snafu",
+]
+
+[[package]]
+name = "sakuya_wire_v1"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=3291f9d58f3105d2c648ec353a1853079a44847e#3291f9d58f3105d2c648ec353a1853079a44847e"
+dependencies = [
+ "bytes",
+ "either",
+ "nitori_bytes",
+ "nitori_hetero",
+ "nitori_io",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "snafu",
+ "subtle",
+]
+
+[[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
+
+[[package]]
+name = "sharded-slab"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "slab"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "smallvec"
+version = "1.16.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "snafu"
@@ -496,6 +1038,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -507,7 +1055,200 @@ dependencies = [
 ]
 
 [[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
+name = "time"
+version = "0.3.55"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
+dependencies = [
+ "deranged",
+ "num-conv",
+ "powerfmt",
+ "time-core",
+]
+
+[[package]]
+name = "time-core"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "tracing"
+version = "0.1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
+dependencies = [
+ "pin-project-lite",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
+dependencies = [
+ "valuable",
+]
+
+[[package]]
+name = "tracing-log"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
+dependencies = [
+ "log",
+ "once_cell",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-subscriber"
+version = "0.3.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
+dependencies = [
+ "matchers",
+ "nu-ansi-term",
+ "once_cell",
+ "regex-automata",
+ "sharded-slab",
+ "smallvec",
+ "thread_local",
+ "tracing",
+ "tracing-core",
+ "tracing-log",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "untrusted"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "valuable"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "wasi"
+version = "0.11.1+wasi-snapshot-preview1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-sys"
+version = "0.52.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-targets"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
+dependencies = [
+ "windows_aarch64_gnullvm",
+ "windows_aarch64_msvc",
+ "windows_i686_gnu",
+ "windows_i686_gnullvm",
+ "windows_i686_msvc",
+ "windows_x86_64_gnu",
+ "windows_x86_64_gnullvm",
+ "windows_x86_64_msvc",
+]
+
+[[package]]
+name = "windows_aarch64_gnullvm"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
+
+[[package]]
+name = "windows_aarch64_msvc"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
+
+[[package]]
+name = "windows_i686_gnu"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b"
+
+[[package]]
+name = "windows_i686_gnullvm"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
+
+[[package]]
+name = "windows_i686_msvc"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
+
+[[package]]
+name = "windows_x86_64_gnu"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
+
+[[package]]
+name = "windows_x86_64_gnullvm"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
+
+[[package]]
+name = "windows_x86_64_msvc"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
