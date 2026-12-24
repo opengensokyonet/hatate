@@ -12,6 +12,7 @@ use sakuya_var_int::VarInt;
 
 use super::{
     ActiveStreams, Sending,
+    confirmed::Observer,
     heading::{Ending, Heading},
 };
 use crate::arrivals::Arrived;
@@ -32,6 +33,9 @@ enum Stream<Y: WtLayer<R>, R> {
     /// The driver is done with the header. The options of the header can run
     /// code of the QUIC layer when they are dropped.
     Headed(Heading<SharedWrite<Y, R>, PrefixOptions<Y>>),
+    /// The transport is done with the direction. The handle can be the last of
+    /// it, whose drop can run code of the QUIC layer.
+    Confirmed(Observer<SharedWrite<Y, R>>),
     /// The application did not take it, and does not get it any more.
     Arrived {
         stream: Option<Arrived<Y>>,
@@ -72,6 +76,11 @@ impl<Y: WtLayer<R>, R> GivenUp<Y, R> {
         self.0.push(Stream::Headed(heading));
     }
 
+    /// Drops the handle of a direction that the transport is done with.
+    pub(super) fn confirmed(&mut self, observer: Observer<SharedWrite<Y, R>>) {
+        self.0.push(Stream::Confirmed(observer));
+    }
+
     fn arrived(&mut self, stream: Arrived<Y>, code: ErrorCode) {
         let stream = Some(stream);
         self.0.push(Stream::Arrived { stream, code });
@@ -86,6 +95,7 @@ impl<Y: WtLayer<R>, R> Drop for Stream<Y, R> {
                 Ending::Reset(WT_SESSION_GONE, *header_len).end(end);
             }
             Self::Headed(heading) => heading.end(),
+            Self::Confirmed(_) => {}
             Self::Arrived { stream, code } => {
                 if let Some(stream) = stream.take() {
                     stream.reject(*code);

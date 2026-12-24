@@ -287,7 +287,10 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
             self.given_up.headed(heading);
             self.wakes.note_later();
         });
-        self.detached.poll(cx, |_, _| {});
+        self.detached.poll(cx, |_, observer| {
+            self.given_up.confirmed(observer);
+            self.wakes.note_later();
+        });
         None
     }
 

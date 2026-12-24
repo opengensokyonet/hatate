@@ -25,6 +25,8 @@ pub(crate) struct Script {
     during: Option<Box<dyn FnOnce()>>,
     /// The sizes of the reliable resets asked for, refused ones too.
     pub(crate) resets: Vec<VarInt>,
+    /// Dropped with the last handle of the stream, which all share the script.
+    _let_go: OnDrop,
 }
 
 impl Script {
@@ -279,6 +281,35 @@ fn what_follows_a_header_that_was_refused_does_not_go_before_the_end_of_the_stre
         assert!(poll(driver.as_mut()).is_pending());
         assert_eq!(result.take(), Some(true), "{then:?}");
     }
+}
+
+#[test]
+fn the_last_handle_of_a_finished_stream_is_dropped_outside_the_connection() {
+    let rig = established();
+    let outside = Rc::new(RefCell::new(None));
+    let script = {
+        let (outside, shared) = (outside.clone(), rig.driver.clone());
+        Script {
+            then: Then::Writes,
+            _let_go: OnDrop(Some(Box::new(move || {
+                *outside.borrow_mut() = Some(shared.try_borrow_mut().is_ok());
+            }))),
+            ..Script::default()
+        }
+    };
+    rig.window.borrow_mut().opened.script = Some(Rc::new(RefCell::new(script)));
+    let mut send = complete(&rig.driver, rig.session.share().open_unidirectional()).unwrap();
+    rig.window.borrow_mut().opened.script = None;
+    let peer = rig.peer.accept_unidirectional().unwrap();
+    send.finish().unwrap();
+    drop(send);
+    let mut driver = pin!(SharedConnectionDriver::new(rig.driver.clone()));
+    assert!(poll(driver.as_mut()).is_pending());
+    // The connection waits for the peer to have all of it.
+    assert_eq!(*outside.borrow(), None);
+    assert!(peer.acknowledge_fin());
+    assert!(poll(driver.as_mut()).is_pending());
+    assert_eq!(*outside.borrow(), Some(true));
 }
 
 #[test]
