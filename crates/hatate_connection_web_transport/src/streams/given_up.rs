@@ -106,9 +106,15 @@ impl<Y: WtLayer<R>, R> Drop for Stream<Y, R> {
 }
 
 impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
-    /// Moves the streams that this gave up into `later`.
+    /// Moves the streams that this gave up into `later`, and leaves no room for
+    /// them behind: a session can end with many.
     pub(crate) fn give_up_to(&mut self, later: &mut GivenUp<Y, R>) {
-        later.0.append(&mut self.given_up.0);
+        let mut given_up = core::mem::take(&mut self.given_up);
+        if later.0.is_empty() {
+            core::mem::swap(&mut later.0, &mut given_up.0);
+        } else {
+            later.0.append(&mut given_up.0);
+        }
     }
 
     /// Rejects a stream that the application did not take.
@@ -149,3 +155,6 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
         self.wakes.note_later();
     }
 }
+
+#[cfg(test)]
+mod tests;
