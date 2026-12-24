@@ -4,6 +4,8 @@
 //! does. A missing wake is then a task that never ends.
 #![allow(dead_code, reason = "each target uses some of the helpers")]
 
+pub mod table;
+
 use std::{
     cell::RefCell,
     future::{Future, poll_fn},
@@ -202,6 +204,12 @@ impl<T: ConnectionComposition> Endpoint<T> {
         self.tasks.len() + self.spawner.0.borrow().len()
     }
 
+    /// The application lets go of all it does.
+    pub fn drop_tasks(&mut self) {
+        self.tasks.clear();
+        self.spawner.0.borrow_mut().clear();
+    }
+
     /// Runs what was woken until all of it waits.
     pub fn settle(&mut self) {
         for _ in 0..ROUNDS {
@@ -226,6 +234,8 @@ impl<T: ConnectionComposition> Endpoint<T> {
             idle &= spawned.is_empty();
             self.tasks.extend(spawned.into_iter().map(Woken::new));
             if idle {
+                // The room of tasks that are over is not the endpoint's.
+                self.tasks.shrink_to_fit();
                 return;
             }
         }

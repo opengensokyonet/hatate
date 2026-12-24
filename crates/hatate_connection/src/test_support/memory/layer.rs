@@ -287,6 +287,46 @@ impl MemoryLayer {
         lock(&self.world).next_write_limit[self.end] = Some(bytes);
     }
 
+    /// Lets go of the memory of the streams that no end holds any more, and of
+    /// the room for more than what both ends have now. A test that measures
+    /// the memory of an endpoint calls it before: the layer keeps both until
+    /// it is closed.
+    pub fn release_unused(&self) {
+        let mut world = lock(&self.world);
+        let World {
+            opened,
+            accepting,
+            ending,
+            opened_bidirectional,
+            accepting_bidirectional,
+            credit_waiters,
+            pipes,
+            received_datagrams,
+            receiving_datagrams,
+            woken,
+            ..
+        } = &mut *world;
+        pipes.retain(|pipe| pipe.strong_count() > 0);
+        pipes.shrink_to_fit();
+        credit_waiters.shrink_to_fit();
+        opened.iter_mut().for_each(VecDeque::shrink_to_fit);
+        opened_bidirectional
+            .iter_mut()
+            .for_each(VecDeque::shrink_to_fit);
+        received_datagrams
+            .iter_mut()
+            .for_each(VecDeque::shrink_to_fit);
+        for wakers in [
+            accepting,
+            ending,
+            accepting_bidirectional,
+            receiving_datagrams,
+        ] {
+            wakers.iter_mut().for_each(Vec::shrink_to_fit);
+        }
+        woken.shrink_to_fit();
+    }
+
     /// Opens a unidirectional stream for the peer to accept, without
     /// waiting, as the peer plays it in a test.
     pub fn open_unidirectional(&self) -> MemorySendStream {

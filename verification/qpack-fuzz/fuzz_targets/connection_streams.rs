@@ -13,7 +13,6 @@ mod hostile;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
     rc::Rc,
 };
 
@@ -24,7 +23,7 @@ use hatate_connection::{
     test_support::{MemoryLayer, MemoryReceiveStream, MemorySendStream, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode};
-use hostile::{Endpoint, Input, frame, prefixed, var_int};
+use hostile::{Endpoint, Input, frame, prefixed, table::Table, var_int};
 use libfuzzer_sys::fuzz_target;
 
 type Choices = LayerChoices<MemoryLayer>;
@@ -37,9 +36,8 @@ const PUSH_PROMISE: u64 = 0x05;
 const GOAWAY: u64 = 0x07;
 const MAX_PUSH_ID: u64 = 0x0d;
 
-/// What the endpoint advertises (`hatate_connection` has it as constants):
-/// SETTINGS_QPACK_MAX_TABLE_CAPACITY and SETTINGS_QPACK_BLOCKED_STREAMS.
-const TABLE_CAPACITY: u64 = 4096;
+/// What the endpoint advertises (`hatate_connection` has it as a constant):
+/// SETTINGS_QPACK_BLOCKED_STREAMS.
 const BLOCKED_STREAMS: usize = 16;
 /// The most decoder instructions that wait while the peer takes none.
 const DECODER_BACKLOG: usize = 1024;
@@ -47,9 +45,6 @@ const DECODER_BACKLOG: usize = 1024;
 const QPACK_DECOMPRESSION_FAILED: u64 = 0x200;
 const QPACK_ENCODER_STREAM_ERROR: u64 = 0x201;
 const QPACK_DECODER_STREAM_ERROR: u64 = 0x202;
-
-/// Names of the static table, by index, and their lengths.
-const STATIC_NAMES: [(u64, usize); 3] = [(0, 10), (31, 15), (95, 10)];
 
 /// What the model says of the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,45 +54,6 @@ enum Expected {
     Failed(u64),
     /// The peer sent something that the model does not follow.
     Unknown,
-}
-
-/// The dynamic table of the endpoint's decoder: the sizes of its entries, the
-/// oldest first (RFC 9204 §3.2).
-#[derive(Default)]
-struct Table {
-    capacity: u64,
-    entries: VecDeque<u64>,
-    names: VecDeque<usize>,
-    inserts: u64,
-}
-
-impl Table {
-    fn shrink_to(&mut self, limit: u64) {
-        while self.entries.iter().sum::<u64>() > limit {
-            self.entries.pop_front();
-            self.names.pop_front();
-        }
-    }
-
-    /// Whether the entry fits.
-    fn insert(&mut self, name: usize, value: usize) -> bool {
-        let size = (name + value) as u64 + 32;
-        if size > self.capacity {
-            return false;
-        }
-        self.shrink_to(self.capacity - size);
-        self.entries.push_back(size);
-        self.names.push_back(name);
-        self.inserts += 1;
-        true
-    }
-
-    /// The place of the entry with the relative index `index`, 0 the newest.
-    fn relative(&self, index: u64) -> Option<usize> {
-        (self.entries.len() as u64)
-            .checked_sub(index.checked_add(1)?)
-            .map(|place| place as usize)
-    }
 }
 
 struct Peer {
@@ -250,46 +206,7 @@ impl Peer {
 
     /// The instruction for the encoder stream that `input` describes.
     fn encoder_instruction(&mut self, input: &mut Input<'_>) -> Vec<u8> {
-        let kind = input.byte() % 6;
-        let index = u64::from(input.byte());
-        let length = usize::from(input.byte());
-        let mut value = prefixed(0, 7, length as u64);
-        value.resize(value.len() + length, b'v');
-        let table = &mut self.table;
-        let (fits, mut octets) = match kind {
-            0 => {
-                let capacity = index * 24;
-                let fits = capacity <= TABLE_CAPACITY;
-                if fits {
-                    table.capacity = capacity;
-                    table.shrink_to(capacity);
-                }
-                return self.instruct(fits, prefixed(0x20, 5, capacity));
-            }
-            1 => {
-                let place = table.relative(index % 8);
-                let entry = place.map(|place| (table.entries[place], table.names[place]));
-                let fits =
-                    entry.is_some_and(|(size, name)| table.insert(name, size as usize - 32 - name));
-                return self.instruct(fits, prefixed(0, 5, index % 8));
-            }
-            2 => {
-                let (index, name) = STATIC_NAMES[(index % 3) as usize];
-                (table.insert(name, length), prefixed(0xc0, 6, index))
-            }
-            3 => {
-                let name = table.relative(index % 8).map(|place| table.names[place]);
-                let fits = name.is_some_and(|name| table.insert(name, length));
-                (fits, prefixed(0x80, 6, index % 8))
-            }
-            _ => {
-                let name = index as usize % 40 + 1;
-                let mut octets = prefixed(0x40, 5, name as u64);
-                octets.resize(octets.len() + name, b'n');
-                (table.insert(name, length), octets)
-            }
-        };
-        octets.extend(value);
+        let (octets, fits) = self.table.instruction(input);
         self.instruct(fits, octets)
     }
 
@@ -340,12 +257,7 @@ impl Peer {
         } else {
             self.table.inserts + ahead
         };
-        let mut section = if required == 0 {
-            vec![0]
-        } else {
-            // RFC 9204 §4.5.1.1
-            prefixed(0, 8, required % (2 * (TABLE_CAPACITY / 32)) + 1)
-        };
+        let mut section = Table::required(required);
         // The Base is the Required Insert Count; GET, https, / and an
         // authority of one octet.
         section.extend([0, 0xd1, 0xd7, 0xc1, 0x50, 1, b'a']);

@@ -127,6 +127,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "hostile_peer"
+path = "fuzz_targets/hostile_peer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "web_transport"
 path = "fuzz_targets/web_transport.rs"
 test = false
