@@ -212,16 +212,23 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         if self.stream.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
         }
+        let id = self.stream.id;
+        let begins_request =
+            matches!(self.message.head(), Head::Request) && self.stream.stage == Stage::Head;
         // Do not consume an application's one-shot source after the
-        // connection has ended. The driver checks again before encoding.
-        if let Some(end) = self
-            .stream
-            .connection
-            .shared()
-            .operate(|driver| driver.end_mut().cloned())
-        {
-            return Err(ConnectionEndedError { end }.into());
-        }
+        // connection has ended, or for a request that the server said it
+        // turns away. The driver checks the end again before encoding.
+        self.stream.connection.shared().operate(|driver| {
+            if let Some(end) = driver.end_mut() {
+                return Err(ConnectionEndedError { end: end.clone() }.into());
+            }
+            match driver.peer_goaway() {
+                Some(goaway) if begins_request && id.get().get() >= goaway.get().get() => {
+                    Err(WriteRequestStreamError::Goaway { goaway })
+                }
+                _ => Ok(()),
+            }
+        })?;
         // Finish reading the source before checking the whole section.
         // A late invalid line must not cause an earlier QPACK insertion.
         let Headers { pseudo, fields } = headers.into_headers();

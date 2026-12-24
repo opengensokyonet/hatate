@@ -64,6 +64,77 @@ fn a_client_does_not_open_a_request_after_a_goaway_frame() {
 }
 
 #[test]
+fn a_head_is_not_written_on_a_stream_that_a_goaway_frame_turns_away() {
+    let mut played = played(Role::Client);
+    let control = played.peer_stream(&common::CONTROL_WITH_SETTINGS);
+    played.settle();
+    // Three streams are open; only the request on the second was sent.
+    let handle = played.driver.handle();
+    let mut opened = Vec::new();
+    run(
+        &mut [&mut played.driver],
+        vec![Box::pin(async {
+            for _ in 0..3 {
+                opened.push(open(&handle).await);
+            }
+            let (_, writer) = &mut opened[1];
+            writer
+                .write_headers(&request_headers(Method::GET, "/", &[]))
+                .await
+                .unwrap();
+        })],
+    );
+    control.write(&[0x07, 0x01, 0x04]);
+    played.settle();
+    assert_eq!(handle.peer_goaway(), Some(goaway_id(4)));
+    run(
+        &mut [&mut played.driver],
+        vec![Box::pin(async {
+            let head = request_headers(Method::GET, "/", &[]);
+            // The server may still process the one below, and what was
+            // begun is finished.
+            let (_, below) = &mut opened[0];
+            below.write_headers(&head).await.unwrap();
+            let (_response, mut begun) = opened.remove(1);
+            common::write_data(&mut begun, b"x").await;
+            begun.write_headers(&common::trailers(&[])).await.unwrap();
+            begun.finish().unwrap();
+            // It would turn this one away: the writer stays as it was.
+            let (_, above) = &mut opened[1];
+            for _ in 0..2 {
+                let error = above.write_headers(&head).await.unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        WriteRequestStreamError::Goaway { goaway } if goaway == goaway_id(4)
+                    ),
+                    "{error:?}"
+                );
+            }
+        })],
+    );
+    let mut peers = Vec::new();
+    while let Some(stream) = played.peer.accept_bidirectional() {
+        peers.push(stream);
+    }
+    let [below, begun, above] = &peers[..] else {
+        panic!("three streams, not {}", peers.len());
+    };
+    assert!(!below.receive.read_available().is_empty());
+    assert!(begun.receive.finished());
+    assert_eq!(above.receive.read_available(), Vec::<u8>::new());
+    assert_eq!(above.receive.reset_code(), None);
+    // Letting go of it gives it up as any request that was not sent.
+    drop(opened);
+    played.settle();
+    assert_eq!(
+        above.receive.reset_code(),
+        Some(ErrorCode::H3_REQUEST_CANCELLED)
+    );
+    assert_eq!(played.closed_with(), None);
+}
+
+#[test]
 fn a_request_after_the_goaway_frame_of_a_server_is_turned_away() {
     let mut pair = pair();
     let (client, server) = (pair.client.handle(), pair.server.handle());

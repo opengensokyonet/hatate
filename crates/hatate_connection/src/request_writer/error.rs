@@ -1,6 +1,6 @@
 //! Why a frame could not be written to a request stream, and why the message
 //! could not be finished.
-use hatate_wire::frame::codec::length_check::ShortPayloadError;
+use hatate_wire::frame::{GoawayId, codec::length_check::ShortPayloadError};
 use iku_semantics::field::FieldName;
 use snafu::Snafu;
 
@@ -42,7 +42,8 @@ impl ConnectionSpecificFieldName {
 /// `L` is why querying the DATA payload length fails and `E` why writing
 /// the payload fails. Both are `!` for [`write_headers`].
 ///
-/// The failures that the writer finds in what it is given
+/// A request that a GOAWAY frame turns away ([`Goaway`](Self::Goaway)) and
+/// the failures that the writer finds in what it is given
 /// ([`DataBeforeHead`](Self::DataBeforeHead),
 /// [`FrameAfterTrailers`](Self::FrameAfterTrailers),
 /// [`HeadersInTunnel`](Self::HeadersInTunnel),
@@ -52,8 +53,8 @@ impl ConnectionSpecificFieldName {
 /// [`ExtendedConnectNotEnabled`](Self::ExtendedConnectNotEnabled),
 /// [`SwitchingProtocols`](Self::SwitchingProtocols),
 /// [`Malformed`](Self::Malformed)) are found before
-/// anything is written: the writer is as it was, and the frame may be
-/// written again, corrected. A failure after something was written
+/// anything is written: the writer is as it was, and a frame that breaks
+/// no rule may be written in its place. A failure after something was written
 /// ([`PayloadLength`](Self::PayloadLength), [`Payload`](Self::Payload),
 /// [`Interrupted`](Self::Interrupted)) leaves the stream inside a frame, so
 /// the writer is abandoned: it writes no more.
@@ -93,6 +94,18 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]
     DatagramWithoutSemantics,
+    /// The server sent a GOAWAY frame whose identifier is not above this
+    /// stream, before the head of the request was written: the server would
+    /// turn the request away, which may be sent again on another connection
+    /// ([RFC 9114 §5.2]). A request on a lower stream is still written, and
+    /// so is the rest of one whose head was.
+    ///
+    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+    #[snafu(display("the server sent a GOAWAY frame that turns this request away"))]
+    Goaway {
+        /// The identifier of the last GOAWAY frame.
+        goaway: GoawayId,
+    },
     /// A DATA frame is written before the head of the message: the HEADERS
     /// frame of a request that a client writes, or the final response that a
     /// server writes ([RFC 9114 §4.1]).
