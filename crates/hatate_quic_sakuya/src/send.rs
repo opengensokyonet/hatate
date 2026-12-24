@@ -16,7 +16,7 @@ use nitori_call::{Receiver, family_receiver};
 use nitori_io::{Write, WriteSegment};
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 use sakuya_connection::{
-    prelude::{self as sakuya, StreamWrite},
+    prelude::{self as sakuya, ConnectionCloseCause, StreamWrite},
     v1::application_handles::stream::{AllAcknowledgedError, StreamWriter},
 };
 use sakuya_connection_reset_stream_at as reliable;
@@ -126,7 +126,7 @@ where
 }
 
 type FailureOf<E> =
-    SendStreamError<<E as StreamWrite>::WriteLimitReason, <E as StreamWrite>::CloseCause>;
+    SendStreamError<<E as StreamWrite>::WriteLimitReason, <E as ConnectionCloseCause>::CloseCause>;
 
 impl<E> Write<()> for SendAdapter<E>
 where
@@ -223,10 +223,9 @@ where
 impl<E> ResetStreamAt for SendAdapter<E>
 where
     E: StreamWrite + reliable::ResetStreamAt,
-    reliable::ResetAtError<<E as reliable::ResetStreamAt>::CloseCause>:
-        core::error::Error + 'static,
+    reliable::ResetAtError<E::CloseCause>: core::error::Error + 'static,
 {
-    type ResetError = reliable::ResetAtError<<E as reliable::ResetStreamAt>::CloseCause>;
+    type ResetError = reliable::ResetAtError<E::CloseCause>;
 
     fn reset_stream_at(
         &mut self,
@@ -240,14 +239,10 @@ where
 impl<E> RequirePrefix for SendAdapter<E>
 where
     E: StreamWrite + reliable::required_prefix::RequirePrefix,
-    reliable::required_prefix::PrefixRequirementError<
-        <E as reliable::required_prefix::RequirePrefix>::CloseCause,
-    >: core::error::Error + 'static,
+    reliable::required_prefix::PrefixRequirementError<E::CloseCause>: core::error::Error + 'static,
 {
     type PrefixOptions = ();
-    type PrefixError = reliable::required_prefix::PrefixRequirementError<
-        <E as reliable::required_prefix::RequirePrefix>::CloseCause,
-    >;
+    type PrefixError = reliable::required_prefix::PrefixRequirementError<E::CloseCause>;
 
     fn require_prefix(&mut self, end: VarInt) -> Result<(), Self::PrefixError> {
         reliable::required_prefix::RequirePrefix::require_prefix(&mut self.writer, end)
@@ -256,7 +251,7 @@ where
 
 impl<E, C> SendAdapter<E>
 where
-    E: StreamWrite<CloseCause = C> + reliable::ResetStreamAt<CloseCause = C>,
+    E: StreamWrite<CloseCause = C> + reliable::ResetStreamAt,
 {
     /// Asks sakuya, which knows the end only until the layer ends.
     fn poll_acknowledged_end(
@@ -291,7 +286,7 @@ where
 /// lost with the layer.
 impl<E, C> Committed for SendAdapter<E>
 where
-    E: StreamWrite<CloseCause = C> + reliable::ResetStreamAt<CloseCause = C>,
+    E: StreamWrite<CloseCause = C> + reliable::ResetStreamAt,
     LayerEndedError<C>: core::error::Error + 'static,
 {
     type Error = LayerEndedError<C>;

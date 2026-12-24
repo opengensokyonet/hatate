@@ -6,7 +6,9 @@ use hatate_connection::quic::{
 use hatate_wire::error_code::ErrorCode;
 use nitori_sync::{IsExclusive, SyncShare};
 use sakuya_connection::{
-    prelude::{AcceptStreams, AwaitLayerEnd, CloseLayerConnection, OpenStreams},
+    prelude::{
+        AcceptStreams, AwaitLayerEnd, CloseLayerConnection, ConnectionCloseCause, OpenStreams,
+    },
     v1::application_handles::stream::StreamWriter,
 };
 use sakuya_connection_reset_stream_at::PeerResetStreamAt;
@@ -42,7 +44,7 @@ impl<L> LayerAdapter<L> {
     }
 }
 
-type Failure<L> = LayerEndedError<<L as OpenStreams>::CloseCause>;
+type Failure<L> = LayerEndedError<<L as ConnectionCloseCause>::CloseCause>;
 type Receive<L> = ReceiveAdapter<<L as OpenStreams>::ReceiveStream>;
 type Send<L> = SendAdapter<<L as OpenStreams>::SendStream>;
 type Writer<L> = StreamWriter<<L as OpenStreams>::SendStream>;
@@ -81,7 +83,6 @@ where
         + AcceptStreams<
             SendStream = <L as OpenStreams>::SendStream,
             ReceiveStream = <L as OpenStreams>::ReceiveStream,
-            CloseCause = <L as OpenStreams>::CloseCause,
         > + AwaitLayerEnd
         + CloseLayerConnection<ApplicationError: From<ErrorCode>>
         + Clone
