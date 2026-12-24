@@ -6,12 +6,13 @@
 # Usage: self-test.sh PROGRAMS [DIRECTORY]
 #   PROGRAMS   the directory of hatate-interop-server and hatate-interop-client
 #   DIRECTORY  where the files, the logs and the qlogs go, a new temporary
-#              directory if it is left out. What an earlier run left is removed.
+#              directory if it is left out. The directories www, certs, out and
+#              logs in it are removed first, whoever made them.
 #
 # Needs openssl, and a curl with HTTP/3 (CURL, /usr/bin/curl by default).
 set -u
 
-[ $# -ge 1 ] || { sed -n '2,12s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,13s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 programs=$(cd "$1" && pwd) || exit 2
 curl=${CURL:-/usr/bin/curl}
 work=${2:-$(mktemp -d)}
@@ -133,12 +134,13 @@ check "POST /echo of 1 MiB" fetch client-echo http3 echo \
 check "POST /echo of 10 MiB, twice at once" fetch client-echo2 http3 "echo echo" \
   HATATE_INTEROP_METHOD=POST HATATE_INTEROP_BODY_BYTES=10485760
 
-# the server stops in the middle of an answer, until the client gives up
+# the server stops in the middle of an answer, until the client gives up: the
+# client makes the file once it has the head of the answer
 stalled() {
   fetch client-stalled http3 bytes/1000000000000 &
   local client=$! status
   for _ in $(seq 100); do
-    grep -q 'is established' "$logs/client-stalled" 2>/dev/null && break
+    [ -e "$out/client-stalled/bytes/1000000000000" ] && break
     sleep 0.1
   done
   kill -STOP "$server_pid"
