@@ -1,13 +1,16 @@
-//! The HTTP/3 server and client of hatate on sakuya, for interoperability
-//! runs with other HTTP/3 implementations, in the form the QUIC interop
-//! runner expects ([`environment`]).
+//! The HTTP/3 and WebTransport servers and clients of hatate on sakuya, for
+//! interoperability runs with other implementations, in the form the QUIC
+//! interop runner expects ([`environment`], [`web_transport::environment`]).
 //!
 //! - [`server::main`] serves `/www` on port 443, with the certificate in
 //!   `/certs`, and a few resources of its own.
 //! - [`client::main`] fetches the URLs of `REQUESTS` into `/downloads`.
+//! - [`web_transport::server::main`] and [`web_transport::client::main`] are
+//!   the endpoints of a WebTransport session, either of which can ask the other
+//!   for files.
 //!
-//! Both speak HTTP/3 in every test case, also in those for which the runner
-//! has HTTP/0.9: only `http3` can pass with the runner's other programs.
+//! The first two speak HTTP/3 in every test case, also in those for which the
+//! runner has HTTP/0.9: only `http3` can pass with the runner's other programs.
 //!
 //! The composition of sakuya and the way its parts run follow
 //! `sakuya_interop`. Nothing here is for a production composition: the
@@ -18,14 +21,17 @@
 
 pub mod client;
 mod composition;
+mod dial;
 pub mod environment;
 mod http3;
 mod key_log;
+mod listen;
 mod paths;
 mod pattern;
 pub mod server;
 pub mod url;
 mod verify;
+pub mod web_transport;
 
 use core::{future::Future, time::Duration};
 use std::process::ExitCode;
@@ -39,6 +45,9 @@ use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
 /// the program that runs it. It is longer than the idle timeout the programs
 /// declare, so that a peer that sends nothing meets that one first.
 const HANDSHAKE: Duration = Duration::from_secs(60);
+/// An error whose type names a composition, kept for its text and sources.
+type AnyError = Box<dyn std::error::Error>;
+
 /// How long to wait for why a connection closed after it ended.
 const REASON_WAIT: Duration = Duration::from_millis(100);
 

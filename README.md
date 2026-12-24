@@ -70,7 +70,7 @@ To replay a saved input, pass its file path after the target, for example `cargo
 
 ## Interoperability
 
-The separate [verification/h3-interop](verification/h3-interop) workspace has an HTTP/3 server and an HTTP/3 client that run hatate through `hatate_quic_sakuya` on the UDP endpoint of sakuya. They read the environment that the [QUIC interop runner](https://github.com/quic-interop/quic-interop-runner) gives an implementation, for runs with other HTTP/3 implementations, and a few variables of their own for runs without it, which [`src/environment.rs`](verification/h3-interop/src/environment.rs) lists. From the repository root, build them and run them against each other and against curl:
+The separate [verification/h3-interop](verification/h3-interop) workspace has an HTTP/3 server and an HTTP/3 client that run hatate through `hatate_quic_sakuya` on the UDP endpoint of sakuya. It also has a WebTransport server and a WebTransport client, for the test cases of the runner's `webtransport.md`; they support one session at a time on a connection, as hatate does. All four read the environment that the [QUIC interop runner](https://github.com/quic-interop/quic-interop-runner) gives an implementation, for runs with other implementations, and a few variables of their own for runs without it, which [`src/environment.rs`](verification/h3-interop/src/environment.rs) and [`src/web_transport/environment.rs`](verification/h3-interop/src/web_transport/environment.rs) list. From the repository root, build them, and run the servers against the clients and the HTTP/3 server against curl:
 
 ```sh
 cargo build --release --locked --manifest-path verification/h3-interop/Cargo.toml

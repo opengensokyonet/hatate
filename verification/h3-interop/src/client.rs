@@ -6,54 +6,23 @@
 //! `POST` request sends content whose octet at offset `i` is `i` modulo 251,
 //! and its answer has to be the same content.
 
-use core::{
-    cell::Cell,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    num::NonZeroUsize,
-    pin::pin,
-    time::Duration,
-};
-use std::{
-    io,
-    net::ToSocketAddrs as _,
-    path::PathBuf,
-    process::ExitCode,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use core::{cell::Cell, pin::pin, time::Duration};
+use std::{io, path::PathBuf, process::ExitCode, time::Instant};
 
-use futures_util::future::{join, join_all};
+use futures_util::future::join_all;
 use hatate_connection::error::ConnectionEnd;
 use hatate_quic_sakuya::LayerAdapter;
 use hatate_wire::{Role, error_code::ErrorCode};
-use kasen_handshake::client::handshake::ServerIdentity;
-use nitori_clock_tokio::TokioClock;
-use sakuya_connection::{
-    prelude::*,
-    shared::SharedConnectionDriver,
-    v1::{
-        application_handles::{
-            connection::ConnectionHandle, established_layer::EstablishedLayerHandle,
-        },
-        retry::ContinueOnRetry,
-    },
-};
-use sakuya_connection_handshake::connection_io::{HandshakeIo, SharedHandshakeIo};
-use sakuya_endpoint_v1::{
-    config::{BindingDeclarations, ClientConfig},
-    endpoint::{BindingHandle, Endpoint},
-    unmatched::{RoutingConfig, queue::queued},
-};
+use sakuya_connection::{prelude::*, v1::application_handles::connection::ConnectionHandle};
 use sakuya_stream_v1::connection::LayerEnd;
-use sakuya_udp_tokio::UdpBinding;
-use snafu::{OptionExt as _, ResultExt as _, Snafu, ensure};
-use tokio::task::JoinSet;
+use snafu::{ResultExt as _, Snafu, ensure};
 
 use crate::{
     HANDSHAKE,
-    composition::{
-        Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, OpenBindingError,
-        OptionalKeyLog, Parts, Udp, bind, cipher_suites, client_config, endpoint_config,
+    composition::{Announce, ClientComposition, ClientStarts, OptionalKeyLog, cipher_suites},
+    dial::{
+        self, CloseDialerError, ConnectError, Dialer, EstablishError, EstablishedLayer,
+        OpenDialerError, STEP, SharedQuic,
     },
     environment::{ClientEnvironment, RequestMethod, TestCase},
     http3,
@@ -64,8 +33,6 @@ mod fetch;
 
 use fetch::Progress;
 
-/// How long a step that needs no answer to the requests may take.
-const STEP: Duration = Duration::from_secs(10);
 /// How long the requests of a connection may take. The runner gives some test
 /// cases less, and does not tell the client, so what is not done is told every
 /// [`PROGRESS`].
@@ -74,9 +41,6 @@ const TRANSFER: Duration = Duration::from_secs(120);
 const PROGRESS: Duration = Duration::from_secs(10);
 /// How many of them it names.
 const NAMED: usize = 10;
-/// How long the closed connections may take to end: each stays for three times
-/// its PTO (RFC 9000 §10.2), and `sakuya_interop` has the numbers.
-const CLOSING: Duration = Duration::from_secs(30);
 
 /// Runs the client in the environment the runner gives.
 pub fn main() -> ExitCode {
@@ -98,9 +62,6 @@ pub fn main() -> ExitCode {
     })
 }
 
-type AnyError = Box<dyn std::error::Error>;
-/// A connection of the client.
-type SharedQuic = http3::SharedQuic<ClientComposition>;
 /// What HTTP/3 of the client runs on.
 type Layer = http3::Layer<ClientComposition>;
 
@@ -110,66 +71,29 @@ enum ClientError {
     /// The key log cannot be opened.
     #[snafu(display("cannot open the key log"))]
     OpenKeyLog { source: io::Error },
-    /// The name of the server cannot be resolved.
-    #[snafu(display("cannot resolve {host}"))]
-    Resolve { host: String, source: io::Error },
-    /// The name of the server has no address.
-    #[snafu(display("{host} has no address"))]
-    NoAddress { host: String },
-    /// No local address has a route to the server.
-    #[snafu(display("no local address routes to {server}"))]
-    NoRoute {
-        server: SocketAddr,
-        source: io::Error,
-    },
-    /// The endpoint cannot be made.
-    #[snafu(display("cannot make the endpoint"))]
-    MakeEndpoint {
-        source: sakuya_endpoint_v1::config::InvalidEndpointConfigError,
-    },
-    /// The local address cannot be bound.
-    #[snafu(display("cannot bind {address}"))]
-    Bind {
-        address: SocketAddr,
-        source: OpenBindingError,
-    },
-    /// The endpoint does not take the binding.
-    #[snafu(display("cannot add the binding to the endpoint"))]
-    AddBinding {
-        source: sakuya_endpoint_v1::endpoint::AddBindingError,
-    },
+    /// There is no endpoint.
+    #[snafu(transparent)]
+    OpenDialer { source: OpenDialerError },
     /// A connection failed.
     #[snafu(display("connection {number} failed"))]
     Connection {
         number: usize,
         source: ConnectionError,
     },
-    /// A connection failed after its requests were done, and told why itself.
-    #[snafu(display("a connection did not end well"))]
-    ConnectionEnd,
-    /// The binding does not stop.
-    #[snafu(display("the binding does not stop within {STEP:?}"))]
-    BindingStop,
+    /// What came after the requests failed.
+    #[snafu(transparent)]
+    CloseDialer { source: CloseDialerError },
 }
 
 /// Why a connection did not do what it was made for.
 #[derive(Debug, Snafu)]
 enum ConnectionError {
-    /// The binding gives no link to the server.
-    #[snafu(display("there is no link to the server"))]
-    NoLink { source: AnyError },
-    /// The binding takes too long to give a link.
-    #[snafu(display("there is no link to the server within {STEP:?}"))]
-    LinkTimedOut,
-    /// The connection cannot start.
-    #[snafu(display("it cannot start"))]
-    Start { source: AnyError },
-    /// The connection closed before it was established.
-    #[snafu(display("it closed before it was established"))]
-    NotEstablished { source: AnyError },
-    /// The handshake takes too long.
-    #[snafu(display("it is not established within {HANDSHAKE:?}"))]
-    HandshakeTimedOut,
+    /// It cannot start.
+    #[snafu(transparent)]
+    Connect { source: ConnectError },
+    /// It is not established.
+    #[snafu(transparent)]
+    Establish { source: EstablishError },
     /// Requests failed, and each told why itself.
     #[snafu(display("{failed} of its requests failed"))]
     Requests { failed: usize },
@@ -183,18 +107,10 @@ enum ConnectionError {
 
 /// What the connections of a run have in common.
 struct Session {
-    binding: BindingHandle<UdpBinding<TokioClock>, Udp>,
-    server: SocketAddr,
-    starts: ClientStarts,
-    config: ClientConfig<ClientChoices, Parts, ClientTokens, ContinueOnRetry>,
+    dialer: Dialer,
     early: bool,
     method: RequestMethod,
     downloads: PathBuf,
-    /// What drives the connections. Each tells whether what it ran, the
-    /// handshake or HTTP/3, did not fail. How the connection closed does not
-    /// count: a peer that closes it with an error once the answers are there,
-    /// or a failure of QUIC then, is only told on standard error.
-    tasks: JoinSet<bool>,
 }
 
 async fn run(environment: ClientEnvironment) -> Result<(), ClientError> {
@@ -205,36 +121,16 @@ async fn run(environment: ClientEnvironment) -> Result<(), ClientError> {
         method,
     } = environment;
     let key_log = OptionalKeyLog::open(common.key_log.as_deref()).context(OpenKeyLogSnafu)?;
-    // invariant: the environment has a request
-    let server = resolve(&requests[0])?;
-    let local = route_source(server).context(NoRouteSnafu { server })?;
-
-    // the client takes no connections
-    let queues = queued::<Udp>(NonZeroUsize::MIN);
-    queues.control.pause();
-    let endpoint =
-        Endpoint::<Udp>::new(endpoint_config(), RoutingConfig::default(), queues.receiver)
-            .context(MakeEndpointSnafu)?;
-    let binding = bind(local).context(BindSnafu { address: local })?;
-    let (binding, driver) = endpoint
-        .add_connect_only_binding(binding, BindingDeclarations::default())
-        .context(AddBindingSnafu)?;
-    let mut driver = tokio::task::spawn_local(async move {
-        let _ = driver.await;
-    });
-
+    let starts = ClientStarts::new(
+        cipher_suites(common.test_case == TestCase::ChaCha20),
+        key_log,
+    );
     let mut session = Session {
-        binding,
-        server,
-        starts: ClientStarts::new(
-            cipher_suites(common.test_case == TestCase::ChaCha20),
-            key_log,
-        ),
-        config: client_config(common.qlog_dir),
+        // invariant: the environment has a request
+        dialer: Dialer::open(&requests[0], starts, Announce::Http3, common.qlog_dir)?,
         early: common.test_case == TestCase::ZeroRtt,
         method,
         downloads,
-        tasks: JoinSet::new(),
     };
     let first = match common.test_case {
         TestCase::Resumption | TestCase::ZeroRtt => 1,
@@ -256,64 +152,14 @@ async fn run(environment: ClientEnvironment) -> Result<(), ClientError> {
                 .await
                 .context(ConnectionSnafu { number })?;
         }
-        Ok(())
+        Ok::<_, ClientError>(())
     }
     .await;
 
-    let ended_well = tasks_end(&mut session.tasks).await;
-    drop(session);
-    endpoint.close();
-    let stopped = tokio::time::timeout(STEP, &mut driver).await;
-    if stopped.is_err() {
-        driver.abort();
-    }
+    let closed = session.dialer.close().await;
     outcome?;
-    ensure!(ended_well, ConnectionEndSnafu);
-    ensure!(stopped.is_ok(), BindingStopSnafu);
+    closed?;
     Ok(())
-}
-
-/// The first address of the server of `url`.
-fn resolve(url: &Url) -> Result<SocketAddr, ClientError> {
-    let host = url.server.host_name();
-    (host, url.port())
-        .to_socket_addrs()
-        .context(ResolveSnafu { host })?
-        .next()
-        .ok_or_else(|| NoAddressSnafu { host }.build())
-}
-
-/// The local address the kernel sends to `peer` from, with port 0.
-fn route_source(peer: SocketAddr) -> io::Result<SocketAddr> {
-    let any = match peer {
-        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-    };
-    let probe = std::net::UdpSocket::bind(any)?;
-    probe.connect(peer)?;
-    Ok(SocketAddr::new(probe.local_addr()?.ip(), 0))
-}
-
-/// Waits until the closed connections ended, and tells whether all did, well.
-async fn tasks_end(tasks: &mut JoinSet<bool>) -> bool {
-    let mut well = true;
-    let all = async {
-        while let Some(ended) = tasks.join_next().await {
-            well &= match ended {
-                Ok(well) => well,
-                Err(error) => {
-                    eprintln!("client: the task of a connection failed: {error}");
-                    false
-                }
-            };
-        }
-    };
-    if tokio::time::timeout(CLOSING, all).await.is_err() {
-        eprintln!("client: the connections do not end within {CLOSING:?}");
-        tasks.shutdown().await;
-        return false;
-    }
-    well
 }
 
 /// Names the requests for `urls` that are not done after `elapsed`, and what
@@ -347,47 +193,9 @@ impl Session {
         urls: &[Url],
         resumed: bool,
     ) -> Result<(), ConnectionError> {
-        let target = urls[0].server.clone();
-        let configuration = self.starts.start(&target);
-        let link = tokio::time::timeout(STEP, self.binding.connect_link(self.server))
-            .await
-            .ok()
-            .context(LinkTimedOutSnafu)?
-            .map_err(AnyError::from)
-            .context(NoLinkSnafu)?;
-        let started = link
-            .configure::<Client>(self.config.clone(), target)
-            .start()
-            .map_err(AnyError::from)
-            .context(StartSnafu)?;
-        let shared = Arc::new(Mutex::new(started.driver));
-        let handle = ConnectionHandle::new(shared.clone());
-        let io = SharedHandshakeIo::new(HandshakeIo::new(started.handshake), handle.clone());
-        let ended = handle.clone();
-        self.tasks.spawn_local(async move {
-            let handshake = kasen_handshake::client::handshake(io, configuration);
-            let (_, outcome) = join(SharedConnectionDriver::new(shared), async {
-                // letting go of the handshake closes the connection
-                handshake
-                    .await
-                    .err()
-                    .and_then(|error| crate::handshake_failure(&error))
-            })
-            .await;
-            if let Some(failure) = &outcome {
-                eprintln!("client: the handshake of connection {number} failed: {failure}");
-            }
-            eprintln!(
-                "client: connection {number} ended: {}",
-                crate::closed(&ended).await
-            );
-            outcome.is_none()
-        });
-        eprintln!("client: connection {number} to {} started", self.server);
-
+        let handle = self.dialer.connect(number, urls[0].server.clone()).await?;
         let outcome = self.requests(number, &handle, urls, resumed).await;
-        // HTTP/3 closed it already, unless it failed before
-        handle.close(ErrorCode::H3_NO_ERROR.into());
+        dial::close(&handle);
         outcome
     }
 
@@ -418,20 +226,7 @@ impl Session {
             // (RFC 9001 §4.6.2)
             eprintln!("client: the 0-RTT of connection {number} was rejected");
         }
-        let layer = tokio::time::timeout(HANDSHAKE, handle.established())
-            .await
-            .ok()
-            .context(HandshakeTimedOutSnafu)?
-            .map_err(AnyError::from)
-            .context(NotEstablishedSnafu)?;
-        // the handshake completed before
-        let resumes = match handle.handshake_completed().await {
-            Ok(facts) if matches!(facts.identity, ServerIdentity::Resumed(_)) => {
-                ", and resumes a session"
-            }
-            _ => "",
-        };
-        eprintln!("client: connection {number} is established{resumes}");
+        let layer = dial::established(number, handle).await?;
         self.fetch(number, &layer, urls, resumed).await
     }
 
@@ -439,12 +234,12 @@ impl Session {
     async fn fetch(
         &mut self,
         number: usize,
-        layer: &EstablishedLayerHandle<SharedQuic>,
+        layer: &EstablishedLayer,
         urls: &[Url],
         resumed: bool,
     ) -> Result<(), ConnectionError> {
         let (http, driver) = http3::start(LayerAdapter::new(layer.clone()), Role::Client);
-        self.tasks.spawn_local(async move {
+        self.dialer.tasks.spawn_local(async move {
             let end = driver.await;
             eprintln!(
                 "client: HTTP/3 of connection {number} ended: {}",
@@ -493,7 +288,7 @@ impl Session {
         let failed = answers.iter().filter(|fetched| !**fetched).count();
         ensure!(failed == 0, RequestsSnafu { failed });
         if resumed {
-            let mut stored = self.starts.tickets_stored();
+            let mut stored = self.dialer.starts().tickets_stored();
             let ticket = tokio::time::timeout(STEP, stored.wait_for(|stored| *stored > 0)).await;
             ensure!(matches!(ticket, Ok(Ok(_))), NoTicketSnafu);
         }

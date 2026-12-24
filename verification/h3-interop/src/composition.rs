@@ -2,11 +2,14 @@
 //! the components sakuya has, the handshake configurations with the runner's
 //! certificate, and the key log.
 //!
-//! It is that of `sakuya_interop`, with the ALPN of HTTP/3, the limits HTTP/3
-//! needs and without what its other test cases need: requests alone need
-//! neither the DATAGRAM nor the `reset_stream_at` extension.
+//! It is that of `sakuya_interop`, with the ALPN of HTTP/3 and the limits HTTP/3
+//! needs. It has the DATAGRAM and the `reset_stream_at` extension, which
+//! WebTransport needs; a program announces them or not ([`Announce`]).
 
-use core::{num::NonZeroU32, time::Duration};
+use core::{
+    num::{NonZeroU32, NonZeroUsize},
+    time::Duration,
+};
 use std::{
     hash::RandomState,
     net::{IpAddr, SocketAddr},
@@ -55,6 +58,10 @@ use nitori_hetero::{
 use rustls_pki_types::{PrivateKeyDer, pem::PemObject as _};
 use sakuya_connection::v1;
 use sakuya_connection::v1::retry::ContinueOnRetry;
+use sakuya_connection_datagram::{
+    self as datagram, DatagramConnectionArgs, DatagramQueueBounds, owned::OwnedDatagramQueuesConfig,
+};
+use sakuya_connection_reset_stream_at::{self as reset_stream_at, ResetStreamAtConnectionArgs};
 use sakuya_datagram_routing_v1::route::recognizer::{ConnectionIdGenerator, ConnectionIdLengths};
 use sakuya_endpoint_v1::{
     address_token::{
@@ -66,6 +73,7 @@ use sakuya_endpoint_v1::{
         ClientConfig, ClientCryptoReceiveCapacities, EndpointConfig, ServerConnectionConfig,
         ServerCryptoReceiveCapacities,
     },
+    part::PassThroughPart,
     retry::{
         CapacityFraction, LoadStatelessRetryPolicy, StatelessRetryDecision, StatelessRetryInput,
         StatelessRetryPolicy,
@@ -179,7 +187,7 @@ pub(crate) struct InteropChoices;
 sakuya_connection_defaults::host_choices!(impl for InteropChoices {
     common {
         type ApplicationError = Http3Close;
-        type Events<L> = QlogWriter<Parts, TokioClock>;
+        type Events<L> = QlogWriter<QlogWriterParts, TokioClock>;
     }
 });
 
@@ -202,20 +210,37 @@ pub(crate) type ServerChoices =
 pub(crate) type ClientChoices =
     ClientConnectionChoices<Udp, InteropChoices, ClientTokens, ContinueOnRetry>;
 
-/// The parts of the connections, of the endpoint and of qlog's writer: version
-/// 1 alone.
-pub(crate) type Parts = List![v1::Part];
+/// The parts of the connections: version 1 and the extensions of WebTransport.
+pub(crate) type Parts = List![v1::Part, datagram::Part, reset_stream_at::Part];
+/// The parts of qlog's writer.
+type QlogWriterParts = List![
+    v1::Part,
+    sakuya_qlog_datagram::Part,
+    sakuya_qlog_reset_stream_at::Part
+];
+/// The parts of the endpoint.
+pub(crate) type EndpointParts = List![
+    v1::Part,
+    PassThroughPart<datagram::Part>,
+    PassThroughPart<reset_stream_at::Part>
+];
 pub(crate) struct ServerComposition;
 pub(crate) struct ClientComposition;
 
-sakuya_connection::composition!(impl Send for ServerComposition: server ServerChoices, [v1::Part]);
-sakuya_connection::composition!(impl Send for ClientComposition: client ClientChoices, [v1::Part]);
+sakuya_connection::composition!(impl Send for ServerComposition: server ServerChoices, [v1::Part, datagram::Part, reset_stream_at::Part]);
+sakuya_connection::composition!(impl Send for ClientComposition: client ClientChoices, [v1::Part, datagram::Part, reset_stream_at::Part]);
 
-pub(crate) type Server = AcceptingServer<ServerComposition, Parts, ServerTokens>;
+pub(crate) type Server = AcceptingServer<ServerComposition, EndpointParts, ServerTokens>;
 pub(crate) type ServerTokens = AeadAddressTokens<AwsLcBackend>;
 /// Where the client keeps the address validation tokens servers give it.
 pub(crate) type ClientTokens = BoundedAddressTokenStore<ServerTarget, Synchronization>;
-pub(crate) type Client = ConnectingClient<ClientComposition, Parts, ClientTokens, ContinueOnRetry>;
+pub(crate) type Client =
+    ConnectingClient<ClientComposition, EndpointParts, ClientTokens, ContinueOnRetry>;
+/// The configuration of the server's connections.
+pub(crate) type ServerConfig = ServerConnectionConfig<ServerChoices, EndpointParts>;
+/// The configuration of the client's connections.
+pub(crate) type ClientConnectionConfig =
+    ClientConfig<ClientChoices, EndpointParts, ClientTokens, ContinueOnRetry>;
 
 /// The stateless Retry policy of the server: always for the `retry` test
 /// case, otherwise under load.
@@ -549,16 +574,82 @@ impl ClientTicketStore for WatchedTicketStore {
 
 // ---- the configurations ----
 
-/// The configurations of the parts of a connection of `$choices`, whose peer
-/// may open `$bidirectional` bidirectional streams at once: those are for the
-/// requests of a client, and a server opens none. HTTP/3 needs three
-/// unidirectional ones (RFC 9114 §6.2), and a peer may have more of types
-/// that hatate does not know.
+/// What a program is for, which the transport parameters of its connections
+/// follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Announce {
+    /// Requests: no extension.
+    Http3,
+    /// WebTransport: the DATAGRAM and the `reset_stream_at` extension
+    /// (draft-ietf-webtrans-http3-17 §3.1).
+    WebTransport,
+}
+
+impl Announce {
+    /// How many bidirectional streams the peer of a client may open at once:
+    /// only WebTransport has any that a server opens (RFC 9114 §6.1).
+    fn client_bidirectional(self) -> u64 {
+        match self {
+            Self::Http3 => 0,
+            Self::WebTransport => 100,
+        }
+    }
+
+    /// How many unidirectional streams the peer may open at once. HTTP/3 needs
+    /// three (RFC 9114 §6.2), and a peer may have more of types that hatate
+    /// does not know. Those of a WebTransport session come on top.
+    fn unidirectional(self) -> u64 {
+        match self {
+            Self::Http3 => 16,
+            Self::WebTransport => 100,
+        }
+    }
+
+    fn datagrams(self) -> DatagramConnectionArgs<OwnedDatagramQueuesConfig> {
+        let bounds = DatagramQueueBounds {
+            datagrams: DATAGRAMS,
+            bytes: DATAGRAM_BYTES,
+            ..Default::default()
+        };
+        DatagramConnectionArgs {
+            transport_parameters: list![(self == Self::WebTransport).then(|| {
+                sakuya_wire_datagram::MaxDatagramFrameSize::new(VarInt::from(
+                    datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE,
+                ))
+            })],
+            queues: OwnedDatagramQueuesConfig {
+                receive: bounds,
+                send: bounds,
+            },
+            resumed_parameters_policy: v1::parameters::UseConfiguredParameters,
+        }
+    }
+
+    fn reset_stream_at(self) -> ResetStreamAtConnectionArgs {
+        ResetStreamAtConnectionArgs {
+            transport_parameters: list![
+                (self == Self::WebTransport).then_some(sakuya_wire_reset_stream_at::ResetStreamAt)
+            ],
+            resumed_parameters_policy: v1::parameters::UseConfiguredParameters,
+        }
+    }
+}
+
+/// How many datagrams a queue holds: the runner asks for 200 files at once,
+/// each in a datagram of its own.
+pub(crate) const DATAGRAMS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+/// How many bytes of datagrams a queue holds.
+pub(crate) const DATAGRAM_BYTES: usize = 2 << 20;
+
+/// The configurations of the parts of a connection of `$choices`, which
+/// announces `$announce`, and whose peer may open `$bidirectional`
+/// bidirectional streams at once.
 ///
 /// The files of the runner fit the credit a stream starts with, as a peer may
 /// give up on a write that waits, and larger ones need more on the way.
 macro_rules! part_configs {
-    ($choices:ty, $bidirectional:expr, $qlog:expr) => {{
+    ($choices:ty, $announce:expr, $bidirectional:expr, $qlog:expr) => {{
+        let announce: Announce = $announce;
         let mut parameters = TransportParameters::<Vec<u8>>::new();
         parameters.set(MaxIdleTimeout::new(VarInt::from_u32(30_000)));
         parameters.set(InitialMaxData::new(VarInt::from_u32(4 << 20)));
@@ -571,7 +662,7 @@ macro_rules! part_configs {
             StreamCount::new($bidirectional).expect("a stream count"),
         ));
         parameters.set(InitialMaxStreamsUni::new(
-            StreamCount::new(16).expect("a stream count"),
+            StreamCount::new(announce.unidirectional()).expect("a stream count"),
         ));
         list![
             sakuya_endpoint_v1::v1::ConnectionConfig::<$choices, Parts> {
@@ -582,6 +673,8 @@ macro_rules! part_configs {
                 },
                 ..Default::default()
             },
+            announce.datagrams(),
+            announce.reset_stream_at(),
         ]
     }};
 }
@@ -627,24 +720,23 @@ pub(crate) fn server_tokens() -> ServerTokens {
 }
 
 /// The configuration of the server's connections.
-pub(crate) fn server_config(
-    qlog_dir: Option<PathBuf>,
-) -> ServerConnectionConfig<ServerChoices, Parts> {
+pub(crate) fn server_config(announce: Announce, qlog_dir: Option<PathBuf>) -> ServerConfig {
     ServerConnectionConfig::new(
         ServerCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
             handshake: 4096,
         },
         thresholds(),
-        part_configs!(ServerChoices, 100, qlog_dir),
+        part_configs!(ServerChoices, announce, 100, qlog_dir),
     )
     .expect("a consistent server configuration")
 }
 
 /// The configuration of the client's connections.
 pub(crate) fn client_config(
+    announce: Announce,
     qlog_dir: Option<PathBuf>,
-) -> ClientConfig<ClientChoices, Parts, ClientTokens, ContinueOnRetry> {
+) -> ClientConnectionConfig {
     ClientConfig::new(
         ClientCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
@@ -652,7 +744,12 @@ pub(crate) fn client_config(
             one_rtt: 16 * 1024 + 4,
         },
         thresholds(),
-        part_configs!(ClientChoices, 0, qlog_dir),
+        part_configs!(
+            ClientChoices,
+            announce,
+            announce.client_bidirectional(),
+            qlog_dir
+        ),
         ClientTokens::new(),
         ContinueOnRetry,
     )

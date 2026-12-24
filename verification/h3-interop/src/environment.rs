@@ -23,7 +23,7 @@ use core::{
 };
 use std::{env, path::PathBuf};
 
-use snafu::{ResultExt as _, Snafu};
+use snafu::{ResultExt as _, Snafu, ensure};
 
 use crate::url::{Url, UrlError};
 
@@ -81,11 +81,11 @@ pub enum RequestMethod {
     },
 }
 
-/// What both programs read.
+/// What every program reads, whose test cases are `T`.
 #[derive(Debug)]
-pub struct Common {
+pub struct Common<T = TestCase> {
     /// `TESTCASE`.
-    pub test_case: TestCase,
+    pub test_case: T,
     /// `SSLKEYLOGFILE`, where to write the key log.
     pub key_log: Option<PathBuf>,
     /// `QLOGDIR`, where each connection writes its qlog.
@@ -184,7 +184,7 @@ impl EnvironmentError {
 }
 
 /// The variable `name`, if it is set and not empty.
-fn text(name: &'static str) -> Result<Option<String>, EnvironmentError> {
+pub(crate) fn text(name: &'static str) -> Result<Option<String>, EnvironmentError> {
     match env::var(name) {
         Ok(value) => Ok(Some(value).filter(|value| !value.is_empty())),
         Err(env::VarError::NotPresent) => Ok(None),
@@ -207,14 +207,37 @@ fn path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn path_or(name: &str, default: &str) -> PathBuf {
+pub(crate) fn path_or(name: &str, default: &str) -> PathBuf {
     path(name).unwrap_or_else(|| default.into())
 }
 
-impl Common {
-    fn read() -> Result<Self, EnvironmentError> {
+/// The URLs of `REQUESTS`, of which there is at least one.
+pub(crate) fn urls() -> Result<Vec<Url>, EnvironmentError> {
+    let urls = text("REQUESTS")?
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|url| Url::parse(url).context(InvalidUrlSnafu { url }))
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(!urls.is_empty(), NoRequestsSnafu);
+    Ok(urls)
+}
+
+/// The address a server listens on.
+pub(crate) fn listen_address() -> Result<SocketAddr, EnvironmentError> {
+    Ok(SocketAddr::new(
+        parsed("HATATE_INTEROP_ADDRESS", IpAddr::V6(Ipv6Addr::UNSPECIFIED))?
+            .context(InvalidAddressSnafu)?,
+        parsed("HATATE_INTEROP_PORT", 443)?.context(InvalidPortSnafu)?,
+    ))
+}
+
+impl<T> Common<T> {
+    /// Reads it, with the test case that `from_name` gives for a name.
+    pub(crate) fn read(
+        from_name: impl FnOnce(&str) -> Option<T>,
+    ) -> Result<Self, EnvironmentError> {
         let name = text("TESTCASE")?.unwrap_or_default();
-        let Some(test_case) = TestCase::from_name(&name) else {
+        let Some(test_case) = from_name(&name) else {
             return UnsupportedTestCaseSnafu { name }.fail();
         };
         Ok(Self {
@@ -233,14 +256,10 @@ impl ServerEnvironment {
     /// [`EnvironmentError`].
     pub fn read() -> Result<Self, EnvironmentError> {
         Ok(Self {
-            common: Common::read()?,
+            common: Common::read(TestCase::from_name)?,
             www: path_or("HATATE_INTEROP_WWW", "/www"),
             certs: path_or("HATATE_INTEROP_CERTS", "/certs"),
-            address: SocketAddr::new(
-                parsed("HATATE_INTEROP_ADDRESS", IpAddr::V6(Ipv6Addr::UNSPECIFIED))?
-                    .context(InvalidAddressSnafu)?,
-                parsed("HATATE_INTEROP_PORT", 443)?.context(InvalidPortSnafu)?,
-            ),
+            address: listen_address()?,
         })
     }
 }
@@ -252,13 +271,8 @@ impl ClientEnvironment {
     ///
     /// [`EnvironmentError`].
     pub fn read() -> Result<Self, EnvironmentError> {
-        let common = Common::read()?;
-        let requests = text("REQUESTS")?
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(|url| Url::parse(url).context(InvalidUrlSnafu { url }))
-            .collect::<Result<Vec<_>, _>>()?;
-        snafu::ensure!(!requests.is_empty(), NoRequestsSnafu);
+        let common = Common::read(TestCase::from_name)?;
+        let requests = urls()?;
         let method = match text("HATATE_INTEROP_METHOD")?.as_deref() {
             None | Some("GET") => RequestMethod::Get,
             Some("HEAD") => RequestMethod::Head,

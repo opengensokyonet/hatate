@@ -214,23 +214,35 @@ dependencies = [
  "bytes",
  "futures-util",
  "hatate_connection",
+ "hatate_connection_datagram",
+ "hatate_connection_extended_connect",
+ "hatate_connection_web_transport",
  "hatate_quic_sakuya",
  "hatate_wire",
+ "hatate_wire_web_transport",
+ "iku_pseudo_headers_extended_connect",
  "iku_semantics",
+ "iku_structured_fields",
  "iku_uri",
+ "iku_web_transport",
  "kasen_handshake",
  "nitori_clock_tokio",
  "nitori_crypto",
  "nitori_crypto_aws_lc",
  "nitori_hetero",
  "nitori_io",
+ "nitori_sync",
  "rustls-pki-types",
  "rustls-webpki",
  "sakuya_connection",
+ "sakuya_connection_datagram",
  "sakuya_connection_defaults",
  "sakuya_connection_handshake",
+ "sakuya_connection_reset_stream_at",
  "sakuya_datagram_routing_v1",
  "sakuya_endpoint_v1",
+ "sakuya_qlog_datagram",
+ "sakuya_qlog_reset_stream_at",
  "sakuya_qlog_v1",
  "sakuya_recovery_v1",
  "sakuya_stream_v1",
@@ -239,6 +251,8 @@ dependencies = [
  "sakuya_udp_tokio",
  "sakuya_var_int",
  "sakuya_wire",
+ "sakuya_wire_datagram",
+ "sakuya_wire_reset_stream_at",
  "sakuya_wire_v1",
  "snafu",
  "tokio",
@@ -260,6 +274,63 @@ dependencies = [
  "nitori_bytes",
  "nitori_call",
  "nitori_clock",
+ "nitori_codec",
+ "nitori_driver",
+ "nitori_io",
+ "nitori_sync",
+ "pin-project-lite",
+ "sakuya_var_int",
+ "snafu",
+]
+
+[[package]]
+name = "hatate_connection_datagram"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "hatate_connection",
+ "hatate_wire",
+ "hatate_wire_datagram",
+ "iku_semantics",
+ "nitori_call",
+ "nitori_driver",
+ "nitori_sync",
+ "sakuya_var_int",
+ "snafu",
+]
+
+[[package]]
+name = "hatate_connection_extended_connect"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "hatate_connection",
+ "hatate_wire",
+ "hatate_wire_extended_connect",
+ "iku_pseudo_headers",
+ "iku_pseudo_headers_extended_connect",
+ "iku_semantics",
+ "iku_semantics_extended_connect",
+ "nitori_driver",
+]
+
+[[package]]
+name = "hatate_connection_web_transport"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "hatate_connection",
+ "hatate_connection_datagram",
+ "hatate_connection_extended_connect",
+ "hatate_wire",
+ "hatate_wire_datagram",
+ "hatate_wire_extended_connect",
+ "hatate_wire_web_transport",
+ "iku_capsule",
+ "iku_semantics",
+ "iku_uri",
+ "iku_web_transport",
+ "nitori_call",
  "nitori_codec",
  "nitori_driver",
  "nitori_io",
@@ -333,6 +404,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatate_wire_extended_connect"
+version = "0.0.0"
+dependencies = [
+ "hatate_wire",
+ "nitori_call",
+ "nitori_hetero",
+ "nitori_io",
+ "sakuya_var_int",
+ "snafu",
+]
+
+[[package]]
 name = "hatate_wire_qpack"
 version = "0.0.0"
 dependencies = [
@@ -347,10 +430,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatate_wire_web_transport"
+version = "0.0.0"
+dependencies = [
+ "hatate_wire",
+ "nitori_call",
+ "nitori_codec",
+ "nitori_hetero",
+ "nitori_io",
+ "sakuya_var_int",
+ "snafu",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
+name = "iku_capsule"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/iku?rev=d4ff715dbd59a616c641c58cab5aecf0a417ef8a#d4ff715dbd59a616c641c58cab5aecf0a417ef8a"
+dependencies = [
+ "bytes",
+ "iku_semantics",
+ "iku_structured_fields",
+ "nitori_call",
+ "nitori_codec",
+ "nitori_io",
+ "sakuya_var_int",
+ "snafu",
+]
 
 [[package]]
 name = "iku_pseudo_headers"
@@ -365,6 +476,21 @@ dependencies = [
  "nitori_codec",
  "nitori_hetero",
  "nitori_io",
+ "snafu",
+]
+
+[[package]]
+name = "iku_pseudo_headers_extended_connect"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/iku?rev=d4ff715dbd59a616c641c58cab5aecf0a417ef8a#d4ff715dbd59a616c641c58cab5aecf0a417ef8a"
+dependencies = [
+ "bytes",
+ "iku_pseudo_headers",
+ "iku_semantics",
+ "iku_semantics_extended_connect",
+ "iku_uri",
+ "nitori_bytes",
+ "nitori_hetero",
  "snafu",
 ]
 
@@ -385,6 +511,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "iku_semantics_extended_connect"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/iku?rev=d4ff715dbd59a616c641c58cab5aecf0a417ef8a#d4ff715dbd59a616c641c58cab5aecf0a417ef8a"
+dependencies = [
+ "bytes",
+ "iku_semantics",
+ "nitori_bytes",
+ "nitori_hetero",
+]
+
+[[package]]
+name = "iku_structured_fields"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/iku?rev=d4ff715dbd59a616c641c58cab5aecf0a417ef8a#d4ff715dbd59a616c641c58cab5aecf0a417ef8a"
+dependencies = [
+ "bytes",
+ "iku_semantics",
+ "nitori_bytes",
+ "snafu",
+]
+
+[[package]]
 name = "iku_uri"
 version = "0.0.0"
 source = "git+https://github.com/opengensokyonet/iku?rev=d4ff715dbd59a616c641c58cab5aecf0a417ef8a#d4ff715dbd59a616c641c58cab5aecf0a417ef8a"
@@ -394,6 +542,22 @@ dependencies = [
  "nitori_call",
  "nitori_codec",
  "nitori_io",
+ "snafu",
+]
+
+[[package]]
+name = "iku_web_transport"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/iku?rev=d4ff715dbd59a616c641c58cab5aecf0a417ef8a#d4ff715dbd59a616c641c58cab5aecf0a417ef8a"
+dependencies = [
+ "bytes",
+ "iku_capsule",
+ "iku_semantics",
+ "iku_structured_fields",
+ "nitori_bytes",
+ "nitori_call",
+ "nitori_io",
+ "sakuya_var_int",
  "snafu",
 ]
 
@@ -882,6 +1046,8 @@ version = "0.0.0"
 source = "git+https://github.com/opengensokyonet/sakuya?rev=4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1#4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1"
 dependencies = [
  "sakuya_connection",
+ "sakuya_connection_datagram",
+ "sakuya_connection_reset_stream_at",
 ]
 
 [[package]]
@@ -1014,6 +1180,33 @@ dependencies = [
  "sakuya_wire",
  "sakuya_wire_v1",
  "snafu",
+]
+
+[[package]]
+name = "sakuya_qlog_datagram"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1#4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1"
+dependencies = [
+ "sakuya_connection",
+ "sakuya_connection_datagram",
+ "sakuya_qlog_v1",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_datagram",
+ "sakuya_wire_v1",
+]
+
+[[package]]
+name = "sakuya_qlog_reset_stream_at"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1#4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1"
+dependencies = [
+ "sakuya_connection",
+ "sakuya_connection_reset_stream_at",
+ "sakuya_qlog_v1",
+ "sakuya_wire",
+ "sakuya_wire_reset_stream_at",
+ "sakuya_wire_v1",
 ]
 
 [[package]]

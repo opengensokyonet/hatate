@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
-# Runs the server against the client, and against curl, on the loopback
-# interface, and prints a line for each check. Goes on after a failure, and
-# exits with 1 at the end if there was one.
+# Runs the HTTP/3 server against the client, and against curl, and the
+# WebTransport server against the client, on the loopback interface, and prints
+# a line for each check. Goes on after a failure, and exits with 1 at the end if
+# there was one.
 #
 # Usage: self-test.sh PROGRAMS [DIRECTORY]
-#   PROGRAMS   the directory of hatate-interop-server and hatate-interop-client
+#   PROGRAMS   the directory of hatate-interop-server, hatate-interop-client,
+#              hatate-wt-interop-server and hatate-wt-interop-client
 #   DIRECTORY  where the files, the logs and the qlogs go, a new temporary
-#              directory if it is left out. The directories www, certs, out and
-#              logs in it are removed first, whoever made them.
+#              directory if it is left out. The directories www, client-www,
+#              certs, out and logs in it are removed first, whoever made them.
 #
 # Needs openssl, and a curl with HTTP/3 (CURL, /usr/bin/curl by default).
 set -u
 
-[ $# -ge 1 ] || { sed -n '2,13s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,15s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 programs=$(cd "$1" && pwd) || exit 2
 curl=${CURL:-/usr/bin/curl}
 work=${2:-$(mktemp -d)}
 mkdir -p "$work" && work=$(cd "$work" && pwd) || exit 2
 www=$work/www certs=$work/certs out=$work/out logs=$work/logs
-rm -rf "$www" "$certs" "$out" "$logs"
+client_www=$work/client-www
+rm -rf "$www" "$certs" "$out" "$logs" "$client_www"
 mkdir -p "$www" "$certs" "$out" "$logs"
 echo "files and logs: $work"
 
@@ -54,16 +57,18 @@ check() {
 }
 equal() { [ "$1" = "$2" ] || { echo "        got '$1', not '$2'"; false; }; }
 
-# serve TESTCASE [NAME]: starts a server on a port of the system's choice
+# serve TESTCASE [NAME [PROGRAM [VARIABLE=VALUE...]]]: starts a server on a port
+# of the system's choice
 serve() {
-  local name=${2:-$1}
+  local case=$1 name=${2:-$1} program=${3:-hatate-interop-server}
+  shift $(($# < 3 ? $# : 3))
   stop
   log=$logs/server-$name
   mkdir -p "$logs/qlog-$name"
-  TESTCASE=$1 HATATE_INTEROP_WWW=$www HATATE_INTEROP_CERTS=$certs \
-    HATATE_INTEROP_ADDRESS=::1 HATATE_INTEROP_PORT=0 QLOGDIR=$logs/qlog-$name \
-    SSLKEYLOGFILE=$logs/keys-$name \
-    "$programs/hatate-interop-server" 2>"$log" &
+  env TESTCASE="$case" HATATE_INTEROP_WWW="$www" HATATE_INTEROP_CERTS="$certs" \
+    HATATE_INTEROP_ADDRESS=::1 HATATE_INTEROP_PORT=0 QLOGDIR="$logs/qlog-$name" \
+    SSLKEYLOGFILE="$logs/keys-$name" "$@" \
+    "$programs/$program" 2>"$log" &
   server_pid=$!
   local line
   for _ in $(seq 100); do
@@ -217,6 +222,117 @@ check "100 requests at once: content" cmp "$www/1M" <(cat "$out"/parts/part*)
 echo "        on $(awk '{ n += $3 } END { print n }' "$out/parallel") connections"
 
 check "the server still runs" kill -0 "$server_pid"
+
+echo "== WebTransport"
+# the files of the endpoints: a client has its own, for a server that asks
+wt=$www/session
+for directory in "$wt" "$client_www/session"; do
+  mkdir -p "$directory"
+  head -c 1024 /dev/urandom >"$directory/1K"
+  head -c 1048576 /dev/urandom >"$directory/1M"
+  head -c 10485760 /dev/urandom >"$directory/10M"
+  split --number=100 --numeric-suffixes --suffix-length=3 "$directory/1M" "$directory/part"
+  for number in $(seq -w 200); do
+    head -c $((600 + RANDOM % 399)) /dev/urandom >"$directory/datagram$number"
+  done
+done
+streams="1K 1M 10M $(cd "$wt" && echo part*)" datagrams=$(cd "$wt" && echo datagram*)
+
+# wt_serve TESTCASE NAME [VARIABLE=VALUE...]: starts a WebTransport server
+wt_serve() {
+  local case=$1 name=$2
+  shift 2
+  serve "$case" "$name" hatate-wt-interop-server \
+    HATATE_INTEROP_DOWNLOADS="$out/server-$name" "$@"
+}
+# wt_client TESTCASE NAME PATHS [VARIABLE=VALUE...]: runs the WebTransport client
+wt_client() {
+  local case=$1 name=$2 path urls=
+  for path in $3; do urls+="$origin/$path "; done
+  shift 3
+  mkdir -p "$logs/qlog-client-$name"
+  env TESTCASE="$case" REQUESTS="$urls" HATATE_INTEROP_WWW="$client_www" \
+    HATATE_INTEROP_DOWNLOADS="$out/client-$name" QLOGDIR="$logs/qlog-client-$name" \
+    SSLKEYLOGFILE="$logs/keys-client-$name" "$@" \
+    "$programs/hatate-wt-interop-client" 2>"$logs/client-$name"
+}
+paths() { local file; for file in $1; do echo -n "session/$file "; done; }
+# same FILES DIRECTORY DIRECTORY: they have the files, with the same content
+same() { local file; for file in $1; do cmp "$2/$file" "$3/$file" || return; done; }
+# wt_receive CARRIER FILES: the client asks for the files
+wt_receive() {
+  rm -rf "$out/client-wt-$1-receive"
+  wt_client "transfer-$1-receive" "wt-$1-receive" "$(paths "$2")" &&
+    same "$2" "$wt" "$out/client-wt-$1-receive/session"
+}
+# wt_send CARRIER FILES: the server asks for them, and has saved them all when
+# the client is done
+wt_send() {
+  wt_client transfer "wt-$1-send" session &&
+    same "$2" "$client_www/session" "$out/server-wt-$1-send/session"
+}
+
+expected=127
+check "the WebTransport server refuses a test case of the client" status_of \
+  env TESTCASE=transfer-datagram-receive "$programs/hatate-wt-interop-server" 2>"$logs/wt-unknown"
+check "the WebTransport client refuses a test case of the server" status_of \
+  env TESTCASE=transfer-datagram-send "$programs/hatate-wt-interop-client" 2>"$logs/client-wt-unknown"
+check "two servers are not supported" status_of env TESTCASE=transfer-datagram-receive \
+  REQUESTS="https://localhost/session/1K https://localhost:4433/session/1M" \
+  "$programs/hatate-wt-interop-client" 2>"$logs/client-wt-two-servers"
+wt_serve handshake wt-handshake PROTOCOLS="proto-c proto-b proto-a"
+check "handshake" wt_client handshake wt-handshake session PROTOCOLS="proto-x proto-a proto-b"
+# announced NAME: for each side of a connection, how many of the extensions of
+# WebTransport its transport parameters have
+announced() {
+  cat "$logs/qlog-$1"/* | grep '"quic:parameters_set"' |
+    awk '{ print gsub(/"max_datagram_frame_size":65535|"reset_stream_at":true/, "") }' | xargs
+}
+check "handshake: both sides announce datagrams and reset_stream_at" \
+  equal "$(announced client-wt-handshake)" "2 2"
+check "http3: neither side does" equal "$(announced client-http3)" "0 0"
+check "handshake: the client has the first of its protocols that the server has" \
+  equal "$(cat "$out/client-wt-handshake/negotiated_protocol.txt")" proto-a
+check "handshake: the server has the same protocol" \
+  equal "$(cat "$out/server-wt-handshake/negotiated_protocol.txt")" proto-a
+expected=1
+check "handshake without a common protocol: exit code" \
+  status_of wt_client handshake wt-no-protocol session PROTOCOLS=proto-x
+check "handshake without a common protocol: the client tells" \
+  grep -q 'selects no application protocol' "$logs/client-wt-no-protocol"
+check "handshake without a common protocol: the server gets WT_ALPN_ERROR" \
+  grep -q '^server: a request of connection 2 failed: .*0x817b3dd' "$log"
+check "an endpoint that is not there: exit code" \
+  status_of wt_client handshake wt-no-endpoint none PROTOCOLS=proto-a
+check "an endpoint that is not there: the status is told" \
+  grep -q 'refuses the session with the status 404' "$logs/client-wt-no-endpoint"
+expected=127
+check "two endpoints are not supported" status_of \
+  wt_client transfer-datagram-receive wt-two-endpoints "session/1K other/1K"
+wt_serve transfer wt-receive
+for carrier in unidirectional bidirectional; do
+  check "transfer-$carrier-receive: 103 files" wt_receive "$carrier" "$streams"
+done
+check "transfer-datagram-receive: 200 files" wt_receive datagram "$datagrams"
+grep 'asked for again' "$logs/client-wt-datagram-receive" | sed 's/^/        /'
+check "transfer-*-receive: the client closes every session" \
+  equal "$(grep -c '^server: the session with session is done$' "$log")" 3
+expected=1
+check "a file that is not there: exit code" status_of wt_client \
+  transfer-bidirectional-receive wt-no-file "session/1K session/none"
+check "a file that is not there: the client names it" \
+  grep -qx 'none did not come' "$logs/client-wt-no-file"
+check "the server goes on after it" wt_receive bidirectional 1M
+for carrier in unidirectional bidirectional datagram; do
+  files=$streams
+  [ "$carrier" = datagram ] && files=$datagrams
+  wt_serve "transfer-$carrier-send" "wt-$carrier-send" REQUESTS="$(paths "$files")"
+  check "transfer-$carrier-send: $(wc -w <<<"$files") files" wt_send "$carrier" "$files"
+  check "transfer-$carrier-send: the server fails nothing" \
+    equal "$(grep -c failed "$log")" 0
+done
+check "the WebTransport server still runs" kill -0 "$server_pid"
+
 check "no server failed or panicked" \
   equal "$(cat "$logs"/server-* | grep -c 'panicked\|task of .* failed\|it failed with')" 0
 

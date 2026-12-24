@@ -1,0 +1,260 @@
+//! What the endpoints do on an established session, which is the same on both
+//! sides.
+
+use core::{fmt, time::Duration};
+use std::{fs, io, path::Path, rc::Rc};
+
+use futures_util::future::join3;
+use hatate_connection::{
+    ConnectionChoices, ReadRequestStreamError, RequestStreamRole, error::ConnectionEndedError,
+    quic::QuicLayer,
+};
+use hatate_connection_web_transport::{
+    FinishCapsule as _, NextEventError, ReceivedClose, RunningSession, Session, SessionEvent,
+    SessionReader, SessionWriter, WebTransportConnection,
+};
+use iku_structured_fields::String as SfString;
+use iku_web_transport::{ApplicationErrorMessage, CloseSession};
+use nitori_sync::RefCellSynchronization;
+use snafu::{IntoError as _, OptionExt as _, ResultExt as _, Snafu, ensure};
+
+use super::{
+    environment::Carrier,
+    names::FileName,
+    transfer::{self, TransferError, Wanted},
+};
+use crate::{AnyError, dial::STEP};
+
+/// How long the files of a session may take. The runner stops a test case after
+/// 60 seconds, and nothing is told then.
+const TRANSFER: Duration = Duration::from_secs(50);
+/// How many of the files that are missing are named.
+const NAMED: usize = 10;
+
+/// A connection of either side with WebTransport, whose errors can be told.
+pub(super) trait Connection:
+    WebTransportConnection<Choices: ConnectionChoices<Layer: QuicLayer<Error: std::error::Error>>>
+    + 'static
+{
+}
+
+impl<S> Connection for S where
+    S: WebTransportConnection<
+            Choices: ConnectionChoices<Layer: QuicLayer<Error: std::error::Error>>,
+        > + 'static
+{
+}
+
+/// What this side does on a session.
+pub(super) enum Job {
+    /// It serves the files in the directory, if there is one to serve, until the
+    /// peer closes the session.
+    Serve(Rc<Path>),
+    /// It asks for files, saves them in the directory, and closes the session.
+    Fetch {
+        carrier: Carrier,
+        files: Vec<FileName>,
+        downloads: Rc<Path>,
+    },
+    /// It closes the session.
+    Close,
+}
+
+/// Why a session did not do what it was made for.
+#[derive(Debug, Snafu)]
+pub(super) enum SessionError {
+    /// The session does not start.
+    #[snafu(display("the session does not start"))]
+    Start { source: AnyError },
+    /// The files take too long.
+    #[snafu(display("{missing} files did not come within {TRANSFER:?}"))]
+    FilesTimedOut { missing: usize },
+    /// A file did not come.
+    #[snafu(display("not every file came"))]
+    Transfer { source: TransferError },
+    /// The session cannot be closed.
+    #[snafu(display("cannot close the session"))]
+    CloseSession { source: AnyError },
+    /// The session takes too long to close.
+    #[snafu(display("cannot close the session within {STEP:?}"))]
+    CloseSessionTimedOut,
+    /// The session does not end after this side closed it.
+    #[snafu(display("the session does not end after its close"))]
+    EndTimedOut,
+    /// The connection ended before the peer closed the session, and tells why
+    /// itself.
+    #[snafu(display("the connection ended before the peer closed the session"))]
+    ConnectionEnded { source: ConnectionEndedError },
+    /// The session ended without a close of the peer.
+    #[snafu(display("the peer did not close the session"))]
+    NotClosed { source: AnyError },
+    /// The peer closed the session with an error.
+    #[snafu(display("the peer closed the session with {code}, {message:?}"))]
+    ClosedWith { code: u32, message: String },
+    /// The peer takes too long to ask for files and to close the session.
+    #[snafu(display("the peer did not close the session within {TRANSFER:?}"))]
+    CloseTimedOut,
+}
+
+/// Does `job` on `session`, up to the end of the session.
+pub(super) async fn run<S: Connection, R: RequestStreamRole + 'static>(
+    session: Session<S, R>,
+    job: Job,
+) -> Result<(), SessionError> {
+    let RunningSession {
+        session,
+        driver,
+        mut reader,
+        mut writer,
+    } = session
+        .start::<RefCellSynchronization>()
+        .map_err(AnyError::from)
+        .context(StartSnafu)?;
+    match job {
+        Job::Serve(directory) => {
+            let serving = join3(driver, transfer::serve(session, directory), async {
+                let close = peer_close(&mut reader).await?;
+                ensure!(
+                    close.application_error_code() == 0,
+                    ClosedWithSnafu {
+                        code: close.application_error_code(),
+                        message: close.application_error_message(),
+                    }
+                );
+                Ok(())
+            });
+            let (_, (), closed) = tokio::time::timeout(TRANSFER, serving)
+                .await
+                .ok()
+                .context(CloseTimedOutSnafu)?;
+            closed
+        }
+        Job::Fetch {
+            carrier,
+            files,
+            downloads,
+        } => {
+            let work = async {
+                let wanted = Rc::new(Wanted::new(&files));
+                let fetched = tokio::time::timeout(
+                    TRANSFER,
+                    transfer::fetch(&session, carrier, &wanted, &downloads),
+                )
+                .await;
+                let missing = wanted.missing();
+                for name in missing.iter().take(NAMED) {
+                    eprintln!("{name} did not come");
+                }
+                let outcome = match fetched {
+                    Ok(fetched) => fetched.context(TransferSnafu),
+                    Err(_) => FilesTimedOutSnafu {
+                        missing: missing.len(),
+                    }
+                    .fail(),
+                };
+                let closed = close(&mut writer, outcome.is_err()).await;
+                outcome.and(closed)
+            };
+            // this side closes the session, so its reader has nothing to tell
+            let all = join3(driver, peer_close(&mut reader), work);
+            let ended = tokio::time::timeout(TRANSFER + 2 * STEP, all).await;
+            let (_, _, outcome) = ended.ok().context(EndTimedOutSnafu)?;
+            outcome
+        }
+        Job::Close => {
+            let all = join3(driver, peer_close(&mut reader), close(&mut writer, false));
+            let ended = tokio::time::timeout(2 * STEP, all).await;
+            let (_, _, outcome) = ended.ok().context(EndTimedOutSnafu)?;
+            outcome
+        }
+    }
+}
+
+/// Closes the session of `writer`, with an error if its work `failed`.
+async fn close<S: Connection, R: RequestStreamRole + 'static>(
+    writer: &mut SessionWriter<S, R, RefCellSynchronization>,
+    failed: bool,
+) -> Result<(), SessionError> {
+    let (code, message) = if failed { (1, "failed") } else { (0, "") };
+    // invariant: the message is shorter than 1024 bytes
+    let message = ApplicationErrorMessage::new(message.to_owned()).expect("a short message");
+    let close = CloseSession::new(code, message);
+    tokio::time::timeout(STEP, writer.close(&close))
+        .await
+        .ok()
+        .context(CloseSessionTimedOutSnafu)?
+        .map_err(AnyError::from)
+        .context(CloseSessionSnafu)
+}
+
+/// Reads the capsules of the session until the peer closes it.
+async fn peer_close<S: Connection, R: RequestStreamRole + 'static>(
+    reader: &mut SessionReader<S, R, RefCellSynchronization>,
+) -> Result<ReceivedClose<Metadata<S>>, SessionError> {
+    loop {
+        match reader.next_event().await.map_err(not_closed)? {
+            SessionEvent::Closed(close) => return Ok(close),
+            // whoever asks for files closes the session once it has them
+            SessionEvent::DrainRequested(_) => eprintln!("the peer asks to drain the session"),
+            SessionEvent::UninterpretedCapsuleReceived(capsule) => capsule.finish(),
+        }
+    }
+}
+
+/// Why the peer did not close a session whose capsules end with `error`.
+fn not_closed<E: std::error::Error + 'static>(error: NextEventError<E>) -> SessionError {
+    match error {
+        NextEventError::Read {
+            source: ReadRequestStreamError::ConnectionEnded { source },
+        } => SessionError::ConnectionEnded { source },
+        error => NotClosedSnafu.into_error(error.into()),
+    }
+}
+
+/// The metadata of what the layer of `S` receives.
+type Metadata<S> = hatate_connection::quic::Metadata<
+    <<S as hatate_connection::SharedConnection>::Choices as ConnectionChoices>::Layer,
+>;
+
+/// The file the runner reads the negotiated protocol from.
+const NEGOTIATED: &str = "negotiated_protocol.txt";
+
+/// Saves the application protocol of a session below `downloads`.
+pub(super) fn save_protocol(downloads: &Path, protocol: &SfString) -> io::Result<()> {
+    fs::create_dir_all(downloads)?;
+    fs::write(downloads.join(NEGOTIATED), protocol.as_str())
+}
+
+/// `protocol` for standard error.
+pub(super) fn describe(protocol: Option<&SfString>) -> impl fmt::Display + use<> {
+    protocol.map_or_else(
+        || "no application protocol".to_owned(),
+        |protocol| format!("the application protocol {}", protocol.as_str()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use hatate_connection::error::ConnectionEnd;
+
+    use super::*;
+
+    #[test]
+    fn the_end_of_the_connection_is_told_from_that_of_the_stream() {
+        let ended = NextEventError::<io::Error>::Read {
+            source: ConnectionEndedError {
+                end: ConnectionEnd::DriverDropped,
+            }
+            .into(),
+        };
+        assert!(matches!(
+            not_closed(ended),
+            SessionError::ConnectionEnded { .. }
+        ));
+        let truncated = NextEventError::<io::Error>::Truncated;
+        assert!(matches!(
+            not_closed(truncated),
+            SessionError::NotClosed { .. }
+        ));
+    }
+}
