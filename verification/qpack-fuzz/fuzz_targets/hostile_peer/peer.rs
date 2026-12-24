@@ -437,8 +437,9 @@ impl Peer {
                     self.expected.allow_h3(ErrorCode::H3_FRAME_ERROR);
                 }
                 if purpose == Purpose::Silent && self.role == Role::Client {
-                    // It never says what it is for.
-                    self.expected.allow_h3(ErrorCode::H3_STREAM_CREATION_ERROR);
+                    // It never says what it is for: no octet came on it.
+                    self.expected
+                        .allow_in_step(ErrorCode::H3_STREAM_CREATION_ERROR);
                 }
             }
             13 => {

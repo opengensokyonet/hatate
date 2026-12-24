@@ -143,7 +143,11 @@ fn run(mut input: Input<'_>) {
         let held = memory::live() - before;
         most = most.max(peer.open_of_peer());
         assert!(held <= IDLE + FOR_EACH * streams, "{held} for {streams}");
-        ended(peer, endpoint)
+        let ended = ended(peer, endpoint);
+        if !ended {
+            peer.expected.end_step();
+        }
+        ended
     };
     let mut steps = 0;
     let mut done: Vec<&[u8]> = Vec::new();
