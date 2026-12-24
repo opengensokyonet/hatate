@@ -27,11 +27,11 @@ hatate_connection_web_transport = { path = "../../crates/hatate_connection_web_t
 hatate_wire_datagram = { path = "../../crates/hatate_wire_datagram" }
 hatate_wire_web_transport = { path = "../../crates/hatate_wire_web_transport" }
 hatate_wire_extended_connect = { path = "../../crates/hatate_wire_extended_connect" }
-iku_web_transport = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "0af7b867435f27aca2036e94da411e2095201cac", default-features = false }
-iku_pseudo_headers_extended_connect = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "0af7b867435f27aca2036e94da411e2095201cac", default-features = false }
-iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "0af7b867435f27aca2036e94da411e2095201cac", default-features = false }
-iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "0af7b867435f27aca2036e94da411e2095201cac", default-features = false }
-sakuya_var_int = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "379b9b251f78094f066ec4ab9541e2791545536a" }
+iku_web_transport = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "d4ff715dbd59a616c641c58cab5aecf0a417ef8a", default-features = false }
+iku_pseudo_headers_extended_connect = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "d4ff715dbd59a616c641c58cab5aecf0a417ef8a", default-features = false }
+iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "d4ff715dbd59a616c641c58cab5aecf0a417ef8a", default-features = false }
+iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "d4ff715dbd59a616c641c58cab5aecf0a417ef8a", default-features = false }
+sakuya_var_int = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1" }
 libfuzzer-sys = "0.4.13"
 bytes = { version = "1.12.1", default-features = false }
 
