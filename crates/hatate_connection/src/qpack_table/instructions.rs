@@ -43,6 +43,10 @@ pub(crate) struct DecoderBacklogError {
     pub(crate) maximum: usize,
 }
 
+/// How many instructions the queue keeps room for while it is empty. The end of
+/// many streams at once does not keep the room for all of their instructions.
+const KEPT_ROOM: usize = 32;
+
 /// An instruction that waits to be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Queued {
@@ -197,6 +201,7 @@ impl DecoderInstructions {
                 }
             });
         }
+        self.queue.shrink_to(KEPT_ROOM);
         if let Some(untold) = inserted.checked_sub(self.told).and_then(NonZeroU64::new) {
             self.told = inserted;
             instructions.push(DecoderInstruction::InsertCountIncrement(
@@ -339,6 +344,17 @@ mod tests {
         assert!(instructions.cancel(stream(32)).is_err());
         instructions.finish_write();
         assert_eq!(octets(&mut instructions, 0), Some(vec![0x58, 0x5c]));
+    }
+
+    #[test]
+    fn the_room_of_many_instructions_is_let_go_of_once_they_are_taken() {
+        let mut instructions = DecoderInstructions::new(2, Wakes::default());
+        assert_eq!(octets(&mut instructions, 0), None);
+        for number in 0..1000 {
+            instructions.cancel(stream(number * 4)).unwrap();
+        }
+        assert!(octets(&mut instructions, 0).is_some());
+        assert!(instructions.queue.capacity() <= 2 * KEPT_ROOM);
     }
 
     #[test]
