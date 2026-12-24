@@ -248,6 +248,24 @@ fn a_request_without_authority_takes_the_one_its_host_field_gives() {
 }
 
 #[test]
+fn an_empty_host_field_is_left_out_of_a_request_without_an_authority() {
+    // HTTP/1.1 writes it for a target without an authority (RFC 9112 §3.2).
+    let lines = [(":method", "GET"), (":scheme", "foo"), (":path", "/x")];
+    let head = request_head_with(&lines, &[("host", ""), ("accept", "*/*")]);
+    assert_eq!(Headers::from(&head).fields, fields(&[("accept", "*/*")]));
+    assert!(
+        head.fields.contains(&FieldName::HOST),
+        "the head is as it was"
+    );
+    // One with an authority stays: no pseudo-header field gives it.
+    let head = request_head_with(&lines, &[("host", "example.com")]);
+    assert_eq!(
+        Headers::from(&head).fields,
+        fields(&[("host", "example.com")])
+    );
+}
+
+#[test]
 fn a_host_field_that_is_no_authority_or_is_repeated_is_reported() {
     for lines in [
         &[("host", "user@example.com")][..],

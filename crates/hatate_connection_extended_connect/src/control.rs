@@ -133,8 +133,8 @@ pub fn into_request(headers: Headers) -> Result<RequestHead, RequestHeadFromHead
 /// Generates HTTP/3 headers from a semantic request head.
 ///
 /// Uses the target's authority and its indexing policy. If the target has
-/// an authority, the ordinary `Host` line is omitted from the generated
-/// fields. Connection-specific fields are filtered for HTTP/3.
+/// an authority, or if the `Host` line is empty, that line is omitted from
+/// the generated fields. Connection-specific fields are filtered for HTTP/3.
 pub fn headers_from_request(head: &RequestHead) -> Headers {
     let (request, has_authority): (RequestPseudoHeaders, bool) = match &head.control {
         Sum4::V0(standard) => (

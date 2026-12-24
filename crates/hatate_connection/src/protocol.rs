@@ -655,19 +655,29 @@ pub use request::{
 };
 
 /// Select the ordinary fields a semantic head can send over HTTP/3.
+///
+/// Those of a request lose their Host line when the target has an authority,
+/// which `:authority` gives, and when the line is empty: HTTP/1.1 writes an
+/// empty one for a target without an authority ([RFC 9112 §3.2]), where
+/// HTTP/3 allows none ([RFC 9114 §4.3.1]).
+///
+/// [RFC 9112 §3.2]: https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2
+/// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
 pub fn fields_for_http3(
     fields: &iku_semantics::field::FieldSection,
     request: bool,
     has_authority: bool,
 ) -> iku_semantics::field::FieldSection {
     use iku_semantics::{
-        connection::remove_connection_specific, field::FieldName,
+        connection::remove_connection_specific, field::FieldName, host::HostField,
         te::has_member_other_than_trailers,
     };
 
     let mut filtered = fields.clone();
     remove_connection_specific(&mut filtered);
-    if request && has_authority {
+    if request
+        && (has_authority || matches!(HostField::from_fields(fields), Ok(Some(HostField::Empty))))
+    {
         filtered.remove_all(&FieldName::HOST);
     }
     if !request || !fields.contains(&FieldName::TE) || has_member_other_than_trailers(fields) {

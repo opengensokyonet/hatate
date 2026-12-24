@@ -9,6 +9,7 @@ use iku_semantics::{
     field::{FieldSection, WithIndexing},
     host::HostField,
     method::Method,
+    target::MissingAuthorityError,
 };
 use iku_uri::Authority;
 use snafu::ResultExt;
@@ -43,10 +44,13 @@ impl From<IntoRequestControlError> for MalformedMessageError {
 }
 
 /// Compare both sources when present. Only a missing pseudo-header can
-/// inherit a Host line's value and policy (RFC 9114 §4.3.1).
+/// inherit a Host line's value and policy. Without an authority in either,
+/// the scheme must not need one, and there must be no Host line at all
+/// (RFC 9114 §4.3.1).
 pub(super) fn check_host<D: nitori_bytes::AsBuf>(
     explicit: Option<&Authority<D>>,
     host: Option<WithIndexing<HostField<D>>>,
+    needs_authority: bool,
 ) -> Result<Option<WithIndexing<Authority<D>>>, MalformedMessageError> {
     if let Some(a) = explicit {
         if let Some(h) = host
@@ -54,9 +58,16 @@ pub(super) fn check_host<D: nitori_bytes::AsBuf>(
         {
             return Err(MalformedMessageError::AuthorityHostMismatch);
         }
-        Ok(None)
-    } else {
-        Ok(fallback(host))
+        return Ok(None);
+    }
+    let has_host = host.is_some();
+    match fallback(host) {
+        Some(authority) => Ok(Some(authority)),
+        None if needs_authority => Err(MalformedMessageError::SchemeWithoutAuthority {
+            source: MissingAuthorityError,
+        }),
+        None if has_host => Err(MalformedMessageError::EmptyHost),
+        None => Ok(None),
     }
 }
 
@@ -88,7 +99,16 @@ pub(crate) fn check_request_headers(
         return Err(MalformedMessageError::EmptyPath);
     }
     let host = HostField::from_indexed_fields(fields).context(InvalidHostSnafu)?;
-    let fallback = check_host(authority_of(pseudo).map(|a| &a.value), host)?;
+    let needs_authority = match pseudo {
+        RequestPseudoHeaders::Standard { scheme, .. }
+        | RequestPseudoHeaders::Asterisk { scheme, .. } => scheme.value.is_http_or_https(),
+        RequestPseudoHeaders::Connect { .. } => true,
+    };
+    let fallback = check_host(
+        authority_of(pseudo).map(|a| &a.value),
+        host,
+        needs_authority,
+    )?;
     copy_request(pseudo).into_control(fallback)?;
     Ok(())
 }
@@ -111,12 +131,11 @@ pub(crate) fn check_extended_headers(
         return Err(MalformedMessageError::EmptyPath);
     }
     let host = HostField::from_indexed_fields(fields).context(InvalidHostSnafu)?;
-    let fallback = check_host(authority.as_ref().map(|a| &a.value), host)?;
-    if scheme.value.is_http_or_https() && authority.is_none() && fallback.is_none() {
-        return Err(MalformedMessageError::SchemeWithoutAuthority {
-            source: iku_semantics::target::MissingAuthorityError,
-        });
-    }
+    check_host(
+        authority.as_ref().map(|a| &a.value),
+        host,
+        scheme.value.is_http_or_https(),
+    )?;
     Ok(())
 }
 #[cfg(test)]

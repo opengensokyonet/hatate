@@ -512,6 +512,22 @@ fn an_https_request_without_any_authority_is_malformed() {
 }
 
 #[test]
+fn an_empty_host_field_is_malformed_when_the_scheme_needs_no_authority() {
+    let mut lines = vec![(":method", "GET"), (":scheme", "foo"), (":path", "/x")];
+    assert!(decode(&lines).is_ok(), "the scheme needs no authority");
+    lines.push(("host", ""));
+    let error = malformed(&lines);
+    assert!(
+        matches!(error, MalformedMessageError::EmptyHost),
+        "{error:?}"
+    );
+    // A Host field with an authority gives the request one.
+    lines.pop();
+    lines.push(("host", "example.com"));
+    assert!(decode(&lines).is_ok());
+}
+
+#[test]
 fn an_invalid_protocol_value_still_has_an_unknown_name() {
     let lines = [
         (":method", "CONNECT"),

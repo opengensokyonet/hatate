@@ -13,7 +13,7 @@ use super::{
     BidirectionalStream, ConnectionDriver, ErrorCode, FieldIndexing, FieldLine, FieldName,
     FieldSection, FieldValue, Headers, MalformedMessageError, Method, PseudoHeaders,
     ReadRequestStreamError, RequestStreamFrame, Role, Selected, Sum2, WriteRequestStreamError,
-    allow, drive, extended, into_request, memory_layers, share, wire_headers,
+    allow, drive, extended, headers_from_request, into_request, memory_layers, share, wire_headers,
 };
 
 fn response(status: u16, extra: &[(&'static str, &'static str)]) -> Headers {
@@ -546,6 +546,39 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
             err,
             Err(WriteRequestStreamError::Malformed {
                 source: MalformedMessageError::SchemeWithoutAuthority { .. }
+            })
+        ),
+        "{err:?}"
+    );
+
+    // A scheme that needs no authority: there may be no Host line either.
+    let empty_host = || {
+        let mut headers = Headers {
+            pseudo: PseudoHeaders::Request(Sum2::V1(
+                iku_pseudo_headers_extended_connect::ExtendedConnect {
+                    method_indexing: FieldIndexing::Allow,
+                    protocol: allow(Protocol::from_static("websocket").unwrap()),
+                    scheme: allow(Scheme::from_static("foo").unwrap()),
+                    authority: None,
+                    path: allow(PathAndQuery::from_static("/chat").unwrap()),
+                },
+            )),
+            fields: FieldSection::new(),
+        };
+        headers.fields.append(FieldLine::with_default_indexing(
+            FieldName::HOST,
+            FieldValue::from_static("").unwrap(),
+        ));
+        headers
+    };
+    let converted = headers_from_request(&into_request(empty_host()).unwrap());
+    assert!(converted.fields.is_empty(), "the conversion leaves it out");
+    let err = drive(drivers, writer.write_headers(empty_host()));
+    assert!(
+        matches!(
+            err,
+            Err(WriteRequestStreamError::Malformed {
+                source: MalformedMessageError::EmptyHost
             })
         ),
         "{err:?}"

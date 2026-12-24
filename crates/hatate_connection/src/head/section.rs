@@ -25,7 +25,6 @@ use iku_semantics::{
     field::{LowercaseFieldNameError, ParseField, WithIndexing, list},
     host::{HostField, HostFieldError},
     status::StatusCode,
-    target::MissingAuthorityError,
 };
 use iku_uri::Authority;
 
@@ -299,12 +298,7 @@ impl<B: BuildHeaders> Ordinary<B> {
     fn finish(self) -> Result<Built<B>, MalformedMessageError> {
         let length = ContentLengthKey::parse_field(self.lengths.into_iter())
             .context(InvalidContentLengthSnafu)?;
-        let fallback = check_host(self.explicit.as_ref(), self.host)?;
-        if self.needs_authority && self.explicit.is_none() && fallback.is_none() {
-            return Err(MalformedMessageError::SchemeWithoutAuthority {
-                source: MissingAuthorityError,
-            });
-        }
+        let fallback = check_host(self.explicit.as_ref(), self.host, self.needs_authority)?;
         Ok(Received {
             message: self.message,
             length,

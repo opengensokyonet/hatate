@@ -384,6 +384,10 @@ pub enum MalformedMessageError {
         /// The rule of the target.
         source: MissingAuthorityError,
     },
+    /// The scheme requires no authority, the request has none, and yet there
+    /// is a Host field, which is empty (§4.3.1).
+    #[snafu(display("the Host field is empty, and the request has no authority"))]
+    EmptyHost,
     /// The method, the target and the protocol of a request do not agree
     /// (§4.4, RFC 9110 §7.1, RFC 8441 §4).
     #[snafu(display("the method, target and protocol of the request do not agree"))]

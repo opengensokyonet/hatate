@@ -454,6 +454,35 @@ fn an_http_request_without_an_authority_and_a_host_field_is_refused() {
 }
 
 #[test]
+fn an_empty_host_field_is_refused_when_the_scheme_needs_no_authority() {
+    let mut rig = Rig::new();
+    let mut open = rig.writer(Client);
+    let foo = || Scheme::new(Bytes::from_static(b"foo")).unwrap();
+    refused!(
+        rig,
+        open,
+        request_to(foo(), None, &[("host", "")]),
+        WriteRequestStreamError::Malformed {
+            source: MalformedMessageError::EmptyHost
+        }
+    );
+    // The other schemes keep their own rule.
+    refused!(
+        rig,
+        open,
+        request_to(Scheme::HTTPS, None, &[("host", "")]),
+        WriteRequestStreamError::Malformed {
+            source: MalformedMessageError::SchemeWithoutAuthority { .. }
+        }
+    );
+    rig.run(
+        open.writer
+            .write_headers(&request_to(foo(), None, &[("host", "example.com")])),
+    )
+    .unwrap();
+}
+
+#[test]
 fn the_authority_of_a_connect_request_has_a_port() {
     let mut rig = Rig::new();
     let mut open = rig.writer(Client);

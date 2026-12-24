@@ -348,8 +348,8 @@ impl From<&RequestHead> for Headers {
     /// and the protocol become its pseudo-header fields, and the fields are
     /// the head's without what HTTP/3 does not carry: the connection-specific
     /// fields, except `TE` when it holds nothing but `trailers`, and the Host
-    /// field when the request has an authority, which `:authority` gives
-    /// ([RFC 9114 §4.2], [RFC 9114 §4.3.1]).
+    /// field when the request has an authority, which `:authority` gives, or
+    /// when the field is empty ([RFC 9114 §4.2], [RFC 9114 §4.3.1]).
     ///
     /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
     /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
