@@ -1,4 +1,6 @@
 //! A mutex-backed session and its application operations can move between tasks.
+#![recursion_limit = "256"]
+
 mod common;
 
 use common::{

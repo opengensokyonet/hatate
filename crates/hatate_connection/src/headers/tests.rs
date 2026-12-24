@@ -310,6 +310,25 @@ fn a_scheme_that_needs_an_authority_is_not_made_a_target_without_one() {
 }
 
 #[test]
+fn a_path_that_starts_with_two_slashes_needs_an_authority() {
+    let request = |authority: Option<Authority>| Headers {
+        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
+            method: marked(Method::GET),
+            scheme: marked(Scheme::new(bytes::Bytes::from_static(b"coap")).unwrap()),
+            authority: authority.map(marked),
+            path: marked(path("//a")),
+        }),
+        fields: fields(&[]),
+    };
+    let error = RequestHead::try_from(request(None)).unwrap_err();
+    assert!(
+        matches!(error, RequestHeadFromHeadersError::DoubleSlashPath { .. }),
+        "{error:?}"
+    );
+    RequestHead::try_from(request(Some(authority("example.com")))).unwrap();
+}
+
+#[test]
 fn a_method_that_does_not_agree_with_the_target_is_reported_by_the_head() {
     // A CONNECT whose target is a URI and which has no protocol is no
     // request that a head can be.

@@ -307,6 +307,32 @@ fn request_to(
     }
 }
 
+#[test]
+fn a_path_that_starts_with_two_slashes_is_refused_without_an_authority() {
+    let mut rig = Rig::new();
+    let mut open = rig.writer(Client);
+    let request = |authority: Option<&[u8]>| Headers {
+        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
+            method: marked(Method::GET),
+            scheme: marked(Scheme::new(Bytes::from_static(b"coap")).unwrap()),
+            authority: authority.map(|text| marked(Authority::new(text).unwrap())),
+            path: marked(PathAndQuery::from_static("//a").unwrap()),
+        }),
+        fields: fields(&[]),
+    };
+    refused!(
+        rig,
+        open,
+        request(None),
+        WriteRequestStreamError::Malformed {
+            source: MalformedMessageError::DoubleSlashPath { .. }
+        }
+    );
+    rig.run(open.writer.write_headers(&request(Some(b"example.com"))))
+        .unwrap();
+    assert!(!open.written().is_empty());
+}
+
 /// A request without a path.
 fn pathless(method: Method, scheme: &'static [u8]) -> Headers {
     Headers {

@@ -12,12 +12,12 @@ cargo-fuzz = true
 resolver = "3"
 
 [dependencies]
-nitori_bytes = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
-nitori_io = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
-nitori_call = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
-nitori_codec = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
-nitori_sync = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
-nitori_hetero = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "eb99597c6170c825531f54c0dcca5c64ef17e676", default-features = false }
+nitori_bytes = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "ddb5d19bf969d50b612e8685971d13f6028bf379", default-features = false }
+nitori_io = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "ddb5d19bf969d50b612e8685971d13f6028bf379", default-features = false }
+nitori_call = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "ddb5d19bf969d50b612e8685971d13f6028bf379", default-features = false }
+nitori_codec = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "ddb5d19bf969d50b612e8685971d13f6028bf379", default-features = false }
+nitori_sync = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "ddb5d19bf969d50b612e8685971d13f6028bf379", default-features = false }
+nitori_hetero = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "ddb5d19bf969d50b612e8685971d13f6028bf379", default-features = false }
 hatate_qpack = { path = "../../crates/hatate_qpack" }
 hatate_wire = { path = "../../crates/hatate_wire", features = ["test-support"] }
 hatate_connection = { path = "../../crates/hatate_connection", features = ["test-support"] }
@@ -27,11 +27,11 @@ hatate_connection_web_transport = { path = "../../crates/hatate_connection_web_t
 hatate_wire_datagram = { path = "../../crates/hatate_wire_datagram" }
 hatate_wire_web_transport = { path = "../../crates/hatate_wire_web_transport" }
 hatate_wire_extended_connect = { path = "../../crates/hatate_wire_extended_connect" }
-iku_web_transport = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
-iku_pseudo_headers_extended_connect = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
-iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
-iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "7560e6dcdc8b75a3ab5aa94065cc96f231054c94", default-features = false }
-sakuya_var_int = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "a903e9f2693ebed0d60f65b396763c8c0adde34a" }
+iku_web_transport = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "468568a36caa8ad0596c03a987643ebfb2973e54", default-features = false }
+iku_pseudo_headers_extended_connect = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "468568a36caa8ad0596c03a987643ebfb2973e54", default-features = false }
+iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "468568a36caa8ad0596c03a987643ebfb2973e54", default-features = false }
+iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "468568a36caa8ad0596c03a987643ebfb2973e54", default-features = false }
+sakuya_var_int = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "3291f9d58f3105d2c648ec353a1853079a44847e" }
 libfuzzer-sys = "0.4.13"
 bytes = { version = "1.12.1", default-features = false }
 

@@ -120,6 +120,9 @@ pub fn into_request(headers: Headers) -> Result<RequestHead, RequestHeadFromHead
                 TargetUriError::EmptyPath { source } => {
                     RequestHeadFromHeadersError::EmptyPath { source }
                 }
+                TargetUriError::DoubleSlashPath { source } => {
+                    RequestHeadFromHeadersError::DoubleSlashPath { source }
+                }
             })?;
             Ok(RequestHead {
                 control: Sum4::V3(control),

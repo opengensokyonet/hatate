@@ -33,6 +33,7 @@ impl From<IntoRequestControlError> for MalformedMessageError {
     fn from(error: IntoRequestControlError) -> Self {
         match error {
             IntoRequestControlError::EmptyPath { .. } => Self::EmptyPath,
+            IntoRequestControlError::DoubleSlashPath { source } => Self::DoubleSlashPath { source },
             IntoRequestControlError::MissingAuthority { source } => {
                 Self::SchemeWithoutAuthority { source }
             }

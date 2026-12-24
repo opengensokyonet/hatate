@@ -43,7 +43,7 @@ use iku_semantics::host::HostFieldError;
 use iku_semantics::method::MethodError;
 use iku_semantics::protocol::ProtocolError;
 use iku_semantics::status::ParseStatusCodeError;
-use iku_semantics::target::MissingAuthorityError;
+use iku_semantics::target::{DoubleSlashPathError, MissingAuthorityError};
 use iku_uri::{AuthorityError, PathAndQueryError, SchemeError};
 use snafu::{ResultExt, Snafu};
 
@@ -337,6 +337,13 @@ pub enum MalformedMessageError {
     /// request of another scheme may leave `:path` empty.
     #[snafu(display(":path is empty"))]
     EmptyPath,
+    /// `:path` starts with `//`, and the request has neither `:authority` nor
+    /// a Host field with an authority (RFC 3986 §3.3).
+    #[snafu(display(":path starts with two slashes, and the request has no authority"))]
+    DoubleSlashPath {
+        /// The rule of the target.
+        source: DoubleSlashPathError,
+    },
     /// `:path` is neither `*` nor an absolute path with a query (§4.3.1).
     #[snafu(display(":path is not valid"))]
     InvalidPath {

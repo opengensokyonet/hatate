@@ -28,7 +28,7 @@ use iku_semantics::{
     },
     host::{HostField, HostFieldError},
     status::StatusCode,
-    target::{EmptyPathError, MissingAuthorityError},
+    target::{DoubleSlashPathError, EmptyPathError, MissingAuthorityError},
 };
 use iku_uri::Authority;
 use nitori_driver::id::Numbered;
@@ -232,6 +232,15 @@ pub enum RequestHeadFromHeadersError {
         /// The rule of the target.
         source: EmptyPathError,
     },
+    /// `:path` starts with `//`, and the headers have neither `:authority`
+    /// nor a Host field with an authority ([RFC 3986 §3.3]).
+    ///
+    /// [RFC 3986 §3.3]: https://www.rfc-editor.org/rfc/rfc3986.html#section-3.3
+    #[snafu(display("the path starts with two slashes, and the request has no authority"))]
+    DoubleSlashPath {
+        /// The rule of the target.
+        source: DoubleSlashPathError,
+    },
     /// The scheme requires an authority, and the headers have neither
     /// `:authority` nor a Host field with one ([RFC 9114 §4.3.1]).
     ///
@@ -307,6 +316,9 @@ impl TryFrom<Headers> for RequestHead {
         let control = request.into_control(host).map_err(|error| match error {
             IntoRequestControlError::EmptyPath { source } => {
                 RequestHeadFromHeadersError::EmptyPath { source }
+            }
+            IntoRequestControlError::DoubleSlashPath { source } => {
+                RequestHeadFromHeadersError::DoubleSlashPath { source }
             }
             IntoRequestControlError::MissingAuthority { source } => {
                 RequestHeadFromHeadersError::SchemeWithoutAuthority { source }
