@@ -379,11 +379,13 @@ fn writing_a_reply_keeps_the_read_error_that_ended_the_session() {
     let mut rig = ready();
     let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
     rig.window.borrow_mut().remaining = usize::MAX;
-    // One value fits in the current DATA segment. The next value will
-    // be read from the same input after the peer resets the stream.
+    // The next value will be read from the same input after the peer resets the
+    // stream. It has not arrived: a QUIC layer may give what arrived before the
+    // reset first.
     let bytes = crate::common::capsule(5, b"z");
-    rig.request.write(&data_frame(&bytes));
-    rig.request.write(&data_frame(&bytes));
+    let frame = data_frame(&bytes);
+    rig.request.write(&frame);
+    rig.request.write(&frame[..frame.len() - 1]);
     assert!(poll(Pin::new(&mut running.driver)).is_pending());
     let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(first))) =
         poll(pin!(running.reader.next_event()))

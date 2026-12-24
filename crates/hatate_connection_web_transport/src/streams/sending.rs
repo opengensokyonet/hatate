@@ -160,6 +160,10 @@ impl<S: WebTransportConnection> Send<S> {
     ///
     /// [`AwaitCommitError`] distinguishes an open direction, an unexpected
     /// end, a terminated session and an error from the transport.
+    ///
+    /// The last two do not mean that the peer lacks the data. If the connection
+    /// ended before anything waited for the confirmation, the transport may no
+    /// longer know that the peer had confirmed it.
     pub async fn all_data_committed(
         &mut self,
     ) -> Result<Commitment, AwaitCommitError<<Writer<S> as Committed>::Error>> {

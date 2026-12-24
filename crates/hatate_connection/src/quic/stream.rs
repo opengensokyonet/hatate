@@ -76,14 +76,16 @@ pub trait ResetReceived {
     /// The failure of a read.
     type Error;
 
-    /// Waits until the reads of the stream fail, because the peer reset it or
-    /// for another reason, and gives the failure. It reads nothing.
+    /// Waits until the peer has reset the stream, or its reads fail for another
+    /// reason, and gives the failure. It reads nothing.
     ///
     /// While bytes are left that a reset keeps ([`ResetStreamAt`]), it goes
     /// on waiting, as the reads give those bytes first. The end of the stream
     /// is no failure: it waits then as well, without an end.
     ///
-    /// The failure is not used up: the next read reports it too.
+    /// The failure is not used up: a read reports it too. Whether the reads
+    /// give the bytes that arrived before the reset first is up to the
+    /// implementation.
     ///
     /// The waker takes the place of the one of a read of the same handle that
     /// waits, and a later read takes its place in turn.
@@ -177,7 +179,10 @@ pub trait FinishSending {
 pub trait ResetStream {
     /// Abandons the sending end with the application error `code`: a
     /// RESET_STREAM frame ([RFC 9114 §8]). It takes the place of a FIN that the
-    /// peer has not acknowledged, but not of another reset.
+    /// peer has not acknowledged. A reset made before keeps its code. If that one
+    /// keeps a reliable prefix ([`ResetStreamAt`]) and has the code `code`, it is
+    /// up to the implementation whether the prefix stays reliable, so a caller
+    /// that needs the prefix does not reset the stream again with this.
     ///
     /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
     fn reset(&mut self, code: ErrorCode);

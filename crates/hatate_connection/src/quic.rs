@@ -339,7 +339,8 @@ pub trait DatagramLayer: QuicLayer {
     ///
     /// # Errors
     ///
-    /// `Self::Error` once the layer has ended.
+    /// `Self::Error` once the layer has ended. It is up to the implementation
+    /// whether the datagrams that had arrived by then are given first.
     fn receive_datagram(&self) -> Self::ReceiveDatagram<'_>;
 }
 

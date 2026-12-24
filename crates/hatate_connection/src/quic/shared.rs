@@ -65,6 +65,10 @@ pub enum CommittedEnd {
 
 /// The terminal result remains observable on every clone, even after
 /// delivery of another peer signal. A pending observer may be replaced.
+///
+/// Once the layer has ended, it is up to the implementation whether an
+/// acknowledgement that no clone had observed by then is still reported, or
+/// the failure of the layer instead.
 pub trait Committed {
     /// Why the sending direction could not reach an acknowledged end.
     type Error: core::error::Error + 'static;
