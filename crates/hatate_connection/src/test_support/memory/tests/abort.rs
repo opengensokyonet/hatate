@@ -195,6 +195,70 @@ fn a_wait_for_the_reset_reads_nothing_and_every_later_read_reports_it() {
 }
 
 #[test]
+fn a_read_and_a_wait_for_the_reset_keep_a_waker_each() {
+    let (client, server) = memory_layers();
+    // Whichever of the two waits last leaves the other its waker.
+    for read_first in [true, false] {
+        let mut sender = client.open_unidirectional();
+        let mut reader = server.accept_unidirectional().unwrap();
+        let (reads, read_waker) = counting();
+        let (resets, reset_waker) = counting();
+        let mut cx = Context::from_waker(&reset_waker);
+        if read_first {
+            assert!(read_with(&mut reader, &read_waker).is_pending());
+            assert!(reader.poll_reset_received(&mut cx).is_pending());
+        } else {
+            assert!(reader.poll_reset_received(&mut cx).is_pending());
+            assert!(read_with(&mut reader, &read_waker).is_pending());
+        }
+        // Bytes are nothing to the wait for the reset, which goes on.
+        write(&mut sender, b"abc").unwrap();
+        assert_eq!(reads.0.load(Ordering::SeqCst), 1);
+        assert_eq!(resets.0.load(Ordering::SeqCst), 0);
+        assert_eq!(read_now(&mut reader), Poll::Ready(Ok(Some(3))));
+        assert!(read_with(&mut reader, &read_waker).is_pending());
+        sender.reset(OTHER);
+        assert_eq!(reads.0.load(Ordering::SeqCst), 2);
+        assert_eq!(resets.0.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn a_later_wait_for_the_reset_replaces_the_waker_of_the_earlier_one() {
+    let (client, server) = memory_layers();
+    let mut sender = client.open_unidirectional();
+    let mut reader = server.accept_unidirectional().unwrap();
+    let (earlier, earlier_waker) = counting();
+    let (later, later_waker) = counting();
+    for waker in [&earlier_waker, &later_waker] {
+        let mut cx = Context::from_waker(waker);
+        assert!(reader.poll_reset_received(&mut cx).is_pending());
+    }
+    sender.reset(OTHER);
+    assert_eq!(earlier.0.load(Ordering::SeqCst), 0);
+    assert_eq!(later.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_read_of_the_last_byte_a_reset_keeps_wakes_a_copy_that_waits_for_it() {
+    let (client, server) = memory_layers();
+    let mut sender = client.open_unidirectional();
+    let mut reader = shared(server.accept_unidirectional().unwrap());
+    let mut waiting = reader.clone();
+    write(&mut sender, b"abc").unwrap();
+    sender.reset_stream_at(OTHER, VarInt::from_u32(2)).unwrap();
+    let (wakes, waker) = counting();
+    let mut cx = Context::from_waker(&waker);
+    assert!(waiting.poll_reset_received(&mut cx).is_pending());
+    assert_eq!(read_now(&mut reader), Poll::Ready(Ok(Some(2))));
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        waiting.poll_reset_received(&mut cx),
+        Poll::Ready(MemoryReadError::Reset { code: OTHER })
+    );
+}
+
+#[test]
 fn a_direction_is_over_once_its_reads_report_no_more() {
     let (client, server) = memory_layers();
     let mut sender = client.open_unidirectional();

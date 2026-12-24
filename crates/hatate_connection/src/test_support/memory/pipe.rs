@@ -86,6 +86,9 @@ pub(super) struct Pipe {
     budget: Option<WriteBudget>,
     // Copies of the receiving end can wait at once.
     readers: Waiting,
+    /// The copies that wait for the peer to reset the stream. A copy can wait
+    /// for a read as well, with another waker.
+    reset_waiters: Waiting,
     /// The code with which the reading end gave up, unless a read had already
     /// reported the end of the stream.
     abandoned: Option<ErrorCode>,
@@ -244,6 +247,11 @@ impl Pipe {
     }
 
     fn take(&mut self, count: usize) -> alloc::collections::vec_deque::Drain<'_, u8> {
+        // The reset counts once the last byte that it keeps was read, by
+        // whichever copy: nothing else arrives to wake those that wait for it.
+        if count == self.data.len() && matches!(self.visible_end(), End::Reliable { .. }) {
+            self.wake_reset_waiters();
+        }
         self.consumed += count as u64;
         self.data.drain(..count)
     }
@@ -324,6 +332,15 @@ impl Pipe {
     pub(super) fn wake_reader(&mut self) {
         let readers = self.readers.drain(..);
         self.woken.extend(readers.map(|(_, waker)| waker));
+        // Neither bytes nor the end of the stream end the wait for a reset.
+        if self.failure().is_some() {
+            self.wake_reset_waiters();
+        }
+    }
+
+    fn wake_reset_waiters(&mut self) {
+        let waiting = self.reset_waiters.drain(..);
+        self.woken.extend(waiting.map(|(_, waker)| waker));
     }
 }
 
@@ -589,7 +606,7 @@ impl ResetReceived for MemoryReceiveStream {
         if let Some(failure) = pipe.failure() {
             return Poll::Ready(failure);
         }
-        register(&mut pipe.readers, &self.copy, cx);
+        register(&mut pipe.reset_waiters, &self.copy, cx);
         Poll::Pending
     }
 }
@@ -636,13 +653,9 @@ impl MemoryReceiveStream {
         }
         assert!(limit.get() >= pipe.consumed);
         pipe.delivery_limit = Some(limit);
-        let readers = if pipe.deliverable() != 0 || pipe.visible_end() != End::Open {
-            core::mem::take(&mut pipe.readers)
-        } else {
-            Vec::new()
-        };
-        drop(pipe);
-        wake_all(readers);
+        if pipe.deliverable() != 0 || pipe.visible_end() != End::Open {
+            pipe.wake_reader();
+        }
     }
 
     /// Takes the bytes that have arrived, without waiting.
@@ -861,6 +874,12 @@ impl MemorySendStream {
         pipe.data.extend(bytes);
         pipe.wake_reader();
         pipe.answer_stop();
+    }
+
+    /// Wakes the copies of the reading end that wait for a reset, although
+    /// none came: the stream lets go of their wakers.
+    pub fn wake_reset_waiters(&self) {
+        lock(&self.pipe).wake_reset_waiters();
     }
 
     /// Has the transport fail the reading end of the stream with `code`:

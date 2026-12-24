@@ -87,8 +87,10 @@ pub trait ResetReceived {
     /// give the bytes that arrived before the reset first is up to the
     /// implementation.
     ///
-    /// The waker takes the place of the one of a read of the same handle that
-    /// waits, and a later read takes its place in turn.
+    /// A handle keeps one waker for this and another for its reads, so neither
+    /// takes the place of the other; a later call takes the place of the
+    /// earlier call only. The one that is no longer waited for keeps its last
+    /// waker, which may still be woken once.
     fn poll_reset_received(&mut self, cx: &mut Context<'_>) -> Poll<Self::Error>;
 }
 
