@@ -24,3 +24,26 @@ jobs:
         run: cargo fetch --locked
       - name: Run all checks
         run: scripts/check.sh
+
+  # The checks above run on Linux. The tests of the sakuya adapter also use UDP
+  # sockets, which each system has its own link driver for.
+  udp:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # aws-lc-sys assembles with NASM on Windows, or takes the objects it ships
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: |
+          rustup show
+          rustc --version --verbose
+      - name: Test the sakuya adapter
+        run: cargo test --locked -p hatate_quic_sakuya --test connection
