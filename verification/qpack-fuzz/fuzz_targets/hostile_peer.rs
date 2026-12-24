@@ -77,6 +77,9 @@ const ENTRY: usize = 160;
 /// What the list of requests that wait for the application adds to it for each:
 /// an entry has about 300 octets, and the list doubles.
 const UNACCEPTED: usize = 640;
+/// What the endpoint holds for a stream that the application did not accept.
+/// A request took 412 octets when it was measured, with 1531 of them.
+const WAITING: usize = 4 << 10;
 
 fuzz_target!(|data: &[u8]| {
     let before = memory::live();
@@ -142,7 +145,9 @@ fn run(mut input: Input<'_>) {
         assert!(largest <= limit, "{largest} over {limit}");
         let held = memory::live() - before;
         most = most.max(peer.open_of_peer());
-        assert!(held <= IDLE + FOR_EACH * streams, "{held} for {streams}");
+        let accepted = streams - peer.not_accepted();
+        let limit = IDLE + FOR_EACH * accepted + WAITING * peer.unaccepted;
+        assert!(held <= limit, "{held} for {accepted}, {}", peer.unaccepted);
         let ended = ended(peer, endpoint);
         if !ended {
             peer.expected.end_step();
@@ -184,15 +189,13 @@ fn run(mut input: Input<'_>) {
         ended(&mut peer, &endpoint);
     }
     if endpoint.end.is_none() {
+        // No task waits for a stream that the endpoint may not open.
+        peer.lift_limits();
+        peer.settle(&mut endpoint);
         // All streams end, and the application lets go of them.
         let kept = peer.give_all_up();
         peer.settle(&mut endpoint);
-        // With few streams that the endpoint may open, tasks can wait for one.
-        if options & (4 | 8) == 0
-            && common.holding.get() == 0
-            && !peer.can_wait()
-            && !ended(&mut peer, &endpoint)
-        {
+        if common.holding.get() == 0 && !peer.can_wait() && !ended(&mut peer, &endpoint) {
             // The one of a server that accepts requests.
             let left = usize::from(role == Role::Server);
             assert_eq!(

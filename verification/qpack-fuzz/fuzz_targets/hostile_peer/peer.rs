@@ -56,6 +56,9 @@ const UNACKNOWLEDGED: usize = 1024 * 288;
 /// What it holds of the datagrams for requests that it does not have yet: 64 of
 /// them with 64 KiB, and a record of each.
 const UNCLAIMED: usize = (64 << 10) + 64 * 512;
+/// With fewer instructions the endpoint does not end the connection because
+/// they pile up. It takes 1024, some of them for the last requests here.
+const BACKLOG: usize = 1000;
 /// The peer gives up its oldest stream when it has more.
 const STREAMS: usize = 64;
 
@@ -121,6 +124,9 @@ pub struct Peer {
     stopped_streams: Vec<MemoryReceiveStream>,
     /// How many streams the peer opened while the application accepts none.
     pub unaccepted: usize,
+    /// How many streams and sections there were: the endpoint can have an
+    /// instruction for each on its decoder stream.
+    told: usize,
     control: Option<MemorySendStream>,
     encoder: Option<MemorySendStream>,
     decoder: Option<MemorySendStream>,
@@ -176,6 +182,7 @@ impl Peer {
             taken: Vec::new(),
             stopped_streams: Vec::new(),
             unaccepted: 0,
+            told: 0,
             control: None,
             encoder: None,
             decoder: None,
@@ -211,6 +218,12 @@ impl Peer {
         self.streams.len() + self.taken.len() + self.stopped_streams.len() + self.unaccepted
     }
 
+    /// How many of [`Self::open`] the application did not accept: those that
+    /// the peer gave up are there twice.
+    pub fn not_accepted(&self) -> usize {
+        self.unaccepted + self.stopped_streams.len().min(self.unaccepted)
+    }
+
     /// The application accepts what waits, and what comes.
     pub fn go_on(&mut self) {
         self.common.pause(false);
@@ -226,6 +239,9 @@ impl Peer {
             }
         }
         self.layer.release_unused();
+        if self.held.is_some() && self.told >= BACKLOG {
+            self.expected.allow_h3(ErrorCode::H3_EXCESSIVE_LOAD);
+        }
         if self.references && self.table.inserts > self.table.entries.len() as u64 {
             // The entry that a section needs can be gone.
             self.expected.allow(QPACK_DECOMPRESSION_FAILED);
@@ -253,6 +269,7 @@ impl Peer {
                 self.last_request = self.last_request.max(id);
                 Purpose::Request
             };
+            self.told += 1;
             self.streams.push(Stream {
                 id,
                 send: Some(stream.send),
@@ -292,6 +309,8 @@ impl Peer {
             if let Some(code) = stream.send.as_ref().and_then(MemorySendStream::stopped) {
                 assert!(!alive || codes::ends_a_stream(code), "{code:?}");
                 stream.send = None;
+                // The endpoint does not wait for its section any more.
+                stream.required = 0;
             }
         }
         self.streams.retain(|stream| {
@@ -314,6 +333,7 @@ impl Peer {
     }
 
     fn push(&mut self, stream: Stream) {
+        self.told += 1;
         if stream.id.is_multiple_of(4) {
             self.last_request = self.last_request.max(stream.id);
         }
@@ -367,7 +387,6 @@ impl Peer {
         self.own.limit_unidirectional_streams(3);
         self.settle(endpoint);
         self.held = self.taken.last().map(|taken| taken.stream.clone());
-        self.expected.allow_h3(ErrorCode::H3_EXCESSIVE_LOAD);
         self.limit_streams(8);
     }
 
@@ -376,6 +395,13 @@ impl Peer {
         self.credit = Some(total);
         self.own.limit_unidirectional_streams(total);
         self.own.limit_bidirectional_streams(total);
+    }
+
+    /// Lets the endpoint open as many streams as it wants.
+    pub fn lift_limits(&mut self) {
+        if self.credit.is_some() {
+            self.limit_streams(1 << 40);
+        }
     }
 
     /// One of the streams, 0 the newest.
@@ -644,9 +670,7 @@ impl Peer {
     /// so is one whose section has to wait for the dynamic table.
     pub fn exchange(&mut self, endpoint: &mut Endpoint<application::Selected>) {
         self.common.script.borrow_mut().clear();
-        if self.credit.is_some() {
-            self.limit_streams(1 << 40);
-        }
+        self.lift_limits();
         self.settle(endpoint);
         self.exchange_one(endpoint, false);
         if endpoint.end.is_none() && self.can_block() {

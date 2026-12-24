@@ -36,6 +36,7 @@ impl Peer {
         input: &mut Input<'_>,
         back: usize,
     ) {
+        self.told += 1;
         let choice = input.byte();
         let place = self.streams.len() - 1 - back;
         let before = self.streams[place].state;
