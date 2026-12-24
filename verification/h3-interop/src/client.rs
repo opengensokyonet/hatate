@@ -190,7 +190,10 @@ struct Session {
     early: bool,
     method: RequestMethod,
     downloads: PathBuf,
-    /// What drives the connections. Each tells whether it ended well.
+    /// What drives the connections. Each tells whether what it ran, the
+    /// handshake or HTTP/3, did not fail. How the connection closed does not
+    /// count: a peer that closes it with an error once the answers are there,
+    /// or a failure of QUIC then, is only told on standard error.
     tasks: JoinSet<bool>,
 }
 

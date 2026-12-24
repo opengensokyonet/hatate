@@ -31,6 +31,10 @@ use crate::url::{Url, UrlError};
 pub const UNSUPPORTED: u8 = 127;
 
 /// A test case, which both programs support.
+///
+/// Whether a connection resumed a session, and whether its requests went in
+/// 0-RTT, the client tells on standard error alone: its exit code is that of
+/// the requests, which can also succeed without either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TestCase {
     /// `http3`, `handshake`, `transfer` and `multiplexing`: every request on
