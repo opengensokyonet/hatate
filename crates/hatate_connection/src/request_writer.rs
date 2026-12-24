@@ -108,6 +108,8 @@ pub type DataPayloadSink<'s, 'a, S> =
 ///   removed;
 /// - no `:protocol` in a request, unless the peer enabled the extended
 ///   CONNECT ([RFC 8441 §3], [RFC 9220 §3]);
+/// - no head of a request that a GOAWAY frame of the server turns away
+///   ([RFC 9114 §5.2], [`WriteRequestStreamError::Goaway`]);
 /// - no 101 response, which HTTP/3 does not have ([RFC 9114 §4.5]);
 /// - the head makes a message that is not malformed by the rules that the
 ///   reader of the peer holds a head to, which are the rules that
@@ -115,7 +117,8 @@ pub type DataPayloadSink<'s, 'a, S> =
 ///   reads, so far as they can be broken by the headers that [`Headers`]
 ///   holds: a Host field that is not valid, or that differs from
 ///   `:authority`; no `:authority` and no Host field in a request with the
-///   scheme `http` or `https`; an authority without a port in a CONNECT
+///   scheme `http` or `https`; an empty Host field without `:authority`,
+///   whatever the scheme; an authority without a port in a CONNECT
 ///   request ([RFC 9114 §4.3.1], [RFC 9114 §4.4]); a Content-Length field
 ///   that is not valid, in a request or a response ([RFC 9110 §8.6]); the
 ///   trailers do not have it checked, as the reader does not

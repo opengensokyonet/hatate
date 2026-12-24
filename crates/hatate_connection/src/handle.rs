@@ -218,6 +218,9 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// ([`WriteRequestStreamError::ExtendedConnectNotEnabled`](crate::WriteRequestStreamError::ExtendedConnectNotEnabled)),
     /// is found before anything is written: the stream stays open and the
     /// writer is as it was, so the head can be corrected and written again.
+    /// Where a GOAWAY frame turns the request away
+    /// ([`WriteRequestStreamError::Goaway`](crate::WriteRequestStreamError::Goaway)),
+    /// no other head helps: the request goes on another connection.
     /// Dropping both ends without writing one resets the sending end with
     /// H3_REQUEST_CANCELLED and stops the peer's sending end with the same
     /// code ([RFC 9114 §4.1.1]).

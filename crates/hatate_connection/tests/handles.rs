@@ -15,9 +15,10 @@ use common::{
     run, woken, yield_now,
 };
 use hatate_connection::{
-    AcceptRequestError, CloseError, OpenRequestError, ReadRequestStreamError,
+    AcceptRequestError, CloseError, Headers, OpenRequestError, ReadRequestStreamError,
     WriteRequestStreamError,
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError},
+    frame,
     quic::{LayerEnd, StreamIdentity},
 };
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
@@ -63,6 +64,43 @@ fn a_client_does_not_open_a_request_after_a_goaway_frame() {
     );
 }
 
+/// A head that counts how often it was taken apart.
+struct Counted<'a>(Headers, &'a Cell<u32>);
+
+impl frame::IntoHeaders for Counted<'_> {
+    type Fields = <Headers as frame::IntoHeaders>::Fields;
+
+    fn into_headers(self) -> Headers<Self::Fields> {
+        self.1.set(self.1.get() + 1);
+        self.0.into_headers()
+    }
+}
+
+#[test]
+fn a_server_answers_after_a_goaway_frame_of_the_client() {
+    let mut played = played(Role::Server);
+    // The identifier is a Push ID: no request stream is measured by it.
+    let control = played.peer_stream(&common::CONTROL_WITH_SETTINGS);
+    control.write(&[0x07, 0x01, 0x00]);
+    let raw = played.peer.open_bidirectional();
+    raw.send.write(&get_request_bytes());
+    let handle = played.driver.handle();
+    run(
+        &mut [&mut played.driver],
+        vec![Box::pin(async {
+            let (_reader, mut writer) = accept(&handle).await;
+            assert_eq!(handle.peer_goaway(), Some(goaway_id(0)));
+            writer
+                .write_headers(&common::response_headers(200, &[]))
+                .await
+                .unwrap();
+            writer.finish().unwrap();
+        })],
+    );
+    assert_eq!(raw.receive.read_available(), [0x01, 0x03, 0x00, 0x00, 0xd9]);
+    assert_eq!(played.closed_with(), None);
+}
+
 #[test]
 fn a_head_is_not_written_on_a_stream_that_a_goaway_frame_turns_away() {
     let mut played = played(Role::Client);
@@ -100,9 +138,12 @@ fn a_head_is_not_written_on_a_stream_that_a_goaway_frame_turns_away() {
             begun.write_headers(&common::trailers(&[])).await.unwrap();
             begun.finish().unwrap();
             // It would turn this one away: the writer stays as it was.
+            // The head is not taken apart for that.
             let (_, above) = &mut opened[1];
+            let taken = Cell::new(0);
             for _ in 0..2 {
-                let error = above.write_headers(&head).await.unwrap_err();
+                let source = Counted(head.clone(), &taken);
+                let error = above.write_headers(source).await.unwrap_err();
                 assert!(
                     matches!(
                         error,
@@ -111,6 +152,7 @@ fn a_head_is_not_written_on_a_stream_that_a_goaway_frame_turns_away() {
                     "{error:?}"
                 );
             }
+            assert_eq!(taken.get(), 0);
         })],
     );
     let mut peers = Vec::new();
