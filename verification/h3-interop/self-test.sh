@@ -172,6 +172,12 @@ check "GET: status" equal "$(get get "$origin/10M")" "200 3"
 check "GET: content" cmp "$www/10M" "$out/get"
 check "HEAD: status" equal "$(get head --head "$origin/10M")" "200 3"
 check "HEAD: content-length" equal "$(header head content-length)" 10485760
+# curl fails for an answer to HEAD that has content
+head_echo() {
+  local answer
+  answer=$(get head-echo --head "$origin/echo") && equal "$answer" "405 3"
+}
+check "HEAD /echo: the status of GET, and no content" head_echo
 check "404" equal "$(get missing "$origin/none")" "404 3"
 check "404 for a path through a file" equal "$(get through "$origin/1K/none")" "404 3"
 check "a path above the directory" \

@@ -211,21 +211,28 @@ impl Answer {
             return Self::text(status(501), "not implemented\n");
         };
         let (method, path) = (&method.value, path.value.path());
+        if *method != Method::HEAD {
+            return Self::with_content(method, head, path, www);
+        }
+        // whatever a GET gets, without its content (RFC 9110 §9.3.2)
+        Self {
+            content: Content::None,
+            trailers: None,
+            ..Self::with_content(&Method::GET, head, path, www)
+        }
+    }
+
+    /// The answer to the request with `head` for `path`, as one with `method`,
+    /// which is not `HEAD`.
+    fn with_content(method: &Method, head: &Headers, path: &[u8], www: &Path) -> Self {
         if path == b"/echo" {
-            return if *method == Method::POST {
+            if *method == Method::POST {
                 Self::echo(&head.fields)
             } else {
                 Self::not_allowed("POST")
-            };
-        }
-        if *method == Method::GET {
-            Self::resource(head, path, www)
-        } else if *method == Method::HEAD {
-            Self {
-                content: Content::None,
-                trailers: None,
-                ..Self::resource(head, path, www)
             }
+        } else if *method == Method::GET {
+            Self::resource(head, path, www)
         } else {
             Self::not_allowed("GET, HEAD")
         }
@@ -234,7 +241,7 @@ impl Answer {
     /// The answer to a `GET` of `path`.
     fn resource(head: &Headers, path: &[u8], www: &Path) -> Self {
         match path {
-            b"/headers" => return Self::text(status(200), list(head)),
+            b"/headers" => return Self::text(status(200), list(&Method::GET, head)),
             b"/trailers" => {
                 let mut answer = Self::text(status(200), "trailers follow\n");
                 answer
@@ -348,21 +355,21 @@ fn decimal(digits: &[u8]) -> Option<u64> {
 }
 
 /// The fields of a request in order, a line for each, after its pseudo-header
-/// fields.
-fn list(head: &Headers) -> String {
+/// fields, of which `method` stands for its own.
+fn list(method: &Method, head: &Headers) -> String {
     let mut lines = String::new();
     let mut line = |name: &str, value: &[u8]| {
         // invariant: writing to a String does not fail
         writeln!(lines, "{name}: {}", value.escape_ascii()).expect("a string takes the line");
     };
     if let PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-        method,
         scheme,
         authority,
         path,
+        ..
     }) = &head.pseudo
     {
-        line(":method", method.value.as_bytes());
+        line(":method", method.as_bytes());
         line(":scheme", scheme.value.as_bytes());
         if let Some(authority) = authority {
             line(":authority", &authority.value.to_bytes());
@@ -435,11 +442,22 @@ mod tests {
 
     #[test]
     fn head_has_the_fields_of_get_and_no_content() {
-        let answer = to(Method::HEAD, "/bytes/70000");
-        assert_eq!(answer.status, status(200));
-        assert_eq!(length(&answer), Some(70_000));
-        assert!(matches!(answer.content, Content::None));
-        assert!(to(Method::HEAD, "/trailers").trailers.is_none());
+        for (path, code) in [
+            ("/bytes/70000", 200),
+            ("/src/lib.rs", 200),
+            ("/headers", 200),
+            ("/trailers", 200),
+            ("/none", 404),
+            ("/echo", 405),
+        ] {
+            let (get, head) = (to(Method::GET, path), to(Method::HEAD, path));
+            assert_eq!(head.status, status(code), "{path}");
+            assert_eq!(head.status, get.status, "{path}");
+            assert_eq!(head.fields, get.fields, "{path}");
+            assert!(length(&head).is_some(), "{path}");
+            assert!(matches!(head.content, Content::None), "{path}");
+            assert!(head.trailers.is_none(), "{path}");
+        }
     }
 
     #[test]
