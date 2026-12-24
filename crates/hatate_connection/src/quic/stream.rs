@@ -85,12 +85,13 @@ pub trait ResetReceived {
     ///
     /// The failure is not used up: a read reports it too. Whether the reads
     /// give the bytes that arrived before the reset first is up to the
-    /// implementation.
+    /// implementation, and so is whether they report the reset or the failure
+    /// of the layer once the layer has ended too.
     ///
-    /// A handle keeps one waker for this and another for its reads, so neither
-    /// takes the place of the other; a later call takes the place of the
-    /// earlier call only. The one that is no longer waited for keeps its last
-    /// waker, which may still be woken once.
+    /// A handle keeps one waker for this, which a later call replaces. The
+    /// wakers of its reads are kept apart, so neither wait takes the place of the
+    /// other. A wait that is given up leaves its last waker, which may still be
+    /// woken once.
     fn poll_reset_received(&mut self, cx: &mut Context<'_>) -> Poll<Self::Error>;
 }
 

@@ -122,7 +122,10 @@ pub trait StreamCredit: QuicLayer {
 /// that completes the prefix, with the code of the first one. Until then the
 /// direction stays open and takes writes as if it had not arrived. If that
 /// write ends with the prefix, the reset gives nothing back that a write on
-/// another stream waits for, and the write wakes no such task.
+/// another stream waits for, and the write wakes no such task. If the direction
+/// is finished before the prefix is complete, that succeeds, but the
+/// implementation may answer the STOP_SENDING then, with a reset that keeps
+/// nothing, instead of sending a FIN.
 ///
 /// What the holder asks for is done as asked: [`reset`](ResetStream::reset)
 /// keeps no prefix, and
