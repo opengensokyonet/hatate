@@ -318,6 +318,7 @@ fuzz_target!(|data: &[u8]| {
             encoder_policy: make_policy(policy_sel, policy_sel & 0x10 != 0),
             decoder_origins: (),
         },
+        reserved_values: Default::default(),
     };
     let server_cfg = ConnectionConfig {
         qpack: QpackConfig {
@@ -327,6 +328,7 @@ fuzz_target!(|data: &[u8]| {
             encoder_policy: make_policy(policy_sel >> 2, policy_sel & 0x20 != 0),
             decoder_origins: (),
         },
+        reserved_values: Default::default(),
     };
 
     let (cl, sl) = memory_layers();
