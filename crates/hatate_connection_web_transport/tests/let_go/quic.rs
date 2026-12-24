@@ -24,7 +24,8 @@ use sakuya_var_int::VarInt;
 use super::{
     BORROW, DROPPED, GONE, Owner, TASK, Task, WOKEN,
     common::{
-        EstablishedPair, WtSession, complete, default_pair, poll, response, settle, wire_connect,
+        EstablishedPair, WtSession, complete, default_pair, poll, response, settle, var_int,
+        wire_connect,
     },
     reset, run, wait,
 };
@@ -243,6 +244,36 @@ fn the_driver_takes_over_a_finished_stream_without_the_waker_of_the_application(
     drop(stream);
     assert_eq!((WOKEN.get(), DROPPED.get()), ([0; 3], 1));
     assert!(poll(pin!(&mut driver)).is_pending());
+}
+
+/// The connection has nothing else to do then: only the streams that the part
+/// gives up are left.
+#[test]
+fn a_stream_that_comes_after_its_session_wakes_a_write_outside_the_connection() {
+    let pair = EstablishedPair::new();
+    let shared = pair.server.shared.clone();
+    let mut driver = SharedConnectionDriver::new(shared.clone());
+    let session = pair.server_session.id();
+    pin!(pair.server_session)
+        .abort(ErrorCode::H3_REQUEST_CANCELLED)
+        .unwrap();
+    // One waker, so that the connection has no old one to let go of.
+    let driving = Waker::from(Arc::new(Panicking(AtomicBool::new(true))));
+    let cx = &mut Context::from_waker(&driving);
+    for _ in 0..4 {
+        assert!(Pin::new(&mut driver).poll(cx).is_pending());
+    }
+    pair.client.layer.limit_next_write(0);
+    let mut stream = pair.client.layer.open_unidirectional();
+    stream.write(&[0x40, 0x54]);
+    stream.write(&var_int(session.get().get()));
+    let mut write = pin!(stream.write_all_unpin(b"data".as_slice(), ()));
+    BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+    wait(0, write.as_mut());
+    reset();
+    assert!(Pin::new(&mut driver).poll(cx).is_pending());
+    assert_eq!(WOKEN.get(), [1, 0, 0]);
+    assert!(poll(write.as_mut()).is_ready());
 }
 
 /// Ends the session of the client when it is woken.

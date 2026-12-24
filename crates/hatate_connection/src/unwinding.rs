@@ -85,11 +85,11 @@ impl Steps {
     /// before, as one more step.
     pub fn finish_with<R>(mut self, output: Result<R, Panic>) -> R {
         let output = output.unwrap_or_else(|panic| panic.resume());
-        #[cfg(feature = "std")]
-        if std::thread::panicking() {
+        if self.0.is_none() {
             return output;
         }
-        if self.0.is_none() {
+        #[cfg(feature = "std")]
+        if std::thread::panicking() {
             return output;
         }
         self.run(|| drop(output));

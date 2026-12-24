@@ -383,6 +383,119 @@ impl Drop for PanicsDropped {
     }
 }
 
+/// The panic of `op`, by what it panicked with.
+fn panic_of(op: impl FnOnce()) -> Option<&'static str> {
+    let panic = catch_unwind(AssertUnwindSafe(op)).err()?;
+    Some(panic.downcast_ref::<&str>().copied().unwrap_or("another"))
+}
+
+#[test]
+fn a_task_that_panics_does_not_keep_an_operation_from_waking_the_others() {
+    let mut case = Case::new();
+    let handle = case.handle.clone();
+    let mut settings = pin!(handle.peer_settings(|_| ()));
+    let waiting = Waker::from(Arc::new(PanicsWoken));
+    assert!(probe(FIRST, settings.as_mut()).is_pending());
+    assert!(
+        settings
+            .as_mut()
+            .poll(&mut Context::from_waker(&waiting))
+            .is_pending()
+    );
+    assert!(probe(SECOND, settings.as_mut()).is_pending());
+    case.peer.open_unidirectional().write(&[0, 4, 0]);
+    reset();
+    let panic = panic_of(|| {
+        let _ = probe(DRIVING, pin!(&mut case.driver));
+    });
+    assert_eq!(panic, Some("woken"));
+    assert_eq!((woken(FIRST), woken(SECOND)), (1, 1));
+    // The operation itself was over: the connection goes on.
+    assert!(case.handle.end().is_none());
+    assert!(matches!(probe(FIRST, settings), Poll::Ready(Ok(()))));
+    assert!(probe(DRIVING, pin!(&mut case.driver)).is_pending());
+}
+
+#[test]
+fn a_task_that_panics_does_not_keep_the_end_of_a_connection_from_the_others() {
+    let case = Case::new();
+    let handle = case.handle.clone();
+    let mut settings = pin!(handle.peer_settings(|_| ()));
+    let mut request = pin!(handle.accept_request());
+    let waiting = Waker::from(Arc::new(PanicsWoken));
+    assert!(
+        settings
+            .as_mut()
+            .poll(&mut Context::from_waker(&waiting))
+            .is_pending()
+    );
+    assert!(probe(FIRST, settings.as_mut()).is_pending());
+    assert!(probe(SECOND, request.as_mut()).is_pending());
+    reset();
+    let driver = case.driver;
+    assert_eq!(panic_of(|| drop(driver)), Some("woken"));
+    assert_eq!((woken(FIRST), woken(SECOND)), (1, 1));
+    assert_eq!(
+        case.peer.closed(),
+        Some((false, ErrorCode::H3_INTERNAL_ERROR))
+    );
+    assert!(matches!(handle.end(), Some(ConnectionEnd::DriverDropped)));
+    assert!(probe(FIRST, settings).is_ready());
+    assert!(probe(SECOND, request).is_ready());
+}
+
+#[test]
+fn a_driver_dropped_before_its_first_poll_closes_the_layer() {
+    let case = Case::undriven();
+    reset();
+    drop(case.driver);
+    assert_eq!(
+        case.peer.closed(),
+        Some((false, ErrorCode::H3_INTERNAL_ERROR))
+    );
+}
+
+#[test]
+fn a_panic_of_an_operation_goes_on_before_that_of_a_task_it_wakes() {
+    let mut case = Case::undriven();
+    let waiting = Waker::from(Arc::new(PanicsWoken));
+    assert!(
+        Pin::new(&mut case.driver)
+            .poll(&mut Context::from_waker(&waiting))
+            .is_pending()
+    );
+    let panic = panic_of(|| {
+        case.connection.shared.with(|driver| {
+            driver.lend::<Mut<Closing>, _>(|closing| {
+                closing.fail(ConnectionError::SharedStream {
+                    stream: StreamId::new(VarInt::from_u32(3)),
+                    side: StreamSide::Send,
+                });
+            });
+            std::panic::panic_any("in the operation");
+        });
+    });
+    assert_eq!(panic, Some("in the operation"));
+}
+
+#[test]
+fn an_operation_of_the_application_wakes_the_driving_future_outside_the_connection() {
+    let mut case = Case::new();
+    case.connection.shared.with(|driver| {
+        driver.lend::<Mut<Closing>, _>(|closing| {
+            closing.fail(ConnectionError::SharedStream {
+                stream: StreamId::new(VarInt::from_u32(3)),
+                side: StreamSide::Send,
+            });
+        });
+        assert_eq!(woken(DRIVING), 0, "the connection is borrowed");
+    });
+    assert_ne!(woken(DRIVING), 0);
+    // The layer wakes the task itself when the driver closes it.
+    BORROW.set(None);
+    assert!(probe(DRIVING, pin!(&mut case.driver)).is_ready());
+}
+
 #[test]
 fn a_driver_that_is_dropped_lets_go_of_its_task_although_another_one_panics() {
     BORROW.set(None);

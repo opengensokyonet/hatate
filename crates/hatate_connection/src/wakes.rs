@@ -116,6 +116,11 @@ impl Wakes {
         move_all(&mut other.dropped, &mut self.dropped);
     }
 
+    /// Whether there is no waker here to wake or to drop.
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.woken.is_empty() && self.dropped.is_empty()
+    }
+
     /// Notes that the component has something else for the operation to do
     /// when nothing borrows the connection
     /// ([`collect_later`](crate::protocol::TrackRequestStreams::collect_later)).

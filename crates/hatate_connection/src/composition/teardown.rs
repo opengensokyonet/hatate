@@ -55,14 +55,16 @@ pub(super) enum Tree<T: ConnectionComposition> {
 /// layer closed: the peer then hears of the close alone. Each may run code of
 /// the application, whose handles borrow the connection, and which may panic:
 /// the others are done all the same.
+///
+/// Most operations leave nothing, and give none of this.
 pub(crate) struct Released<T: ConnectionComposition> {
-    parts: PartsLater<T>,
-    kept: Kept<T>,
+    parts: Option<PartsLater<T>>,
+    kept: Option<Kept<T>>,
 }
 
 impl<T: ConnectionComposition> Drop for Released<T> {
     fn drop(&mut self) {
-        let parts = mem::take(&mut self.parts);
+        let parts = self.parts.take();
         let kept = self.kept.take();
         let mut steps = Steps::new();
         steps.run(|| drop(parts));
@@ -155,16 +157,25 @@ impl<T: ConnectionComposition> Kept<T> {
         });
     }
 
-    /// What was put here so far.
-    fn take(&mut self) -> Self {
-        let mut wakes = Wakes::default();
-        wakes.collect(&mut self.wakes);
-        Self {
-            layer: self.layer.take(),
-            tree: self.tree.take(),
-            ends: mem::take(&mut self.ends),
+    /// What was put here so far, if anything was.
+    fn take(&mut self) -> Option<Self> {
+        let Self {
+            layer,
+            tree,
+            ends,
             wakes,
+        } = self;
+        if layer.is_none() && tree.is_none() && ends.is_empty() && wakes.is_empty() {
+            return None;
         }
+        let mut taken = Wakes::default();
+        taken.collect(wakes);
+        Some(Self {
+            layer: layer.take(),
+            tree: tree.take(),
+            ends: mem::take(ends),
+            wakes: taken,
+        })
     }
 }
 
@@ -324,10 +335,9 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     /// Ends an operation: gives what is left to do when nothing borrows the
-    /// connection any more.
-    pub(crate) fn leave(&mut self) -> Released<T> {
+    /// connection any more, if anything is.
+    pub(crate) fn leave(&mut self) -> Option<Released<T>> {
         self.released.wakes.set_driving(false);
-        let mut parts = PartsLater::<T>::default();
         // An operation inside this one may have ended it, also by unwinding.
         if self.entered && self.released.wakes.take_any() {
             let mut wakes = Wakes::default();
@@ -345,17 +355,18 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             self.released.wakes.collect(&mut wakes);
         }
         // While there is a hold, the parts keep it.
-        if self.entered && self.held == 0 && mem::take(&mut self.parts_later) {
+        let later = self.entered && self.held == 0 && mem::take(&mut self.parts_later);
+        let parts = later.then(|| {
+            let mut parts = PartsLater::<T>::default();
             <T::Protocol as TrackRequestStreams<T>>::collect_later(self, &mut parts);
-        }
-        Released {
-            parts,
-            kept: self.over(),
-        }
+            parts
+        });
+        let kept = self.over();
+        (parts.is_some() || kept.is_some()).then_some(Released { parts, kept })
     }
 
     /// Ends an operation that unwinds through the borrow of the connection.
-    pub(crate) fn leave_unwound(&mut self) -> Released<T> {
+    pub(crate) fn leave_unwound(&mut self) -> Option<Released<T>> {
         // Who holds must not borrow the connection again to let go.
         self.released.wakes.note_unwind();
         self.leave_caught(0)
@@ -365,24 +376,26 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// nobody lets go of one that it began itself. When it unwound through the
     /// driver, the tree is not entered again here: the next operation tears it
     /// down.
-    pub(crate) fn leave_caught(&mut self, holds: usize) -> Released<T> {
+    pub(crate) fn leave_caught(&mut self, holds: usize) -> Option<Released<T>> {
         self.held = self.held.min(holds);
         if !self.unwound {
             return self.leave();
         }
-        Released {
-            parts: Default::default(),
-            kept: self.over(),
-        }
+        let kept = self.over()?;
+        Some(Released {
+            parts: None,
+            kept: Some(kept),
+        })
     }
 
-    /// Notes that no operation runs, and gives what is to be done now.
-    fn over(&mut self) -> Kept<T> {
+    /// Notes that no operation runs, and gives what is to be done now, if
+    /// anything is.
+    fn over(&mut self) -> Option<Kept<T>> {
         self.entered = false;
         if self.held == 0 {
             self.released.take()
         } else {
-            Kept::new(Wakes::default())
+            None
         }
     }
 

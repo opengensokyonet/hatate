@@ -133,11 +133,11 @@ enum Outcome {
 
 impl<T: ConnectionComposition> Drop for Leaving<'_, T> {
     fn drop(&mut self) {
-        *self.released = Some(match self.outcome {
+        *self.released = match self.outcome {
             Outcome::Completed => self.driver.leave(),
             Outcome::Caught => self.driver.leave_caught(self.holds),
             Outcome::Unwinds => self.driver.leave_unwound(),
-        });
+        };
     }
 }
 
@@ -162,7 +162,9 @@ fn operate_through<B: Borrow, R>(
         output
     });
     let mut steps = Steps::new();
-    steps.run(|| drop(released));
+    if let Some(released) = released {
+        steps.run(|| drop(released));
+    }
     steps.finish_with(output)
 }
 
