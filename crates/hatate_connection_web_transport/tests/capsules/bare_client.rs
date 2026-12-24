@@ -446,6 +446,27 @@ fn what_comes_after_a_close_stops_the_peer() {
 }
 
 #[test]
+fn a_headers_frame_after_a_close_closes_the_connection_with_h3_frame_unexpected() {
+    let mut bare = BareClient::new();
+    // A WT_CLOSE_SESSION capsule followed by a HEADERS frame on the CONNECT tunnel.
+    let mut wire = data_frame(&close_capsule(42, b"bye"));
+    wire.extend([0x01, 0x02, 0x00, 0x00]);
+    bare.stream.send.write(&wire);
+
+    assert!(
+        matches!(bare.next_event(), Err(NextEventError::Read { .. })),
+        "expected read failure on HEADERS after close"
+    );
+    let end = complete(&[&bare.server], &mut bare.session.driver);
+    bare.server.poll_driver();
+    assert_eq!(
+        bare.server.layer.closed(),
+        Some((true, ErrorCode::H3_FRAME_UNEXPECTED))
+    );
+    assert_eq!(end, SessionEnd::PeerClosed);
+}
+
+#[test]
 fn a_reset_after_a_close_fails_the_read_but_preserves_the_close_cause() {
     let mut bare = BareClient::new();
     bare.send(&close_capsule(1, b""));
