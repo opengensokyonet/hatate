@@ -22,9 +22,9 @@ type Server = AcceptingServer<ServerComposition, EndpointParts, ServerTokens>;
 type Client = ConnectingClient<ClientComposition, EndpointParts, ClientTokens, ContinueOnRetry>;
 
 /// The configurations of the three parts, for the connections of `$choices`.
-/// Both extensions are announced.
+/// Both extensions are announced, the first with `$datagram_frames`.
 macro_rules! part_configs {
-    ($choices:ty) => {{
+    ($choices:ty, $datagram_frames:expr) => {{
         let mut parameters = TransportParameters::<Vec<u8>>::new();
         parameters.set(MaxIdleTimeout::new(VarInt::from_u32(30_000)));
         parameters.set(InitialMaxData::new(VarInt::from_u32(1 << 20)));
@@ -41,7 +41,7 @@ macro_rules! part_configs {
             },
             DatagramConnectionArgs {
                 transport_parameters: list![Some(sakuya_wire_datagram::MaxDatagramFrameSize::new(
-                    VarInt::from(datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE)
+                    $datagram_frames
                 ))],
                 queues: Default::default(),
                 resumed_parameters_policy: v1::parameters::UseConfiguredParameters,
@@ -76,14 +76,50 @@ pub struct Connected {
     _endpoints: [Endpoint<Host>; 2],
 }
 
-/// Connects a client to a server, each driven by tasks of its own.
+/// Both sides of a connection whose handshake goes on, and their endpoints.
+pub struct Started {
+    pub client: ConnectionHandle<Shared<ClientComposition>>,
+    pub server: ConnectionHandle<Shared<ServerComposition>>,
+    endpoints: [Endpoint<Host>; 2],
+}
+
+impl Started {
+    /// Waits until both sides are established.
+    pub async fn established(self) -> Connected {
+        let Self {
+            client,
+            server,
+            endpoints,
+        } = self;
+        Connected {
+            client: Side {
+                layer: within("the client is established", client.established())
+                    .await
+                    .unwrap(),
+                connection: client,
+            },
+            server: Side {
+                layer: within("the server is established", server.established())
+                    .await
+                    .unwrap(),
+                connection: server,
+            },
+            _endpoints: endpoints,
+        }
+    }
+}
+
+/// Starts a connection from a client to a server, each driven by tasks of its
+/// own.
 ///
 /// `listen` binds the server and gives its address, `link` binds the client
 /// and takes a link to that address; each runs the driver of its binding.
-pub async fn connect(
+pub async fn start(
+    sessions: &Sessions,
+    service: Service,
     listen: impl FnOnce(&Endpoint<Host>) -> SocketAddr,
     link: impl AsyncFnOnce(&Endpoint<Host>, SocketAddr) -> OutgoingLink<Host>,
-) -> Connected {
+) -> Started {
     let quotas = ServerQuotas::default();
     let queues = queued::<Host>(quotas.version_negotiation_queue_capacity);
     let server_endpoint =
@@ -122,7 +158,6 @@ pub async fn connect(
     let unmatched = queued::<Host>(quotas.version_negotiation_queue_capacity).receiver;
     let client_endpoint =
         Endpoint::new(endpoint_config(), RoutingConfig::default(), unmatched).unwrap();
-    let clock = tls::tls_clock();
     let target = ServerTarget::from_host_name("example.com").unwrap();
     let config = ClientConfig::new(
         ClientCryptoReceiveCapacities {
@@ -131,7 +166,10 @@ pub async fn connect(
             one_rtt: 16 * 1024 + 4,
         },
         thresholds(),
-        part_configs!(ClientChoices),
+        part_configs!(
+            ClientChoices,
+            VarInt::from(datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE)
+        ),
         ClientTokens::new(),
         ContinueOnRetry,
     )
@@ -141,7 +179,7 @@ pub async fn connect(
         .configure::<Client>(config, target);
     let SharedStart { connection, driver } = driving::share(
         outgoing.start().unwrap(),
-        tls::client_configuration(&clock, 1),
+        tls::client_configuration_with_tickets(&sessions.clock, 1, sessions.client.clone()),
         |driver| Arc::new(Mutex::new(driver)),
     );
     spawn_local(driver);
@@ -153,7 +191,7 @@ pub async fn connect(
             handshake: 4096,
         },
         thresholds(),
-        part_configs!(ServerChoices),
+        part_configs!(ServerChoices, service.max_datagram_frame_size),
     )
     .unwrap();
     let attempt = within("an incoming connection", incoming.recv())
@@ -162,34 +200,37 @@ pub async fn connect(
     let input = within("the first Initial", attempt.initial_arrived())
         .await
         .unwrap();
+    let mut configuration =
+        tls::server_configuration_with_tickets(&sessions.clock, sessions.server.clone());
+    configuration
+        .targets
+        .insert("example.com", service.target, vec![tls::h3()]);
     let SharedStart { connection, driver } = driving::share(
         input.start::<Server>(config).unwrap(),
-        tls::server_configuration(&clock),
+        configuration,
         |driver| Arc::new(Mutex::new(driver)),
     );
     spawn_local(driver);
     let server = ConnectionHandle::new(connection);
 
-    Connected {
-        client: Side {
-            layer: within("the client is established", client.established())
-                .await
-                .unwrap(),
-            connection: client,
-        },
-        server: Side {
-            layer: within("the server is established", server.established())
-                .await
-                .unwrap(),
-            connection: server,
-        },
-        _endpoints: [client_endpoint, server_endpoint],
+    Started {
+        client,
+        server,
+        endpoints: [client_endpoint, server_endpoint],
     }
 }
 
 /// The connections of a test on a network in memory, whose datagrams take
 /// 10 ms each way.
 pub async fn in_memory() -> Connected {
+    start_in_memory(&Sessions::new(), Service::default())
+        .await
+        .established()
+        .await
+}
+
+/// Starts a connection on a network of its own like that of [`in_memory`].
+pub async fn start_in_memory(sessions: &Sessions, service: Service) -> Started {
     let address = SocketAddr::from(([10, 0, 0, 1], 443));
     let network = MemoryNetwork::new(
         TokioClock,
@@ -200,7 +241,9 @@ pub async fn in_memory() -> Connected {
             ..Default::default()
         }),
     );
-    connect(
+    start(
+        sessions,
+        service,
         |server| {
             let (_, driver) = server
                 .add_accepting_binding(network.bind(address), BindingDeclarations::default())

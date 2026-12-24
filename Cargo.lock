@@ -325,6 +325,7 @@ dependencies = [
  "hatate_connection_extended_connect",
  "hatate_connection_web_transport",
  "hatate_wire",
+ "hatate_wire_datagram",
  "hatate_wire_web_transport",
  "iku_pseudo_headers_extended_connect",
  "iku_semantics",

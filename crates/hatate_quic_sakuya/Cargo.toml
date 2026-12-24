@@ -26,6 +26,7 @@ snafu.workspace = true
 hatate_connection_datagram.workspace = true
 hatate_connection_extended_connect.workspace = true
 hatate_connection_web_transport.workspace = true
+hatate_wire_datagram.workspace = true
 hatate_wire_web_transport.workspace = true
 iku_pseudo_headers_extended_connect.workspace = true
 iku_semantics.workspace = true

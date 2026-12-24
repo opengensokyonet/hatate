@@ -1,12 +1,13 @@
 //! HTTP/3 between a client and a server connection of sakuya, over a network in
 //! memory and over UDP on the loopback interface: a request, HTTP datagrams on a
-//! request stream, and a WebTransport session.
+//! request stream, a WebTransport session, and requests in 0-RTT.
 #![recursion_limit = "512"]
 
 mod endpoints;
 mod ends;
+mod zero_rtt;
 
-use core::{future::Future, pin::pin};
+use core::{fmt::Debug, future::Future, pin::pin};
 
 use std::{
     net::Ipv4Addr,
@@ -17,7 +18,8 @@ use std::{
 
 use bytes::{Buf as _, Bytes};
 use endpoints::{
-    owned::{ClientComposition, Connected, Established, ServerComposition, connect, in_memory},
+    Service, Sessions,
+    owned::{ClientComposition, Connected, Established, ServerComposition, in_memory, start},
     within,
 };
 use hatate_connection::{
@@ -87,6 +89,14 @@ macro_rules! http3 {
         impl $http3 {
             /// Starts HTTP/3 on `layer`, driven by a task of its own.
             fn start(layer: Layer<$sakuya>) -> Http3Handle<Self> {
+                Self::start_with(layer, hatate_connection_datagram::Config::default())
+            }
+
+            /// Starts HTTP/3 with `datagrams` for HTTP datagrams.
+            fn start_with(
+                layer: Layer<$sakuya>,
+                datagrams: hatate_connection_datagram::Config,
+            ) -> Http3Handle<Self> {
                 fn assert_send(_: &impl Send) {}
 
                 let shared = Arc::new(Mutex::new(ConnectionDriver::<Self>::with_settings(
@@ -96,7 +106,7 @@ macro_rules! http3 {
                     list![
                         (),
                         hatate_connection_extended_connect::Settings::default(),
-                        hatate_connection_datagram::Config::default(),
+                        datagrams,
                         hatate_connection_web_transport::Config::default(),
                     ],
                 )));
@@ -215,9 +225,16 @@ async fn exchange(
     let served = spawn_local(async move { serve(serving).await });
     ask(&http).await;
     served.await.unwrap();
+    close(&http, &server.connection).await;
+}
 
+/// Closes the connection from the client, and waits until `server` closed.
+async fn close<S>(http: &Http3Handle<Http3Client>, server: &S)
+where
+    S: CloseConnection<CloseCause: Debug>,
+{
     http.close(ErrorCode::H3_NO_ERROR).unwrap();
-    let reason = server.connection.closed().await;
+    let reason = server.closed().await;
     let CloseReason::Peer(ImmediateClose::Application(close)) = &reason else {
         panic!("the server's connection closed for {reason:?}");
     };
@@ -474,7 +491,9 @@ fn loopback() -> UdpBinding<TokioClock> {
 }
 
 async fn over_udp() -> Connected {
-    connect(
+    start(
+        &Sessions::new(),
+        Service::default(),
         |server| {
             let binding = loopback();
             let address = binding.local_address();
@@ -492,6 +511,8 @@ async fn over_udp() -> Connected {
             binding.connect_link(server).await.unwrap()
         },
     )
+    .await
+    .established()
     .await
 }
 

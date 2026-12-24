@@ -66,7 +66,7 @@ fn reset_code<Y: QuicLayer>(error: &ReceiveError<Y>) -> Option<ErrorCode> {
     Y::ReceiveStream::reset_code(error)
 }
 
-async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+pub async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 

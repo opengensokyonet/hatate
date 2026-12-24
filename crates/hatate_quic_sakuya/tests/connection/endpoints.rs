@@ -59,7 +59,10 @@ use sakuya_sync_std::endpoint::LockingEndpointSynchronization;
 use sakuya_test_support::{
     driving::{self, SharedStart},
     network::{DirectionImpairments, Impairments, MemoryLink, MemoryNetwork},
-    tls::{self, KasenClientConfiguration, KasenServerConfiguration},
+    tls::{
+        self, ClientTickets, KasenClientConfiguration, KasenServerConfiguration, ServerTickets,
+        TlsClock,
+    },
 };
 use sakuya_udp_tokio::UdpLink;
 use sakuya_var_int::VarInt;
@@ -166,6 +169,45 @@ pub async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(DEADLINE, future)
         .await
         .unwrap_or_else(|_| panic!("{what} within {DEADLINE:?}"))
+}
+
+/// What the TLS handshakes of a test share: a connection resumes the session of
+/// an earlier one with the same clock and tickets.
+pub struct Sessions {
+    clock: TlsClock,
+    client: ClientTickets,
+    server: ServerTickets,
+}
+
+impl Sessions {
+    /// Without a session to resume.
+    pub fn new() -> Self {
+        let clock = tls::tls_clock();
+        Self {
+            client: tls::client_tickets(&clock),
+            server: tls::server_tickets(&clock),
+            clock,
+        }
+    }
+}
+
+/// What a server offers on a connection.
+#[derive(Clone, Copy)]
+pub struct Service {
+    /// What it announces as `max_datagram_frame_size`.
+    pub max_datagram_frame_size: VarInt,
+    /// What its TLS handshake selects for `example.com`: a session resumes
+    /// only with the target it began with.
+    pub target: &'static str,
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self {
+            max_datagram_frame_size: VarInt::from(datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE),
+            target: "web",
+        }
+    }
 }
 
 /// Connections whose streams and datagram queues belong to the connection, as by
