@@ -260,7 +260,17 @@ impl Answer {
                 Self::binary(length, Content::File { file, length })
             }
             Ok(_) => Self::not_found(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::not_found(),
+            // also a path through a file, and a name no file can have
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::InvalidFilename
+                ) =>
+            {
+                Self::not_found()
+            }
             Err(error) => {
                 eprintln!("server: cannot open {}: {error}", path.display());
                 Self::text(status(500), "the file cannot be opened\n")
@@ -404,10 +414,18 @@ mod tests {
 
     #[test]
     fn what_is_no_file_below_the_directory_is_not_found() {
+        let long_name = concat!(
+            "/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
         for path in [
             "/",
             "/none",
             "/src",
+            "/src/lib.rs/none",
+            long_name,
             "/../h3-interop/Cargo.toml",
             "/bytes/+1",
         ] {
