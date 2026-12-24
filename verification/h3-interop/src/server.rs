@@ -61,8 +61,6 @@ type Layer = http3::Layer<ServerComposition>;
 /// How long a new connection may take to send its first Initial packet: no
 /// timer of a connection runs yet.
 const INITIAL_WAIT: Duration = Duration::from_secs(30);
-/// How long the server waits for why a connection closed after it ended.
-const REASON_WAIT: Duration = Duration::from_millis(100);
 
 /// Runs the server in the environment the runner gives.
 pub fn main() -> ExitCode {
@@ -292,10 +290,10 @@ async fn connection(
     };
     let transport = async {
         join(SharedConnectionDriver::new(shared), handshake).await;
-        match tokio::time::timeout(REASON_WAIT, handle.closed()).await {
-            Ok(reason) => eprintln!("server: connection {number} closed: {reason:?}"),
-            Err(_) => eprintln!("server: connection {number} ended, and does not say why"),
-        }
+        eprintln!(
+            "server: connection {number} ended: {}",
+            crate::closed(&handle).await
+        );
     };
     let application = async {
         match handle.established().await {

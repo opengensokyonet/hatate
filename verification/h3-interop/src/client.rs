@@ -7,8 +7,10 @@
 //! and its answer has to be the same content.
 
 use core::{
+    cell::Cell,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
+    pin::pin,
     time::Duration,
 };
 use std::{
@@ -17,12 +19,14 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use futures_util::future::{join, join_all};
 use hatate_connection::error::ConnectionEnd;
 use hatate_quic_sakuya::LayerAdapter;
 use hatate_wire::{Role, error_code::ErrorCode};
+use kasen_handshake::client::handshake::ServerIdentity;
 use nitori_clock_tokio::TokioClock;
 use sakuya_connection::{
     prelude::*,
@@ -58,10 +62,18 @@ use crate::{
 
 mod fetch;
 
+use fetch::Progress;
+
 /// How long a step that needs no answer to the requests may take.
 const STEP: Duration = Duration::from_secs(10);
-/// How long the requests of a connection may take.
+/// How long the requests of a connection may take. The runner gives some test
+/// cases less, and does not tell the client, so what is not done is told every
+/// [`PROGRESS`].
 const TRANSFER: Duration = Duration::from_secs(120);
+/// How often the client tells which requests are not done.
+const PROGRESS: Duration = Duration::from_secs(10);
+/// How many of them it names.
+const NAMED: usize = 10;
 /// How long the closed connections may take to end: each stays for three times
 /// its PTO (RFC 9000 §10.2), and `sakuya_interop` has the numbers.
 const CLOSING: Duration = Duration::from_secs(30);
@@ -301,6 +313,28 @@ async fn tasks_end(tasks: &mut JoinSet<bool>) -> bool {
     well
 }
 
+/// Names the requests for `urls` that are not done after `elapsed`, and what
+/// each has of its answer.
+fn tell_unfinished(elapsed: Duration, urls: &[Url], progress: &[Cell<Progress>]) {
+    let unfinished = || {
+        urls.iter()
+            .zip(progress)
+            .filter_map(|(url, progress)| match progress.get() {
+                Progress::Unanswered => Some((url, "no answer".to_owned())),
+                Progress::Receiving { received } => Some((url, format!("{received} bytes"))),
+                Progress::Ended => None,
+            })
+    };
+    eprintln!(
+        "client: {} of {} requests are not done after {elapsed:.0?}",
+        unfinished().count(),
+        urls.len()
+    );
+    for (url, got) in unfinished().take(NAMED) {
+        eprintln!("client: {} is not done: {got}", url.path_text());
+    }
+}
+
 impl Session {
     /// Fetches `urls` on a connection of their own, number `number`, and
     /// closes it, with a ticket to resume it when it is `resumed` later.
@@ -321,11 +355,12 @@ impl Session {
         let started = link
             .configure::<Client>(self.config.clone(), target)
             .start()
-            .map_err(|error| AnyError::from(crate::report(&error)))
+            .map_err(AnyError::from)
             .context(StartSnafu)?;
         let shared = Arc::new(Mutex::new(started.driver));
         let handle = ConnectionHandle::new(shared.clone());
         let io = SharedHandshakeIo::new(HandshakeIo::new(started.handshake), handle.clone());
+        let ended = handle.clone();
         self.tasks.spawn_local(async move {
             let handshake = kasen_handshake::client::handshake(io, configuration);
             let (_, outcome) = join(SharedConnectionDriver::new(shared), async {
@@ -339,6 +374,10 @@ impl Session {
             if let Some(failure) = &outcome {
                 eprintln!("client: the handshake of connection {number} failed: {failure}");
             }
+            eprintln!(
+                "client: connection {number} ended: {}",
+                crate::closed(&ended).await
+            );
             outcome.is_none()
         });
         eprintln!("client: connection {number} to {} started", self.server);
@@ -382,7 +421,14 @@ impl Session {
             .context(HandshakeTimedOutSnafu)?
             .map_err(AnyError::from)
             .context(NotEstablishedSnafu)?;
-        eprintln!("client: connection {number} is established");
+        // the handshake completed before
+        let resumes = match handle.handshake_completed().await {
+            Ok(facts) if matches!(facts.identity, ServerIdentity::Resumed(_)) => {
+                ", and resumes a session"
+            }
+            _ => "",
+        };
+        eprintln!("client: connection {number} is established{resumes}");
         self.fetch(number, &layer, urls, resumed).await
     }
 
@@ -416,9 +462,12 @@ impl Session {
         urls: &[Url],
         resumed: bool,
     ) -> Result<(), ConnectionError> {
-        let fetches = urls.iter().map(async |url| {
-            let path = String::from_utf8_lossy(url.path.as_bytes());
-            match fetch::fetch(http, url, self.method, &self.downloads).await {
+        let progress = vec![Cell::new(Progress::Unanswered); urls.len()];
+        let fetches = urls.iter().zip(&progress).map(async |(url, progress)| {
+            let path = url.path_text();
+            let outcome = fetch::fetch(http, url, self.method, &self.downloads, progress).await;
+            progress.set(Progress::Ended);
+            match outcome {
                 Ok(length) => {
                     eprintln!("client: {path} done, {length} bytes");
                     true
@@ -429,10 +478,15 @@ impl Session {
                 }
             }
         });
-        let answers = tokio::time::timeout(TRANSFER, join_all(fetches))
-            .await
-            .ok()
-            .context(RequestsTimedOutSnafu)?;
+        let started = Instant::now();
+        let mut fetches = pin!(join_all(fetches));
+        let answers = loop {
+            if let Ok(answers) = tokio::time::timeout(PROGRESS, &mut fetches).await {
+                break answers;
+            }
+            tell_unfinished(started.elapsed(), urls, &progress);
+            ensure!(started.elapsed() < TRANSFER, RequestsTimedOutSnafu);
+        };
         let failed = answers.iter().filter(|fetched| !**fetched).count();
         ensure!(failed == 0, RequestsSnafu { failed });
         if resumed {

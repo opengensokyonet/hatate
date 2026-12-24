@@ -7,7 +7,7 @@ use hatate_connection::{
     ConnectionDriver, ConnectionHandle, FinishRequestStreamError, LayerChoices,
     ReadRequestStreamError, SharedConnectionDriver, WriteRequestStreamError,
     error::ConnectionEnd,
-    quic::{Metadata, QuicLayer, ReceiveError, SendError},
+    quic::{LayerEnd, Metadata, QuicLayer, ReceiveError, SendError},
 };
 use hatate_quic_sakuya::LayerAdapter;
 use hatate_wire::{Role, frame::payload::PayloadError};
@@ -59,7 +59,10 @@ where
 /// How a connection ended, for standard error.
 pub(crate) fn describe(end: &ConnectionEnd) -> String {
     match end {
-        ConnectionEnd::LayerEnded { end } => format!("its layer ended: {end:?}"),
+        ConnectionEnd::LayerEnded { end } => match end {
+            LayerEnd::ConnectionClosed => "the QUIC connection closed".to_owned(),
+            LayerEnd::ZeroRttRejected => "the server rejected the 0-RTT".to_owned(),
+        },
         ConnectionEnd::Failed { error } => {
             format!("it failed with {}: {}", error.code(), crate::report(error))
         }

@@ -1,6 +1,6 @@
 //! One request, and its answer in a file.
 
-use core::num::NonZeroUsize;
+use core::{cell::Cell, num::NonZeroUsize};
 use std::{
     fs::{self, File},
     io::{self, Write as _},
@@ -66,23 +66,38 @@ pub(super) enum FetchError {
     /// The answer to a `POST` is not what was sent.
     #[snafu(display("the answer differs from what was sent at offset {offset}"))]
     Different { offset: u64 },
-    /// The answer to a `POST` is as long as what was sent.
+    /// The answer to a `POST` has another length than what was sent.
     #[snafu(display("the answer has {received} bytes, and {sent} were sent"))]
     Length { received: u64, sent: u64 },
 }
 
+/// How far a request is.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Progress {
+    /// There is no answer yet.
+    Unanswered,
+    /// The answer has the status 200, and content arrives.
+    Receiving {
+        /// How much of it did.
+        received: u64,
+    },
+    /// The request is done, or failed.
+    Ended,
+}
+
 /// Asks for `url` with `method`, saves the answer below `downloads`, and gives
-/// the length of its content.
+/// the length of its content. `progress` is kept up to the end of the answer.
 pub(super) async fn fetch(
     http: &Connection<Layer>,
     url: &Url,
     method: RequestMethod,
     downloads: &Path,
+    progress: &Cell<Progress>,
 ) -> Result<u64, FetchError> {
     let BidirectionalStream { receive, send } = http.open_request().await.context(OpenSnafu)?;
     let ((), received) = try_join(
         write(send, url, method),
-        read(receive, method, &downloads.join(&url.file)),
+        read(receive, method, &downloads.join(&url.file), progress),
     )
     .await?;
     if let RequestMethod::Post { length: sent } = method {
@@ -129,6 +144,7 @@ async fn read(
     mut receive: RequestStreamReader<Shared<Layer>, Client>,
     method: RequestMethod,
     path: &Path,
+    progress: &Cell<Progress>,
 ) -> Result<u64, FetchError> {
     let mut saved = None;
     let mut received = 0;
@@ -141,6 +157,7 @@ async fn read(
                         continue;
                     }
                     ensure!(status.get() == 200, StatusSnafu { status });
+                    progress.set(Progress::Receiving { received });
                     if method != RequestMethod::Head {
                         saved = Some(create(path).context(SaveSnafu)?);
                     }
@@ -167,6 +184,7 @@ async fn read(
                         file.write_all(&chunk).context(SaveSnafu)?;
                     }
                     received += chunk.len() as u64;
+                    progress.set(Progress::Receiving { received });
                 }
             }
             other => unreachable!("hatate gives no other frame: {other:?}"),

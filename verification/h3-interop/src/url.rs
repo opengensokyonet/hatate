@@ -1,6 +1,6 @@
 //! The URLs a client fetches.
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 use bytes::Bytes;
 use iku_uri::{Authority, AuthorityError, PathAndQuery, PathAndQueryError};
@@ -75,6 +75,11 @@ impl Url {
             server,
             file,
         })
+    }
+
+    /// The path and the query, for standard error.
+    pub(crate) fn path_text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(self.path.as_bytes())
     }
 
     /// The port, 443 when the URL gives none.

@@ -31,14 +31,16 @@ use core::{future::Future, time::Duration};
 use std::process::ExitCode;
 
 use kasen_handshake::handshake::{HandshakeError, RunHandshakeError};
-use sakuya_connection::v1::close::LocalCloseCause;
+use sakuya_connection::{prelude::CloseConnection, v1::close::LocalCloseCause};
 use sakuya_connection_handshake::connection_io::HandshakeConnectionError;
-use sakuya_stream_v1::connection::CloseReason;
+use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
 
 /// How long a connection may take for its handshake, which sakuya leaves to
 /// the program that runs it. It is longer than the idle timeout the programs
 /// declare, so that a peer that sends nothing meets that one first.
 const HANDSHAKE: Duration = Duration::from_secs(60);
+/// How long to wait for why a connection closed after it ended.
+const REASON_WAIT: Duration = Duration::from_millis(100);
 
 /// `error` with the chain of its sources, on one line.
 fn report(error: &dyn std::error::Error) -> String {
@@ -72,6 +74,42 @@ where
     Some(report(error))
 }
 
+/// Why the ended connection of `handle` closed, for standard error.
+async fn closed<H>(handle: &H) -> String
+where
+    H: CloseConnection<CloseCause: std::error::Error>,
+{
+    match tokio::time::timeout(REASON_WAIT, handle.closed()).await {
+        Ok(reason) => describe_close(&reason),
+        Err(_) => "for a reason it does not tell".to_owned(),
+    }
+}
+
+/// `reason` with what its own text leaves out: the sources of a failure of
+/// this endpoint, the reason phrase of the peer, and the versions of a server
+/// that has none in common.
+fn describe_close<C: std::error::Error>(reason: &CloseReason<C>) -> String {
+    match reason {
+        CloseReason::Local(cause) => format!("closed locally: {}", report(&**cause)),
+        CloseReason::Peer(close) => {
+            let phrase = match close {
+                ImmediateClose::Transport(close) => &close.reason_phrase,
+                ImmediateClose::Application(close) => &close.reason_phrase,
+            };
+            if phrase.is_empty() {
+                reason.to_string()
+            } else {
+                format!("{reason}, \"{}\"", phrase.escape_ascii())
+            }
+        }
+        CloseReason::VersionNegotiation { versions } => {
+            let versions: Vec<_> = versions.iter().map(ToString::to_string).collect();
+            format!("{reason}, which has {}", versions.join(", "))
+        }
+        _ => reason.to_string(),
+    }
+}
+
 /// Runs `program` on a runtime of the current thread, where the futures of
 /// the endpoints and connections are spawned locally.
 fn run_local(program: impl Future<Output = ExitCode>) -> ExitCode {
@@ -86,4 +124,47 @@ fn run_local(program: impl Future<Output = ExitCode>) -> ExitCode {
         }
     };
     tokio::task::LocalSet::new().block_on(&runtime, program)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::ParseIntError;
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use sakuya_stream_v1::connection::ApplicationImmediateClose;
+    use sakuya_var_int::VarInt;
+
+    use super::*;
+    use crate::environment::EnvironmentError;
+
+    #[test]
+    fn a_close_of_the_peer_is_told_with_its_code_and_phrase() {
+        let closed = |phrase: &'static str| {
+            let close = ApplicationImmediateClose {
+                code: VarInt::from(0x10a_u32).into(),
+                reason_phrase: Bytes::from_static(phrase.as_bytes()),
+            };
+            describe_close(&CloseReason::<ParseIntError>::Peer(close.into()))
+        };
+        assert_eq!(
+            closed(""),
+            "closed by the peer with application error 0x10a"
+        );
+        assert_eq!(
+            closed("no \"settings\"\n"),
+            r#"closed by the peer with application error 0x10a, "no \"settings\"\n""#
+        );
+    }
+
+    #[test]
+    fn a_close_of_this_endpoint_is_told_with_its_sources() {
+        let cause = EnvironmentError::InvalidPort {
+            source: "x".parse::<u16>().unwrap_err(),
+        };
+        assert_eq!(
+            describe_close(&CloseReason::Local(Arc::new(cause))),
+            "closed locally: HATATE_INTEROP_PORT is not a port: invalid digit found in string"
+        );
+    }
 }
