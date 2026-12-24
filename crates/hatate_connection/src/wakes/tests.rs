@@ -60,6 +60,27 @@ fn kept(woken: Vec<Waker>, dropped: Vec<Waker>) -> Wakes {
 }
 
 #[test]
+fn a_component_keeps_no_room_for_the_wakers_that_were_collected() {
+    let mut component = Wakes::of_connection();
+    for collected in [0, 1] {
+        for _ in 0..100 {
+            component.wake(Waker::noop().clone());
+            component.discard(Waker::noop().clone());
+        }
+        let mut wakes = Wakes::of_connection();
+        for _ in 0..collected {
+            wakes.wake(Waker::noop().clone());
+            wakes.discard(Waker::noop().clone());
+        }
+        wakes.collect(&mut component);
+        assert_eq!(wakes.woken.len(), 100 + collected);
+        assert_eq!(wakes.dropped.len(), 100 + collected);
+        assert_eq!(component.woken.capacity(), 0);
+        assert_eq!(component.dropped.capacity(), 0);
+    }
+}
+
+#[test]
 fn every_task_is_woken_although_each_panics() {
     let (woken, reached) = three(true);
     let wakes = kept(woken, Vec::new());

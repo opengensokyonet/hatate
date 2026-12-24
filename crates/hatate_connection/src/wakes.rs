@@ -112,8 +112,8 @@ impl Wakes {
     /// Takes over the wakers of `other`, of another component of the same
     /// connection.
     pub fn collect(&mut self, other: &mut Self) {
-        self.woken.append(&mut other.woken);
-        self.dropped.append(&mut other.dropped);
+        move_all(&mut other.woken, &mut self.woken);
+        move_all(&mut other.dropped, &mut self.dropped);
     }
 
     /// Notes that the component has something else for the operation to do
@@ -154,6 +154,17 @@ impl Wakes {
         if let Some(marks) = &self.connection {
             marks.driving.store(driving, Ordering::Relaxed);
         }
+    }
+}
+
+/// Moves the wakers, and leaves no room for them behind: many tasks can have
+/// been woken at once.
+fn move_all(from: &mut Vec<Waker>, to: &mut Vec<Waker>) {
+    let mut from = core::mem::take(from);
+    if to.is_empty() {
+        *to = from;
+    } else {
+        to.append(&mut from);
     }
 }
 
