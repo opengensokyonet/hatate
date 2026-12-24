@@ -22,13 +22,15 @@ use nitori_bytes::AsBuf;
 use super::{
     QpackTables,
     encoder::{EncoderStore, EncoderTable, SectionToken, shortest_literal},
-    wire_eq,
 };
 use crate::{
     headers::{FlattenedField, Headers, flatten_pseudo},
     policy::{DynamicTablePolicy, ReferenceKind},
     quic::StreamId,
 };
+
+mod static_lookup;
+use static_lookup::lookup_static;
 
 /// An HTTP/3 `HEADERS` frame wrapping a prepared [`FieldSectionPayload`].
 pub(crate) type HeadersFrame = Frame<Http3FrameType, FieldSectionPayload<Bytes, Bytes>>;
@@ -314,23 +316,6 @@ fn retain_once<P, S: EncoderStore>(
         encoder.retain_entry(abs_idx);
         referenced.push(abs_idx);
     }
-}
-
-fn lookup_static(
-    name: &(impl AsBuf + ?Sized),
-    value: &(impl AsBuf + ?Sized),
-) -> (Option<usize>, Option<usize>) {
-    let mut named = None;
-    for (pos, (entry_name, entry_value)) in static_table::ENTRIES.iter().enumerate() {
-        if !wire_eq(name, entry_name) {
-            continue;
-        }
-        named.get_or_insert(pos);
-        if wire_eq(value, entry_value) {
-            return (Some(pos), named);
-        }
-    }
-    (None, named)
 }
 
 fn static_index(position: usize) -> TableIndex {
