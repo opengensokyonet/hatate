@@ -4,7 +4,8 @@
 //! The extension adds the setting SETTINGS_WT_ENABLED, with which an endpoint
 //! states that it supports WebTransport over HTTP/3, and the error codes
 //! [`WT_ALPN_ERROR`], [`WT_REQUIREMENTS_NOT_MET`],
-//! [`WT_BUFFERED_STREAM_REJECTED`] and [`WT_SESSION_GONE`].
+//! [`WT_BUFFERED_STREAM_REJECTED`], [`WT_SESSION_GONE`] and
+//! [`WT_FLOW_CONTROL_ERROR`].
 //! Select [`Part`] to read the setting and both WebTransport stream starts.
 //! Without it, the setting is unknown and ignored. [`StreamHeader`] retains
 //! the encoding and metadata of both fields. Application data follows
@@ -39,9 +40,10 @@
     clippy::alloc_instead_of_core
 )]
 
+use core::ops::RangeInclusive;
 use hatate_wire::{
     Role,
-    error_code::ErrorCode,
+    error_code::{ErrorCode, ErrorCodePart},
     frame::{
         codec::UnexpectedFrameTypeError,
         set::{FramePart, FramePartOn},
@@ -106,6 +108,12 @@ pub const WT_BUFFERED_STREAM_REJECTED: ErrorCode = ErrorCode::new(VarInt::from_u
 ///
 /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
 pub const WT_SESSION_GONE: ErrorCode = ErrorCode::new(VarInt::from_u32(0x170d_7b68));
+
+/// WT_FLOW_CONTROL_ERROR (0x045d4487): a WebTransport session was aborted
+/// because of a flow control error ([draft §9.5]).
+///
+/// [draft §9.5]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-9.5
+pub const WT_FLOW_CONTROL_ERROR: ErrorCode = ErrorCode::new(VarInt::from_u32(0x045d_4487));
 
 /// The WebTransport setting, unidirectional stream type and bidirectional
 /// stream signal. The signal occupies a frame type number without a Length.
@@ -206,6 +214,19 @@ impl FramePart for Part {
 /// A WebTransport signal can only open a stream.
 impl<K: StreamKind> FramePartOn<K> for Part {
     type FrameType = Sum0;
+}
+
+/// The codes of the protocol, and the range that carries the codes of
+/// applications ([`StreamErrorCode`]).
+impl ErrorCodePart for Part {
+    const ERROR_CODES: &'static ClaimedValues = &ClaimedValues::new(&[
+        WT_ALPN_ERROR.value()..=WT_ALPN_ERROR.value(),
+        WT_REQUIREMENTS_NOT_MET.value()..=WT_REQUIREMENTS_NOT_MET.value(),
+        WT_BUFFERED_STREAM_REJECTED.value()..=WT_BUFFERED_STREAM_REJECTED.value(),
+        WT_SESSION_GONE.value()..=WT_SESSION_GONE.value(),
+        WT_FLOW_CONTROL_ERROR.value()..=WT_FLOW_CONTROL_ERROR.value(),
+        StreamErrorCode::HTTP_CODES,
+    ]);
 }
 
 impl StreamTypePart for Part {
@@ -344,6 +365,14 @@ pub struct StreamErrorCode(u32);
 impl StreamErrorCode {
     const FIRST: u64 = 0x52e4_a40f_a8db;
     const LAST: u64 = 0x52e5_ac98_3162;
+    /// The error codes of HTTP/3 that carry these, and the reserved ones
+    /// between them.
+    const HTTP_CODES: RangeInclusive<VarInt> =
+        match (VarInt::new(Self::FIRST), VarInt::new(Self::LAST)) {
+            (Ok(first), Ok(last)) => first..=last,
+            // invariant: both are below 2^62.
+            _ => unreachable!(),
+        };
 
     /// Wraps the 32-bit code supplied by the application.
     pub const fn new(code: u32) -> Self {

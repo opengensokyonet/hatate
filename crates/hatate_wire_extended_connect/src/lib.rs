@@ -17,6 +17,7 @@
 )]
 
 use hatate_wire::{
+    error_code::ErrorCodePart,
     frame::set::{FramePart, FramePartOn},
     registry::ClaimedValues,
     settings::{KeyedSetting, set::SettingsPart},
@@ -117,6 +118,10 @@ impl FramePart for Part {
 /// No frame types, on any kind of stream.
 impl<K: StreamKind> FramePartOn<K> for Part {
     type FrameType = Sum0;
+}
+
+impl ErrorCodePart for Part {
+    const ERROR_CODES: &'static ClaimedValues = &ClaimedValues::NONE;
 }
 
 impl StreamTypePart for Part {

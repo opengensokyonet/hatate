@@ -21,7 +21,7 @@
 
 use bytes::{Buf, BufMut};
 use hatate_wire::{
-    error_code::{ErrorCode, ErrorCodeOf},
+    error_code::{ErrorCode, ErrorCodeOf, ErrorCodePart},
     frame::set::{FramePart, FramePartOn},
     registry::ClaimedValues,
     settings::{KeyedSetting, set::SettingsPart},
@@ -123,6 +123,11 @@ impl FramePart for Part {
 /// No frame types, on any kind of stream.
 impl<K: StreamKind> FramePartOn<K> for Part {
     type FrameType = Sum0;
+}
+
+impl ErrorCodePart for Part {
+    const ERROR_CODES: &'static ClaimedValues =
+        &ClaimedValues::new(&[H3_DATAGRAM_ERROR.value()..=H3_DATAGRAM_ERROR.value()]);
 }
 
 impl StreamTypePart for Part {

@@ -1,8 +1,8 @@
 //! Application stream errors in draft-ietf-webtrans-http3-17 §4.4, Figure 4.
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::{
-    StreamErrorCode, WT_ALPN_ERROR, WT_BUFFERED_STREAM_REJECTED, WT_REQUIREMENTS_NOT_MET,
-    WT_SESSION_GONE,
+    StreamErrorCode, WT_ALPN_ERROR, WT_BUFFERED_STREAM_REJECTED, WT_FLOW_CONTROL_ERROR,
+    WT_REQUIREMENTS_NOT_MET, WT_SESSION_GONE,
 };
 use sakuya_var_int::VarInt;
 
@@ -52,6 +52,7 @@ fn protocol_errors_carry_no_application_code() {
         WT_REQUIREMENTS_NOT_MET,
         WT_BUFFERED_STREAM_REJECTED,
         WT_SESSION_GONE,
+        WT_FLOW_CONTROL_ERROR,
     ] {
         assert_eq!(StreamErrorCode::of(error), None);
     }

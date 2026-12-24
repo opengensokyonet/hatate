@@ -4,7 +4,9 @@
 //! error codes and unidirectional stream types. A part claims values in the
 //! first, second and fourth; [`ClaimedValues`] lists them so that a list of
 //! parts can be checked at compile time to claim each value at most once.
-//! Error codes need no such check, as no part reads them differently.
+//! Error codes need no such check, as no part reads them differently: a part
+//! lists those it defines ([`ErrorCodePart`](crate::error_code::ErrorCodePart)),
+//! so that a connection can tell which codes it knows.
 //!
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 use core::ops::RangeInclusive;
@@ -213,6 +215,37 @@ pub const fn reserved(n: u64) -> Option<VarInt> {
     }
 }
 
+/// A value of the form 0x1f × N + 0x21, which the registries reserve
+/// ([`is_reserved`]): a setting identifier or an error code without meaning,
+/// for an endpoint to send so that its peer has to ignore it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReservedValue(VarInt);
+
+impl ReservedValue {
+    /// The reserved value 0x1f × `n` + 0x21.
+    pub const fn nth(n: u32) -> Self {
+        match reserved(n as u64) {
+            Some(value) => Self(value),
+            // invariant: 0x1f × u32::MAX + 0x21 is below 2^37.
+            None => unreachable!(),
+        }
+    }
+
+    /// The reserved value `value`, if it is one.
+    pub const fn of(value: VarInt) -> Option<Self> {
+        if is_reserved(value) {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// The value on the wire.
+    pub const fn value(self) -> VarInt {
+        self.0
+    }
+}
+
 const RESERVED_BASE: u64 = 0x21;
 const RESERVED_STEP: u64 = 0x1f;
 
@@ -252,6 +285,16 @@ mod tests {
         assert_eq!(last.get(), 0x3fff_ffff_ffff_fffe);
         assert_eq!(reserved((VarInt::MAX.get() - 0x21) / 0x1f + 1), None);
         assert_eq!(reserved(u64::MAX), None);
+    }
+
+    #[test]
+    fn a_reserved_value_is_one_of_the_formula() {
+        assert_eq!(ReservedValue::nth(0).value(), v(0x21));
+        assert_eq!(ReservedValue::nth(1).value(), v(0x40));
+        assert!(is_reserved(ReservedValue::nth(u32::MAX).value()));
+        assert_eq!(ReservedValue::of(v(0x40)), Some(ReservedValue::nth(1)));
+        assert_eq!(ReservedValue::of(v(0x41)), None);
+        assert_eq!(ReservedValue::of(v(0)), None);
     }
 
     #[test]

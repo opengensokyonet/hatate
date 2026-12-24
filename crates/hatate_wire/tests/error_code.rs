@@ -1,12 +1,13 @@
 //! HTTP/3 error codes (RFC 9114 §8.1) and those of QPACK (RFC 9204 §6).
 use hatate_wire::{
-    error_code::{ErrorCode, ErrorCodeOf},
+    error_code::{ErrorCode, ErrorCodeOf, ErrorCodePart, ErrorCodeSet},
     frame::control::GoawayFrame,
     parts::PartsError,
+    registry::ClaimedValues,
 };
 use hatate_wire_qpack::QpackErrorCode;
 use nitori_codec::prelude::*;
-use nitori_hetero::sum::Sum2;
+use nitori_hetero::{List, sum::Sum2};
 use sakuya_var_int::VarInt;
 
 /// A failure that calls for H3_ID_ERROR.
@@ -145,4 +146,57 @@ fn display_is_hexadecimal_with_at_least_four_digits() {
 fn codes_are_ordered_by_value() {
     assert!(ErrorCode::H3_NO_ERROR < ErrorCode::H3_GENERAL_PROTOCOL_ERROR);
     assert!(ErrorCode::H3_VERSION_FALLBACK < ErrorCode::from(QpackErrorCode::DecompressionFailed));
+}
+
+const fn code(value: u32) -> VarInt {
+    VarInt::from_u32(value)
+}
+
+/// Defines a range that spans the reserved value 0x40.
+struct Range;
+
+impl ErrorCodePart for Range {
+    const ERROR_CODES: &'static ClaimedValues = &ClaimedValues::new(&[code(0x3e)..=code(0x42)]);
+}
+
+/// Defines two codes, one of which is in [`Range`] too.
+struct Two;
+
+impl ErrorCodePart for Two {
+    const ERROR_CODES: &'static ClaimedValues =
+        &ClaimedValues::new(&[code(0x42)..=code(0x42), code(0x50)..=code(0x50)]);
+}
+
+/// Defines none.
+struct Empty;
+
+impl ErrorCodePart for Empty {
+    const ERROR_CODES: &'static ClaimedValues = &ClaimedValues::NONE;
+}
+
+/// The codes below 0x60 that `L` defines.
+fn defined<L: ErrorCodeSet>() -> Vec<u32> {
+    (0..0x60)
+        .filter(|value| L::defines(ErrorCode::new(code(*value))))
+        .collect()
+}
+
+#[test]
+fn a_list_defines_the_codes_of_each_of_its_parts_but_no_reserved_one() {
+    assert_eq!(defined::<List![]>(), []);
+    assert_eq!(defined::<List![Empty]>(), []);
+    assert_eq!(defined::<List![Range]>(), [0x3e, 0x3f, 0x41, 0x42]);
+    // The parts may share a code, in any order.
+    let all = [0x3e, 0x3f, 0x41, 0x42, 0x50];
+    assert_eq!(defined::<List![Range, Empty, Two]>(), all);
+    assert_eq!(defined::<List![Two, Range]>(), all);
+}
+
+#[test]
+fn the_part_of_http_defines_its_codes_and_those_of_qpack() {
+    let known: Vec<u32> = (0..0x400)
+        .filter(|value| <List![hatate_wire::Part]>::defines(ErrorCode::new(code(*value))))
+        .collect();
+    let expected: Vec<u32> = (0x100..=0x110).chain(0x200..=0x202).collect();
+    assert_eq!(known, expected);
 }

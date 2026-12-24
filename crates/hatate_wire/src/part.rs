@@ -1,5 +1,6 @@
 //! The part of RFC 9114, with the registrations of QPACK.
 use crate::{
+    error_code::ErrorCodePart,
     frame::{
         ControlFrameType, PushFrameType, RequestFrameType,
         set::{FramePart, FramePartOn},
@@ -14,7 +15,8 @@ use nitori_hetero::List;
 use sakuya_var_int::VarInt;
 
 /// The part of RFC 9114: its frame types, its settings and QPACK's, its
-/// unidirectional stream types and QPACK's, and its streams
+/// unidirectional stream types and QPACK's, its error codes and QPACK's, and its
+/// streams
 /// ([`stream::http3`](crate::stream::http3)). Every connection's list of
 /// parts holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,6 +53,11 @@ impl SettingsPart for Part {
         MaxFieldSectionSize,
         QpackBlockedStreams
     ];
+}
+
+impl ErrorCodePart for Part {
+    const ERROR_CODES: &'static ClaimedValues =
+        &ClaimedValues::new(&[v(0x0100)..=v(0x0110), v(0x0200)..=v(0x0202)]);
 }
 
 impl StreamTypePart for Part {

@@ -3,14 +3,19 @@
 //! An error code is carried in the application error code of QUIC
 //! RESET_STREAM, STOP_SENDING and CONNECTION_CLOSE frames. Unknown codes,
 //! including those of extensions this connection does not use, have no
-//! special meaning ([RFC 9114 §9]).
+//! special meaning ([RFC 9114 §9]). Each part lists the codes it defines
+//! ([`ErrorCodePart`]), and those of a list of parts are the ones a connection
+//! knows ([`ErrorCodeSet`]).
 //!
 //! [RFC 9114 §8.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
-use crate::registry;
+use crate::registry::{self, ClaimedValues, ReservedValue};
 use core::fmt;
 use hatate_wire_qpack::QpackErrorCode;
-use nitori_hetero::sum::{FullSum, Sum0, for_sum_shapes};
+use nitori_hetero::{
+    list::{FullList, List0, NonEmpty, for_list_shapes},
+    sum::{FullSum, Sum0, for_sum_shapes},
+};
 use sakuya_var_int::VarInt;
 
 /// An HTTP/3 error code: any variable-length integer.
@@ -88,6 +93,12 @@ impl From<QpackErrorCode> for ErrorCode {
     }
 }
 
+impl From<ReservedValue> for ErrorCode {
+    fn from(value: ReservedValue) -> Self {
+        Self(value.value())
+    }
+}
+
 impl From<VarInt> for ErrorCode {
     fn from(value: VarInt) -> Self {
         Self(value)
@@ -99,6 +110,49 @@ impl From<ErrorCode> for VarInt {
         code.0
     }
 }
+
+/// One part of the error codes of a connection.
+pub trait ErrorCodePart {
+    /// The error codes this part defines. A range may span reserved values
+    /// ([`ErrorCode::is_reserved`]), which no part defines.
+    const ERROR_CODES: &'static ClaimedValues;
+}
+
+/// The error codes of a list of parts.
+///
+/// The parts may define the same code: it means the same to each.
+pub trait ErrorCodeSet {
+    /// The error codes the parts of this list define.
+    const ERROR_CODES: &'static ClaimedValues;
+
+    /// Whether a part of this list defines `code`. A code that none does
+    /// is to be treated as H3_NO_ERROR ([RFC 9114 §8]), and so is a reserved
+    /// one, which is never defined.
+    ///
+    /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
+    fn defines(code: ErrorCode) -> bool {
+        !code.is_reserved() && Self::ERROR_CODES.contains(code.value())
+    }
+}
+
+impl ErrorCodeSet for List0 {
+    const ERROR_CODES: &'static ClaimedValues = &ClaimedValues::NONE;
+}
+
+macro_rules! error_code_set {
+    (empty $empty:path) => {};
+    (segment $root:ident::list::$shape:ident; $rest:ident $tail:ident;
+        ($head:ident $first:ident) $(($item:ident $value:ident))*) => {
+        impl<$head: ErrorCodePart, $($item,)* $rest: FullList, Tail: ErrorCodeSet>
+            ErrorCodeSet for $root::list::$shape<$head, $($item,)* $rest>
+        where Self: NonEmpty<Tail = Tail>
+        {
+            const ERROR_CODES: &'static ClaimedValues =
+                &ClaimedValues::join($head::ERROR_CODES, Tail::ERROR_CODES);
+        }
+    };
+}
+for_list_shapes!(error_code_set);
 
 /// The error code that a failure calls for, in the error code space `C`:
 /// [`ErrorCode`] for the errors of HTTP/3.

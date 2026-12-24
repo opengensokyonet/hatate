@@ -594,10 +594,12 @@ fn an_unknown_setting_cannot_take_the_identifier_of_the_type_of_the_list() {
 #[test]
 fn the_error_codes_are_those_of_the_draft() {
     use hatate_wire_web_transport::{
-        WT_ALPN_ERROR, WT_BUFFERED_STREAM_REJECTED, WT_REQUIREMENTS_NOT_MET, WT_SESSION_GONE,
+        WT_ALPN_ERROR, WT_BUFFERED_STREAM_REJECTED, WT_FLOW_CONTROL_ERROR, WT_REQUIREMENTS_NOT_MET,
+        WT_SESSION_GONE,
     };
     assert_eq!(WT_ALPN_ERROR.value().get(), 0x0817_b3dd);
     assert_eq!(WT_REQUIREMENTS_NOT_MET.value().get(), 0x212c_0d48);
     assert_eq!(WT_BUFFERED_STREAM_REJECTED.value().get(), 0x3994_bd84);
     assert_eq!(WT_SESSION_GONE.value().get(), 0x170d_7b68);
+    assert_eq!(WT_FLOW_CONTROL_ERROR.value().get(), 0x045d_4487);
 }

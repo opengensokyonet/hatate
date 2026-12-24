@@ -17,7 +17,10 @@
 //!
 //! [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
-use crate::{Role, registry::ClaimedValues};
+use crate::{
+    Role,
+    registry::{ClaimedValues, ReservedValue},
+};
 use core::error::Error;
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, VarIntWidthError};
@@ -166,6 +169,18 @@ impl UnknownSetting {
         match Http2SettingIdentifier::of(identifier.get()) {
             Some(identifier) => Err(Http2SettingIdentifierError { identifier }),
             None => Ok(Self { identifier, value }),
+        }
+    }
+
+    /// The reserved setting `identifier` with `value`, both in their shortest
+    /// widths, which the peer ignores ([RFC 9114 §7.2.4.1]). No list of
+    /// setting types claims it.
+    ///
+    /// [RFC 9114 §7.2.4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4.1
+    pub fn reserved(identifier: ReservedValue, value: VarInt) -> Self {
+        Self {
+            identifier: VarIntField::shortest(identifier.value()),
+            value: VarIntField::shortest(value),
         }
     }
 
