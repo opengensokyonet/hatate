@@ -17,7 +17,7 @@ use nitori_driver::{
 
 use crate::{
     ConnectionComposition, LayerOf,
-    config::QpackConfig,
+    config::{QpackConfig, ReservedValuePolicyOf},
     protocol::streams::{Delivery, ItemOf, StreamReady},
     quic::{QuicLayer, StreamId},
     state::Quic,
@@ -48,7 +48,7 @@ impl<T> Numbered for Connection<T> {
 type QpackConfigOf<C> = QpackConfig<crate::EncoderPolicyOf<C>, crate::DecoderOriginsOf<C>>;
 
 /// What the connection starts from: the layer, the role of this endpoint
-/// ([RFC 9114 §3]), and the QPACK configuration.
+/// ([RFC 9114 §3]), its settings, and what the host configured.
 ///
 /// [RFC 9114 §3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3
 pub struct ConnectionStart<T: ConnectionComposition> {
@@ -57,6 +57,7 @@ pub struct ConnectionStart<T: ConnectionComposition> {
     pub(crate) role: Role,
     pub(crate) settings: alloc::vec::Vec<crate::protocol::FrameSetting<T>>,
     pub(crate) qpack: Option<QpackConfigOf<T::Choices>>,
+    pub(crate) reserved_values: Option<ReservedValuePolicyOf<T::Choices>>,
     wakes: Wakes,
 }
 
@@ -66,6 +67,7 @@ impl<T: ConnectionComposition> ConnectionStart<T> {
         role: Role,
         qpack: QpackConfigOf<T::Choices>,
         settings: alloc::vec::Vec<crate::protocol::FrameSetting<T>>,
+        reserved_values: ReservedValuePolicyOf<T::Choices>,
         wakes: Wakes,
     ) -> Self {
         let layer_for_parts = layer.clone();
@@ -74,6 +76,7 @@ impl<T: ConnectionComposition> ConnectionStart<T> {
             layer_for_parts,
             role,
             qpack: Some(qpack),
+            reserved_values: Some(reserved_values),
             settings,
             wakes,
         }

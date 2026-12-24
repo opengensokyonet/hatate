@@ -257,6 +257,7 @@ fn connection_with_config_and_custom_send_policy_is_send() {
             encoder_policy: CustomSendPolicy::default(),
             decoder_origins: (),
         },
+        reserved_values: Default::default(),
     };
     let mut driver = ConnectionDriver::<LayerChoices<MemoryLayer, CustomSendPolicy>>::with_config(
         server,

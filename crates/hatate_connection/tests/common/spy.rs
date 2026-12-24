@@ -259,13 +259,13 @@ impl Write<()> for SpySendStream {
                 state.override_blocked_streams_zero && is_first_uni && completed == 0;
             drop(state);
 
-            if override_zero && input.remaining() == 13 {
-                let raw = input.copy_to_bytes(13);
+            if override_zero {
+                let raw = input.copy_to_bytes(input.remaining());
                 let mut patched = raw.to_vec();
-                if patched.ends_with(&[0x07, 0x10]) {
-                    let last = patched.len() - 1;
-                    patched[last] = 0x00;
-                }
+                // The settings of HTTP/3 come first, the last of them
+                // SETTINGS_QPACK_BLOCKED_STREAMS as 16.
+                assert_eq!(patched[11..13], [0x07, 0x10]);
+                patched[12] = 0x00;
                 let mut cursor = Bytes::from(patched.clone());
                 let mut view = Pin::new(&mut this.inner).view();
                 let polled =

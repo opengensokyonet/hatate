@@ -6,14 +6,36 @@ use hatate_connection::{
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     test_support::memory_layers,
 };
-use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
+use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId, registry::is_reserved};
 use sakuya_var_int::VarInt;
 
-/// The type of the control stream and the SETTINGS frame a connection
-/// starts it with.
-const CONTROL_START: [u8; 13] = [
-    0x00, 0x04, 0x0a, 0x01, 0x50, 0x00, 0x06, 0x80, 0x00, 0x40, 0x00, 0x07, 0x10,
-];
+/// The settings of HTTP/3 that a connection sends.
+const OWN_SETTINGS: [u8; 10] = [0x01, 0x50, 0x00, 0x06, 0x80, 0x00, 0x40, 0x00, 0x07, 0x10];
+
+/// Checks the type of the control stream and the SETTINGS frame that a
+/// connection starts it with, the settings of HTTP/3 and one reserved
+/// setting. Returns what follows them.
+fn after_own_settings(wire: &[u8]) -> &[u8] {
+    let [0x00, 0x04, length, rest @ ..] = wire else {
+        panic!("no SETTINGS frame starts the control stream: {wire:?}");
+    };
+    // The length and the values here take one byte each.
+    let (settings, rest) = rest.split_at(usize::from(*length));
+    let reserved = settings.strip_prefix(&OWN_SETTINGS).expect("comes first");
+    let (identifier, value) = reserved.split_at(1 << (reserved[0] >> 6));
+    let identifier = identifier
+        .iter()
+        .skip(1)
+        .fold(u64::from(identifier[0] & 0x3f), |read, byte| {
+            read << 8 | u64::from(*byte)
+        });
+    assert!(
+        is_reserved(VarInt::new(identifier).unwrap()),
+        "{identifier}"
+    );
+    assert_eq!(value, [0x00]);
+    rest
+}
 
 fn id(value: u32) -> GoawayId {
     GoawayId::new(VarInt::from_u32(value))
@@ -60,7 +82,7 @@ fn unselected_extended_connect_setting_is_ignored_on_both_roles() {
             assert_eq!(blocked.value().get().get(), 4);
 
             let control = played.peer.accept_unidirectional().expect("control");
-            assert_eq!(control.read_available(), CONTROL_START);
+            assert_eq!(after_own_settings(&control.read_available()), []);
             assert_eq!(played.closed_with(), None);
         }
     }
@@ -103,10 +125,10 @@ fn a_connection_opens_its_control_and_qpack_streams_with_their_types() {
     played.settle();
     let peer = &played.peer;
     let control = peer.accept_unidirectional().expect("the control stream");
-    // The type 0x00, then SETTINGS of length 10: QPACK_MAX_TABLE_CAPACITY
-    // 4096 (in two bytes), SETTINGS_MAX_FIELD_SECTION_SIZE 16384 (in four
-    // bytes, the shortest) and QPACK_BLOCKED_STREAMS 16.
-    assert_eq!(control.read_available(), CONTROL_START);
+    // The type 0x00, then SETTINGS: QPACK_MAX_TABLE_CAPACITY 4096 (in two
+    // bytes), SETTINGS_MAX_FIELD_SECTION_SIZE 16384 (in four bytes, the
+    // shortest), QPACK_BLOCKED_STREAMS 16 and a reserved setting.
+    assert_eq!(after_own_settings(&control.read_available()), []);
     let encoder = peer
         .accept_unidirectional()
         .expect("the QPACK encoder stream");
@@ -194,8 +216,8 @@ fn only_the_goaway_frame_asked_for_last_is_sent() {
         .accept_unidirectional()
         .expect("the control stream");
     assert_eq!(
-        control.read_available(),
-        [CONTROL_START.as_slice(), &[0x07, 0x01, 0x08]].concat()
+        after_own_settings(&control.read_available()),
+        [0x07, 0x01, 0x08]
     );
 }
 
@@ -460,6 +482,7 @@ fn custom_connection_choices_and_non_clone_policy_config_work() {
             encoder_policy: NonClonePolicy,
             decoder_origins: (),
         },
+        reserved_values: Default::default(),
     };
     let mut driver =
         ConnectionDriver::<CustomChoices>::with_config(client_layer, Role::Client, config);
@@ -517,6 +540,7 @@ fn each_connection_owns_its_decoder_origins_until_its_tables_are_dropped() {
     ) -> ConnectionConfig<T>
     where
         T::EncoderPolicy: Default,
+        T::ReservedValuePolicy: Default,
     {
         let decoder_origins: DecoderOriginsOf<T> = Origins(dropped.clone());
         ConnectionConfig {
@@ -525,6 +549,7 @@ fn each_connection_owns_its_decoder_origins_until_its_tables_are_dropped() {
                 encoder_policy: T::EncoderPolicy::default(),
                 decoder_origins,
             },
+            reserved_values: T::ReservedValuePolicy::default(),
         }
     }
 
@@ -591,11 +616,17 @@ fn encoder_table_storage_chosen_by_the_choices_is_built_for_the_negotiated_capac
     // The negotiated capacity is min(220, 2048) = 220, as SetDynamicTableCapacity(220).
     let expected = [0x02, 0x3f, 0xbd, 0x01];
     assert_eq!(
-        written_by_the_encoder::<BoxedChoices>(ConnectionConfig { qpack: qpack() }),
+        written_by_the_encoder::<BoxedChoices>(ConnectionConfig {
+            qpack: qpack(),
+            reserved_values: Default::default(),
+        }),
         expected
     );
     assert_eq!(
-        written_by_the_encoder::<BlockChoices>(ConnectionConfig { qpack: qpack() }),
+        written_by_the_encoder::<BlockChoices>(ConnectionConfig {
+            qpack: qpack(),
+            reserved_values: Default::default(),
+        }),
         expected
     );
 }
@@ -704,6 +735,7 @@ fn encoder_table_storage_chosen_by_the_choices_holds_the_inserted_entries() {
             encoder_policy: NameListPolicy::default(),
             decoder_origins: (),
         },
+        reserved_values: Default::default(),
     };
     let shared: ClientShared = Rc::new(RefCell::new(ConnectionDriver::with_config(
         client_spy.clone(),

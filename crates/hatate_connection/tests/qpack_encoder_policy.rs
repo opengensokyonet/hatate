@@ -221,6 +221,7 @@ fn zero_configured_capacity_disables_dynamic_table_even_when_peer_allows_4096() 
             encoder_policy: NameListPolicy::default(),
             decoder_origins: (),
         },
+        reserved_values: Default::default(),
     };
     let mut client_conn = SpyConn::new(client_spy.clone(), Role::Client, zero_cfg);
     let mut server_conn: SpyConn<NameListPolicy> = SpyConn::new(
@@ -324,6 +325,7 @@ fn stateful_policy_inserts_on_second_occurrence_and_hits_on_third() {
             encoder_policy: SecondHitPolicy::default(),
             decoder_origins: (),
         },
+        reserved_values: Default::default(),
     };
     let mut client_conn = SpyConn::new(client_spy.clone(), Role::Client, client_cfg);
     let mut server_conn: SpyConn<NameListPolicy> =

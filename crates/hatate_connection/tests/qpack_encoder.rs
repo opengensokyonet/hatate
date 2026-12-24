@@ -191,6 +191,7 @@ fn section_acknowledgment_releases_reference_so_subsequent_insert_can_evict() {
             encoder_policy: policy,
             decoder_origins: (),
         },
+        reserved_values: Default::default(),
     };
     let mut client_conn = SpyConn::new(client_spy.clone(), Role::Client, cfg);
     let mut server_conn: SpyConn<NameListPolicy> =
@@ -426,6 +427,7 @@ fn sensitive_and_custom_never_roundtrip_and_preserve_existing_dynamic_entries() 
             encoder_policy: NameListPolicy::new([Bytes::from_static(b"x-shared")]),
             decoder_origins: (),
         },
+        reserved_values: Default::default(),
     };
     let mut client_conn = SpyConn::new(client_spy.clone(), Role::Client, cfg.clone());
     let mut server_conn = SpyConn::new(server_spy, Role::Server, cfg);

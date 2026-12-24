@@ -20,9 +20,11 @@ use nitori_driver::{
 use start::{Refusal, Start, read_server_start, read_stream_start};
 
 use crate::{
-    ConnectionComposition, LayerOf,
+    ConnectionComposition, LayerOf, ReservedValuePolicyOf,
     qpack_table::QpackTablesOf,
     quic::{QuicLayer, ResetStream, StreamIdentity},
+    request_reader::stop_on_drop,
+    reserved_values::ReservedValues,
     state::{Closing, DispatchedRequest, Incoming, Layer, LocalSide},
     structure::{Connection, FinishStart, RequestStart, RequestStream, WakePriority},
 };
@@ -39,7 +41,8 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, RequestStream<T>>
                 Mut<Incoming<T>>,
                 Mut<QpackTablesOf<T::Choices>>,
                 OwnAddress<KeyAddress<Connection<T>, RequestStream<T>>>,
-                Requests<NodeRequest<Connection<T>, RequestStream<T>>>
+                Requests<NodeRequest<Connection<T>, RequestStream<T>>>,
+                Mut<ReservedValues<ReservedValuePolicyOf<T::Choices>>>
             ],
             Fire<NotRequest>
         ],
@@ -105,12 +108,22 @@ pub async fn read_request_start<
 ) {
     let id = receive.stream_id();
     let outcome = match role {
-        Role::Server => read_stream_start::<T>(receive).await,
+        Role::Server => {
+            let reserved = host.with(|mut view| {
+                let (reserved, _) = view
+                    .needs()
+                    .reborrow()
+                    .next(|list_pat![_, _, _, _, _, _, reserved]| reserved.no_error_code());
+                reserved
+            });
+            let on_drop = reserved.map_or(stop_on_drop(role), Into::into);
+            read_stream_start::<T>(receive, on_drop).await
+        }
         Role::Client => read_server_start::<T>(receive).await,
     };
     host.with(|mut view| {
         let (retired, rest) = view.needs().reborrow().next(
-            |list_pat![closing, local, incoming, tables, own, requests]| {
+            |list_pat![closing, local, incoming, tables, own, requests, _]| {
                 let mut retired = role == Role::Server;
                 let mut end = FinishStart::End;
                 match outcome {

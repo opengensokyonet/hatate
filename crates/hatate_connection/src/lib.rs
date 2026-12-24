@@ -275,6 +275,7 @@ mod request_reader;
 mod request_record;
 mod request_role;
 mod request_writer;
+mod reserved_values;
 #[allow(
     missing_docs,
     reason = "its calls are public for the hidden driver declarations only, and the fields of a call have no documentation"
@@ -295,7 +296,7 @@ pub use crate::__http_part_entry as Http;
 pub use composition::{ConnectionDriver, DriverComposition, Http3};
 pub use config::{
     ConnectionChoices, ConnectionConfig, DecoderOriginsOf, EncoderPolicyOf, EncoderTableStorageOf,
-    LayerChoices, LayerOf, QpackConfig, StreamShareOf,
+    LayerChoices, LayerOf, QpackConfig, ReservedValuePolicyOf, StreamShareOf,
 };
 pub use entry::{ConnectionEnded, ConnectionLoan, KeptOutside, RemainsOfPart};
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};
@@ -327,6 +328,7 @@ pub use request_writer::{
     ConnectionSpecificFieldName, DataFrameWriter, DataFramesSink, DataPayloadSink,
     FinishRequestStreamError, RequestStreamWriter, WriteDataFrame, WriteRequestStreamError, frame,
 };
+pub use reserved_values::{OneReservedSetting, ReservedValuePolicy};
 pub use shared::{SharedConnection, SharedConnectionDriver};
 pub use state::{PeerControl, ReceivedControlId, ReceivedSettings};
 
@@ -350,7 +352,7 @@ pub mod driver_declarations {
     };
 
     pub use crate::{
-        ConnectionComposition, LayerOf, StreamShareOf,
+        ConnectionComposition, LayerOf, ReservedValuePolicyOf, StreamShareOf,
         clock::StoppedClock,
         composition::{CoreNeeds, DriverComposition},
         protocol::{
@@ -375,6 +377,8 @@ pub mod driver_declarations {
     pub use crate::qpack_table::QpackTablesOf;
     #[nitori_driver::reexport_declarations(CallKind)]
     pub use crate::request::ReadRequestStart;
+    #[nitori_driver::reexport_declarations(Build, Component, from = crate::composition)]
+    pub use crate::reserved_values::ReservedValues;
     #[nitori_driver::reexport_declarations(CallKind)]
     pub use crate::session::{
         Accept, AcceptRequests, Closer, LocalStreams, SendDecoderInstructions,

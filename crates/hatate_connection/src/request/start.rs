@@ -5,11 +5,9 @@ use crate::{
     error::{ConnectionError, FrameOrderError},
     protocol::streams::{Arrival, Interrupted, RequestType, SplitHttp, Tail, Wires},
     quic::{Metadata, QuicLayer},
-    request_reader::stop_on_drop,
     state::{DispatchedFrames, Layer, PositionOf},
 };
 use hatate_wire::{
-    Role,
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{FrameType, RequestFrameType},
     stream::{
@@ -65,8 +63,8 @@ pub(super) enum Start<T: ConnectionComposition> {
 /// An extension reads its own header, which need not contain a frame length.
 ///
 /// The stream ends up at that frame, whose payload is not read, with its
-/// receiving end stopping the peer with the code of the server's reader
-/// ([`stop_on_drop`]) when it is dropped. A DATA frame is no frame to start
+/// receiving end stopping the peer with `on_drop` when it is dropped, by the
+/// reader the application takes over or before. A DATA frame is no frame to start
 /// a request with: the connection fails with H3_FRAME_UNEXPECTED, as for
 /// any invalid sequence of frames ([RFC 9114 §4.1]), and a HEADERS frame
 /// is left to the reader of the stream, which is the first to look at it.
@@ -75,6 +73,7 @@ pub(super) enum Start<T: ConnectionComposition> {
 /// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
 pub(super) async fn read_stream_start<T: ConnectionComposition>(
     receive: <Layer<T> as QuicLayer>::ReceiveStream,
+    on_drop: ErrorCode,
 ) -> Result<Start<T>, Refusal<T>> {
     type Stream<T> = CodelessReceiveStream<<Layer<T> as QuicLayer>::ReceiveStream, PositionOf<T>>;
     let start = <ReceivedBidirectionalStream<
@@ -131,8 +130,7 @@ pub(super) async fn read_stream_start<T: ConnectionComposition>(
             known.into_stream()
         ) {
             Ok(frames) => {
-                let mut frames =
-                    frames.map_io(|stream| StoppedOnDrop::new(stream, stop_on_drop(Role::Server)));
+                let mut frames = frames.map_io(|stream| StoppedOnDrop::new(stream, on_drop));
                 if let FrameType::Known(value) = frames.frame_ref().frame_type()
                     && value.into_http() == RequestFrameType::Data
                 {

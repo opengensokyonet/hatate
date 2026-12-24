@@ -8,7 +8,12 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
-use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
+use hatate_wire::{
+    Role,
+    error_code::ErrorCode,
+    frame::GoawayId,
+    settings::{Setting, UnknownSetting},
+};
 
 use nitori_driver::{
     call::{Composition, PartsOf, RootOf},
@@ -26,7 +31,7 @@ use nitori_driver::{
 use crate::{
     ConnectionComposition, LayerOf,
     clock::StoppedClock,
-    config::ConnectionConfig,
+    config::{ConnectionConfig, ReservedValuePolicyOf},
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     protocol::{
@@ -37,6 +42,7 @@ use crate::{
     qpack_table::{QpackTables, QpackTablesOf},
     quic::StreamId,
     request::{__nitori_CallKind_ReadRequestStart, ReadRequestStart},
+    reserved_values::{ReservedValues, distinct_settings},
     session::{
         __nitori_CallKind_Accept, __nitori_CallKind_AcceptRequests, __nitori_CallKind_Closer,
         __nitori_CallKind_LocalStreams, __nitori_CallKind_SendDecoderInstructions,
@@ -89,7 +95,14 @@ impl<T> Numbered for Qpack<T> {
 part! {
     pub impl<T: ConnectionComposition, L> Part<L> for Core<T> {
         type Args = ();
-        components [Connection<T>: [Quic<LayerOf<T::Choices>>, Closing, PeerSide<T>, LocalSide, Incoming<T>]];
+        components [Connection<T>: [
+            Quic<LayerOf<T::Choices>>,
+            Closing,
+            PeerSide<T>,
+            LocalSide,
+            Incoming<T>,
+            ReservedValues<ReservedValuePolicyOf<T::Choices>>
+        ]];
         calls [
             Connection<T>: [
                 LocalStreams<T>,
@@ -164,7 +177,8 @@ impl<T: ConnectionComposition, L: PartList<L>> Component<Qpack<T>, L, Connection
 {
 }
 
-/// A component that starts empty, and has no behavior of its own.
+/// A component that starts from nothing or from its configuration, and has no
+/// behavior of its own.
 macro_rules! empty_component {
     ($part:ident, $component:ty, |$start:ident| $new:expr) => {
         #[export_needs(export)]
@@ -193,6 +207,17 @@ empty_component!(Core, Closing, |start| Closing::new(start.wakes()));
 empty_component!(Core, PeerSide<T>, |start| PeerSide::new(start.wakes()));
 empty_component!(Core, LocalSide, |start| LocalSide::new(start.wakes()));
 empty_component!(Core, Incoming<T>, |start| Incoming::new(start.wakes()));
+empty_component!(
+    Core,
+    ReservedValues<ReservedValuePolicyOf<T::Choices>>,
+    |start| ReservedValues::new(
+        start
+            .reserved_values
+            .take()
+            // invariant: a connection is started once, with its policy.
+            .expect("the policy is taken once")
+    )
+);
 
 /// The composition of the driver of an HTTP/3 connection without extensions,
 /// parameterized by `T`: what a choice of implementations on its own
@@ -343,6 +368,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     where
         crate::EncoderPolicyOf<T::Choices>: Default,
         crate::DecoderOriginsOf<T::Choices>: Default,
+        ReservedValuePolicyOf<T::Choices>: Default,
     {
         Self::with_config(layer, role, ConnectionConfig::default())
     }
@@ -367,11 +393,13 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// of the composition's parts, and `HTTP/3` itself takes `()`. Each part
     /// fills its settings from its parameters and the `role` of this
     /// endpoint; the SETTINGS frame holds the settings of HTTP/3 followed by
-    /// those of the parts, in the order of the parts. A part that fills no
+    /// those of the parts, in the order of the parts, and the reserved ones
+    /// that the [`ReservedValuePolicy`] of `config` gives. A part that fills no
     /// slot, such as extended CONNECT on a client, adds no setting. A part
     /// that brings a driver part builds it from its share of its parameters
     /// ([`PartStart::DriverArgs`]).
     ///
+    /// [`ReservedValuePolicy`]: crate::ReservedValuePolicy
     /// [`PartStart::Local`]: crate::protocol::PartStart::Local
     /// [`PartStart::DriverArgs`]: crate::protocol::PartStart::DriverArgs
     pub fn with_settings(
@@ -381,15 +409,22 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         local: PartLocals<T>,
     ) -> Self {
         let StartedParts {
-            settings,
+            mut settings,
             driver_args,
         } = start_parts::<T>(local, role);
+        let mut reserved_values = config.reserved_values;
+        settings
+            .frame
+            .extend(distinct_settings(&mut reserved_values).into_iter().map(
+                |(identifier, value)| Setting::Unknown(UnknownSetting::reserved(identifier, value)),
+            ));
         let wakes = Wakes::of_connection();
         let start = ConnectionStart::new(
             layer.clone(),
             role,
             config.qpack,
             settings.frame,
+            reserved_values,
             wakes.sibling(),
         );
         Self {

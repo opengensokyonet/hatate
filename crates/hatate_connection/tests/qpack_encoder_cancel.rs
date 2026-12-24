@@ -46,6 +46,7 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
             encoder_policy: policy,
             decoder_origins: (),
         },
+        reserved_values: Default::default(),
     };
     let mut client_conn: SpyConn<NameListPolicy> =
         SpyConn::new(client_spy, Role::Client, ConnectionConfig::default());

@@ -111,7 +111,9 @@ enum Step<T> {
 /// What stops the peer when the receiving end of a request stream, held by a
 /// reader of an endpoint in `role` or by the dispatch of the stream, is dropped
 /// before the stream ended: H3_NO_ERROR for a server, which has the request
-/// it needs or has answered it ([RFC 9114 §4.1]), and H3_REQUEST_CANCELLED for
+/// it needs or has answered it ([RFC 9114 §4.1]), unless its
+/// [`ReservedValuePolicy`](crate::ReservedValuePolicy) gives another code to
+/// the dispatch, and H3_REQUEST_CANCELLED for
 /// a client, which does not want the response any more ([RFC 9114 §4.1.1]).
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
@@ -186,7 +188,9 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 ///
 /// Dropped before the stream ended, the reader stops the peer from sending
 /// the rest, with H3_NO_ERROR for a server (the application has the request
-/// it needs, or has answered it; [RFC 9114 §4.1]) and with
+/// it needs, or has answered it; [RFC 9114 §4.1]), or the reserved code that
+/// [`ReservedValuePolicy::no_error_code`](crate::ReservedValuePolicy::no_error_code)
+/// gives in its place, and with
 /// H3_REQUEST_CANCELLED for a client ([RFC 9114 §4.1.1]), and tells the
 /// peer's QPACK encoder that the stream is no longer read ([RFC 9204
 /// §4.4.2]). [`stop_sending`](Self::stop_sending) does it with the code the
@@ -277,7 +281,8 @@ impl<S: SharedConnection, R: RequestStreamRole> nitori_sync::IsExclusive
 impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// The reader of the stream `id` for an endpoint in `role`, whose `frames`
     /// are at the first frame that the dispatch of the stream read, and
-    /// whose receiving end stops the peer with [`stop_on_drop`] when dropped.
+    /// whose receiving end stops the peer when dropped, with the code that the
+    /// dispatch gave it.
     pub(crate) fn new(
         shared: S,
         id: StreamId,
@@ -605,8 +610,8 @@ impl<S: SharedConnection> MessageReader<S> {
     fn interrupted(&mut self) -> ReaderError<S> {
         self.stage = Stage::Failed;
         self.reading_section = false;
-        // Dropped, the receiving end stops the peer with the code of its
-        // role.
+        // Dropped, the receiving end stops the peer with the code it was
+        // given.
         drop(self.input.take_io());
         self.cancellation.cancel_now();
         ReadRequestStreamError::Interrupted
