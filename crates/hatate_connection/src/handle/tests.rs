@@ -215,6 +215,32 @@ fn the_two_ends_of_a_stream_share_the_method_of_the_request() {
 }
 
 #[test]
+fn a_connection_keeps_little_room_once_its_requests_are_accepted() {
+    const REQUESTS: usize = 100;
+    let mut pair = pair();
+    let layer = pair.layers.0.clone();
+    let streams: Vec<_> = (0..REQUESTS)
+        .map(|_| {
+            let stream = layer.open_bidirectional();
+            // The start of a HEADERS frame.
+            stream.send.write(&[1, 16]);
+            stream
+        })
+        .collect();
+    let room = |side: &Side| side.handle.shared.borrow_mut().request_room().unwrap();
+    pair.server.poll();
+    assert!(room(&pair.server) >= REQUESTS);
+    let server = pair.server.handle.clone();
+    pair.run(vec![Box::pin(async {
+        for _ in 0..REQUESTS {
+            server.accept_request().await.unwrap();
+        }
+    })]);
+    assert!(room(&pair.server) <= 16);
+    drop(streams);
+}
+
+#[test]
 fn only_a_server_accepts_requests_and_only_a_client_opens_them() {
     let mut pair = pair();
     let (client, server) = (pair.client.handle.clone(), pair.server.handle.clone());

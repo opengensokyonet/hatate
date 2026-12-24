@@ -637,6 +637,10 @@ impl<T: ConnectionComposition> DispatchedRequest<T> {
 #[derive(Numbered)]
 pub struct IncomingTag;
 
+/// How many requests the queue keeps room for once the application took all of
+/// them.
+const KEPT_ROOM: usize = 8;
+
 /// The request streams that were dispatched and that the application has not
 /// taken over, and the wakers of the tasks of the application waiting for
 /// one. A stream is queued once its first frame is read, which is when it is
@@ -768,11 +772,20 @@ impl<T: ConnectionComposition> Incoming<T> {
         self.queue.iter().any(|request| request.id == stream)
     }
 
+    /// How many requests the queue has room for.
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> usize {
+        self.queue.capacity()
+    }
+
     /// The request that was queued first, waiting for one. Any number of
     /// tasks may wait: each is woken when a request is queued.
     pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<DispatchedRequest<T>> {
         match self.queue.pop_front() {
             Some(request) => {
+                if self.queue.is_empty() {
+                    self.queue.shrink_to(KEPT_ROOM);
+                }
                 self.retire(request.id);
                 Poll::Ready(request)
             }

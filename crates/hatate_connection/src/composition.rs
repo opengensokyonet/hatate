@@ -637,6 +637,12 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         Poll::Ready(Err(end))
     }
 
+    /// How many requests that wait for the application there is room for.
+    #[cfg(test)]
+    pub(crate) fn request_room(&mut self) -> Option<usize> {
+        self.try_enter(|core| core.incoming.room())
+    }
+
     /// The layer to open a bidirectional stream for a request on, for a task
     /// of the application, which waits for the stream outside the
     /// connection ([`QuicLayer::open_bidirectional`]).
