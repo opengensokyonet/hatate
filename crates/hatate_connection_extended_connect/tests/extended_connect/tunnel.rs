@@ -1,0 +1,569 @@
+use std::{
+    future::poll_fn,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
+
+use bytes::Bytes;
+use hatate_connection::error::FrameOrderError;
+use iku_semantics::{protocol::Protocol, status::StatusCode};
+use iku_uri::{PathAndQuery, Scheme};
+
+use super::{
+    BidirectionalStream, ConnectionDriver, ErrorCode, FieldIndexing, FieldLine, FieldName,
+    FieldSection, FieldValue, Headers, MalformedMessageError, Method, PseudoHeaders,
+    ReadRequestStreamError, RequestStreamFrame, Role, Selected, Sum2, WriteRequestStreamError,
+    allow, drive, extended, into_request, memory_layers, share, wire_headers,
+};
+
+fn response(status: u16, extra: &[(&'static str, &'static str)]) -> Headers {
+    let mut fields = FieldSection::new();
+    for &(name, value) in extra {
+        fields.append(FieldLine::with_default_indexing(
+            FieldName::from_static(name).unwrap(),
+            FieldValue::from_static(value).unwrap(),
+        ));
+    }
+    Headers {
+        pseudo: PseudoHeaders::Response(allow(StatusCode::new(status).unwrap())),
+        fields,
+    }
+}
+
+fn trailers(extra: &[(&'static str, &'static str)]) -> Headers {
+    let mut fields = FieldSection::new();
+    for &(name, value) in extra {
+        fields.append(FieldLine::with_default_indexing(
+            FieldName::from_static(name).unwrap(),
+            FieldValue::from_static(value).unwrap(),
+        ));
+    }
+    Headers {
+        pseudo: PseudoHeaders::Trailers,
+        fields,
+    }
+}
+
+fn wire_data(payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() < 64);
+    let mut wire = Vec::with_capacity(2 + payload.len());
+    wire.push(0x00);
+    wire.push(u8::try_from(payload.len()).unwrap());
+    wire.extend_from_slice(payload);
+    wire
+}
+
+fn skip_short_frame(bytes: &[u8], expected_type: u8) -> &[u8] {
+    let &[ty, len, ref rest @ ..] = bytes else {
+        panic!("expected frame header, got {bytes:?}");
+    };
+    assert_eq!(ty, expected_type);
+    let len = usize::from(len);
+    assert!(len < 64 && rest.len() >= len);
+    &rest[len..]
+}
+
+fn assert_single_data_frame(bytes: &[u8], expected: &[u8]) {
+    let &[0x00, len, ref payload @ ..] = bytes else {
+        panic!("expected DATA frame, got {bytes:?}");
+    };
+    assert_eq!(usize::from(len), expected.len());
+    assert_eq!(payload, expected);
+}
+
+#[test]
+fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
+    let c2s = b"client-to-server";
+    let s2c = b"server-to-client";
+
+    // Paired endpoints exchange DATA both ways and neither writer allows trailers.
+    {
+        let (client, server) = memory_layers();
+        let client_obs = client.clone();
+        let server_obs = server.clone();
+        let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+        let (mut server, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+        let drivers = &mut [&mut client, &mut server];
+
+        drive(
+            drivers,
+            poll_fn(|_| {
+                if ch.peer_settings_received() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        );
+
+        let BidirectionalStream {
+            receive: mut c_reader,
+            send: mut c_writer,
+        } = drive(drivers, ch.open_request()).unwrap();
+        drive(drivers, c_writer.write_headers(extended(b"example.com"))).unwrap();
+
+        let BidirectionalStream {
+            receive: mut s_reader,
+            send: mut s_writer,
+        } = drive(drivers, sh.accept_request()).unwrap();
+        let req = drive(drivers, async {
+            let Some(RequestStreamFrame::Headers(headers)) = s_reader
+                .next_frame::<RequestStreamFrame<_>>()
+                .await
+                .unwrap()
+            else {
+                panic!("expected extended CONNECT HEADERS");
+            };
+            into_request(headers).unwrap()
+        });
+        assert_eq!(req.method(), &Method::CONNECT);
+
+        drive(drivers, s_writer.write_headers(response(200, &[]))).unwrap();
+        drive(drivers, async {
+            let Some(RequestStreamFrame::Headers(headers)) = c_reader
+                .next_frame::<RequestStreamFrame<_>>()
+                .await
+                .unwrap()
+            else {
+                panic!("expected 200 OK HEADERS");
+            };
+            assert!(matches!(
+                headers.pseudo,
+                PseudoHeaders::Response(s) if s.value == StatusCode::new(200).unwrap()
+            ));
+        });
+
+        drive(drivers, c_writer.write_data(Bytes::from_static(c2s))).unwrap();
+        drive(drivers, async {
+            let Some(RequestStreamFrame::Data(data)) = s_reader
+                .next_frame::<RequestStreamFrame<_>>()
+                .await
+                .unwrap()
+            else {
+                panic!("expected DATA from client");
+            };
+            assert_eq!(data.0.frame_length(), c2s.len() as u64);
+        });
+
+        drive(drivers, s_writer.write_data(Bytes::from_static(s2c))).unwrap();
+        drive(drivers, async {
+            let Some(RequestStreamFrame::Data(data)) = c_reader
+                .next_frame::<RequestStreamFrame<_>>()
+                .await
+                .unwrap()
+            else {
+                panic!("expected DATA from server");
+            };
+            assert_eq!(data.0.frame_length(), s2c.len() as u64);
+        });
+
+        let client_trailer = drive(
+            drivers,
+            c_writer.write_headers(trailers(&[("x-trailer", "c")])),
+        );
+        assert!(
+            matches!(
+                client_trailer,
+                Err(WriteRequestStreamError::HeadersInTunnel)
+            ),
+            "{client_trailer:?}"
+        );
+        let server_trailer = drive(
+            drivers,
+            s_writer.write_headers(trailers(&[("x-trailer", "s")])),
+        );
+        assert!(
+            matches!(
+                server_trailer,
+                Err(WriteRequestStreamError::HeadersInTunnel)
+            ),
+            "{server_trailer:?}"
+        );
+
+        assert_eq!(client_obs.closed(), None);
+        assert_eq!(server_obs.closed(), None);
+    }
+
+    // Raw client -> server: a HEADERS frame in the tunnel closes the connection.
+    {
+        let (peer, server) = memory_layers();
+        let server_obs = server.clone();
+        let (mut driver, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+        drive(&mut [&mut driver], async {});
+
+        let raw = peer.open_bidirectional();
+        raw.send.write(&wire_headers(&[
+            (b":method", b"CONNECT"),
+            (b":protocol", b"websocket"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.com"),
+            (b":path", b"/chat"),
+        ]));
+        raw.send.write(&wire_data(c2s));
+
+        let BidirectionalStream {
+            receive: mut s_reader,
+            send: mut s_writer,
+        } = drive(&mut [&mut driver], sh.accept_request()).unwrap();
+        drive(&mut [&mut driver], async {
+            let Some(RequestStreamFrame::Headers(_)) = s_reader
+                .next_frame::<RequestStreamFrame<_>>()
+                .await
+                .unwrap()
+            else {
+                panic!("expected request HEADERS");
+            };
+        });
+        drive(
+            &mut [&mut driver],
+            s_writer.write_headers(response(200, &[])),
+        )
+        .unwrap();
+        drive(
+            &mut [&mut driver],
+            s_writer.write_data(Bytes::from_static(s2c)),
+        )
+        .unwrap();
+        assert_single_data_frame(skip_short_frame(&raw.receive.read_available(), 0x01), s2c);
+
+        drive(&mut [&mut driver], async {
+            let Some(RequestStreamFrame::Data(data)) = s_reader
+                .next_frame::<RequestStreamFrame<_>>()
+                .await
+                .unwrap()
+            else {
+                panic!("expected DATA from raw client");
+            };
+            assert_eq!(data.0.frame_length(), c2s.len() as u64);
+        });
+
+        raw.send.write(&wire_headers(&[(b"x-trailer", b"v")]));
+        drive(&mut [&mut driver], async {
+            let err = s_reader.next_frame::<RequestStreamFrame<_>>().await;
+            assert!(
+                matches!(
+                    err,
+                    Err(ReadRequestStreamError::UnexpectedFrame {
+                        source: FrameOrderError::FrameInTunnel,
+                    })
+                ),
+                "{err:?}"
+            );
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!((0..100).any(|_| Pin::new(&mut driver).poll(&mut cx).is_ready()));
+        assert_eq!(
+            server_obs.closed(),
+            Some((true, ErrorCode::H3_FRAME_UNEXPECTED))
+        );
+    }
+
+    // Raw server -> client: a HEADERS frame after 200 closes the connection.
+    {
+        let (client, peer) = memory_layers();
+        let client_obs = client.clone();
+        let (mut driver, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+        let control = peer.open_unidirectional();
+        control.write(&[0x00, 0x04, 0x02, 0x08, 0x01]);
+        drive(
+            &mut [&mut driver],
+            poll_fn(|_| {
+                if ch.peer_settings_received() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        );
+
+        let BidirectionalStream {
+            receive: mut c_reader,
+            send: mut c_writer,
+        } = drive(&mut [&mut driver], ch.open_request()).unwrap();
+        let raw = peer.accept_bidirectional().unwrap();
+        drive(
+            &mut [&mut driver],
+            c_writer.write_headers(extended(b"example.com")),
+        )
+        .unwrap();
+        drive(
+            &mut [&mut driver],
+            c_writer.write_data(Bytes::from_static(c2s)),
+        )
+        .unwrap();
+        assert_single_data_frame(skip_short_frame(&raw.receive.read_available(), 0x01), c2s);
+
+        raw.send.write(&wire_headers(&[(b":status", b"200")]));
+        raw.send.write(&wire_data(s2c));
+        raw.send.write(&wire_headers(&[(b"x-trailer", b"v")]));
+
+        drive(&mut [&mut driver], async {
+            let Some(RequestStreamFrame::Headers(headers)) = c_reader
+                .next_frame::<RequestStreamFrame<_>>()
+                .await
+                .unwrap()
+            else {
+                panic!("expected 200 OK HEADERS");
+            };
+            assert!(matches!(
+                headers.pseudo,
+                PseudoHeaders::Response(s) if s.value == StatusCode::new(200).unwrap()
+            ));
+            let Some(RequestStreamFrame::Data(data)) = c_reader
+                .next_frame::<RequestStreamFrame<_>>()
+                .await
+                .unwrap()
+            else {
+                panic!("expected DATA from raw server");
+            };
+            assert_eq!(data.0.frame_length(), s2c.len() as u64);
+            let err = c_reader.next_frame::<RequestStreamFrame<_>>().await;
+            assert!(
+                matches!(
+                    err,
+                    Err(ReadRequestStreamError::UnexpectedFrame {
+                        source: FrameOrderError::FrameInTunnel,
+                    })
+                ),
+                "{err:?}"
+            );
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!((0..100).any(|_| Pin::new(&mut driver).poll(&mut cx).is_ready()));
+        assert_eq!(
+            client_obs.closed(),
+            Some((true, ErrorCode::H3_FRAME_UNEXPECTED))
+        );
+    }
+}
+
+#[test]
+fn a_rejected_extended_connect_carries_content_length_data_and_trailers() {
+    let body = b"not allowed";
+
+    let (client, server) = memory_layers();
+    let client_obs = client.clone();
+    let server_obs = server.clone();
+    let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut server, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let drivers = &mut [&mut client, &mut server];
+
+    drive(
+        drivers,
+        poll_fn(|_| {
+            if ch.peer_settings_received() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    );
+
+    let BidirectionalStream {
+        receive: mut c_reader,
+        send: mut c_writer,
+    } = drive(drivers, ch.open_request()).unwrap();
+    drive(drivers, c_writer.write_headers(extended(b"example.com"))).unwrap();
+    c_writer.finish().unwrap();
+
+    let BidirectionalStream {
+        receive: mut s_reader,
+        send: mut s_writer,
+    } = drive(drivers, sh.accept_request()).unwrap();
+    drive(drivers, async {
+        let Some(RequestStreamFrame::Headers(headers)) = s_reader
+            .next_frame::<RequestStreamFrame<_>>()
+            .await
+            .unwrap()
+        else {
+            panic!("expected extended CONNECT HEADERS");
+        };
+        assert!(matches!(
+            headers.pseudo,
+            PseudoHeaders::Request(Sum2::V1(_))
+        ));
+        assert!(
+            s_reader
+                .next_frame::<RequestStreamFrame<_>>()
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+
+    drive(
+        drivers,
+        s_writer.write_headers(response(501, &[("content-length", "11")])),
+    )
+    .unwrap();
+    drive(drivers, s_writer.write_data(Bytes::from_static(body))).unwrap();
+    drive(
+        drivers,
+        s_writer.write_headers(trailers(&[("x-reason", "unsupported")])),
+    )
+    .unwrap();
+    s_writer.finish().unwrap();
+
+    drive(drivers, async {
+        let Some(RequestStreamFrame::Headers(head)) = c_reader
+            .next_frame::<RequestStreamFrame<_>>()
+            .await
+            .unwrap()
+        else {
+            panic!("expected 501 response HEADERS");
+        };
+        assert!(matches!(
+            head.pseudo,
+            PseudoHeaders::Response(s) if s.value == StatusCode::new(501).unwrap()
+        ));
+        let cl = head.fields.iter().next().unwrap();
+        assert_eq!(cl.name.as_bytes(), b"content-length");
+        assert_eq!(cl.value.as_bytes(), b"11");
+
+        let Some(RequestStreamFrame::Data(data)) = c_reader
+            .next_frame::<RequestStreamFrame<_>>()
+            .await
+            .unwrap()
+        else {
+            panic!("expected DATA body on 501 response");
+        };
+        assert_eq!(data.0.frame_length(), body.len() as u64);
+
+        let Some(RequestStreamFrame::Headers(tail)) = c_reader
+            .next_frame::<RequestStreamFrame<_>>()
+            .await
+            .unwrap()
+        else {
+            panic!("expected trailing HEADERS on 501 response");
+        };
+        assert!(matches!(tail.pseudo, PseudoHeaders::Trailers));
+        let reason = tail.fields.iter().next().unwrap();
+        assert_eq!(reason.name.as_bytes(), b"x-reason");
+        assert_eq!(reason.value.as_bytes(), b"unsupported");
+
+        assert!(
+            c_reader
+                .next_frame::<RequestStreamFrame<_>>()
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+
+    assert_eq!(client_obs.closed(), None);
+    assert_eq!(server_obs.closed(), None);
+}
+
+#[test]
+fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
+    type Check = fn(MalformedMessageError) -> bool;
+    type Lines = &'static [(&'static [u8], &'static [u8])];
+
+    // Receiving side: https without :authority or Host, and mismatched :authority / Host.
+    let receive_cases: &[(Lines, Check)] = &[
+        (
+            &[
+                (b":method", b"CONNECT"),
+                (b":protocol", b"websocket"),
+                (b":scheme", b"https"),
+                (b":path", b"/chat"),
+            ],
+            |error| matches!(error, MalformedMessageError::SchemeWithoutAuthority { .. }),
+        ),
+        (
+            &[
+                (b":method", b"CONNECT"),
+                (b":protocol", b"websocket"),
+                (b":scheme", b"https"),
+                (b":authority", b"a.example"),
+                (b":path", b"/chat"),
+                (b"host", b"b.example"),
+            ],
+            |error| matches!(error, MalformedMessageError::AuthorityHostMismatch),
+        ),
+    ];
+
+    let (peer, server) = memory_layers();
+    let observer = server.clone();
+    let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    drive(&mut [&mut driver], async {});
+
+    for &(lines, check) in receive_cases {
+        let raw = peer.open_bidirectional();
+        raw.send.write(&wire_headers(lines));
+        let BidirectionalStream {
+            receive: mut reader,
+            send: _writer,
+        } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
+        drive(&mut [&mut driver], async {
+            let result = reader.next_frame::<RequestStreamFrame<_>>().await;
+            let Err(ReadRequestStreamError::Malformed { source }) = result else {
+                panic!("expected Malformed for {lines:?}, got {result:?}");
+            };
+            let detail = format!("{source:?}");
+            assert!(check(source), "unexpected error for {lines:?}: {detail}");
+        });
+        assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+        assert_eq!(observer.closed(), None);
+    }
+
+    // Sending side: the same rules are checked before writing the request.
+    let (client, server) = memory_layers();
+    let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut server, _sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let drivers = &mut [&mut client, &mut server];
+    drive(
+        drivers,
+        poll_fn(|_| {
+            if ch.peer_settings_received() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    );
+
+    let BidirectionalStream {
+        receive: _reader,
+        send: mut writer,
+    } = drive(drivers, ch.open_request()).unwrap();
+
+    let missing_authority = Headers {
+        pseudo: PseudoHeaders::Request(Sum2::V1(
+            iku_pseudo_headers_extended_connect::ExtendedConnect {
+                method_indexing: FieldIndexing::Allow,
+                protocol: allow(Protocol::from_static("websocket").unwrap()),
+                scheme: allow(Scheme::HTTPS),
+                authority: None,
+                path: allow(PathAndQuery::from_static("/chat").unwrap()),
+            },
+        )),
+        fields: FieldSection::new(),
+    };
+    let err = drive(drivers, writer.write_headers(missing_authority));
+    assert!(
+        matches!(
+            err,
+            Err(WriteRequestStreamError::Malformed {
+                source: MalformedMessageError::SchemeWithoutAuthority { .. }
+            })
+        ),
+        "{err:?}"
+    );
+
+    let mut mismatched = extended(b"a.example");
+    mismatched.fields.append(FieldLine::with_default_indexing(
+        FieldName::HOST,
+        FieldValue::from_static("b.example").unwrap(),
+    ));
+    let err = drive(drivers, writer.write_headers(mismatched));
+    assert!(
+        matches!(
+            err,
+            Err(WriteRequestStreamError::Malformed {
+                source: MalformedMessageError::AuthorityHostMismatch
+            })
+        ),
+        "{err:?}"
+    );
+}

@@ -1,5 +1,7 @@
 #[path = "extended_connect/advertisement.rs"]
 mod advertisement;
+#[path = "extended_connect/tunnel.rs"]
+mod tunnel;
 
 use std::{
     cell::RefCell,
