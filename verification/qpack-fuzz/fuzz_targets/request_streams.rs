@@ -16,7 +16,6 @@ mod model;
 
 use std::{
     cell::{Cell, RefCell},
-    future::Future,
     num::NonZeroUsize,
     pin::Pin,
     rc::Rc,
@@ -77,7 +76,7 @@ fn outcome(error: &ReadError) -> Outcome {
 }
 
 enum Reads<R: RequestStreamRole> {
-    Frames(Reader<R>),
+    Frames(Box<Reader<R>>),
     Stream(Pin<Box<DataStreamReader<Connection, R>>>),
 }
 
@@ -126,7 +125,7 @@ async fn read<R: RequestStreamRole>(
     let script = || stream.borrow_mut().script.pop_front().unwrap_or(0);
     let reading = || stream.borrow().read(common.inserts.get(), common.extended);
     let mut reader = if script() & 1 == 0 {
-        Reads::Frames(reader)
+        Reads::Frames(Box::new(reader))
     } else {
         Reads::Stream(Box::pin(reader.into_data_stream_reader()))
     };
@@ -577,12 +576,10 @@ fn close(raw: &mut Raw, reset: bool, common: &Common) {
 
 type Accepted = Rc<RefCell<Vec<(u64, Reader<Server>, Box<dyn core::any::Any>)>>>;
 
-fn accept(handle: ConnectionHandle<Connection>, accepted: Accepted) -> impl Future<Output = ()> {
-    async move {
-        while let Ok(BidirectionalStream { receive, send }) = handle.accept_request().await {
-            let id = receive.id().get().get();
-            accepted.borrow_mut().push((id, receive, Box::new(send)));
-        }
+async fn accept(handle: ConnectionHandle<Connection>, accepted: Accepted) {
+    while let Ok(BidirectionalStream { receive, send }) = handle.accept_request().await {
+        let id = receive.id().get().get();
+        accepted.borrow_mut().push((id, receive, Box::new(send)));
     }
 }
 

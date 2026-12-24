@@ -301,7 +301,7 @@ async fn write_insertion<W: Write<(), Report = ()>>(
     writer.write_instruction(insertion).await.is_ok()
 }
 
-fn literal<'a>(octets: &'a [u8], coded: bool) -> StringLiteral<&'a [u8], &'a [u8]> {
+fn literal(octets: &[u8], coded: bool) -> StringLiteral<&[u8], &[u8]> {
     if coded {
         StringLiteral::huffman(octets).unwrap()
     } else {
