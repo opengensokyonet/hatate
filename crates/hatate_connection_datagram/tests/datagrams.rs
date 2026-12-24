@@ -6,6 +6,8 @@
 mod conversion;
 #[path = "datagrams/decisions.rs"]
 mod decisions;
+#[path = "datagrams/framing.rs"]
+mod framing;
 #[path = "datagrams/semantics.rs"]
 mod semantics;
 #[path = "datagrams/split.rs"]
