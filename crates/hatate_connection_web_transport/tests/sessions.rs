@@ -677,3 +677,36 @@ fn a_connection_without_the_part_declares_no_session() {
     // `Session::declare` needs the bound, which this connection lacks.
     <Shared<NoWt> as AmbiguousIfWebTransport<_>>::some_item();
 }
+
+#[test]
+fn the_error_codes_of_web_transport_are_known_with_its_part() {
+    use hatate_wire_web_transport::{
+        StreamErrorCode, WT_ALPN_ERROR, WT_BUFFERED_STREAM_REJECTED, WT_FLOW_CONTROL_ERROR,
+        WT_REQUIREMENTS_NOT_MET, WT_SESSION_GONE,
+    };
+    let (client, _server) = default_pair();
+    let [first, last] = [0, u32::MAX].map(|code| StreamErrorCode::new(code).http_code());
+    for code in [
+        WT_ALPN_ERROR,
+        WT_BUFFERED_STREAM_REJECTED,
+        WT_REQUIREMENTS_NOT_MET,
+        WT_SESSION_GONE,
+        WT_FLOW_CONTROL_ERROR,
+        first,
+        last,
+        // Those of the other parts are known beside them.
+        hatate_wire_datagram::H3_DATAGRAM_ERROR,
+        ErrorCode::H3_GENERAL_PROTOCOL_ERROR,
+        ErrorCode::new(sakuya_var_int::VarInt::from_u32(0x200)),
+    ] {
+        assert!(!client.handle.means_no_error(code), "{code:?}");
+    }
+    // The range of the codes of applications spans reserved ones, which
+    // carry none.
+    let first = first.value().get();
+    let reserved = (first..first + 0x1f)
+        .map(|value| ErrorCode::new(sakuya_var_int::VarInt::new(value).unwrap()))
+        .find(|code| code.is_reserved())
+        .expect("every 0x1f-th value is");
+    assert!(client.handle.means_no_error(reserved));
+}

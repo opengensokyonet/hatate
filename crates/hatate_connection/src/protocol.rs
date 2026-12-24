@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use core::task::Waker;
 use hatate_wire::{
     Role,
+    error_code::{ErrorCodePart, ErrorCodeSet},
     settings::{
         codec::SettingParameter,
         set::{SettingList as WireSettings, Settings, SettingsOf, SettingsPart},
@@ -42,6 +43,7 @@ pub trait ConnectionComposition: Sized + 'static {
         + NonEmpty<Head = Http, Tail: streams::Routes<crate::LayerOf<Self::Choices>>>
         + PartListStart<
             Wires: SettingsOf<Settings: WireSettings<Setting: 'static, Slots: Unpin + 'static>>
+                       + ErrorCodeSet
                        + 'static,
         > + request_ends::PartListRequestEnds<
             Ends: request_ends::RequestEnds<
@@ -121,9 +123,9 @@ pub type Selected<C> = <<C as ConnectionComposition>::Protocol as Fold<
 /// as its [`DivideLocal`] says. By default, for a part without a driver part,
 /// all of it is for the settings and the driver arguments are `()`.
 pub trait PartStart {
-    /// The wire part for settings, stream starts, and frame numbers,
-    /// such as `hatate_wire_extended_connect::Part`.
-    type Wire: SettingsPart;
+    /// The wire part for settings, error codes, stream starts, and frame
+    /// numbers, such as `hatate_wire_extended_connect::Part`.
+    type Wire: SettingsPart + ErrorCodePart;
     /// The parameters the host gives this part when the connection starts.
     type Local: Default + DivideLocal<Self::SettingsLocal, Self::DriverArgs>;
     /// The parameters of [`Local`](Self::Local) that the slots are filled

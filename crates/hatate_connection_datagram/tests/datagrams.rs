@@ -788,3 +788,11 @@ fn a_sender_whose_writer_was_reset_given_up_or_dropped_has_its_sending_side_clos
         );
     }
 }
+
+#[test]
+fn the_error_code_of_datagrams_is_known_with_their_part() {
+    let (client, _server) = default_pair();
+    let code = hatate_wire_datagram::H3_DATAGRAM_ERROR;
+    assert!(!client.handle.means_no_error(code));
+    assert!(client.handle.means_no_error(ErrorCode::H3_NO_ERROR));
+}

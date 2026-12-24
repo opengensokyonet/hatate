@@ -1,5 +1,6 @@
-//! A driver-only test part claims no settings, frames, or streams.
+//! A driver-only test part claims no settings, frames, error codes, or streams.
 use hatate_wire::{
+    error_code::ErrorCodePart,
     frame::set::{FramePart, FramePartOn},
     registry::ClaimedValues,
     settings::set::SettingsPart,
@@ -27,6 +28,10 @@ impl FramePart for Wire {
 
 impl<K: StreamKind> FramePartOn<K> for Wire {
     type FrameType = Sum0;
+}
+
+impl ErrorCodePart for Wire {
+    const ERROR_CODES: &'static ClaimedValues = &ClaimedValues::NONE;
 }
 
 impl StreamTypePart for Wire {

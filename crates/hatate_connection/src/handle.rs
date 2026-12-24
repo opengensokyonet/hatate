@@ -3,7 +3,11 @@
 //! observes and asks of the connection.
 use core::future::poll_fn;
 
-use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
+use hatate_wire::{
+    Role,
+    error_code::{ErrorCode, ErrorCodeSet as _},
+    frame::GoawayId,
+};
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use nitori_driver::{
     call::RootOf,
@@ -16,6 +20,7 @@ use crate::{
     RequestStreamReader, RequestStreamWriter, Server, SharedConnection,
     composition::RequestLayerError,
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, SharedBidirectionalStreamError},
+    protocol::PartListStart,
     quic::{
         BidirectionalStream, QuicLayer as _, ResetStream, StopSending as _, StreamIdentity as _,
     },
@@ -23,6 +28,9 @@ use crate::{
     shared::Operate as _,
     state::{AcceptedRequest, KeptRequestEnds},
 };
+
+/// The error codes that the protocol parts of the connection `S` define.
+type DefinedCodes<S> = <<<S as SharedConnection>::Composition as ConnectionComposition>::Protocol as PartListStart>::Wires;
 
 /// Why a request could not be accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Snafu)]
@@ -351,6 +359,25 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// How the connection ended, once it did.
     pub fn end(&self) -> Option<ConnectionEnd> {
         self.shared.operate(|driver| driver.end_mut().cloned())
+    }
+
+    /// Whether `code`, with which the peer reset a stream or stopped this
+    /// endpoint from sending, means that there was no error: H3_NO_ERROR, or
+    /// a code this connection does not know, which counts as H3_NO_ERROR
+    /// ([RFC 9114 §8]).
+    ///
+    /// The connection knows the codes that its protocol parts define. Without
+    /// the HTTP Datagram part, for instance, H3_DATAGRAM_ERROR is one it does
+    /// not know. Reserved codes are never known.
+    ///
+    /// Two cases are for the application to tell. A code that is known but
+    /// came where it does not belong counts as H3_NO_ERROR too, and this
+    /// does not see where it came. A code the application agreed on with its
+    /// peer is not known here: compare with those first.
+    ///
+    /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
+    pub fn means_no_error(&self, code: ErrorCode) -> bool {
+        code == ErrorCode::H3_NO_ERROR || !DefinedCodes::<S>::defines(code)
     }
 
     /// The identifier of the last GOAWAY frame the peer sent ([RFC 9114

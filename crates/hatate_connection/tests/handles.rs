@@ -1,6 +1,6 @@
 //! Accepting and opening request streams through a handle: who may, what
-//! waits and is woken, GOAWAY, and the end of the connection (RFC 9114 §4.1,
-//! §5.2).
+//! waits and is woken, GOAWAY, the end of the connection, and what an error
+//! code means (RFC 9114 §4.1, §5.2, §8).
 mod common;
 
 use std::{
@@ -718,4 +718,19 @@ fn the_driver_dropped_after_the_connection_ended_changes_nothing() {
         played.observer.closed(),
         Some((true, ErrorCode::H3_NO_ERROR))
     );
+}
+
+#[test]
+fn the_codes_that_no_part_defines_mean_no_error() {
+    let played = played(Role::Client);
+    let handle = played.driver.handle();
+    let code = |value| ErrorCode::new(VarInt::from_u32(value));
+    // The unknown ones include H3_DATAGRAM_ERROR (0x33), whose part is absent,
+    // and the reserved 0x21.
+    for value in [0x00, 0x21, 0x33, 0xff, 0x100, 0x111, 0x1ff, 0x203] {
+        assert!(handle.means_no_error(code(value)), "{value:#x}");
+    }
+    for value in [0x101, 0x10c, 0x110, 0x200, 0x202] {
+        assert!(!handle.means_no_error(code(value)), "{value:#x}");
+    }
 }

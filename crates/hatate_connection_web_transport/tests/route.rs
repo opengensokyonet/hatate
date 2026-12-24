@@ -426,6 +426,10 @@ mod silent {
         type FrameType = Sum0;
     }
 
+    impl<F> hatate_wire::error_code::ErrorCodePart for Marker<F> {
+        const ERROR_CODES: &'static ClaimedValues = &ClaimedValues::NONE;
+    }
+
     impl<F> StreamTypePart for Marker<F> {
         const STREAM_TYPES: &'static ClaimedValues = &ClaimedValues::NONE;
     }
