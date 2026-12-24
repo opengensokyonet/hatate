@@ -225,13 +225,16 @@ fn a_direction_is_over_once_its_reads_report_no_more() {
 }
 
 #[test]
-fn a_direction_is_over_at_a_reset_once_no_kept_byte_is_left() {
+fn a_direction_is_over_once_a_read_reports_its_reset() {
     let (client, server) = memory_layers();
     let mut sender = client.open_unidirectional();
-    let reader = server.accept_unidirectional().unwrap();
+    let mut reader = shared(server.accept_unidirectional().unwrap());
+    let copy = reader.clone();
     write(&mut sender, b"abc").unwrap();
     sender.reset(OTHER);
-    assert!(reader.reading_ended());
+    assert!(!copy.reading_ended());
+    assert!(matches!(read_now(&mut reader), Poll::Ready(Err(_))));
+    assert!(copy.reading_ended());
 
     let mut sender = client.open_unidirectional();
     let mut reader = server.accept_unidirectional().unwrap();
@@ -239,5 +242,7 @@ fn a_direction_is_over_at_a_reset_once_no_kept_byte_is_left() {
     sender.reset_stream_at(OTHER, VarInt::from_u32(2)).unwrap();
     assert!(!reader.reading_ended());
     assert_eq!(read_now(&mut reader), Poll::Ready(Ok(Some(2))));
+    assert!(!reader.reading_ended());
+    assert!(matches!(read_now(&mut reader), Poll::Ready(Err(_))));
     assert!(reader.reading_ended());
 }

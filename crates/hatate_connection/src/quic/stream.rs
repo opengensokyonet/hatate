@@ -57,14 +57,12 @@ pub trait AbortReading {
     fn abort_reading(&mut self, code: ErrorCode);
 
     /// Whether the reading of this direction is over, on every handle: a read
-    /// reported the end of the stream, or the reads fail, for instance because
-    /// the peer reset the stream, this endpoint gave the direction up or the
-    /// layer ended.
+    /// reported the end of the stream, or that the peer reset it, or this
+    /// endpoint gave the direction up, or the layer ended.
     ///
-    /// An end or a reset that arrived behind bytes that a read still gives
-    /// does not count yet, nor does an end that no read has reported, nor
-    /// [`stop_sending`](StopSending::stop_sending), after which the bytes
-    /// that arrived can still be read. Asking reads nothing and keeps no
+    /// An end or a reset that arrived does not count before a read reports it,
+    /// nor does [`stop_sending`](StopSending::stop_sending), after which the
+    /// bytes that arrived can still be read. Asking reads nothing and keeps no
     /// waker. Once it is over it stays so.
     fn reading_ended(&self) -> bool;
 }

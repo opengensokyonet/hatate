@@ -132,9 +132,11 @@ impl Pipe {
         self.wake_reader();
     }
 
-    /// Whether a read reported the end, or the next one fails.
+    /// Whether a read reported the end or the reset, or the reads fail for
+    /// another reason.
     fn reading_ended(&self) -> bool {
-        self.end_read || self.failure().is_some()
+        let reset = |failure: &MemoryReadError| matches!(failure, MemoryReadError::Reset { .. });
+        self.end_read || self.failure().is_some_and(|failure| !reset(&failure))
     }
 
     /// Whether the reader is at the end of a finished stream, which the
