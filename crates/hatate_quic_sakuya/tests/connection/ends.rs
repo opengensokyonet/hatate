@@ -1,0 +1,262 @@
+//! What each end of a stream does, and what the layer answers.
+use std::{future::poll_fn, num::NonZeroUsize, pin::Pin, task::Poll, time::Duration};
+
+use bytes::{Buf as _, Bytes};
+use hatate_connection::quic::{
+    AbortReading as _, Committed, CommittedEnd, FinishSending as _, LayerEnd, PeerResetCode as _,
+    PeerStopCode, QuicLayer, ReceiveError, RequirePrefix as _, ResetReceived as _,
+    ResetStream as _, ResetStreamAt as _, SendError, StopSending as _, StreamIdentity as _,
+    WtLayer,
+};
+use hatate_wire::error_code::{ErrorCode, ErrorCodeOf as _};
+use nitori_io::{
+    ReadChunkHostExt as _, ReadHostExt as _, SkipHostExt as _,
+    calls::{WriteAllError, WriteAllHostExt as _},
+};
+use nitori_sync::{IntoShared, SyncShare};
+use sakuya_connection::prelude::CloseConnection as _;
+use sakuya_stream_v1::connection::CloseReason;
+use sakuya_var_int::VarInt;
+
+use crate::{
+    endpoints::{locked, owned},
+    quic_layer, read_to_end, run,
+};
+
+const CODE: ErrorCode = ErrorCode::H3_REQUEST_CANCELLED;
+const ROOM: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
+
+/// Opens a stream from `from` to `to` that starts with `start`, of which the
+/// transport keeps the first `prefix` bytes in the resets it chooses.
+async fn open<F, T>(
+    from: &F,
+    to: &T,
+    prefix: Option<u32>,
+    start: &[u8],
+) -> (F::SendStream, T::ReceiveStream)
+where
+    F: WtLayer<SyncShare>,
+    T: WtLayer<SyncShare>,
+{
+    let mut sending = from.open_unidirectional().await.unwrap();
+    if let Some(end) = prefix {
+        sending.require_prefix(VarInt::from_u32(end)).unwrap();
+    }
+    sending
+        .write_all_unpin(start, ())
+        .await
+        .unwrap_or_else(|_| panic!("the stream takes its start"));
+    let receiving = to.accept_unidirectional().await.unwrap();
+    assert_eq!(sending.stream_id(), receiving.stream_id());
+    (sending, receiving)
+}
+
+/// Writes until the stream takes no more, and gives the failure.
+async fn write_until_failure<Y: QuicLayer>(stream: &mut Y::SendStream) -> SendError<Y> {
+    loop {
+        match stream.write_all_unpin(&[0; 1024][..], ()).await {
+            Ok(_) => tokio::task::yield_now().await,
+            Err(WriteAllError::Receiver { source, .. }) => return source,
+            Err(_) => panic!("a stream reports why it takes no more"),
+        }
+    }
+}
+
+fn reset_code<Y: QuicLayer>(error: &ReceiveError<Y>) -> Option<ErrorCode> {
+    Y::ReceiveStream::reset_code(error)
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+async fn committed(stream: &mut impl Committed) -> CommittedEnd {
+    poll_fn(|cx| stream.poll_committed(cx)).await.unwrap()
+}
+
+async fn check<C, S>(client: C, server: S)
+where
+    C: WtLayer<SyncShare>,
+    S: WtLayer<SyncShare>,
+    C::SendStream: PeerStopCode<SendError<C>>,
+{
+    // a reset is told to a task that waits for it without reading, and the
+    // reads come to it as well
+    let (mut sending, mut receiving) = open(&client, &server, None, b"unread").await;
+    let waiting = tokio::task::spawn_local(async move {
+        let error = poll_fn(|cx| receiving.poll_reset_received(cx)).await;
+        (error, receiving)
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+    sending.reset(CODE);
+    let (error, mut receiving) = waiting.await.unwrap();
+    assert_eq!(reset_code::<S>(&error), Some(CODE));
+    assert_eq!(error.error_code(), None);
+    assert!(!receiving.reading_ended());
+    while let Ok(read) = receiving.read_chunk_unpin(ROOM).await {
+        assert!(read.is_some(), "a reset is no normal end");
+    }
+    assert!(receiving.reading_ended());
+    // a request for nothing reports the failure too
+    let mut nothing: &mut [u8] = &mut [];
+    let Err(error) = receiving.read_unpin(&mut nothing).await else {
+        panic!("an empty read reports the failure");
+    };
+    assert_eq!(reset_code::<S>(&error), Some(CODE));
+    let error = receiving.skip_unpin(0_usize).await.unwrap_err();
+    assert_eq!(reset_code::<S>(&error), Some(CODE));
+
+    // skipping, and the end of a stream that is never shared
+    let (mut sending, mut receiving) = open(&client, &server, None, b"skipped").await;
+    assert_eq!(receiving.skip_unpin(0_usize).await.unwrap(), Some(0));
+    assert_eq!(receiving.skip_unpin(4_usize).await.unwrap(), Some(4));
+    sending.finish().unwrap();
+    sending.require_prefix(VarInt::from_u32(1)).unwrap_err();
+    let (bytes, end) = read_to_end(receiving).await;
+    assert_eq!(bytes, b"ped");
+    assert!(end.is_ok());
+
+    // the peer's request to stop
+    let (mut sending, mut receiving) = open(&client, &server, None, b"stopped").await;
+    receiving.stop_sending(CODE);
+    assert!(!receiving.reading_ended());
+    let error = write_until_failure::<C>(&mut sending).await;
+    assert_eq!(C::SendStream::stop_code(&error), Some(CODE));
+    let error = sending.finish().unwrap_err();
+    assert_eq!(C::SendStream::stop_code(&error), Some(CODE));
+
+    // giving up reading, while another handle waits for more
+    let (mut sending, receiving) = open(&client, &server, None, b"read").await;
+    let mut waiting = receiving.into_shared();
+    let mut other = waiting.clone();
+    assert!(waiting.read_chunk_unpin(ROOM).await.unwrap().is_some());
+    let waiting = tokio::task::spawn_local(async move {
+        let read = waiting.read_chunk_unpin(ROOM).await;
+        (read.map(|_| ()), waiting)
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+    other.abort_reading(CODE);
+    let (failed, waiting) = waiting.await.unwrap();
+    let Err(error) = failed else {
+        panic!("a read fails once reading was given up");
+    };
+    assert_eq!(reset_code::<S>(&error), None);
+    assert!(waiting.reading_ended() && other.reading_ended());
+    let error = write_until_failure::<C>(&mut sending).await;
+    assert_eq!(C::SendStream::stop_code(&error), Some(CODE));
+
+    // a reset that answers a request to stop keeps the required prefix
+    let (mut sending, mut receiving) = open(&client, &server, Some(4), b"head").await;
+    receiving.stop_sending(CODE);
+    write_until_failure::<C>(&mut sending).await;
+    let (bytes, end) = read_to_end(receiving).await;
+    assert!(bytes.starts_with(b"head"), "{bytes:?}");
+    assert_eq!(reset_code::<S>(&end.unwrap_err()), Some(CODE));
+    // the bytes may have come before the reset: this tells that it kept them
+    let kept = CommittedEnd::Reset {
+        code: CODE,
+        reliable_size: VarInt::from_u32(4),
+    };
+    assert_eq!(committed(&mut sending.into_shared()).await, kept);
+
+    // a reliable reset keeps nothing that was not written
+    let (mut sending, receiving) = open(&client, &server, None, b"short").await;
+    let past = VarInt::from_u32(6);
+    sending.reset_stream_at(CODE, past).unwrap_err();
+    // and refusing it leaves the stream as it was
+    sending
+        .write_all_unpin(&b"er"[..], ())
+        .await
+        .unwrap_or_else(|_| panic!("the stream goes on"));
+
+    // every handle is told the acknowledged end, whichever ended the stream
+    let mut sending = sending.into_shared();
+    let mut waiting = sending.clone();
+    let waiting = tokio::task::spawn_local(async move { committed(&mut waiting).await });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+    sending.finish().unwrap();
+    let end = waiting.await.unwrap();
+    assert_eq!(end, CommittedEnd::Fin);
+    let (bytes, end) = read_to_end(receiving).await;
+    assert_eq!(bytes, b"shorter");
+    assert!(end.is_ok());
+    let (reset, _receiving) = open(&client, &server, None, b"reliable, rest").await;
+    let mut reset = reset.into_shared();
+    let mut other = reset.clone();
+    reset.reset_stream_at(CODE, VarInt::from_u32(8)).unwrap();
+    let kept = CommittedEnd::Reset {
+        code: CODE,
+        reliable_size: VarInt::from_u32(8),
+    };
+    assert_eq!(committed(&mut reset).await, kept);
+
+    // datagrams come in the order they were sent, and a wait that is dropped
+    // when it could have taken one leaves it to the next
+    let mut dropped = Box::pin(server.receive_datagram());
+    assert!(poll_once(dropped.as_mut()).await.is_pending());
+    client.send_datagram(Bytes::from_static(b"one")).unwrap();
+    client.send_datagram(Bytes::from_static(b"two")).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(dropped);
+    for sent in [b"one", b"two"] {
+        let mut datagram = server.receive_datagram().await.unwrap();
+        assert_eq!(&*datagram.copy_to_bytes(datagram.remaining()), sent);
+    }
+    // the wait of another task is woken for it
+    let mut dropped = Box::pin(server.receive_datagram());
+    assert!(poll_once(dropped.as_mut()).await.is_pending());
+    let other_task = tokio::task::spawn_local({
+        let server = server.clone();
+        async move {
+            let mut datagram = server.receive_datagram().await.unwrap();
+            datagram.copy_to_bytes(datagram.remaining())
+        }
+    });
+    tokio::task::yield_now().await;
+    client.send_datagram(Bytes::from_static(b"three")).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(dropped);
+    assert_eq!(&*other_task.await.unwrap(), b"three");
+
+    // what the peer takes, and the end of the layer
+    let (_unread_end, mut unread) = open(&client, &server, None, b"unread").await;
+    assert!(!unread.reading_ended());
+    let limits = client.datagram_frame_limits().unwrap().unwrap();
+    assert!(limits.peer >= limits.guaranteed && limits.guaranteed > 0);
+    assert!(client.peer_advertises_reset_stream_at().unwrap());
+    client.close(ErrorCode::H3_NO_ERROR);
+    assert_eq!(server.ended().await, LayerEnd::ConnectionClosed);
+    assert_eq!(client.ended().await, LayerEnd::ConnectionClosed);
+    // what one handle was told stays, for the others too
+    assert_eq!(committed(&mut sending).await, CommittedEnd::Fin);
+    assert_eq!(committed(&mut other).await, kept);
+    assert!(unread.reading_ended());
+    unread.skip_unpin(0_usize).await.unwrap_err();
+    server.datagram_frame_limits().unwrap_err();
+    server.peer_advertises_reset_stream_at().unwrap_err();
+    assert!(server.open_unidirectional().await.is_err());
+    assert!(server.receive_datagram().await.is_err());
+}
+
+#[test]
+fn the_ends_of_a_stream() {
+    run(true, async {
+        let owned::Connected { client, server, .. } = &owned::in_memory().await;
+        check(quic_layer(&client.layer), quic_layer(&server.layer)).await;
+        let reason = server.connection.closed().await;
+        assert!(matches!(reason, CloseReason::Peer(_)), "{reason:?}");
+    });
+}
+
+#[test]
+fn the_ends_of_a_stream_with_a_lock_of_its_own() {
+    run(true, async {
+        let locked::Connected { client, server, .. } = &locked::in_memory().await;
+        check(quic_layer(&client.layer), quic_layer(&server.layer)).await;
+        let reason = server.connection.closed().await;
+        assert!(matches!(reason, CloseReason::Peer(_)), "{reason:?}");
+    });
+}

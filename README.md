@@ -40,7 +40,7 @@ hatate implements the following RFCs and Internet-Drafts in its own code. Specif
 
 Install [rustup](https://rustup.rs/) and Python 3. The repository pins `nightly-2026-12-22` with rustfmt, Clippy and the `x86_64-unknown-none` target in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Nightly language features are required: `impl_trait_in_assoc_type` in most packages, and also `associated_type_defaults` in `hatate_connection`. Packages remain unpublished (`publish = false`). The `no_std` packages are checked on `x86_64-unknown-none`.
 
-SNAFU is pinned to commit `03cb8d2e52a3b0b33a39cc3d4ce8a7075fa4ab58` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The nitori, iku and sakuya packages are also Git dependencies pinned to commits. Cargo fetches these sources automatically; no sibling checkout is needed.
+SNAFU is pinned to commit `03cb8d2e52a3b0b33a39cc3d4ce8a7075fa4ab58` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The nitori, iku and sakuya packages, and kasen for the tests of `hatate_quic_sakuya`, are also Git dependencies pinned to commits. Cargo fetches these sources automatically; no sibling checkout is needed. The tests of `hatate_quic_sakuya` also use `nitori_crypto_aws_lc`, which builds aws-lc-rs from C sources and needs a C compiler and CMake, and on Windows x86-64 also NASM, or `AWS_LC_SYS_PREBUILT_NASM=1` in the environment to use the object files that come with aws-lc-sys.
 
 From the repository root:
 
@@ -50,7 +50,7 @@ scripts/check.sh
 
 It checks that the Git dependencies are locked at the sources `Cargo.toml` declares, formatting, Clippy on the workspace with default and all features, the tests of the workspace with default and all features, its doctests, the documentation with warnings denied, and, for every package whose `lib.rs` declares `no_std`, a build and Clippy without default features on `x86_64-unknown-none`. It runs every item even after a failure and exits 1 at the end if any failed. Cargo reads the usual environment variables, for example `CARGO_NET_OFFLINE=true`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `CARGO_TARGET_DIR`.
 
-For local development, an ignored `.cargo/config.toml` may patch the Git dependencies to local checkouts under `[patch."https://github.com/opengensokyonet/snafu"]` and the corresponding sections for nitori, iku and sakuya. Keep that configuration and the resulting path-source lockfile changes out of commits; the committed lockfile records the public Git sources.
+For local development, an ignored `.cargo/config.toml` may patch the Git dependencies to local checkouts under `[patch."https://github.com/opengensokyonet/snafu"]` and the corresponding sections for nitori, iku, sakuya and kasen. Keep that configuration and the resulting path-source lockfile changes out of commits; the committed lockfile records the public Git sources.
 
 ## Fuzzing
 

@@ -1,0 +1,221 @@
+// The connections of one composition, included by the modules of
+// `endpoints.rs` after their `Choices`.
+sakuya_test_support::handshake_types!(Choices, server KasenServerConfiguration, client KasenClientConfiguration);
+
+type ServerChoices = ServerConnectionChoices<Host, Choices, AeadNewTokenIssuer<AwsLcBackend>>;
+type ClientChoices = ClientConnectionChoices<Host, Choices, ClientTokens, ContinueOnRetry>;
+type Parts = List![v1::Part, datagram::Part, reset_stream_at::Part];
+type EndpointParts = List![
+    v1::Part,
+    PassThroughPart<datagram::Part>,
+    PassThroughPart<reset_stream_at::Part>
+];
+
+pub struct ServerComposition;
+pub struct ClientComposition;
+sakuya_connection::composition!(impl Send for ServerComposition: server ServerChoices, [v1::Part, datagram::Part, reset_stream_at::Part]);
+sakuya_connection::composition!(impl Send for ClientComposition: client ClientChoices, [v1::Part, datagram::Part, reset_stream_at::Part]);
+
+type ServerTokens = AeadAddressTokens<AwsLcBackend>;
+type ClientTokens = BoundedAddressTokenStore<ServerTarget, LockingEndpointSynchronization>;
+type Server = AcceptingServer<ServerComposition, EndpointParts, ServerTokens>;
+type Client = ConnectingClient<ClientComposition, EndpointParts, ClientTokens, ContinueOnRetry>;
+
+/// The configurations of the three parts, for the connections of `$choices`.
+/// Both extensions are announced.
+macro_rules! part_configs {
+    ($choices:ty) => {{
+        let mut parameters = TransportParameters::<Vec<u8>>::new();
+        parameters.set(MaxIdleTimeout::new(VarInt::from_u32(30_000)));
+        parameters.set(InitialMaxData::new(VarInt::from_u32(1 << 20)));
+        let stream = VarInt::from_u32(1 << 18);
+        parameters.set(InitialMaxStreamDataBidiLocal::new(stream));
+        parameters.set(InitialMaxStreamDataBidiRemote::new(stream));
+        parameters.set(InitialMaxStreamDataUni::new(stream));
+        parameters.set(InitialMaxStreamsBidi::new(StreamCount::new(8).unwrap()));
+        parameters.set(InitialMaxStreamsUni::new(StreamCount::new(16).unwrap()));
+        list![
+            sakuya_endpoint_v1::v1::ConnectionConfig::<$choices, Parts> {
+                transport_parameters: parameters.known,
+                ..Default::default()
+            },
+            DatagramConnectionArgs {
+                transport_parameters: list![Some(sakuya_wire_datagram::MaxDatagramFrameSize::new(
+                    VarInt::from(datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE)
+                ))],
+                queues: Default::default(),
+                resumed_parameters_policy: v1::parameters::UseConfiguredParameters,
+            },
+            ResetStreamAtConnectionArgs {
+                transport_parameters: list![Some(sakuya_wire_reset_stream_at::ResetStreamAt)],
+                resumed_parameters_policy: v1::parameters::UseConfiguredParameters,
+            }
+        ]
+    }};
+}
+
+type Shared<C> = Arc<Mutex<ConnectionDriver<C>>>;
+
+/// The handle of the established layer of a connection.
+pub type Established<C> = EstablishedLayerHandle<Shared<C>>;
+
+/// One side of an established connection.
+pub struct Side<C>
+where
+    Shared<C>: sakuya_connection::shared::SharedConnection<Composition = C>,
+    C: sakuya_connection::connection_driver::ConnectionComposition,
+{
+    pub connection: ConnectionHandle<Shared<C>>,
+    pub layer: Established<C>,
+}
+
+/// Both sides of an established connection, and their endpoints.
+pub struct Connected {
+    pub client: Side<ClientComposition>,
+    pub server: Side<ServerComposition>,
+    _endpoints: [Endpoint<Host>; 2],
+}
+
+/// Connects a client to a server, each driven by tasks of its own.
+///
+/// `listen` binds the server and gives its address, `link` binds the client
+/// and takes a link to that address; each runs the driver of its binding.
+pub async fn connect(
+    listen: impl FnOnce(&Endpoint<Host>) -> SocketAddr,
+    link: impl AsyncFnOnce(&Endpoint<Host>, SocketAddr) -> OutgoingLink<Host>,
+) -> Connected {
+    let quotas = ServerQuotas::default();
+    let queues = queued::<Host>(quotas.version_negotiation_queue_capacity);
+    let server_endpoint =
+        Endpoint::new(endpoint_config(), RoutingConfig::default(), queues.receiver).unwrap();
+    let tokens = ServerTokens::new(
+        AwsLcBackend,
+        AddressTokenKey::generate(&AwsLcBackend).unwrap(),
+        AddressTokenLifetimes::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let InitialService {
+        server: mut initials,
+        replies,
+    } = initial_server(
+        queues.initials,
+        Admission::new(tokens, quotas.used_new_tokens_capacity),
+        LoadStatelessRetryPolicy::new(CapacityFraction::new(1, 2.try_into().unwrap()).unwrap()),
+        quotas.retry_send_set_capacity,
+    );
+    spawn_local(async move { replies.run().await });
+    let (admitted, mut incoming) = mpsc::unbounded_channel();
+    spawn_local(async move {
+        let load = || ServerLoad {
+            waiting: 0,
+            capacity: quotas.incoming_queue_capacity,
+        };
+        while let Some(attempt) = initials.next(load).await {
+            // After the test took its connection nobody waits for another.
+            let _ = admitted.send(attempt.expect("the attempt is admitted"));
+        }
+    });
+    let address = listen(&server_endpoint);
+
+    // This endpoint never accepts connections.
+    let unmatched = queued::<Host>(quotas.version_negotiation_queue_capacity).receiver;
+    let client_endpoint =
+        Endpoint::new(endpoint_config(), RoutingConfig::default(), unmatched).unwrap();
+    let clock = tls::tls_clock();
+    let target = ServerTarget::from_host_name("example.com").unwrap();
+    let config = ClientConfig::new(
+        ClientCryptoReceiveCapacities {
+            initial: 16 * 1024 + 4,
+            handshake: 64 * 1024 + 4,
+            one_rtt: 16 * 1024 + 4,
+        },
+        thresholds(),
+        part_configs!(ClientChoices),
+        ClientTokens::new(),
+        ContinueOnRetry,
+    )
+    .unwrap();
+    let outgoing = link(&client_endpoint, address)
+        .await
+        .configure::<Client>(config, target);
+    let SharedStart { connection, driver } = driving::share(
+        outgoing.start().unwrap(),
+        tls::client_configuration(&clock, 1),
+        |driver| Arc::new(Mutex::new(driver)),
+    );
+    spawn_local(driver);
+    let client = ConnectionHandle::new(connection);
+
+    let config = ServerConnectionConfig::<ServerChoices, EndpointParts>::new(
+        ServerCryptoReceiveCapacities {
+            initial: 16 * 1024 + 4,
+            handshake: 4096,
+        },
+        thresholds(),
+        part_configs!(ServerChoices),
+    )
+    .unwrap();
+    let attempt = within("an incoming connection", incoming.recv())
+        .await
+        .unwrap();
+    let input = within("the first Initial", attempt.initial_arrived())
+        .await
+        .unwrap();
+    let SharedStart { connection, driver } = driving::share(
+        input.start::<Server>(config).unwrap(),
+        tls::server_configuration(&clock),
+        |driver| Arc::new(Mutex::new(driver)),
+    );
+    spawn_local(driver);
+    let server = ConnectionHandle::new(connection);
+
+    Connected {
+        client: Side {
+            layer: within("the client is established", client.established())
+                .await
+                .unwrap(),
+            connection: client,
+        },
+        server: Side {
+            layer: within("the server is established", server.established())
+                .await
+                .unwrap(),
+            connection: server,
+        },
+        _endpoints: [client_endpoint, server_endpoint],
+    }
+}
+
+/// The connections of a test on a network in memory, whose datagrams take
+/// 10 ms each way.
+pub async fn in_memory() -> Connected {
+    let address = SocketAddr::from(([10, 0, 0, 1], 443));
+    let network = MemoryNetwork::new(
+        TokioClock,
+        1,
+        address,
+        Impairments::both(DirectionImpairments {
+            delay: Duration::from_millis(10),
+            ..Default::default()
+        }),
+    );
+    connect(
+        |server| {
+            let (_, driver) = server
+                .add_accepting_binding(network.bind(address), BindingDeclarations::default())
+                .unwrap();
+            spawn_local(driver);
+            address
+        },
+        async |client, server| {
+            let local = SocketAddr::from(([10, 0, 0, 2], 50_000));
+            let (binding, driver) = client
+                .add_connect_only_binding(network.bind(local), BindingDeclarations::default())
+                .unwrap();
+            spawn_local(driver);
+            binding.connect_link(server).await.unwrap()
+        },
+    )
+    .await
+}

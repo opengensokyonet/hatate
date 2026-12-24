@@ -21,3 +21,28 @@ sakuya_stream_v1.workspace = true
 sakuya_var_int.workspace = true
 sakuya_wire_v1.workspace = true
 snafu.workspace = true
+
+[dev-dependencies]
+hatate_connection_datagram.workspace = true
+hatate_connection_extended_connect.workspace = true
+hatate_connection_web_transport.workspace = true
+hatate_wire_web_transport.workspace = true
+iku_pseudo_headers_extended_connect.workspace = true
+iku_semantics.workspace = true
+iku_uri.workspace = true
+kasen_handshake = { workspace = true, features = ["std"] }
+nitori_clock_tokio.workspace = true
+nitori_crypto.workspace = true
+nitori_crypto_aws_lc.workspace = true
+nitori_hetero.workspace = true
+sakuya_connection_defaults = { workspace = true, features = ["datagram", "reset_stream_at"] }
+sakuya_datagram_routing_v1.workspace = true
+sakuya_endpoint_v1.workspace = true
+sakuya_recovery_v1.workspace = true
+sakuya_sync_std.workspace = true
+sakuya_test_support = { workspace = true, features = ["driving"] }
+sakuya_udp_tokio.workspace = true
+sakuya_wire.workspace = true
+sakuya_wire_datagram.workspace = true
+sakuya_wire_reset_stream_at.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
