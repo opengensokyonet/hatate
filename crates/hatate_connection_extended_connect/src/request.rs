@@ -51,6 +51,7 @@ where
             Sum2::V1(request) => RequestInfo::extended_connect(
                 &request.scheme.value,
                 request.authority.as_ref().map(|authority| &authority.value),
+                &request.path.value,
             ),
             Sum2::Next(rest) => match *rest {},
         }

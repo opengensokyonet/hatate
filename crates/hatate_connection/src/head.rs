@@ -47,9 +47,11 @@ use iku_semantics::target::{DoubleSlashPathError, MissingAuthorityError};
 use iku_uri::{AuthorityError, PathAndQueryError, SchemeError};
 use snafu::{ResultExt, Snafu};
 
+pub(crate) use request::{
+    AuthorityNeed, check_extended_headers, check_request_headers, is_options_without_path,
+};
 #[cfg(test)]
 pub(crate) use request::{ReceivedRequestHead, decode_request_head, encode_request_head};
-pub(crate) use request::{check_extended_headers, check_request_headers, is_options_without_path};
 #[cfg(test)]
 pub(crate) use response::{decode_response_head, encode_response_head};
 pub(crate) use section::{Built, Message, ReceivedSection, read_received_section};

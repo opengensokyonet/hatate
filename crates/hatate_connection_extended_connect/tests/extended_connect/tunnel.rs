@@ -481,6 +481,15 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
             ],
             |error| matches!(error, MalformedMessageError::AuthorityHostMismatch),
         ),
+        (
+            &[
+                (b":method", b"CONNECT"),
+                (b":protocol", b"websocket"),
+                (b":scheme", b"foo"),
+                (b":path", b"//chat"),
+            ],
+            |error| matches!(error, MalformedMessageError::DoubleSlashPath { .. }),
+        ),
     ];
 
     let (peer, server) = memory_layers();
@@ -598,5 +607,62 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
             })
         ),
         "{err:?}"
+    );
+}
+
+#[test]
+fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_authority() {
+    let request = |authority: Option<&'static [u8]>| Headers {
+        pseudo: PseudoHeaders::Request(Sum2::V1(
+            iku_pseudo_headers_extended_connect::ExtendedConnect {
+                method_indexing: FieldIndexing::Allow,
+                protocol: allow(Protocol::from_static("websocket").unwrap()),
+                scheme: allow(Scheme::from_static("foo").unwrap()),
+                authority: authority.map(|text| allow(iku_uri::Authority::new(text).unwrap())),
+                path: allow(PathAndQuery::from_static("//chat").unwrap()),
+            },
+        )),
+        fields: FieldSection::new(),
+    };
+    let (client, server) = memory_layers();
+    let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut server, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let drivers = &mut [&mut client, &mut server];
+    drive(
+        drivers,
+        poll_fn(|_| {
+            if ch.peer_settings_received() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    );
+    let mut opened = drive(drivers, ch.open_request()).unwrap();
+    let refused = drive(drivers, opened.send.write_headers(request(None)));
+    assert!(
+        matches!(
+            refused,
+            Err(WriteRequestStreamError::Malformed {
+                source: MalformedMessageError::DoubleSlashPath { .. }
+            })
+        ),
+        "{refused:?}"
+    );
+    // The refused head wrote nothing, so the writer is still usable.
+    drive(
+        drivers,
+        opened.send.write_headers(request(Some(b"example.com"))),
+    )
+    .unwrap();
+    let mut accepted = drive(drivers, sh.accept_request()).unwrap();
+    let frame = drive(
+        drivers,
+        accepted.receive.next_frame::<RequestStreamFrame<_>>(),
+    )
+    .unwrap();
+    assert!(
+        matches!(frame, Some(RequestStreamFrame::Headers(_))),
+        "expected headers"
     );
 }

@@ -118,8 +118,9 @@ pub type DataPayloadSink<'s, 'a, S> =
 ///   holds: a Host field that is not valid, or that differs from
 ///   `:authority`; no `:authority` and no Host field in a request with the
 ///   scheme `http` or `https`; an empty Host field without `:authority`,
-///   whatever the scheme; an authority without a port in a CONNECT
-///   request ([RFC 9114 §4.3.1], [RFC 9114 §4.4]); a Content-Length field
+///   whatever the scheme; a `:path` that starts with `//` in a request
+///   without an authority ([RFC 3986 §3.3]); an authority without a port in
+///   a CONNECT request ([RFC 9114 §4.3.1], [RFC 9114 §4.4]); a Content-Length field
 ///   that is not valid, in a request or a response ([RFC 9110 §8.6]); the
 ///   trailers do not have it checked, as the reader does not
 ///   ([`WriteRequestStreamError::Malformed`]).
@@ -185,6 +186,7 @@ pub type DataPayloadSink<'s, 'a, S> =
 /// with [`WriteRequestStreamError::Interrupted`]. It resets the stream when it
 /// is dropped.
 ///
+/// [RFC 3986 §3.3]: https://www.rfc-editor.org/rfc/rfc3986.html#section-3.3
 /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
 /// [RFC 9110 §8.6]: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1

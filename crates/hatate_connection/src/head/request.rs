@@ -4,14 +4,16 @@ use crate::{
     RequestPseudoHeaders,
     headers::{authority_of, copy_request, fallback},
 };
+use bytes::Buf as _;
 use iku_pseudo_headers::{IntoRequestControlError, RequestPseudoHeadersError};
 use iku_semantics::{
     field::{FieldSection, WithIndexing},
     host::HostField,
     method::Method,
-    target::MissingAuthorityError,
+    target::{DoubleSlashPathError, MissingAuthorityError},
 };
-use iku_uri::Authority;
+use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_bytes::AsBuf;
 use snafu::ResultExt;
 
 impl From<RequestPseudoHeadersError> for MalformedMessageError {
@@ -44,14 +46,48 @@ impl From<IntoRequestControlError> for MalformedMessageError {
     }
 }
 
+/// What in a request needs an authority, from `:authority` or a Host field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthorityNeed {
+    /// Nothing does, or the form of the request already has one.
+    None,
+    /// `http` and `https` have a mandatory authority (RFC 9114 §4.3.1).
+    Scheme,
+    /// The path starts with `//`, which would be taken for the start of an
+    /// authority (RFC 3986 §3.3).
+    Path,
+}
+
+impl AuthorityNeed {
+    pub(crate) fn of_scheme(scheme: &Scheme<impl AsBuf>) -> Self {
+        if scheme.is_http_or_https() {
+            Self::Scheme
+        } else {
+            Self::None
+        }
+    }
+
+    pub(crate) fn of_target(scheme: &Scheme<impl AsBuf>, path: &PathAndQuery<impl AsBuf>) -> Self {
+        match Self::of_scheme(scheme) {
+            Self::None if starts_with_two_slashes(path) => Self::Path,
+            need => need,
+        }
+    }
+}
+
+fn starts_with_two_slashes(path: &PathAndQuery<impl AsBuf>) -> bool {
+    let mut bytes = path.as_buf();
+    bytes.remaining() >= 2 && bytes.get_u8() == b'/' && bytes.get_u8() == b'/'
+}
+
 /// Compare both sources when present. Only a missing pseudo-header can
 /// inherit a Host line's value and policy. Without an authority in either,
-/// the scheme must not need one, and there must be no Host line at all
-/// (RFC 9114 §4.3.1).
-pub(super) fn check_host<D: nitori_bytes::AsBuf>(
+/// neither the scheme nor the path may need one, and there must be no Host
+/// line at all (RFC 9114 §4.3.1, RFC 3986 §3.3).
+pub(super) fn check_host<D: AsBuf>(
     explicit: Option<&Authority<D>>,
     host: Option<WithIndexing<HostField<D>>>,
-    needs_authority: bool,
+    need: AuthorityNeed,
 ) -> Result<Option<WithIndexing<Authority<D>>>, MalformedMessageError> {
     if let Some(a) = explicit {
         if let Some(h) = host
@@ -62,13 +98,18 @@ pub(super) fn check_host<D: nitori_bytes::AsBuf>(
         return Ok(None);
     }
     let has_host = host.is_some();
-    match fallback(host) {
-        Some(authority) => Ok(Some(authority)),
-        None if needs_authority => Err(MalformedMessageError::SchemeWithoutAuthority {
+    if let Some(authority) = fallback(host) {
+        return Ok(Some(authority));
+    }
+    match need {
+        AuthorityNeed::Scheme => Err(MalformedMessageError::SchemeWithoutAuthority {
             source: MissingAuthorityError,
         }),
-        None if has_host => Err(MalformedMessageError::EmptyHost),
-        None => Ok(None),
+        AuthorityNeed::Path => Err(MalformedMessageError::DoubleSlashPath {
+            source: DoubleSlashPathError,
+        }),
+        AuthorityNeed::None if has_host => Err(MalformedMessageError::EmptyHost),
+        AuthorityNeed::None => Ok(None),
     }
 }
 
@@ -100,16 +141,14 @@ pub(crate) fn check_request_headers(
         return Err(MalformedMessageError::EmptyPath);
     }
     let host = HostField::from_indexed_fields(fields).context(InvalidHostSnafu)?;
-    let needs_authority = match pseudo {
-        RequestPseudoHeaders::Standard { scheme, .. }
-        | RequestPseudoHeaders::Asterisk { scheme, .. } => scheme.value.is_http_or_https(),
-        RequestPseudoHeaders::Connect { .. } => true,
+    let need = match pseudo {
+        RequestPseudoHeaders::Standard { scheme, path, .. } => {
+            AuthorityNeed::of_target(&scheme.value, &path.value)
+        }
+        RequestPseudoHeaders::Asterisk { scheme, .. } => AuthorityNeed::of_scheme(&scheme.value),
+        RequestPseudoHeaders::Connect { .. } => AuthorityNeed::None,
     };
-    let fallback = check_host(
-        authority_of(pseudo).map(|a| &a.value),
-        host,
-        needs_authority,
-    )?;
+    let fallback = check_host(authority_of(pseudo).map(|a| &a.value), host, need)?;
     copy_request(pseudo).into_control(fallback)?;
     Ok(())
 }
@@ -135,7 +174,7 @@ pub(crate) fn check_extended_headers(
     check_host(
         authority.as_ref().map(|a| &a.value),
         host,
-        scheme.value.is_http_or_https(),
+        AuthorityNeed::of_target(&scheme.value, &path.value),
     )?;
     Ok(())
 }

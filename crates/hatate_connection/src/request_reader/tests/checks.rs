@@ -432,3 +432,44 @@ fn a_peer_setting_does_not_enable_extended_connect_for_a_base_server() {
     assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
     assert_eq!(rig.closed_with(), None);
 }
+
+/// Without an authority a path that starts with `//` would be taken for one
+/// (RFC 3986 §3.3).
+#[test]
+fn a_path_that_starts_with_two_slashes_is_malformed_without_an_authority() {
+    let request = |more: &[(&str, &str)], path| {
+        let head = [(":method", "GET"), (":scheme", "coap"), (":path", path)];
+        headers_frame(&section(&[&head[..], more].concat()))
+    };
+    for path in ["//", "//a", "//a?b"] {
+        let (rig, error, raw) = error_of(Role::Server, &request(&[], path));
+        assert!(
+            matches!(
+                error,
+                ReadRequestStreamError::Malformed {
+                    source: MalformedMessageError::DoubleSlashPath { .. }
+                }
+            ),
+            "{path} {error:?}"
+        );
+        assert_eq!(raw.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+        assert_eq!(rig.closed_with(), None);
+    }
+    // An authority, in either place, or a single slash makes it a target.
+    let accepted = [
+        request(&[(":authority", "example.com")], "//a"),
+        request(&[("host", "example.com")], "//a"),
+        request(&[], "/a//b"),
+        request(&[], "/?//"),
+        request(&[], ""),
+    ];
+    for bytes in accepted {
+        let mut rig = Rig::new();
+        let (mut reader, _raw) = rig.reader_on(Server, &bytes);
+        let seen = rig.run(read_frame(&mut reader));
+        let Ok(Seen::Headers(headers)) = seen else {
+            panic!("expected a request, got {seen:?}");
+        };
+        crate::RequestHead::try_from(headers).unwrap();
+    }
+}

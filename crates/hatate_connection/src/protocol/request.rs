@@ -1,7 +1,7 @@
 //! Typed boundary between the selected request forms and the HTTP/3 stream.
 use crate::{
     Http, RequestPseudoHeaders, ResponsePseudoHeaders, error::MalformedMessageError,
-    request_record::MethodClass,
+    head::AuthorityNeed, request_record::MethodClass,
 };
 use bytes::{Buf, Bytes};
 use iku_pseudo_headers::{
@@ -39,7 +39,7 @@ pub type AuthorityData<S> = <S as StorageFor<AuthorityField>>::Data;
 pub struct RequestInfo<S: Storage> {
     pub(crate) class: MethodClass,
     pub(crate) explicit: Option<Authority<AuthorityData<S>>>,
-    pub(crate) needs_authority: bool,
+    pub(crate) need: AuthorityNeed,
     /// An OPTIONS request with an empty `:path`, which should have been `*`.
     pub(crate) options_without_path: bool,
     pub(crate) extended: bool,
@@ -48,30 +48,32 @@ impl<S: Storage> RequestInfo<S> {
     /// Inspect a base request before moving it to the builder.
     pub fn http(request: &iku_pseudo_headers::RequestPseudoHeaders<S>) -> Self {
         use iku_pseudo_headers::RequestPseudoHeaders::*;
-        let (class, explicit, needs_authority) = match request {
+        let (class, explicit, need) = match request {
             Standard {
                 method,
                 scheme,
                 authority,
-                ..
+                path,
             } => (
                 MethodClass::of(&method.value),
                 authority.as_ref(),
-                scheme.value.is_http_or_https(),
+                AuthorityNeed::of_target(&scheme.value, &path.value),
             ),
             Asterisk {
                 scheme, authority, ..
             } => (
                 MethodClass::Other,
                 authority.as_ref(),
-                scheme.value.is_http_or_https(),
+                AuthorityNeed::of_scheme(&scheme.value),
             ),
-            Connect { authority, .. } => (MethodClass::Connect, Some(authority), false),
+            Connect { authority, .. } => {
+                (MethodClass::Connect, Some(authority), AuthorityNeed::None)
+            }
         };
         Self {
             class,
             explicit: explicit.map(|a| a.value.clone()),
-            needs_authority,
+            need,
             options_without_path: crate::head::is_options_without_path(request),
             extended: false,
         }
@@ -81,6 +83,7 @@ impl<S: Storage> RequestInfo<S> {
     pub fn extended_connect(
         scheme: &Scheme<<S as StorageFor<SchemeField>>::Data>,
         authority: Option<&Authority<AuthorityData<S>>>,
+        path: &PathAndQuery<<S as StorageFor<PathField>>::Data>,
     ) -> Self {
         Self {
             class: MethodClass::ExtendedConnect {
@@ -89,7 +92,7 @@ impl<S: Storage> RequestInfo<S> {
                 content: None,
             },
             explicit: authority.cloned(),
-            needs_authority: scheme.is_http_or_https(),
+            need: AuthorityNeed::of_target(scheme, path),
             options_without_path: false,
             extended: true,
         }

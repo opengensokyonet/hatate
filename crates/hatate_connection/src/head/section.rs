@@ -4,7 +4,8 @@
 
 use super::{
     DecodeHeadError, Decoded, InvalidContentLengthSnafu, InvalidHostSnafu, MalformedMessageError,
-    PrefixSnafu, request::check_host,
+    PrefixSnafu,
+    request::{AuthorityNeed, check_host},
 };
 use crate::{
     BuildHeaders, ConnectionChoices, DecoderOrigins, DecoderOriginsOf, FrameHeader, HeadersKind,
@@ -86,7 +87,7 @@ enum State<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>, O,
 struct Ordinary<B: BuildHeaders> {
     message: Message,
     explicit: Option<Authority<AuthorityData<B::Storage>>>,
-    needs_authority: bool,
+    need: AuthorityNeed,
     host: Option<WithIndexing<HostField<AuthorityData<B::Storage>>>>,
     lengths: Vec<FieldValue>,
     builder: Result<B, B::Error>,
@@ -111,7 +112,7 @@ where
                 start,
             } => (collector, lines, start),
         };
-        let (message, pseudo, explicit, needs_authority) = match kind {
+        let (message, pseudo, explicit, need) = match kind {
             HeadersKind::Request => {
                 let request = P::request(fields)?;
                 let info = P::inspect(&request);
@@ -125,7 +126,7 @@ where
                     Message::Request(info.class),
                     PseudoHeaders::Request(request),
                     info.explicit,
-                    info.needs_authority,
+                    info.need,
                 )
             }
             HeadersKind::Response => {
@@ -140,15 +141,20 @@ where
                     },
                     PseudoHeaders::Response(status),
                     None,
-                    false,
+                    AuthorityNeed::None,
                 )
             }
-            HeadersKind::Trailers => (Message::Trailers, PseudoHeaders::Trailers, None, false),
+            HeadersKind::Trailers => (
+                Message::Trailers,
+                PseudoHeaders::Trailers,
+                None,
+                AuthorityNeed::None,
+            ),
         };
         Ok(Ordinary {
             message,
             explicit,
-            needs_authority,
+            need,
             host: None,
             lengths: Vec::new(),
             builder: B::begin(start(pseudo, lines)),
@@ -298,7 +304,7 @@ impl<B: BuildHeaders> Ordinary<B> {
     fn finish(self) -> Result<Built<B>, MalformedMessageError> {
         let length = ContentLengthKey::parse_field(self.lengths.into_iter())
             .context(InvalidContentLengthSnafu)?;
-        let fallback = check_host(self.explicit.as_ref(), self.host, self.needs_authority)?;
+        let fallback = check_host(self.explicit.as_ref(), self.host, self.need)?;
         Ok(Received {
             message: self.message,
             length,
