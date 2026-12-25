@@ -24,8 +24,6 @@ pub fn value(code: ErrorCode) -> u64 {
 #[derive(Default, Debug)]
 pub struct Expected {
     codes: BTreeSet<u64>,
-    /// Allowed as an answer to this step only.
-    in_step: Option<u64>,
     /// The peer sent anything at all, which can change what a step means.
     arbitrary: bool,
     /// The last step breaks a rule of the connection in any case.
@@ -39,16 +37,6 @@ impl Expected {
 
     pub fn allow_h3(&mut self, code: ErrorCode) {
         self.allow(value(code));
-    }
-
-    /// The connection can fail with `code` for this step, and not later.
-    pub fn allow_in_step(&mut self, code: ErrorCode) {
-        self.in_step = Some(value(code));
-    }
-
-    /// The connection survived the step.
-    pub fn end_step(&mut self) {
-        self.in_step = None;
     }
 
     /// The connection does not survive the step.
@@ -76,7 +64,7 @@ impl Expected {
         // Of RFC 9114 §8.1 those for the connection, RFC 9204 §6 and
         // RFC 9297 §5.2. An internal error is never the peer's doing.
         let arbitrary = matches!(code, 0x101 | 0x103..=0x10a | 0x200..=0x202 | 0x33);
-        self.codes.contains(&code) || self.in_step == Some(code) || self.arbitrary && arbitrary
+        self.codes.contains(&code) || self.arbitrary && arbitrary
     }
 }
 

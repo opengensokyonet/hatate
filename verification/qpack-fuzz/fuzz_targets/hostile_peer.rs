@@ -148,11 +148,7 @@ fn run(mut input: Input<'_>) {
         let accepted = streams - peer.not_accepted();
         let limit = IDLE + FOR_EACH * accepted + WAITING * peer.unaccepted;
         assert!(held <= limit, "{held} for {accepted}, {}", peer.unaccepted);
-        let ended = ended(peer, endpoint);
-        if !ended {
-            peer.expected.end_step();
-        }
-        ended
+        ended(peer, endpoint)
     };
     let mut steps = 0;
     let mut done: Vec<&[u8]> = Vec::new();

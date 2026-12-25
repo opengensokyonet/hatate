@@ -378,9 +378,10 @@ pub enum ReadBidirectionalStreamError<E, P, R> {
     /// according to the stream's class. On a client-initiated HTTP/3 request
     /// stream, this is an incomplete request, and a server should abort its
     /// response with H3_REQUEST_INCOMPLETE ([RFC 9114 §4.1]). On a
-    /// server-initiated bidirectional stream, the receiver treats it as a
-    /// stream error of type H3_STREAM_CREATION_ERROR, unless an extension
-    /// negotiated with the peer uses such streams ([RFC 9114 §6.1]).
+    /// server-initiated bidirectional stream, the receiver treats any
+    /// such stream as a connection error of type H3_STREAM_CREATION_ERROR,
+    /// unless an extension negotiated with the peer uses such streams
+    /// ([RFC 9114 §6.1]); then only this stream has ended.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1

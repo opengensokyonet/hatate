@@ -28,6 +28,8 @@ pub(super) enum Refusal<T: ConnectionComposition> {
     Stream(ErrorCode),
     InterruptedClient(Interrupted<T, ClientInitiatedBidirectional>),
     InterruptedServer(Interrupted<T, ServerInitiatedBidirectional>),
+    /// The server ended or reset the stream before it said what the stream is
+    /// for: only the stream is given up.
     NoServerSignal,
     /// A failure of the connection.
     Connection(ConnectionError),
@@ -157,7 +159,11 @@ pub(super) async fn read_stream_start<T: ConnectionComposition>(
     }
 }
 
-/// Only stream extensions can claim a server-initiated stream.
+/// Reads what a server-initiated stream is for, once an extension that uses
+/// such streams was negotiated: only that extension can claim it. A stream
+/// that ends before it says anything ends alone; one that says something else,
+/// or ends within its first value or within a reserved frame, fails the
+/// connection.
 pub(super) async fn read_server_start<T: ConnectionComposition>(
     receive: <Layer<T> as QuicLayer>::ReceiveStream,
 ) -> Result<Start<T>, Refusal<T>> {
@@ -189,9 +195,12 @@ pub(super) async fn read_server_start<T: ConnectionComposition>(
                 stream, CodelessReceiveStream::into_inner
             ))),
         },
-        Ok(ReceivedStream::Unknown(_)) | Err(ReadBidirectionalStreamError::EndedBeforeType) => Err(
-            Refusal::Connection(ConnectionError::ServerBidirectionalStream),
-        ),
+        Ok(ReceivedStream::Unknown(_)) => Err(Refusal::Connection(
+            ConnectionError::ServerBidirectionalStream,
+        )),
+        // Without an extension that uses such streams, the connection failed
+        // when it accepted this one (RFC 9114 §6.1).
+        Err(ReadBidirectionalStreamError::EndedBeforeType) => Err(Refusal::NoServerSignal),
         Err(ReadBidirectionalStreamError::Part { source }) => {
             let error = match <Wires<T> as SplitHttp<ServerInitiatedBidirectional>>::split_error::<
                 crate::error::StreamReadError<crate::quic::ReceiveError<Layer<T>>>,

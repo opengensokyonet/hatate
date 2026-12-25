@@ -454,18 +454,13 @@ impl Peer {
                 let Some(stream) = self.pick(input) else {
                     return;
                 };
-                let (midway, purpose) = (stream.midway, stream.purpose);
+                let midway = stream.midway;
                 let Some(send) = stream.send.take() else {
                     return;
                 };
                 send.end();
                 if midway {
                     self.expected.allow_h3(ErrorCode::H3_FRAME_ERROR);
-                }
-                if purpose == Purpose::Silent && self.role == Role::Client {
-                    // It never says what it is for: no octet came on it.
-                    self.expected
-                        .allow_in_step(ErrorCode::H3_STREAM_CREATION_ERROR);
                 }
             }
             13 => {
