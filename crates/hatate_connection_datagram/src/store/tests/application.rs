@@ -114,10 +114,11 @@ fn every_operation_in_every_state() {
         (Use, OPEN, opens()),
     ];
     for (operation, sides_after, row) in table {
-        for (stage, (answer, after)) in STAGES.into_iter().zip(row) {
-            let case = (operation, stage);
+        for (stage, (way, bring)) in stages_and_ways() {
+            let (answer, after) = row[stage as usize];
+            let case = (operation, stage, way);
             let mut effects = effects();
-            let mut store = in_stage(stage, &mut effects);
+            let mut store = in_stage_by(bring, stage, &mut effects);
             let answered = operation.run(&mut store, stream(1), &mut effects);
             assert_eq!(answered, answer, "{case:?}");
             assert_eq!(stage_of(&store, stream(1)), Some(after), "{case:?}");
@@ -163,10 +164,10 @@ const fn opens() -> [(Answer, Stage); 6] {
 #[test]
 fn every_operation_in_every_state_after_the_connection_ended() {
     for operation in [Move, Disable, Forbid, Close, CloseKeeping, Stop, Drain, Use] {
-        for stage in STAGES {
-            let case = (operation, stage);
+        for (stage, (way, bring)) in stages_and_ways() {
+            let case = (operation, stage, way);
             let mut effects = effects();
-            let mut ended = in_stage(stage, &mut effects).end(&mut effects);
+            let mut ended = in_stage_by(bring, stage, &mut effects).end(&mut effects);
             assert_eq!(stage_of(&ended, stream(1)), Some(stage), "{case:?}");
             let answered = operation.run(&mut ended, stream(1), &mut effects);
             let (answer, after) = match (operation, stage) {
@@ -230,9 +231,9 @@ fn a_stream_without_a_record_has_nothing_and_refuses_nothing() {
 #[test]
 fn a_receive_uses_the_datagrams_and_gives_them_in_order_with_their_metadata() {
     for ended in [false, true] {
-        for stage in STAGES {
+        for (stage, (_, bring)) in stages_and_ways() {
             let mut effects = effects();
-            let mut store = in_stage(stage, &mut effects);
+            let mut store = in_stage_by(bring, stage, &mut effects);
             if ended {
                 store = store.end(&mut effects);
             }
@@ -259,9 +260,9 @@ fn a_receive_uses_the_datagrams_and_gives_them_in_order_with_their_metadata() {
 
 #[test]
 fn only_a_request_with_an_open_direction_may_send() {
-    for stage in STAGES {
+    for (stage, (_, bring)) in stages_and_ways() {
         let mut effects = effects();
-        let mut store = in_stage(stage, &mut effects);
+        let mut store = in_stage_by(bring, stage, &mut effects);
         assert_eq!(store.send_side_open(stream(1)), stage != Forbidden);
         assert_eq!(store.is_open(stream(1)), stage == Open);
         assert_eq!(store.check_semantics(stream(1)).is_ok(), stage != Forbidden);

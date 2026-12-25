@@ -23,8 +23,8 @@ mod state;
 mod waiters;
 
 use queue::{Queue, Unclaimed};
-use state::{Head, Opened, Place, Side, State, StoredStream};
-use waiters::WaiterKey;
+use state::{Answers, Automatic, Opened, Place, Side, State, StoredStream};
+pub(crate) use waiters::WaiterKey;
 
 /// The datagrams that came for the request streams of one connection, each
 /// with the metadata `M` of the layer.
@@ -156,15 +156,9 @@ impl<M> DatagramStore<M> {
         &mut self,
         stream: StreamId,
     ) -> Result<(), NoDatagramSemanticsError> {
-        let Some(stored) = self.streams.get_mut(&stream) else {
-            return Ok(());
-        };
-        if let State::Fallback { place, .. } | State::SelfManaged { place } = &mut stored.state
-            && matches!(place, Place::Connection)
-        {
-            *place = Place::Stream(self.unclaimed.claim(stream, self.bounds.stream_queue));
-        }
-        stored.check_semantics()
+        self.streams.get_mut(&stream).map_or(Ok(()), |stored| {
+            stored.move_to_stream_queue(stream, &mut self.unclaimed, self.bounds.stream_queue)
+        })
     }
 
     /// The application answers for the datagrams of `stream` from now on.
@@ -175,25 +169,37 @@ impl<M> DatagramStore<M> {
         let Some(stored) = self.streams.get_mut(&stream) else {
             return Ok(());
         };
+        stored.check_semantics()?;
         stored.leave_fallback();
-        stored.check_semantics()
+        Ok(())
     }
 
-    /// `stream` has no datagram semantics: one that came, or that comes later,
-    /// aborts the request.
+    /// `stream` has no datagram semantics, whatever the connection comes to
+    /// know: one that came, or that comes later, aborts the request.
     pub(crate) fn forbid(&mut self, stream: StreamId, effects: &mut Effects) -> ForbidOutcome {
-        let state = self.streams.get(&stream).map(|stored| &stored.state);
-        match state {
-            Some(State::Forbidden { .. }) => ForbidOutcome::Forbidden,
-            _ if self.ended => ForbidOutcome::ConnectionEnded,
-            None => ForbidOutcome::Forbidden,
-            Some(State::SelfManaged { .. }) => ForbidOutcome::AlreadyAppManaged,
-            Some(State::Open { .. }) => ForbidOutcome::AlreadyOpen,
-            Some(State::Fallback { .. }) => {
-                self.forbid_fallback(stream, effects);
+        let Some(stored) = self.streams.get_mut(&stream) else {
+            return if self.ended {
+                ForbidOutcome::ConnectionEnded
+            } else {
                 ForbidOutcome::Forbidden
+            };
+        };
+        if stored.check_semantics().is_ok() {
+            if self.ended {
+                return ForbidOutcome::ConnectionEnded;
+            }
+            match &stored.state {
+                State::Open { .. } => return ForbidOutcome::AlreadyOpen,
+                State::SelfManaged { .. } => return ForbidOutcome::AlreadyAppManaged,
+                State::Automatic(known) if known.answers() == Answers::Application => {
+                    return ForbidOutcome::AlreadyAppManaged;
+                }
+                State::Automatic(_) | State::Forbidden { .. } => {}
             }
         }
+        stored.forbid(stream, &mut self.unclaimed, effects);
+        self.forget_if_done(stream, effects);
+        ForbidOutcome::Forbidden
     }
 
     /// Notes a use of the datagrams of `stream`.
@@ -359,6 +365,10 @@ impl<M> DatagramStore<M> {
                 self.side_closed(stream, StreamSide::Receive, effects);
                 return;
             }
+            if let State::Automatic(known) = &mut stored.state {
+                known.received = true;
+            }
+            stored.settle(stream, &mut self.unclaimed, effects);
             let bounds = self.bounds.stream_queue;
             let place = match &mut stored.state {
                 State::Forbidden { .. } => {
@@ -372,13 +382,7 @@ impl<M> DatagramStore<M> {
                     }
                     return;
                 }
-                State::Fallback {
-                    place, received, ..
-                } => {
-                    *received = true;
-                    place
-                }
-                State::SelfManaged { place } => place,
+                State::Automatic(Automatic { place, .. }) | State::SelfManaged { place } => place,
             };
             if !stored.holds_receive {
                 return;
@@ -403,48 +407,22 @@ impl<M> DatagramStore<M> {
     }
 
     /// The head of the request on `stream` is known. A later head takes the
-    /// place of an earlier one, unless that one decided already.
+    /// place of an earlier one, unless a datagram aborted the request already.
+    /// What the application decided or used stays.
     pub(crate) fn head_settled(
         &mut self,
         stream: StreamId,
         head: RequestHead,
         effects: &mut Effects,
     ) {
-        let Some(stored) = self.streams.get_mut(&stream) else {
-            return;
-        };
-        let State::Fallback {
-            place, head: known, ..
-        } = &mut stored.state
-        else {
-            return;
-        };
-        match head {
-            RequestHead::WithoutProtocol => self.forbid_fallback(stream, effects),
-            RequestHead::ExtendedConnect { listed: true } => stored.leave_fallback(),
-            RequestHead::ExtendedConnect { listed: false } => {
-                let refused = matches!(
-                    known,
-                    Head::Pending {
-                        non_2xx_final_response: true
-                    }
-                );
-                *known = Head::Unlisted;
-                if refused && matches!(place, Place::Connection) {
-                    self.forbid_fallback(stream, effects);
-                }
-            }
-        }
+        self.know(stream, |known| known.head = Some(head), effects);
     }
 
     /// The head of the request on `stream` will not be known: the application
     /// took the stream that carries it.
     pub(crate) fn head_given_up(&mut self, stream: StreamId) {
         if let Some(stored) = self.streams.get_mut(&stream)
-            && let State::Fallback {
-                head: Head::Pending { .. },
-                ..
-            } = stored.state
+            && let State::Automatic(Automatic { head: None, .. }) = stored.state
         {
             stored.leave_fallback();
         }
@@ -452,7 +430,8 @@ impl<M> DatagramStore<M> {
 
     /// The final response on `stream` has `status`. One that is not successful
     /// refuses a request that nothing was done about: it has no datagram
-    /// semantics.
+    /// semantics. A later response takes the place of an earlier one as a later
+    /// [head](Self::head_settled) does.
     pub(crate) fn final_response(
         &mut self,
         stream: StreamId,
@@ -460,22 +439,7 @@ impl<M> DatagramStore<M> {
         effects: &mut Effects,
     ) {
         let refused = status.class() != StatusClass::Successful;
-        let Some(stored) = self.streams.get_mut(&stream) else {
-            return;
-        };
-        let State::Fallback { place, head, .. } = &mut stored.state else {
-            return;
-        };
-        match head {
-            Head::Pending {
-                non_2xx_final_response,
-            } => *non_2xx_final_response = refused,
-            Head::Unlisted => {
-                if refused && matches!(place, Place::Connection) {
-                    self.forbid_fallback(stream, effects);
-                }
-            }
-        }
+        self.know(stream, |known| known.refused = refused, effects);
     }
 
     /// The direction `side` of `stream` closed.
@@ -517,9 +481,19 @@ impl<M> DatagramStore<M> {
         kept
     }
 
-    fn forbid_fallback(&mut self, stream: StreamId, effects: &mut Effects) {
-        if let Some(stored) = self.streams.get_mut(&stream) {
-            stored.forbid(stream, &mut self.unclaimed, effects);
+    /// Notes what the connection came to know of the request on `stream`, if
+    /// that still matters.
+    fn know(
+        &mut self,
+        stream: StreamId,
+        note: impl FnOnce(&mut Automatic<M>),
+        effects: &mut Effects,
+    ) {
+        if let Some(stored) = self.streams.get_mut(&stream)
+            && let State::Automatic(known) = &mut stored.state
+        {
+            note(known);
+            stored.settle(stream, &mut self.unclaimed, effects);
             self.forget_if_done(stream, effects);
         }
     }

@@ -5,9 +5,9 @@ type Change = fn(&mut Store, &mut Effects);
 
 #[test]
 fn a_datagram_goes_where_those_of_its_stream_wait() {
-    for stage in STAGES {
+    for (stage, (_, bring)) in stages_and_ways() {
         let mut effects = effects();
-        let mut store = in_stage(stage, &mut effects);
+        let mut store = in_stage_by(bring, stage, &mut effects);
         receive(&mut store, stream(1), item(b"new", 3), &mut effects);
         if stage == Forbidden {
             assert_eq!(sides(&store, stream(1)), (Side::Closed, Side::Closed));

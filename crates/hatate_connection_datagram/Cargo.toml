@@ -22,6 +22,7 @@ snafu.workspace = true
 [dev-dependencies]
 hatate_connection = { workspace = true, features = ["test-support"] }
 hatate_connection_extended_connect.workspace = true
+iku_pseudo_headers_extended_connect.workspace = true
 iku_semantics.workspace = true
 iku_uri.workspace = true
 hatate_wire_extended_connect.workspace = true

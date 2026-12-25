@@ -37,6 +37,16 @@ enum Stage {
 
 const STAGES: [Stage; 6] = [Initial, Deferred, Managed, ManagedQueue, Open, Forbidden];
 
+const PLAIN: RequestHead = RequestHead::WithoutProtocol;
+const LISTED: RequestHead = RequestHead::ExtendedConnect { listed: true };
+const UNLISTED: RequestHead = RequestHead::ExtendedConnect { listed: false };
+
+/// Puts the stream 1, which was just delivered, into a stage.
+type Bring = fn(&mut Store, Stage, &mut Effects);
+
+/// By what the application does, and by the head of the request where that can.
+const WAYS: [Bring; 2] = [bring_to, bring_to_by_head];
+
 #[derive(Default)]
 struct Task(AtomicUsize);
 
@@ -118,12 +128,39 @@ fn bring_to(store: &mut Store, stage: Stage, effects: &mut Effects) {
     assert_eq!(stage_of(store, id), Some(stage));
 }
 
+/// Every stage with every way to it, which has a number.
+fn stages_and_ways() -> impl Iterator<Item = (Stage, (usize, Bring))> {
+    STAGES
+        .into_iter()
+        .flat_map(|stage| WAYS.into_iter().enumerate().map(move |way| (stage, way)))
+}
+
+/// As [`bring_to`], by the head of the request if that can decide `stage`.
+fn bring_to_by_head(store: &mut Store, stage: Stage, effects: &mut Effects) {
+    let id = stream(1);
+    match stage {
+        Managed => store.head_settled(id, LISTED, effects),
+        ManagedQueue => {
+            store.move_to_stream_queue(id).unwrap();
+            store.head_settled(id, LISTED, effects);
+        }
+        Forbidden => store.head_settled(id, PLAIN, effects),
+        Initial | Deferred | Open => bring_to(store, stage, effects),
+    }
+    assert_eq!(stage_of(store, id), Some(stage));
+}
+
 /// The stream 1 in `stage`, with the datagrams "a" and "bc" unless it is
 /// forbidden, and one of the stream 2, which was not delivered.
 fn in_stage(stage: Stage, effects: &mut Effects) -> Store {
+    in_stage_by(bring_to, stage, effects)
+}
+
+/// As [`in_stage`], brought there by `bring`.
+fn in_stage_by(bring: Bring, stage: Stage, effects: &mut Effects) -> Store {
     let mut store = store();
     store.deliver(stream(1), 0, RequestAbortHandle::for_test());
-    bring_to(&mut store, stage, effects);
+    bring(&mut store, stage, effects);
     if stage != Forbidden {
         receive(&mut store, stream(1), item(b"a", 1), effects);
         receive(&mut store, stream(2), item(b"other", 9), effects);
@@ -135,14 +172,13 @@ fn in_stage(stage: Stage, effects: &mut Effects) -> Store {
 
 fn stage_of<M>(store: &DatagramStore<M>, id: StreamId) -> Option<Stage> {
     store.streams.get(&id).map(|stored| match &stored.state {
-        State::Fallback {
-            place: Place::Connection,
-            ..
-        } => Initial,
-        State::Fallback {
-            place: Place::Stream(_),
-            ..
-        } => Deferred,
+        State::Automatic(known) => match (known.answers(), &known.place) {
+            (Answers::Connection, Place::Connection) => Initial,
+            (Answers::Connection, Place::Stream(_)) => Deferred,
+            (Answers::Application, Place::Connection) => Managed,
+            (Answers::Application, Place::Stream(_)) => ManagedQueue,
+            (Answers::Nobody, _) => Forbidden,
+        },
         State::SelfManaged {
             place: Place::Connection,
         } => Managed,
@@ -177,22 +213,24 @@ fn waiting(store: &Store, id: StreamId) -> Vec<u8> {
 
 fn queue_of(store: &Store, id: StreamId) -> Option<&Queue<Value<Bytes, u8>>> {
     match &store.streams.get(&id)?.state {
-        State::Fallback {
+        State::Automatic(Automatic {
             place: Place::Stream(queue),
             ..
-        }
+        })
         | State::SelfManaged {
             place: Place::Stream(queue),
         }
         | State::Open { queue, .. } => Some(queue),
-        State::Fallback { .. } | State::SelfManaged { .. } | State::Forbidden { .. } => None,
+        State::Automatic(_) | State::SelfManaged { .. } | State::Forbidden { .. } => None,
     }
 }
 
 /// The reason left for an end of `id`, taken.
 fn abort_left(store: &Store, id: StreamId, side: StreamSide) -> Option<RequestAbort> {
     match &store.streams[&id].state {
-        State::Fallback { abort, .. } | State::Forbidden { abort } => abort.test_take(side),
+        State::Automatic(Automatic { abort, .. }) | State::Forbidden { abort } => {
+            abort.test_take(side)
+        }
         State::SelfManaged { .. } | State::Open { .. } => None,
     }
 }

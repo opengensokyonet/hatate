@@ -244,6 +244,7 @@ dependencies = [
  "hatate_wire",
  "hatate_wire_datagram",
  "hatate_wire_extended_connect",
+ "iku_pseudo_headers_extended_connect",
  "iku_semantics",
  "iku_uri",
  "nitori_call",

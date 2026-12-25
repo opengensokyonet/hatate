@@ -209,6 +209,14 @@ mod decision;
 mod driver;
 mod ownership;
 mod receiver;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "a connection receives and sends datagrams through the readers and writers of its request streams"
+    )
+)]
+mod request;
 mod sender;
 mod split;
 #[cfg_attr(
