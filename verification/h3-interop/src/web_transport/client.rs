@@ -200,7 +200,12 @@ async fn session(
             downloads: directory(&shared.downloads, &endpoint),
         },
     };
-    session::run(session, job).await.context(SessionSnafu)?;
+    let closes = !matches!(job, Job::Serve(_));
+    let outcome = session::run(session, job).await;
+    if closes {
+        tokio::time::sleep(request::ENDING).await;
+    }
+    outcome.context(SessionSnafu)?;
     eprintln!("client: the session is done");
     Ok(())
 }

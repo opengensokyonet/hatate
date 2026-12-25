@@ -33,9 +33,10 @@ use crate::{AnyError, http3::allow};
 /// The `:protocol` of a session (draft-ietf-webtrans-http3-17 §3.2).
 const PROTOCOL: &str = "webtransport-h3";
 
-/// How long an aborted session has until the client closes the connection,
-/// which drops what is not sent yet.
-const ABORTED: Duration = Duration::from_millis(100);
+/// How long the end of a session has to reach the server until the client closes
+/// the connection, which drops what the server has not read yet. Nothing tells the
+/// client that the server has it.
+pub(super) const ENDING: Duration = Duration::from_millis(100);
 
 /// A session of the client.
 pub(super) type ClientSession = Session<ClientShared, Client>;
@@ -158,7 +159,7 @@ pub(super) async fn open(
     // the server is to know why there is no session (§3.3); a session that
     // ended already has nothing to abort
     let _ = pin!(session).abort(WT_ALPN_ERROR);
-    tokio::time::sleep(ABORTED).await;
+    tokio::time::sleep(ENDING).await;
     Err(failure)
 }
 

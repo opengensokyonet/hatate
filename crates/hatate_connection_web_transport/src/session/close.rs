@@ -407,6 +407,12 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     /// Ends the session, writes the close capsule and sends FIN. Datagram
     /// and stream admission ends as soon as the writer takes the close.
     ///
+    /// When this returns, the peer may not have received the capsule yet. If the
+    /// connection is closed right after, the peer can see the connection end
+    /// without the close of the session, its code and its message. The draft
+    /// (draft-ietf-webtrans-http3-17 §6) says to wait first until the peer closed
+    /// the CONNECT stream too; the session does not tell when it did.
+    ///
     /// # Cancellation
     ///
     /// Abandoning the frame resets CONNECT and requests a stop with
@@ -437,7 +443,9 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             .context(close_session_error::FinishSnafu)
     }
 
-    /// Ends the session with FIN and no close capsule.
+    /// Ends the session with FIN and no close capsule. As with
+    /// [`close`](Self::close), the peer may not have received it yet when this
+    /// returns.
     ///
     /// # Errors
     ///
