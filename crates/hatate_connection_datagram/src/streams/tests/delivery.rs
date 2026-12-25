@@ -5,13 +5,12 @@ use core::{
 };
 use nitori_sync::IsExclusive;
 
-use bytes::Bytes;
 use hatate_connection::{
     protocol::StreamSide::{Receive, Send},
     quic::StreamId,
 };
 
-use super::{Datagrams, default_kept, receive, stream};
+use super::{Datagrams, default_kept, receive, received, stream};
 use crate::ownership::{Acquisition, Share};
 
 #[derive(Default)]
@@ -67,7 +66,7 @@ fn only_the_complete_response_releases_a_waiting_queue() {
     for payload in [b"a", b"b"] {
         assert_eq!(
             datagrams.poll_receive(id, &waker),
-            Poll::Ready(Some(Bytes::from_static(payload)))
+            Poll::Ready(Some(received(&payload[..])))
         );
     }
     assert_eq!(datagrams.queued(id), Some((0, 0)));
@@ -96,7 +95,7 @@ fn a_received_response_only_releases_its_own_queue() {
     assert!(datagrams.awaits_response(stream(0)));
     assert_eq!(
         datagrams.poll_receive(id, &waker),
-        Poll::Ready(Some(Bytes::from_static(b"early")))
+        Poll::Ready(Some(received(&b"early"[..])))
     );
     assert!(datagrams.poll_receive(id, &waker).is_pending());
 }
@@ -181,13 +180,13 @@ fn teardown_keeps_only_deliverable_queues_and_wakes_after_extraction() {
     assert_eq!(remains.poll_receive(stream(0)), Poll::Ready(None));
     assert_eq!(
         remains.poll_receive(stream(1)),
-        Poll::Ready(Some(Bytes::from_static(b"ordinary")))
+        Poll::Ready(Some(received(&b"ordinary"[..])))
     );
     drop(extra);
     remains.defer(stream(2));
     assert_eq!(
         remains.poll_receive(stream(2)),
-        Poll::Ready(Some(Bytes::from_static(b"accepted")))
+        Poll::Ready(Some(received(&b"accepted"[..])))
     );
     remains.defer(stream(3));
     assert_eq!(remains.poll_receive(stream(3)), Poll::Ready(None));
@@ -227,7 +226,7 @@ fn a_reunited_receiver_keeps_its_shared_queue_across_teardown() {
     assert!(copy.is_exclusive());
     assert_eq!(
         remains.poll_receive(id),
-        Poll::Ready(Some(Bytes::from_static(b"queued")))
+        Poll::Ready(Some(received(&b"queued"[..])))
     );
     drop(copy);
     remains.forget_if_done(id);
@@ -250,7 +249,7 @@ fn once_delivery_is_authorized_it_cannot_be_deferred_again() {
     receive(&mut datagrams, 0, b"ordinary");
     assert_eq!(
         datagrams.poll_receive(id, Waker::noop()),
-        Poll::Ready(Some(Bytes::from_static(b"ordinary")))
+        Poll::Ready(Some(received(&b"ordinary"[..])))
     );
 }
 

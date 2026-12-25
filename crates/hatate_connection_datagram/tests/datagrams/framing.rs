@@ -87,7 +87,7 @@ fn nothing_is_sent_before_local_settings_are_written() {
     };
     let mut expected = vec![0x00];
     expected.extend_from_slice(b"ready");
-    assert_eq!(bytes(received), expected);
+    assert_eq!(bytes(received.value), expected);
 }
 
 #[test]
@@ -180,6 +180,6 @@ fn a_multibyte_quarter_stream_id_reduces_limits_and_is_encoded_on_the_wire() {
         let Poll::Ready(Ok(raw)) = poll(pin!(peer_layer.receive_datagram())) else {
             panic!("expected raw datagram");
         };
-        assert_eq!(bytes(raw), b"\x40\x40wire");
+        assert_eq!(bytes(raw.value), b"\x40\x40wire");
     }
 }

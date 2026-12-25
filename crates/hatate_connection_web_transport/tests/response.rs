@@ -234,7 +234,7 @@ impl QuicLayer for LimitedLayer {
 }
 
 impl DatagramLayer for LimitedLayer {
-    type ReceivedDatagram = Bytes;
+    type DatagramMetadata = ();
     type ReceiveDatagram<'a> = <MemoryLayer as DatagramLayer>::ReceiveDatagram<'a>;
     fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, Self::Error> {
         self.inner.datagram_frame_limits()

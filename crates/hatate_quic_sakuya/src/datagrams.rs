@@ -9,7 +9,7 @@ use bytes::Bytes;
 use hatate_connection::quic::{DatagramFrameLimits, DatagramLayer, QuicLayer, SendDatagramError};
 use nitori_call::Receiver;
 use nitori_io::{
-    ReceiveItem,
+    ReceiveItem, Value,
     calls::{SendError, SendHostExt as _},
 };
 use sakuya_connection::prelude::EstablishedLayerEnded;
@@ -62,7 +62,8 @@ where
     L: Datagrams<CloseCause = C> + EstablishedLayerEnded,
     DatagramWriter<L::SendCapability>: Clone,
 {
-    type ReceivedDatagram = Bytes;
+    /// What the side reads of a datagram: a server, whether it came in 0-RTT.
+    type DatagramMetadata = <L::Reader as ReceiveItem>::Metadata;
     type ReceiveDatagram<'a>
         = ReceiveDatagram<L::Reader>
     where
@@ -116,8 +117,8 @@ where
     }
 }
 
-/// The next datagram of `reader`, a clone that only this wait has: a wait
-/// that is dropped takes its waker along.
+/// The next datagram of `reader`, with its metadata. The reader is a clone that
+/// only this wait has: a wait that is dropped takes its waker along.
 #[must_use = "futures do nothing unless polled"]
 pub struct ReceiveDatagram<R> {
     reader: R,
@@ -127,11 +128,11 @@ impl<R> Future for ReceiveDatagram<R>
 where
     R: Receiver<Family = R> + ReceiveItem + Unpin,
 {
-    type Output = Result<R::Item, R::Error>;
+    type Output = Result<Value<R::Item, R::Metadata>, R::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let reader = pin!(Pin::new(&mut self.get_mut().reader).view());
         let datagram = ready!(R::poll_receive_item(reader, cx))?;
-        Poll::Ready(Ok(datagram.expect("a datagram reader never ends").value))
+        Poll::Ready(Ok(datagram.expect("a datagram reader never ends")))
     }
 }

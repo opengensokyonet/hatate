@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use bytes::Bytes;
 use hatate_wire::error_code::ErrorCode;
+use nitori_io::Value;
 use sakuya_var_int::VarInt;
 
 use super::{
@@ -705,9 +706,9 @@ impl QuicLayer for MemoryLayer {
 }
 
 impl DatagramLayer for MemoryLayer {
-    type ReceivedDatagram = Bytes;
+    type DatagramMetadata = ();
 
-    type ReceiveDatagram<'a> = MemoryLayerFuture<'a, Result<Bytes, MemoryLayerError>>;
+    type ReceiveDatagram<'a> = MemoryLayerFuture<'a, Result<Value<Bytes, ()>, MemoryLayerError>>;
 
     fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, MemoryLayerError> {
         let world = lock(&self.world);
@@ -751,8 +752,11 @@ impl DatagramLayer for MemoryLayer {
     fn receive_datagram(&self) -> Self::ReceiveDatagram<'_> {
         self.future(
             |world, end| {
-                if let Some(datagram) = world.received_datagrams[end].pop_front() {
-                    return Poll::Ready(Ok(datagram));
+                if let Some(value) = world.received_datagrams[end].pop_front() {
+                    return Poll::Ready(Ok(Value {
+                        value,
+                        metadata: (),
+                    }));
                 }
                 if Self::over(world, end) {
                     return Poll::Ready(Err(MemoryLayerError));

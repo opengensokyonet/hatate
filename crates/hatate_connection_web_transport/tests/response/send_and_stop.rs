@@ -70,7 +70,7 @@ impl SharedConnection for InOrder {
                 // The connection is not borrowed. The peer can see a
                 // datagram as soon as our sender hands one to this layer.
                 if let Poll::Ready(Ok(d)) = poll(pin!(observer.peer.receive_datagram())) {
-                    assert_eq!(&d[..], b"\0earlier");
+                    assert_eq!(&d.value[..], b"\0earlier");
                     observer.submitted.set(true);
                 }
                 pin!(session)
@@ -163,7 +163,7 @@ fn closing_disables_old_senders_before_the_first_byte_and_throughout_the_write()
             let Poll::Ready(Ok(before)) = poll(pin!(rig.peer.receive_datagram())) else {
                 panic!("expected the datagram sent before close")
             };
-            assert_eq!(&before[..], b"\x00before");
+            assert_eq!(&before.value[..], b"\x00before");
         }
 
         let assert_stopped = || {

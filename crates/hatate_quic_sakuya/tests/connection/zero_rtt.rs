@@ -3,9 +3,10 @@
 //! that follows.
 use std::{pin::pin, time::Duration};
 
+use bytes::Bytes;
 use hatate_connection::{
     error::ConnectionEnd,
-    quic::{BidirectionalStream, LayerEnd, QuicLayer as _},
+    quic::{BidirectionalStream, DatagramLayer as _, LayerEnd, QuicLayer as _},
 };
 use hatate_connection_extended_connect::RequestStreamFrame;
 use hatate_wire_datagram::H3Datagram;
@@ -203,5 +204,40 @@ fn a_server_with_lower_settings_and_a_target_of_their_own_rejects_0_rtt() {
         let datagrams = http.peer_settings(|settings| settings.find::<H3Datagram>());
         assert_eq!(datagrams.await.unwrap(), None);
         close(&http, server).await;
+    });
+}
+
+/// The layer of a server tells of each datagram whether it came in 0-RTT, which
+/// can be replayed (RFC 9001 §9.2). A client cannot send an HTTP datagram before
+/// it has the settings of the server, so these go straight to the layer.
+#[test]
+fn a_server_is_told_which_datagrams_came_in_0_rtt() {
+    run(true, async {
+        let sessions = resumable().await;
+        let Started { client, server, .. } = &start_in_memory(&sessions, Service::default()).await;
+        let early = client.early().await.unwrap();
+        let sending = quic_layer(&early.expect("the client has a ticket"));
+        let first = Bytes::from_static(b"\0early");
+        sending.send_datagram(first.clone()).unwrap();
+        let layer = server.early().await.unwrap();
+        let receiving = quic_layer(&layer.expect("the server has a layer"));
+        let received = receiving.receive_datagram().await.unwrap();
+        assert_eq!(received.value, first);
+        assert!(received.metadata.received_zero_rtt());
+
+        let facts = client.handshake_completed().await.unwrap();
+        assert_eq!(facts.early_data, EarlyDataOutcome::Accepted);
+        let second = Bytes::from_static(b"\0later");
+        sending.send_datagram(second.clone()).unwrap();
+        let received = receiving.receive_datagram().await.unwrap();
+        assert_eq!(received.value, second);
+        assert!(!received.metadata.received_zero_rtt());
+
+        // The server tells its client's datagrams apart, and the client has
+        // nothing to tell of those of the server.
+        receiving.send_datagram(second.clone()).unwrap();
+        let received = sending.receive_datagram().await.unwrap();
+        assert_eq!(received.value, second);
+        let () = received.metadata;
     });
 }

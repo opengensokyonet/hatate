@@ -277,7 +277,7 @@ fn accepting_waits_for_a_stream_and_ends_with_the_layer() {
 /// Receives a datagram that is there, without waiting.
 fn received(layer: &MemoryLayer) -> Option<Bytes> {
     match poll(pin!(layer.receive_datagram()), Waker::noop()) {
-        Poll::Ready(Ok(datagram)) => Some(datagram),
+        Poll::Ready(Ok(datagram)) => Some(datagram.value),
         Poll::Ready(Err(MemoryLayerError)) => panic!("the layer has not ended"),
         Poll::Pending => None,
     }
@@ -396,7 +396,7 @@ fn two_receive_futures_that_wait_together_are_given_a_datagram_each() {
     let Poll::Ready(Ok(datagram)) = poll(second.as_mut(), &second_waker) else {
         panic!("the datagram is there");
     };
-    assert_eq!(datagram, &b"one"[..]);
+    assert_eq!(datagram.value, &b"one"[..]);
     // The other waits on, and is woken for the next.
     assert!(poll(first.as_mut(), &first_waker).is_pending());
     client.send_datagram(Bytes::from_static(b"two")).unwrap();
@@ -404,7 +404,7 @@ fn two_receive_futures_that_wait_together_are_given_a_datagram_each() {
     let Poll::Ready(Ok(datagram)) = poll(first.as_mut(), &first_waker) else {
         panic!("the datagram is there");
     };
-    assert_eq!(datagram, &b"two"[..]);
+    assert_eq!(datagram.value, &b"two"[..]);
 }
 
 #[test]

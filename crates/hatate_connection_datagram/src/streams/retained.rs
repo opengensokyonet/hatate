@@ -2,8 +2,8 @@
 //! the driver has returned or lost ownership of the connection.
 use super::{
     Attached, DatagramAuthority, DatagramLayer, ExternalAuthority, KeptStream,
-    NoDatagramSemanticsError, Queue, QueueBounds, StreamDatagrams, StreamDatagramsRemains,
-    StreamId, StreamSide,
+    NoDatagramSemanticsError, Queue, QueueBounds, Received, StreamDatagrams,
+    StreamDatagramsRemains, StreamId, StreamSide,
 };
 use alloc::collections::BTreeMap;
 use core::task::Poll;
@@ -113,7 +113,7 @@ impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
 
     /// Drains the next queued datagram retained for `stream`, returning `None`
     /// once its queue is empty.
-    pub(crate) fn poll_receive(&mut self, stream: StreamId) -> Poll<Option<Y::ReceivedDatagram>> {
+    pub(crate) fn poll_receive(&mut self, stream: StreamId) -> Poll<Option<Received<Y>>> {
         let Some(kept) = self.streams.get_mut(&stream) else {
             return Poll::Ready(None);
         };

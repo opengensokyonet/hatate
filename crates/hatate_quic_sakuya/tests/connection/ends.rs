@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Buf as _, Bytes};
+use bytes::Bytes;
 use hatate_connection::quic::{
     AbortReading as _, CloseReason, Committed, CommittedEnd, ConnectionClose, FinishSending as _,
     LargestReceivedOffset, LayerEnd, LocalFinalSize, PeerFinalSize, PeerResetCode as _,
@@ -302,18 +302,15 @@ where
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(dropped);
     for sent in [b"one", b"two"] {
-        let mut datagram = server.receive_datagram().await.unwrap();
-        assert_eq!(&*datagram.copy_to_bytes(datagram.remaining()), sent);
+        let datagram = server.receive_datagram().await.unwrap();
+        assert_eq!(&*datagram.value, sent);
     }
     // the wait of another task is woken for it
     let mut dropped = Box::pin(server.receive_datagram());
     assert!(poll_once(dropped.as_mut()).await.is_pending());
     let other_task = tokio::task::spawn_local({
         let server = server.clone();
-        async move {
-            let mut datagram = server.receive_datagram().await.unwrap();
-            datagram.copy_to_bytes(datagram.remaining())
-        }
+        async move { server.receive_datagram().await.unwrap().value }
     });
     tokio::task::yield_now().await;
     client.send_datagram(Bytes::from_static(b"three")).unwrap();

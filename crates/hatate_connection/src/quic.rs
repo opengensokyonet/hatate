@@ -17,10 +17,10 @@
 //! [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2
 use core::{fmt, future::Future};
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::Receiver;
-use nitori_io::{Read, ReadChunk, Write};
+use nitori_io::{Read, ReadChunk, Value, Write};
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
@@ -312,12 +312,16 @@ pub trait QuicLayer: Clone + 'static {
 /// [RFC 9221 §5.3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.3
 /// [RFC 9221 §5.4]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.4
 pub trait DatagramLayer: QuicLayer {
-    /// A datagram the peer sent, whole: its payload, without the frame's
-    /// type and length.
-    type ReceivedDatagram: Buf;
+    /// What the layer tells of a datagram it received besides its payload,
+    /// such as whether it came in 0-RTT data; `()` if nothing.
+    type DatagramMetadata;
 
-    /// The future of [`receive_datagram`](Self::receive_datagram).
-    type ReceiveDatagram<'a>: Future<Output = Result<Self::ReceivedDatagram, Self::Error>>
+    /// The future of [`receive_datagram`](Self::receive_datagram): the whole
+    /// payload of the datagram, without the frame's type and length, and its
+    /// metadata.
+    type ReceiveDatagram<'a>: Future<
+        Output = Result<Value<Bytes, Self::DatagramMetadata>, Self::Error>,
+    >
     where
         Self: 'a;
 

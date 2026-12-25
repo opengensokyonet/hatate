@@ -295,6 +295,7 @@ dependencies = [
  "iku_semantics",
  "nitori_call",
  "nitori_driver",
+ "nitori_io",
  "nitori_sync",
  "sakuya_var_int",
  "snafu",

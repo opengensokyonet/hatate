@@ -441,7 +441,7 @@ impl<K> Write<HeaderOptions> for Tracked<K> {
     }
 }
 impl DatagramLayer for MarkedLayer {
-    type ReceivedDatagram = Bytes;
+    type DatagramMetadata = ();
     type ReceiveDatagram<'a> = <MemoryLayer as DatagramLayer>::ReceiveDatagram<'a>;
     fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, Self::Error> {
         self.0.datagram_frame_limits()

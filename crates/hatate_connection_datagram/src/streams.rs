@@ -9,7 +9,7 @@ use alloc::{
 };
 use core::task::{Poll, Waker};
 
-use bytes::Buf;
+use bytes::Bytes;
 use hatate_connection::{
     driver_declarations::Wakes,
     protocol::{RequestAbort, RequestAbortHandle, StreamSide},
@@ -17,6 +17,7 @@ use hatate_connection::{
 };
 use hatate_wire_datagram::{ReadDatagramError, read_datagram};
 use nitori_driver::{driver::ExternalAuthority, id::Numbered};
+use nitori_io::Value;
 
 use crate::{DatagramDriverArgs, NoDatagramSemanticsError, QueueBounds, ownership::Attached};
 
@@ -45,6 +46,10 @@ impl DatagramAuthority {
     }
 }
 
+/// A datagram with what the layer `Y` told of it. Its value is the payload of
+/// the QUIC datagram at first, and the HTTP Datagram Payload once queued.
+type Received<Y> = Value<Bytes, <Y as DatagramLayer>::DatagramMetadata>;
+
 #[derive(Numbered)]
 pub struct StreamDatagramsTag;
 
@@ -66,12 +71,12 @@ pub struct StreamDatagramsTag;
 pub struct StreamDatagrams<Y: DatagramLayer> {
     /// The request streams the application took over and still holds the
     /// reader or the writer of, or whose queue a receiver may still take.
-    streams: BTreeMap<StreamId, TrackedStream<Y::ReceivedDatagram>>,
+    streams: BTreeMap<StreamId, TrackedStream<Received<Y>>>,
     /// The last request stream the application took over, if any: a server
     /// accepted it, or a client opened it.
     delivered: Option<StreamId>,
     /// The datagrams of potential or undecided requests, oldest first.
-    unclaimed: Queue<Unclaimed<Y::ReceivedDatagram>>,
+    unclaimed: Queue<Unclaimed<Received<Y>>>,
     /// A request that can still reach the application lost a buffered
     /// datagram. Only track IDs already open in QUIC and clear the mark at
     /// dispatch refusal or application handoff.
@@ -106,10 +111,10 @@ impl<Y: DatagramLayer> Drop for StreamDatagrams<Y> {
 /// [`DatagramReceiver`](crate::DatagramReceiver) handles or held stream ends,
 /// and records of streams judged without datagram semantics.
 pub struct StreamDatagramsRemains<Y: DatagramLayer> {
-    streams: BTreeMap<StreamId, KeptStream<Y::ReceivedDatagram>>,
+    streams: BTreeMap<StreamId, KeptStream<Received<Y>>>,
     // Still shared until the application declares use. The original
     // request limit applies even if the driver has since been dismantled.
-    unclaimed: Queue<Unclaimed<Y::ReceivedDatagram>>,
+    unclaimed: Queue<Unclaimed<Received<Y>>>,
     stream_queue: QueueBounds,
 }
 
@@ -372,11 +377,12 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
     /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
     pub(crate) fn received(
         &mut self,
-        datagram: Y::ReceivedDatagram,
+        datagram: Received<Y>,
         admit: impl Fn(StreamId) -> Admission,
         reading_ended: impl Fn(StreamId) -> bool,
     ) -> Result<(), ReadDatagramError> {
-        let datagram = read_datagram(datagram)?;
+        let Value { value, metadata } = datagram;
+        let datagram = read_datagram(value)?;
         if !self.bounds.sent_h3_datagram {
             // The peer may not send any ([RFC 9297 §2.1.1]).
             //
@@ -384,8 +390,9 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             return Ok(());
         }
         let stream = StreamId::new(datagram.quarter_stream_id().get().stream_id());
-        let payload = datagram.into_payload();
-        let len = payload.remaining();
+        let value = datagram.into_payload();
+        let len = value.len();
+        let payload = Value { value, metadata };
         if let Some(tracked) = self.streams.get_mut(&stream) {
             // [RFC 9297 §2.1]: a datagram that comes once the receiving side
             // is closed is dropped, silently. This comes first: a request
@@ -518,7 +525,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         &mut self,
         stream: StreamId,
         waker: &Waker,
-    ) -> Poll<Option<Y::ReceivedDatagram>> {
+    ) -> Poll<Option<Received<Y>>> {
         let Some(tracked) = self.streams.get_mut(&stream) else {
             return Poll::Ready(None);
         };
@@ -664,21 +671,13 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
 
     /// The payloads that wait in the queue of `stream`, in order.
     #[cfg(test)]
-    pub(crate) fn payloads(&self, stream: StreamId) -> Vec<Vec<u8>>
-    where
-        Y::ReceivedDatagram: Clone,
-    {
+    pub(crate) fn payloads(&self, stream: StreamId) -> Vec<Vec<u8>> {
         self.streams.get(&stream).map_or_else(Vec::new, |tracked| {
             tracked
                 .queue
                 .entries
                 .iter()
-                .map(|queued| {
-                    let mut payload = queued.entry.clone();
-                    let mut bytes = alloc::vec![0; payload.remaining()];
-                    payload.copy_to_slice(&mut bytes);
-                    bytes
-                })
+                .map(|queued| queued.entry.value.to_vec())
                 .collect()
         })
     }

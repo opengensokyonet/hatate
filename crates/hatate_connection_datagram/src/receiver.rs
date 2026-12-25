@@ -1,11 +1,12 @@
 //! Receiving the HTTP datagrams of a request stream ([`DatagramReceiver`]).
 use core::future::{Future, poll_fn};
+
+use bytes::Bytes;
 use nitori_sync::IsExclusive;
 
 use hatate_connection::{
     ConnectionHandle, ConnectionLoan, LayerOf, RequestStreamReader, RequestStreamRole,
-    protocol::StreamSide,
-    quic::{DatagramLayer, StreamId},
+    protocol::StreamSide, quic::StreamId,
 };
 use nitori_driver::nitori_hetero::list_pat;
 
@@ -211,8 +212,8 @@ impl<S: DatagramConnection> DatagramReceiver<S> {
         })
     }
 
-    /// The payload of the next HTTP datagram of the stream: the datagram as
-    /// the layer gave it, read past its Quarter Stream ID. `None` once the
+    /// The payload of the next HTTP datagram of the stream: the datagram
+    /// after its Quarter Stream ID. `None` once the
     /// receiving side of the stream is closed and the queue is empty, or the
     /// connection ended and the queue is empty.
     ///
@@ -225,22 +226,22 @@ impl<S: DatagramConnection> DatagramReceiver<S> {
     /// declared support or the request explicitly declined datagrams.
     pub fn receive(
         &self,
-    ) -> impl Future<
-        Output = Result<
-            Option<<LayerOf<S::Choices> as DatagramLayer>::ReceivedDatagram>,
-            crate::DatagramUseError,
-        >,
-    > + '_ {
+    ) -> impl Future<Output = Result<Option<Bytes>, crate::DatagramUseError>> + '_ {
         poll_fn(move |cx| {
             let stream = self.stream;
             lend_datagrams(&self.connection, |loan| match loan {
                 ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
                     datagrams.require_declared(stream)?;
-                    datagrams.poll_receive(stream, cx.waker()).map(Ok)
+                    datagrams
+                        .poll_receive(stream, cx.waker())
+                        .map(|received| Ok(received.map(|datagram| datagram.value)))
                 }
                 ConnectionLoan::Ended(ended) => {
                     ended.kept.require_declared(stream)?;
-                    ended.kept.poll_receive(stream).map(Ok)
+                    ended
+                        .kept
+                        .poll_receive(stream)
+                        .map(|received| Ok(received.map(|datagram| datagram.value)))
                 }
             })
         })

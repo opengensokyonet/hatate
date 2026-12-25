@@ -5,6 +5,7 @@ use bytes::Bytes;
 use hatate_connection::{
     driver_declarations::Wakes, protocol::StreamSide, quic::StreamId, test_support::MemoryLayer,
 };
+use nitori_io::Value;
 use sakuya_var_int::VarInt;
 
 use super::StreamDatagrams;
@@ -63,11 +64,19 @@ fn stream(quarter: u32) -> StreamId {
 
 /// A datagram for the stream with the Quarter Stream ID `quarter`, below 64,
 /// carrying `payload`.
-fn datagram(quarter: u8, payload: &[u8]) -> Bytes {
+fn datagram(quarter: u8, payload: &[u8]) -> Value<Bytes, ()> {
     assert!(quarter < 64, "one byte holds the Quarter Stream ID");
     let mut bytes = vec![quarter];
     bytes.extend_from_slice(payload);
-    Bytes::from(bytes)
+    received(bytes)
+}
+
+/// A datagram as the layer gives it.
+fn received(value: impl Into<Bytes>) -> Value<Bytes, ()> {
+    Value {
+        value: value.into(),
+        metadata: (),
+    }
 }
 
 fn receive(datagrams: &mut Datagrams, quarter: u8, payload: &[u8]) {
@@ -212,7 +221,7 @@ fn without_the_setting_sent_every_datagram_is_dropped() {
     assert!(
         datagrams
             .received(
-                Bytes::from_static(&[0x40]),
+                received(&[0x40][..]),
                 |_| super::Admission::Unseen,
                 |_| false
             )
@@ -226,13 +235,17 @@ fn a_datagram_that_cannot_be_read_is_an_error() {
     // Too short for its Quarter Stream ID.
     assert!(
         datagrams
-            .received(Bytes::new(), |_| super::Admission::Unseen, |_| false)
+            .received(
+                received(Bytes::new()),
+                |_| super::Admission::Unseen,
+                |_| false
+            )
             .is_err()
     );
     assert!(
         datagrams
             .received(
-                Bytes::from_static(&[0x40]),
+                received(&[0x40][..]),
                 |_| super::Admission::Unseen,
                 |_| false
             )
@@ -242,7 +255,7 @@ fn a_datagram_that_cannot_be_read_is_an_error() {
     assert!(
         datagrams
             .received(
-                Bytes::from_static(&[0xd0, 0, 0, 0, 0, 0, 0, 0]),
+                received(&[0xd0, 0, 0, 0, 0, 0, 0, 0][..]),
                 |_| super::Admission::Unseen,
                 |_| false
             )
@@ -252,7 +265,7 @@ fn a_datagram_that_cannot_be_read_is_an_error() {
     assert!(
         datagrams
             .received(
-                Bytes::from_static(&[0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+                received(&[0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff][..]),
                 |_| super::Admission::Unseen,
                 |_| false
             )
@@ -660,11 +673,11 @@ fn late_declaration_uses_the_same_per_request_allowance_and_leaves_other_ids_in_
         );
         assert_eq!(
             remains.poll_receive(stream(0)),
-            Poll::Ready(Some(Bytes::from_static(b"ab")))
+            Poll::Ready(Some(received(&b"ab"[..])))
         );
         assert_eq!(
             remains.poll_receive(stream(0)),
-            Poll::Ready(Some(Bytes::from_static(b"c")))
+            Poll::Ready(Some(received(&b"c"[..])))
         );
         assert_eq!(remains.poll_receive(stream(0)), Poll::Ready(None));
         drop(second);
@@ -673,7 +686,7 @@ fn late_declaration_uses_the_same_per_request_allowance_and_leaves_other_ids_in_
         remains.declare(stream(2)).unwrap();
         assert_eq!(
             remains.poll_receive(stream(2)),
-            Poll::Ready(Some(Bytes::from_static(b"two")))
+            Poll::Ready(Some(received(&b"two"[..])))
         );
         // The remaining copies retain their decisions, but no bytes.
         assert_eq!(remains.unclaimed.bytes, 0);
