@@ -33,6 +33,12 @@ struct BareClient {
 
 impl BareClient {
     fn new() -> Self {
+        Self::after_dropped_read(&[])
+    }
+
+    /// The server read on after the head of the request, and dropped that read
+    /// once it had taken `bytes`, before it declared the session.
+    fn after_dropped_read(bytes: &[u8]) -> Self {
         let (peer, layer) = memory_layers();
         let server = End::<Wt>::new(layer, Role::Server, Locals::default().list());
         server.poll_driver();
@@ -47,6 +53,12 @@ impl BareClient {
         )
         .unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
+        stream.send.write(bytes);
+        {
+            let read = std::pin::pin!(request.receive.next_frame::<RequestStreamFrame<_>>());
+            server.poll_driver();
+            assert!(common::poll(read).is_pending());
+        }
         complete(&[&server], server.handle.peer_settings(|_| ())).unwrap();
         let mut session = Session::declare(request).unwrap();
         write_response(&[&server], &mut session, response(200));
@@ -693,6 +705,18 @@ fn a_short_application_value_fails_as_soon_as_the_driver_observes_fin() {
         Err(NextEventError::Truncated)
     ));
     bare.assert_reset_after_end();
+}
+
+#[test]
+fn a_session_starts_after_a_read_dropped_in_a_reserved_frame() {
+    let mut bare = BareClient::after_dropped_read(&[0x21, 2, b'z']);
+    bare.stream.send.write(b"z");
+    bare.send(&close_capsule(42, b"bye"));
+    bare.stream.send.end();
+    let Ok(SessionEvent::Closed(ReceivedClose::Capsule { value, .. })) = bare.next_event() else {
+        panic!("expected the close of the client")
+    };
+    assert_eq!(value, close_session(42, "bye"));
 }
 
 #[test]

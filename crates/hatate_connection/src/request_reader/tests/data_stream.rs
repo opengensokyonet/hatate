@@ -344,6 +344,63 @@ fn next_frame_gives_the_failure_of_the_read_it_takes_over() {
     assert_eq!(rig.closed_with(), Some(ErrorCode::H3_FRAME_ERROR));
 }
 
+/// The first bytes of a frame whose type the reader skips, with one byte of its
+/// payload to come.
+const SKIPPED: [[u8; 3]; 2] = [[0x21, 2, b'z'], [0x17, 2, b'z']];
+
+#[test]
+fn the_data_stream_goes_on_after_next_frame_was_dropped_in_a_skipped_frame() {
+    for skipped in SKIPPED {
+        let mut rig = Rig::new();
+        let (mut reader, raw) = rig.reader_on(Server, &get());
+        expect_request(rig.run(read_frame(&mut reader)).unwrap());
+        raw.write(&skipped);
+        {
+            let mut read = Box::pin(read_frame(&mut reader));
+            assert!(rig.waits(&mut read));
+        }
+        let mut reader = pin!(reader.into_data_stream_reader());
+        {
+            let mut read = Box::pin(read_stream(reader.as_mut()));
+            assert!(rig.waits(&mut read), "the frame has not ended");
+        }
+        raw.write(b"z");
+        raw.write(&data_frame(b"body"));
+        // The same once more, with the read of the reader of the data stream.
+        raw.write(&skipped);
+        let mut stream = reader.as_mut().data_stream();
+        let body = rig.run(stream.read_chunk_unpin(most())).unwrap().unwrap();
+        assert_eq!(body.chunk.as_ref(), b"body");
+        {
+            let mut read = Box::pin(next(reader.as_mut()));
+            assert!(rig.waits(&mut read));
+        }
+        raw.write(b"z");
+        raw.write(&data_frame(b"more"));
+        raw.end();
+        assert_eq!(rig.run(read_stream(reader.as_mut())).unwrap(), b"more");
+        assert_eq!(rig.run(next(reader.as_mut())).unwrap(), Seen::End);
+    }
+}
+
+#[test]
+fn a_read_of_the_data_stream_dropped_in_a_skipped_frame_goes_on() {
+    for skipped in SKIPPED {
+        let mut rig = Rig::new();
+        let (reader, raw) = rig.reader_on(Server, &[get(), skipped.to_vec()].concat());
+        let mut reader = Box::pin(reader.into_data_stream_reader());
+        expect_request(rig.run(next_boxed(&mut reader)).unwrap());
+        {
+            let mut read = Box::pin(read_stream(reader.as_mut()));
+            assert!(rig.waits(&mut read));
+        }
+        raw.write(b"z");
+        raw.write(&data_frame(b"body"));
+        raw.end();
+        assert_eq!(rig.run(read_stream(reader.as_mut())).unwrap(), b"body");
+    }
+}
+
 #[test]
 fn the_receiving_end_is_not_taken_in_the_middle_of_a_head() {
     let mut rig = Rig::new();

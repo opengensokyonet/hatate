@@ -19,7 +19,10 @@ use core::{
 use bytes::BufMut;
 use hatate_wire::{
     error_code::ErrorCode,
-    frame::payload::{PayloadError, PayloadSource},
+    frame::{
+        FrameType,
+        payload::{PayloadError, PayloadSource},
+    },
 };
 use nitori_call::{
     CallSlot, Emitter, Operation, Receiver, ReceiverAccess, ReceiverFamily, ReceiverSlot,
@@ -402,10 +405,15 @@ where
 impl<S: SharedConnection> MessageReader<S> {
     /// Whether the data stream is to read the next frame: in the content of
     /// the message, at a frame that was given and whose payload is read to
-    /// its end.
+    /// its end, or at a reserved or unknown one, where a read of the next
+    /// frame was dropped while it skipped the payload.
     fn data_frame_due(&self) -> bool {
         self.stage == Stage::Content
-            && matches!(&self.input, Input::Frames(frames) if frames.payload_remaining() == 0)
+            && matches!(
+                &self.input,
+                Input::Frames(frames) if frames.payload_remaining() == 0
+                    || !matches!(frames.frame_type(), FrameType::Known(_))
+            )
     }
 
     /// Check for a request abort both within a DATA payload and when
