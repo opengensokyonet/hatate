@@ -18,6 +18,8 @@ use nitori_io::Value;
 
 use crate::{NoDatagramSemanticsError, QueueBounds};
 
+#[cfg(test)]
+mod inspect;
 mod queue;
 mod state;
 mod waiters;

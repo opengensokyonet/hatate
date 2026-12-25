@@ -2,6 +2,8 @@
 //! nothing. Alone in its binary, so that no other test allocates meanwhile.
 mod common;
 
+use hatate_connection::{Data, HeadersFrame};
+use nitori_codec::EncodeInto as _;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     pin::pin,
@@ -59,14 +61,15 @@ fn writing_through_a_unit_write_buffer_allocates_nothing() {
         send: mut writer,
     } = accepted.expect("the request");
     let head = response_headers(200, &[]);
-    let mut write = Box::pin(writer.write_headers(&head));
+    let mut write = Box::pin(HeadersFrame(&head).encode_into(&mut writer));
     let Poll::Ready(Ok(())) = poll_once(&mut write) else {
         panic!("the head of the response is written");
     };
     drop(write);
     // The in-memory stream keeps what it was written in a queue that grows:
     // grow it first, so that writing the content does not.
-    let mut warm = Box::pin(writer.write_data(nitori_call::DirectAccess(&[0u8; 2 * CONTENT][..])));
+    let mut warm =
+        Box::pin(Data(nitori_call::DirectAccess(&[0u8; 2 * CONTENT][..])).encode_into(&mut writer));
     let Poll::Ready(Ok(())) = poll_once(&mut warm) else {
         panic!("the warm-up frame is written");
     };

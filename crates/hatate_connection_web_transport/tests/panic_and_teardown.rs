@@ -8,8 +8,8 @@ use std::task::Poll;
 
 use bytes::Bytes;
 use common::{
-    End, EstablishedPair, Sync, Wt, WtSession, connect, default_pair, poll, read_response,
-    request_streams, response, settle, write_response,
+    End, EstablishedPair, Sync, Wt, WtSession, connect, default_pair, poll, read_response, receive,
+    request_streams, response, send, settle, write_response,
 };
 use hatate_connection::{
     FinishRequestStreamError, ReadRequestStreamError, RequestStreamRole, SharedConnectionDriver,
@@ -113,7 +113,10 @@ fn declare_and_session_methods_after_panic_never_cascade() {
     let mut session = pin!(cannot_start(session));
     assert!(session.as_mut().connect_stream().is_none());
     assert_eq!(
-        session.datagram_sender().send(Bytes::from_static(b"hi")),
+        send(
+            &mut session.datagram_sender().clone(),
+            Bytes::from_static(b"hi")
+        ),
         Err(SendHttpDatagramError::ConnectionEnded {
             source: ConnectionEndedError {
                 end: ConnectionEnd::Panicked
@@ -121,7 +124,7 @@ fn declare_and_session_methods_after_panic_never_cascade() {
         })
     );
     assert!(matches!(
-        poll(pin!(session.datagram_receiver().receive())),
+        poll(pin!(receive(&mut session.datagram_receiver().clone()))),
         Poll::Ready(Ok(None))
     ));
     session

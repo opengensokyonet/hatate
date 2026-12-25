@@ -10,9 +10,9 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use hatate_connection::error::ConnectionEnd;
+use hatate_connection::{Data, HeadersFrame, error::ConnectionEnd};
 use nitori_call::DirectAccess;
-use nitori_codec::EncodeOn;
+use nitori_codec::{EncodeInto as _, EncodeOn};
 use nitori_io::KnownLen;
 
 use super::{
@@ -63,12 +63,16 @@ fn tunnel_data_that_waits_for_the_application_fails_when_the_connection_ends() {
         receive: _reader,
         send: mut writer,
     } = drive(drivers, handle.open_request()).unwrap();
-    drive(drivers, writer.write_headers(extended(b"example.com"))).unwrap();
+    drive(
+        drivers,
+        HeadersFrame(extended(b"example.com")).encode_into(&mut writer),
+    )
+    .unwrap();
 
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
     let mut cx = Context::from_waker(&waker);
-    let mut write = pin!(writer.write_data(DirectAccess(Never)));
+    let mut write = pin!(Data(DirectAccess(Never)).encode_into(&mut writer));
     assert!(write.as_mut().poll(&mut cx).is_pending());
     drop(driver);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);

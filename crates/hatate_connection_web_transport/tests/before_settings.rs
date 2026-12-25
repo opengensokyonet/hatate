@@ -2,12 +2,15 @@
 mod common;
 
 use bytes::Bytes;
-use common::{CLIENT_CONTROL, End, Wt, complete, poll, response, wire_connect, write_response};
+use common::{
+    CLIENT_CONTROL, End, Wt, complete, poll, receive, response, wire_connect, write_response,
+};
 use hatate_connection::{
+    RequestStreamFrame,
     quic::{DatagramLayer, StreamIdentity},
     test_support::{MemoryReadError, memory_layers},
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     ClientRequirement, Config, DeclareSessionError, Session, SessionState,
 };
@@ -76,10 +79,7 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
     }
     let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(
-            &[&server],
-            request.receive.next_frame::<RequestStreamFrame<_>>()
-        ),
+        complete(&[&server], request.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     if split < settings.len() {
@@ -116,8 +116,9 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
         let mut session = attempt.unwrap();
         assert_eq!(session.state(), SessionState::Declared);
         let streams = session.share();
-        let receiver = session.datagram_receiver().clone();
-        let mut d = pin!(receiver.receive());
+        let mut receiver = session.datagram_receiver().clone();
+        let mut other = receiver.clone();
+        let mut d = pin!(receive(&mut other));
         let mut a = pin!(streams.accept_unidirectional());
         let mut b = pin!(streams.accept_bidirectional());
         assert!(poll(d.as_mut()).is_pending());
@@ -145,7 +146,7 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
                     .unwrap();
                 assert_eq!(delivered.chunk.as_ref(), &[byte]);
             }
-            assert!(poll(pin!(receiver.receive())).is_pending());
+            assert!(poll(pin!(receive(&mut receiver))).is_pending());
             assert!(poll(pin!(streams.accept_unidirectional())).is_pending());
             assert!(poll(pin!(streams.accept_bidirectional())).is_pending());
             assert!(server.handle.end().is_none());

@@ -3,6 +3,7 @@
 //! Cancellation on the decoder stream (RFC 9204 §2.2.2.2, §4.4.2).
 mod common;
 
+use nitori_codec::EncodeInto as _;
 use std::task::Poll;
 
 use common::{
@@ -11,7 +12,7 @@ use common::{
     read_frame, read_head, request_of, response_headers, run,
 };
 use hatate_connection::{
-    ReadRequestStreamError,
+    HeadersFrame, ReadRequestStreamError,
     quic::{ResetStream, StreamIdentity},
 };
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
@@ -67,7 +68,7 @@ fn a_request_reset_before_any_bytes_does_not_block_the_next_request() {
     second.send.end();
 
     let (mut reader, mut writer) = accepted(&mut played).expect("the second request is given");
-    assert_eq!(reader.id(), second.send.stream_id());
+    assert_eq!(reader.http().id(), second.send.stream_id());
     assert!(
         accepted(&mut played).is_none(),
         "only the second request is given"
@@ -83,8 +84,8 @@ fn a_request_reset_before_any_bytes_does_not_block_the_next_request() {
             let head = request_of(read_head(&mut reader).await);
             assert_eq!(head.method(), &Method::GET);
             assert_eq!(read_frame(&mut reader).await.unwrap(), Seen::End);
-            writer
-                .write_headers(&response_headers(200, &[]))
+            HeadersFrame(&response_headers(200, &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();

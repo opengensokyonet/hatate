@@ -17,7 +17,8 @@ use std::{
 };
 
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, LayerChoices, ReadRequestStreamError, RequestStreamFrame,
+    ConnectionConfig, ConnectionDriver, Headers, LayerChoices, ReadRequestStreamError,
+    RequestStreamFrame,
     error::ConnectionEnd,
     quic::ResetStream as _,
     test_support::{MemoryLayer, MemoryReceiveStream, MemorySendStream, memory_layers},
@@ -472,7 +473,7 @@ fuzz_target!(|data: &[u8]| {
             for mut request in accepted {
                 let failed = failed.clone();
                 endpoint.spawn(async move {
-                    let head = request.receive.next_frame::<RequestStreamFrame<_>>().await;
+                    let head = request.receive.next_frame::<Headers>().await;
                     // The entry it refers to can repeat a pseudo-header.
                     if !matches!(
                         head,

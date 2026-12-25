@@ -126,6 +126,18 @@ pub trait FindPartEnd<T: ConnectionComposition, P: PartStreamEnds<T>>:
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole;
+    /// The component in the receiving end, whose other components are dropped.
+    fn into_receive<S, R>(
+        ends: <Self as PartListStreamEnds<T>>::Receive<S, R>,
+    ) -> ReceiveOf<T, P, S, R>
+    where
+        S: SharedConnection<Choices = T::Choices, Composition = T>,
+        R: RequestStreamRole;
+    /// The component in the sending end, whose other components are dropped.
+    fn into_send<S, R>(ends: <Self as PartListStreamEnds<T>>::Send<S, R>) -> SendOf<T, P, S, R>
+    where
+        S: SharedConnection<Choices = T::Choices, Composition = T>,
+        R: RequestStreamRole;
 }
 
 impl<T, P, L> FindPartEnd<T, P> for L
@@ -168,6 +180,22 @@ where
     {
         <L as at::EndAt<T, L::Index>>::send_mut::<S, R>(ends)
     }
+    fn into_receive<S, R>(
+        ends: <Self as PartListStreamEnds<T>>::Receive<S, R>,
+    ) -> ReceiveOf<T, P, S, R>
+    where
+        S: SharedConnection<Choices = T::Choices, Composition = T>,
+        R: RequestStreamRole,
+    {
+        <L as at::EndAt<T, L::Index>>::into_receive::<S, R>(ends)
+    }
+    fn into_send<S, R>(ends: <Self as PartListStreamEnds<T>>::Send<S, R>) -> SendOf<T, P, S, R>
+    where
+        S: SharedConnection<Choices = T::Choices, Composition = T>,
+        R: RequestStreamRole,
+    {
+        <L as at::EndAt<T, L::Index>>::into_send::<S, R>(ends)
+    }
 }
 
 mod at {
@@ -201,6 +229,18 @@ mod at {
         where
             S: SharedConnection<Choices = T::Choices, Composition = T>,
             R: RequestStreamRole;
+        fn into_receive<S, R>(
+            ends: <Self as PartListStreamEnds<T>>::Receive<S, R>,
+        ) -> ReceiveOf<T, Self::Part, S, R>
+        where
+            S: SharedConnection<Choices = T::Choices, Composition = T>,
+            R: RequestStreamRole;
+        fn into_send<S, R>(
+            ends: <Self as PartListStreamEnds<T>>::Send<S, R>,
+        ) -> SendOf<T, Self::Part, S, R>
+        where
+            S: SharedConnection<Choices = T::Choices, Composition = T>,
+            R: RequestStreamRole;
     }
 
     /// The same for the parts after a segment.
@@ -228,6 +268,18 @@ mod at {
         fn send_mut<S, R>(
             ends: &mut <Self as SegmentStreamEnds<T>>::Send<S, R>,
         ) -> &mut SendOf<T, Self::Part, S, R>
+        where
+            S: SharedConnection<Choices = T::Choices, Composition = T>,
+            R: RequestStreamRole;
+        fn into_receive<S, R>(
+            ends: <Self as SegmentStreamEnds<T>>::Receive<S, R>,
+        ) -> ReceiveOf<T, Self::Part, S, R>
+        where
+            S: SharedConnection<Choices = T::Choices, Composition = T>,
+            R: RequestStreamRole;
+        fn into_send<S, R>(
+            ends: <Self as SegmentStreamEnds<T>>::Send<S, R>,
+        ) -> SendOf<T, Self::Part, S, R>
         where
             S: SharedConnection<Choices = T::Choices, Composition = T>,
             R: RequestStreamRole;
@@ -288,6 +340,24 @@ mod at {
                 {
                     <R as SegmentEndAt<T, I>>::send_mut::<S, Ro>(&mut ends.$length)
                 }
+                fn into_receive<S, Ro>(
+                    ends: <Self as $list<T>>::Receive<S, Ro>,
+                ) -> ReceiveOf<T, R::Part, S, Ro>
+                where
+                    S: SharedConnection<Choices = T::Choices, Composition = T>,
+                    Ro: RequestStreamRole,
+                {
+                    <R as SegmentEndAt<T, I>>::into_receive::<S, Ro>(ends.$length)
+                }
+                fn into_send<S, Ro>(
+                    ends: <Self as $list<T>>::Send<S, Ro>,
+                ) -> SendOf<T, R::Part, S, Ro>
+                where
+                    S: SharedConnection<Choices = T::Choices, Composition = T>,
+                    Ro: RequestStreamRole,
+                {
+                    <R as SegmentEndAt<T, I>>::into_send::<S, Ro>(ends.$length)
+                }
             }
         };
         (@element $trait:ident $list:ident $shape:ident [$($ty:ident)+] $item:ident $at:tt) => {
@@ -330,6 +400,24 @@ mod at {
                     Ro: RequestStreamRole,
                 {
                     &mut ends.$at
+                }
+                fn into_receive<S, Ro>(
+                    ends: <Self as $list<T>>::Receive<S, Ro>,
+                ) -> ReceiveOf<T, $item, S, Ro>
+                where
+                    S: SharedConnection<Choices = T::Choices, Composition = T>,
+                    Ro: RequestStreamRole,
+                {
+                    ends.$at
+                }
+                fn into_send<S, Ro>(
+                    ends: <Self as $list<T>>::Send<S, Ro>,
+                ) -> SendOf<T, $item, S, Ro>
+                where
+                    S: SharedConnection<Choices = T::Choices, Composition = T>,
+                    Ro: RequestStreamRole,
+                {
+                    ends.$at
                 }
             }
         };

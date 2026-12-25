@@ -19,18 +19,19 @@ use std::pin::{Pin, pin};
 use bytes::Bytes;
 use common::{
     End, EstablishedPair, Shared, Sync, Wt, WtSession, bytes, complete, connect, default_pair,
-    drive, establish, poll, read_response, read_response_head, request_streams,
-    request_streams_with_head, response, stays_pending, write_response,
+    drive, establish, poll, read_response, read_response_head, receive, request_streams,
+    request_streams_with_head, response, send, stays_pending, write_response,
 };
-use hatate_connection::RequestStreamRole;
-use hatate_connection_datagram::{DatagramSender, SendHttpDatagramError};
+use hatate_connection::{Data, HeadersFrame, RequestStreamFrame, RequestStreamRole};
+use hatate_connection_datagram::SendHttpDatagramError;
 use hatate_connection_extended_connect::{
-    RequestStreamFrame, headers_from_request, headers_from_response, into_request, into_response,
+    Headers, headers_from_request, headers_from_response, into_request, into_response,
 };
 use hatate_connection_web_transport::{
     CloseSessionError, FinishSessionError, InactiveSessionError, NextEventError, ReadResponseError,
     ReceivedClose, RequestDrainError, ResponseHeaders, Session, SessionDriver, SessionEnd,
     SessionEvent, SessionReader, SessionState, SessionWriter, TerminatedSessionError,
+    WtDatagramSender,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::field::{ReadField as _, SetField as _};
@@ -38,6 +39,7 @@ use iku_web_transport::{
     ApplicationErrorMessage, AvailableProtocols, AvailableProtocolsKey, CloseSession,
     SelectedProtocol, SelectedProtocolKey,
 };
+use nitori_codec::EncodeInto as _;
 
 /// `text` as an sf-string.
 fn sf_string(text: &'static str) -> iku_structured_fields::String {
@@ -57,7 +59,7 @@ struct Live<R: RequestStreamRole> {
     driver: SessionDriver<Shared<Wt>, R, Sync>,
     reader: SessionReader<Shared<Wt>, R, Sync>,
     writer: SessionWriter<Shared<Wt>, R, Sync>,
-    sender: DatagramSender<Shared<Wt>>,
+    sender: WtDatagramSender<Shared<Wt>>,
 }
 
 impl<R: RequestStreamRole> Live<R> {
@@ -89,9 +91,9 @@ fn expect_closed(ends: &[&End<Wt>], session: &mut Live<impl RequestStreamRole>) 
     }
 }
 
-fn sends_no_datagrams(sender: &DatagramSender<Shared<Wt>>) {
+fn sends_no_datagrams(sender: &WtDatagramSender<Shared<Wt>>) {
     assert_eq!(
-        sender.send(Bytes::from_static(b"late")),
+        send(&mut sender.clone(), Bytes::from_static(b"late")),
         Err(SendHttpDatagramError::SendSideClosed)
     );
 }
@@ -229,9 +231,7 @@ fn a_rejected_session_is_finished_after_the_rest_of_the_response() {
     let mut stream = server_session.as_mut().connect_stream().unwrap();
     complete(
         &ends,
-        stream
-            .writer
-            .write_data(nitori_call::DirectAccess(&b"not here"[..])),
+        Data(nitori_call::DirectAccess(&b"not here"[..])).encode_into(&mut stream.writer),
     )
     .unwrap();
     server_session.as_mut().finish().unwrap();
@@ -241,11 +241,11 @@ fn a_rejected_session_is_finished_after_the_rest_of_the_response() {
 
     // The client reads the whole response, to the end of the stream.
     let mut stream = client_session.as_mut().connect_stream().unwrap();
-    let frame = complete(&ends, stream.reader.next_frame::<RequestStreamFrame<_>>()).unwrap();
+    let frame = complete(&ends, stream.reader.next_frame::<Headers>()).unwrap();
     let Some(RequestStreamFrame::Data(_)) = frame else {
         panic!("expected the content of the response");
     };
-    let frame = complete(&ends, stream.reader.next_frame::<RequestStreamFrame<_>>()).unwrap();
+    let frame = complete(&ends, stream.reader.next_frame::<Headers>()).unwrap();
     assert!(frame.is_none(), "expected the end of the response");
     client_session.as_mut().finish().unwrap();
     assert_eq!(client_session.state(), SessionState::Rejected);
@@ -361,7 +361,11 @@ fn a_client_rejects_a_forbidden_success_status_from_an_ordinary_http_peer() {
         let ends = [&client, &server];
         let mut streams = request_streams(&client, &server, connect("/session"));
         let mut client_session = Session::declare(streams.client).unwrap();
-        complete(&ends, streams.server.send.write_headers(response(status))).unwrap();
+        complete(
+            &ends,
+            HeadersFrame(response(status)).encode_into(&mut streams.server.send),
+        )
+        .unwrap();
         assert_eq!(read_response(&client, &server, &mut client_session), status);
         assert_eq!(client_session.state(), SessionState::Rejected);
         sends_no_datagrams(client_session.datagram_sender());
@@ -450,7 +454,7 @@ fn a_server_closes_the_session_with_a_code_and_a_message() {
 fn drain_is_requested_both_ways_and_the_session_goes_on() {
     let pair = EstablishedPair::new();
     let ends = [&pair.client, &pair.server];
-    let receiver = pair.server_session.datagram_receiver().clone();
+    let mut receiver = pair.server_session.datagram_receiver().clone();
     let mut client = Live::new(pair.client_session);
     let mut server = Live::new(pair.server_session);
     complete(
@@ -476,8 +480,8 @@ fn drain_is_requested_both_ways_and_the_session_goes_on() {
         ));
     }
 
-    client.sender.send(Bytes::from_static(b"still")).unwrap();
-    let received = complete(&ends, receiver.receive()).unwrap().unwrap();
+    send(&mut client.sender, Bytes::from_static(b"still")).unwrap();
+    let received = complete(&ends, receive(&mut receiver)).unwrap().unwrap();
     assert_eq!(bytes(received), b"still");
     complete(
         &ends,

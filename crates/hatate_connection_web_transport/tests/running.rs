@@ -11,7 +11,7 @@ use common::{
     EstablishedPair, Sync as Local, capsule, close_capsule, complete, connect, default_pair,
     drain_capsule, poll, request_streams, response,
 };
-use hatate_connection::{BuildHeaders, PseudoHeaders};
+use hatate_connection::{BuildHeaders, Data, PseudoHeaders};
 use hatate_connection_extended_connect::RequestPseudoHeaders;
 use hatate_connection_web_transport::{
     FinishCapsule as _, InactiveSessionError, NextEventError, ReadResponseError, Session,
@@ -24,6 +24,7 @@ use iku_semantics::{
 };
 use iku_uri::Authority;
 use nitori_call::DirectAccess;
+use nitori_codec::EncodeInto as _;
 use nitori_io::prelude::*;
 use std::{
     num::NonZeroUsize,
@@ -77,7 +78,7 @@ fn an_unclaimed_capsule_survives_a_cancelled_wait_but_abandoning_it_ends_the_ses
             let data = capsule(5, value);
             complete(
                 &ends,
-                streams.client.send.write_data(DirectAccess(&data[..])),
+                Data(DirectAccess(&data[..])).encode_into(&mut streams.client.send),
             )
             .unwrap();
             assert!(poll(driver.as_mut()).is_pending());
@@ -125,10 +126,7 @@ fn a_reader_keeps_one_value_while_the_writer_sends_a_drain_and_the_driver_handle
     let data = capsule(5, b"abc");
     complete(
         &ends,
-        streams
-            .client
-            .send
-            .write_data(DirectAccess(&data[..data.len() - 2])),
+        Data(DirectAccess(&data[..data.len() - 2])).encode_into(&mut streams.client.send),
     )
     .unwrap();
     assert!(resident.poll(driver.as_mut()).is_pending());
@@ -148,7 +146,7 @@ fn a_reader_keeps_one_value_while_the_writer_sends_a_drain_and_the_driver_handle
         assert!(application.poll(next.as_mut()).is_pending());
         assert!(resident.take());
         assert!(resident.poll(driver.as_mut()).is_pending());
-        complete(&ends, streams.client.send.write_data(*b"bc")).unwrap();
+        complete(&ends, Data(*b"bc").encode_into(&mut streams.client.send)).unwrap();
         assert!(resident.take());
         assert!(resident.poll(driver.as_mut()).is_pending());
         assert!(application.take());
@@ -160,7 +158,7 @@ fn a_reader_keeps_one_value_while_the_writer_sends_a_drain_and_the_driver_handle
     let rest = [drain_capsule(), close_capsule(9, b"done")].concat();
     complete(
         &ends,
-        streams.client.send.write_data(DirectAccess(&rest[..])),
+        Data(DirectAccess(&rest[..])).encode_into(&mut streams.client.send),
     )
     .unwrap();
     streams.client.send.finish().unwrap();

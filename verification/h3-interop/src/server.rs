@@ -85,13 +85,13 @@ async fn run(environment: ServerEnvironment) -> Result<!, ServeError> {
 async fn requests(number: u64, http: http3::Connection<Layer>, www: &Rc<Path>) {
     let mut answers = JoinSet::new();
     // the end of the connection is what its driver gives
-    while let Ok(stream) = http.accept_request().await {
+    while let Ok(mut stream) = http.accept_request().await {
         while let Some(ended) = answers.try_join_next() {
             answered(number, ended);
         }
         let www = Rc::clone(www);
         answers.spawn_local(async move {
-            let id = stream.send.id().get();
+            let id = stream.send.http().id().get();
             if let Err(error) = request::answer(stream, &www).await {
                 eprintln!(
                     "server: the request on stream {id} of connection {number} failed: {}",

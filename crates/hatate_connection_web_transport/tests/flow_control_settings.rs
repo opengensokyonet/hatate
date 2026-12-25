@@ -5,12 +5,13 @@
 mod common;
 
 use common::{End, Locals, Wt, complete, connect, read_response, wire_headers};
-use hatate_connection::test_support::memory_layers;
+use hatate_connection::{HeadersFrame, test_support::memory_layers};
 use hatate_connection_web_transport::Session;
 use hatate_wire::Role;
 use hatate_wire_web_transport::{
     WtInitialMaxData, WtInitialMaxStreamsBidi, WtInitialMaxStreamsUni,
 };
+use nitori_codec::EncodeInto as _;
 use nitori_io::prelude::*;
 use std::{iter, pin::Pin};
 
@@ -67,7 +68,11 @@ fn a_session_goes_past_the_limits_of_the_peer_when_only_the_peer_sent_any() {
     assert_eq!(limits, (1, 1, 1));
 
     let mut request = complete(&[&client], client.handle.open_request()).unwrap();
-    complete(&[&client], request.send.write_headers(connect("/session"))).unwrap();
+    complete(
+        &[&client],
+        HeadersFrame(connect("/session")).encode_into(&mut request.send),
+    )
+    .unwrap();
     let mut session = Session::declare(request).unwrap();
     client.poll_driver();
     let stream = peer.accept_bidirectional().unwrap();

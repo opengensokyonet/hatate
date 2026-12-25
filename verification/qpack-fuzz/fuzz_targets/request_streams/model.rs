@@ -112,6 +112,9 @@ pub struct Stream {
     pub position: u64,
     /// A dropped read skipped some of the content.
     pub skipped: bool,
+    /// A dropped read of the data stream may have left the reader on its way to
+    /// the next frame, which the next read finishes.
+    pub advancing: bool,
     /// A read was dropped where that abandons the reader.
     pub abandoned: bool,
     /// The same, and the reader is certain to be abandoned.
@@ -230,6 +233,7 @@ impl Stream {
             next: 0,
             position: 0,
             skipped: false,
+            advancing: false,
             abandoned: false,
             lost: false,
             outcome: None,
@@ -281,7 +285,9 @@ impl Stream {
                     cut = !whole;
                     None
                 }
-                Item::Unexpected { frame_type: 5 } if self.role == Role::Client => {
+                // Only DATA in a tunnel (RFC 9114 §4.4); elsewhere no push is
+                // allowed (§4.6).
+                Item::Unexpected { frame_type: 5 } if self.role == Role::Client && !tunnel => {
                     Some(Outcome::Breach(ErrorCode::H3_ID_ERROR))
                 }
                 Item::Unexpected { .. } => Some(UNEXPECTED),

@@ -19,7 +19,11 @@ pub use crate::stream_ends::{
 };
 use crate::{
     ConnectionComposition, ConnectionHandle, Http, RequestStreamRole, SharedConnection,
-    quic::StreamId,
+    message::SendStreamOf,
+    quic::{StreamId, StreamIdentity as _},
+    request_record::RequestRecord,
+    request_stream::HttpStreamEnds,
+    state::{RequestFrames, RequestReceiveEnd},
 };
 
 /// What a protocol part puts in the two ends of a request stream. A part that
@@ -33,8 +37,10 @@ pub trait PartStreamEnds<T: ConnectionComposition> {
     type Ends: StreamEndsOf<T> = NoStreamEnds;
 }
 
-/// HTTP/3 itself puts nothing there.
-impl<T: ConnectionComposition> PartStreamEnds<T> for Http {}
+/// HTTP/3 puts what holds the stream and the message there.
+impl<T: ConnectionComposition> PartStreamEnds<T> for Http {
+    type Ends = HttpStreamEnds;
+}
 
 /// The components a protocol part puts in the ends of a request stream of the
 /// composition `T`.
@@ -91,19 +97,40 @@ impl<T: ConnectionComposition> StreamEndsOf<T> for NoStreamEnds {
     }
 }
 
+/// The receiving end of the stream, as the connection hands it over.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "it moves into the end at once, boxing would allocate per request"
+)]
+pub(crate) enum StartedStream<S: SharedConnection> {
+    /// At its first frame, whose head was read.
+    Frames(RequestFrames<S::Composition>),
+    /// Nothing was read of it.
+    Unread(RequestReceiveEnd<S::Composition>),
+}
+
 /// What the components of a receiving end are made from.
 pub struct ReceiveStart<S: SharedConnection> {
     connection: ConnectionHandle<S>,
-    stream: StreamId,
+    id: StreamId,
+    request: RequestRecord,
+    /// The stream, until the component of HTTP/3 takes it.
+    stream: Option<StartedStream<S>>,
 }
 
 impl<S: SharedConnection> ReceiveStart<S> {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the connection makes no composed end")
-    )]
-    pub(crate) const fn new(connection: ConnectionHandle<S>, stream: StreamId) -> Self {
-        Self { connection, stream }
+    pub(crate) const fn new(
+        connection: ConnectionHandle<S>,
+        id: StreamId,
+        stream: StartedStream<S>,
+        request: RequestRecord,
+    ) -> Self {
+        Self {
+            connection,
+            id,
+            request,
+            stream: Some(stream),
+        }
     }
 
     /// The connection of the stream.
@@ -113,23 +140,39 @@ impl<S: SharedConnection> ReceiveStart<S> {
 
     /// The request stream.
     pub const fn stream_id(&self) -> StreamId {
-        self.stream
+        self.id
+    }
+
+    pub(crate) const fn request(&self) -> &RequestRecord {
+        &self.request
+    }
+
+    pub(crate) const fn take_stream(&mut self) -> Option<StartedStream<S>> {
+        self.stream.take()
     }
 }
 
 /// What the components of a sending end are made from.
 pub struct SendStart<S: SharedConnection> {
     connection: ConnectionHandle<S>,
-    stream: StreamId,
+    id: StreamId,
+    request: RequestRecord,
+    /// The stream, until the component of HTTP/3 takes it.
+    stream: Option<SendStreamOf<S>>,
 }
 
 impl<S: SharedConnection> SendStart<S> {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the connection makes no composed end")
-    )]
-    pub(crate) const fn new(connection: ConnectionHandle<S>, stream: StreamId) -> Self {
-        Self { connection, stream }
+    pub(crate) fn new(
+        connection: ConnectionHandle<S>,
+        stream: SendStreamOf<S>,
+        request: RequestRecord,
+    ) -> Self {
+        Self {
+            connection,
+            id: stream.stream_id(),
+            request,
+            stream: Some(stream),
+        }
     }
 
     /// The connection of the stream.
@@ -139,7 +182,15 @@ impl<S: SharedConnection> SendStart<S> {
 
     /// The request stream.
     pub const fn stream_id(&self) -> StreamId {
-        self.stream
+        self.id
+    }
+
+    pub(crate) const fn request(&self) -> &RequestRecord {
+        &self.request
+    }
+
+    pub(crate) const fn take_stream(&mut self) -> Option<SendStreamOf<S>> {
+        self.stream.take()
     }
 }
 

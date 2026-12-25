@@ -5,6 +5,7 @@ use super::{
     wire_connect,
 };
 use hatate_connection::{ReadRequestStreamError, test_support::MemorySendStream};
+use hatate_connection_extended_connect::Headers;
 use hatate_wire::{
     frame::{
         codec::UnexpectedFrameTypeError,
@@ -86,7 +87,7 @@ fn a_control_only_frame_is_rejected_on_both_released_and_managed_requests() {
         raw.send.write(&wire_connect());
         let mut stream = complete(&ends, server.handle.accept_request()).unwrap();
         assert!(matches!(
-            complete(&ends, stream.receive.next_frame::<RequestStreamFrame<_>>()),
+            complete(&ends, stream.receive.next_frame::<Headers>()),
             Ok(Some(RequestStreamFrame::Headers(_)))
         ));
         (raw, stream)
@@ -103,10 +104,7 @@ fn a_control_only_frame_is_rejected_on_both_released_and_managed_requests() {
     assert_eq!(server.layer.closed(), None);
 
     let (raw, mut stream) = request();
-    let error = misplaced(
-        &raw.send,
-        stream.receive.next_frame::<RequestStreamFrame<_>>(),
-    );
+    let error = misplaced(&raw.send, stream.receive.next_frame::<Headers>());
     assert!(matches!(
         error,
         ReadRequestStreamError::UnexpectedFrameType {

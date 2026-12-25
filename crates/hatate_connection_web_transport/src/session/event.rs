@@ -11,9 +11,7 @@ use core::{
 
 #[cfg(doc)]
 use hatate_connection::DataStreamReader;
-use hatate_connection::{
-    DataFramesSource, NextDataFrame, ReadRequestStreamError, RequestStreamRole,
-};
+use hatate_connection::{ContentSource, NextDataFrame, ReadRequestStreamError, RequestStreamRole};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use iku_capsule::{
@@ -25,7 +23,7 @@ use iku_web_transport::{
 };
 use nitori_call::{
     CallSlot, Direct, DirectView, Emitter, LentAccess as _, LentCall, LentSlot, Operation,
-    Receiver, Segmented, Start,
+    Segmented, Start,
 };
 #[cfg(doc)]
 use nitori_io::prelude::*;
@@ -231,18 +229,18 @@ pub enum NextEventError<E> {
     StreamDataBlockedProhibited,
 }
 
-type Body<S> = Joined<DataFramesSource<S>>;
-type Sources<S> = (Body<S>, Direct<u64>);
+type Body<S, R> = Joined<ContentSource<S, R>>;
+type Sources<S, R> = (Body<S, R>, Direct<u64>);
 pin_project_lite::pin_project! {
     /// Only the resident call pins the decoder and the next DATA frame.
-    pub(super) struct Progress<S:WebTransportConnection>{
+    pub(super) struct Progress<S: WebTransportConnection, R: RequestStreamRole> {
         #[pin]
-        next: CallSlot<DataFramesSource<S>, NextDataFrame>,
+        next: CallSlot<ContentSource<S, R>, NextDataFrame>,
         #[pin]
-        events: LentCall<Sources<S>,ReadEvents>,
+        events: LentCall<Sources<S, R>, ReadEvents>,
     }
 }
-impl<S: WebTransportConnection> Progress<S> {
+impl<S: WebTransportConnection, R: RequestStreamRole> Progress<S, R> {
     pub(super) fn new() -> Self {
         Self {
             next: CallSlot::new(),
@@ -265,19 +263,21 @@ enum End<M> {
     TrailingData(ReceivedClose<M>),
 }
 
-impl<S: WebTransportConnection> Operation<Sources<S>> for ReadEvents {
+impl<S: WebTransportConnection, R: RequestStreamRole> Operation<Sources<S, R>> for ReadEvents {
     type Output = Result<End<MetadataOf<S>>, Failure<ReceiveErrorOf<S>>>;
     type Yield = Notice<MetadataOf<S>>;
 }
 
-type Slots<'s, S> = (LentSlot<'s, Body<S>>, LentSlot<'s, Direct<u64>>);
+type Slots<'s, S, R> = (LentSlot<'s, Body<S, R>>, LentSlot<'s, Direct<u64>>);
 
-impl<'s, S: WebTransportConnection> Start<'s, Slots<'s, S>> for ReadEvents {
-    type Fut = impl Future<Output = <Self as Operation<Sources<S>>>::Output>;
+impl<'s, S: WebTransportConnection, R: RequestStreamRole> Start<'s, Slots<'s, S, R>>
+    for ReadEvents
+{
+    type Fut = impl Future<Output = <Self as Operation<Sources<S, R>>>::Output>;
 
     fn start(
         self,
-        (mut io, mut unread): Slots<'s, S>,
+        (mut io, mut unread): Slots<'s, S, R>,
         mut out: Emitter<'s, Notice<MetadataOf<S>>>,
     ) -> Self::Fut {
         async move {
@@ -358,7 +358,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
     /// finishes early while waiting for it.
     pub(super) fn progress(
         &mut self,
-        progress: Pin<&mut Progress<S>>,
+        progress: Pin<&mut Progress<S, R>>,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
         if matches!(self.life, Life::Done(_)) {
@@ -378,16 +378,16 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
             ReadTurn::Taken => {
                 if self.waits.waits(Task::NextFrame) {
                     debug_assert_ne!(self.unread, 0);
-                    let mut frames = self.reader.data_frames();
-                    let mut view = pin!(Pin::new(&mut frames).view());
+                    let mut content = self.reader.content();
+                    let mut view = Pin::new(&mut content);
                     // poll_ready skips empty DATA and can also finish at FIN.
                     // The application still needs bytes from this capsule.
-                    let end = match ready!(DataFramesSource::<S>::poll_ready(
+                    let end = match ready!(ContentSource::<S, R>::poll_ready(
                         progress.next,
                         view.as_mut(),
                         cx,
                     )) {
-                        Ok(()) => ready!(DataFramesSource::<S>::poll_at_end(view, cx)),
+                        Ok(()) => ready!(ContentSource::<S, R>::poll_at_end(view, cx)),
                         Err(source) => Err(source),
                     };
                     match end {
@@ -415,14 +415,11 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
         loop {
             let result = {
                 let mut body = pin!(SegmentJoin::borrowing(
-                    self.reader.data_frames(),
+                    self.reader.content(),
                     progress.next.as_mut()
                 ));
                 progress.events.as_mut().poll_with_views(
-                    (
-                        pin!(body.as_mut().view()),
-                        pin!(DirectView(Pin::new(&mut self.unread))),
-                    ),
+                    (body.as_mut(), pin!(DirectView(Pin::new(&mut self.unread)))),
                     cx,
                 )
             };

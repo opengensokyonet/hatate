@@ -5,12 +5,16 @@ use common::{
     Request, Wt, complete, connect, default_pair, read_response, request_streams, response, settle,
     write_response,
 };
+use hatate_connection::HeadersFrame;
 use hatate_connection_web_transport::{DeclareSessionError, Session, SessionState};
 use hatate_wire::error_code::ErrorCode;
+use nitori_codec::EncodeInto as _;
 use std::mem::swap;
 
-fn mismatched<R: hatate_connection::RequestStreamRole>(request: Request<Wt, R>) -> Request<Wt, R> {
-    assert!(!request.send.is_paired_with(&request.receive));
+fn mismatched<R: hatate_connection::RequestStreamRole>(
+    mut request: Request<Wt, R>,
+) -> Request<Wt, R> {
+    assert!(!request.send.http().is_paired_with(request.receive.http()));
     let Err(DeclareSessionError::MismatchedRequest { request }) = Session::declare(request) else {
         panic!("expected a mismatched request")
     };
@@ -26,8 +30,8 @@ fn cross_and_restore<R: hatate_connection::RequestStreamRole>(
     a = mismatched(a);
     b = mismatched(b);
     swap(&mut a.receive, &mut b.receive);
-    assert!(a.send.is_paired_with(&a.receive));
-    assert!(b.send.is_paired_with(&b.receive));
+    assert!(a.send.http().is_paired_with(a.receive.http()));
+    assert!(b.send.http().is_paired_with(b.receive.http()));
     (a, b)
 }
 
@@ -35,9 +39,9 @@ fn cross_and_restore<R: hatate_connection::RequestStreamRole>(
 fn equal_ids_and_methods_on_distinct_connections_do_not_pair() {
     let (client, server) = default_pair();
     let (other_client, other_server) = default_pair();
-    let a = request_streams(&client, &server, connect("/first"));
-    let b = request_streams(&other_client, &other_server, connect("/second"));
-    assert_eq!(a.client.send.id(), b.client.receive.id());
+    let mut a = request_streams(&client, &server, connect("/first"));
+    let mut b = request_streams(&other_client, &other_server, connect("/second"));
+    assert_eq!(a.client.send.http().id(), b.client.receive.http().id());
     let (left, right) = cross_and_restore(a.client, b.client);
     let (first, second) = cross_and_restore(a.server, b.server);
     let mut left = Session::declare(left).unwrap();
@@ -55,8 +59,11 @@ fn equal_ids_and_methods_on_distinct_connections_do_not_pair() {
 #[test]
 fn opposite_endpoints_have_the_same_id_but_different_roles() {
     let (client, server) = default_pair();
-    let stream = request_streams(&client, &server, connect("/session"));
-    assert_eq!(stream.client.send.id(), stream.server.receive.id());
+    let mut stream = request_streams(&client, &server, connect("/session"));
+    assert_eq!(
+        stream.client.send.http().id(),
+        stream.server.receive.http().id()
+    );
     let _client: Session<_, hatate_connection::Client> = Session::declare(stream.client).unwrap();
     let _server: Session<_, hatate_connection::Server> = Session::declare(stream.server).unwrap();
 }
@@ -67,13 +74,13 @@ fn a_mismatch_cannot_reset_other_requests_or_displace_the_declared_session() {
     let active = request_streams(&client, &server, connect("/active"));
     let mut local = Session::declare(active.client).unwrap();
     let mut remote = Session::declare(active.server).unwrap();
-    let a = request_streams(&client, &server, connect("/a"));
-    let b = request_streams(&client, &server, connect("/b"));
-    assert_ne!(a.server.send.id(), b.server.receive.id());
+    let mut a = request_streams(&client, &server, connect("/a"));
+    let mut b = request_streams(&client, &server, connect("/b"));
+    assert_ne!(a.server.send.http().id(), b.server.receive.http().id());
     let (mut a, mut b) = cross_and_restore(a.server, b.server);
     let ends = [&client, &server];
-    complete(&ends, a.send.write_headers(response(404))).unwrap();
-    complete(&ends, b.send.write_headers(response(404))).unwrap();
+    complete(&ends, HeadersFrame(response(404)).encode_into(&mut a.send)).unwrap();
+    complete(&ends, HeadersFrame(response(404)).encode_into(&mut b.send)).unwrap();
     write_response(&ends, &mut remote, response(200));
     assert_eq!(read_response(&client, &server, &mut local), 200);
     assert_eq!(remote.state(), SessionState::Established);

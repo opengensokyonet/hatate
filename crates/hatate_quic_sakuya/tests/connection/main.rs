@@ -26,14 +26,13 @@ use endpoints::{
     within,
 };
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, Http, LayerChoices,
-    PseudoHeaders, RequestPseudoHeaders, Server, SharedConnectionDriver, error::ConnectionEnd,
+    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http,
+    LayerChoices, PseudoHeaders, Removed, RequestPseudoHeaders, RequestStreamFrame,
+    RequestStreamReader, RequestStreamWriter, Server, SharedConnectionDriver, error::ConnectionEnd,
     quic::BidirectionalStream,
 };
-use hatate_connection_datagram::{
-    DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _,
-};
-use hatate_connection_extended_connect::{Headers, RequestStreamFrame};
+use hatate_connection_datagram::{DatagramLimitsAccess as _, DatagramReceiveTag, DatagramSendTag};
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     Commitment, ReceivedClose, ResponseHeaders, Session, SessionEnd, SessionEvent,
 };
@@ -48,12 +47,13 @@ use iku_semantics::{
     status::StatusCode,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
-use nitori_call::{DirectAccess, Receiver};
+use nitori_call::Receiver;
 use nitori_clock_tokio::TokioClock;
+use nitori_codec::EncodeInto as _;
 use nitori_hetero::{list::list, sum::Sum2};
 use nitori_io::{
-    Read, ReadChunk, ReadChunkHostExt as _,
-    calls::{WriteAllError, WriteAllHostExt as _},
+    Read, ReadChunk, ReadChunkExt as _, ReadChunkHostExt as _, ReceiveItemHostExt as _,
+    calls::{SendHostExt as _, WriteAllError, WriteAllHostExt as _},
 };
 use nitori_sync::RefCellSynchronization;
 use sakuya_connection::prelude::*;
@@ -229,7 +229,7 @@ where
 
 /// Sends a datagram again and again until `answered` ends: the network may lose
 /// it, or the datagram that answers it.
-async fn send_until<T>(send: impl Fn(), answered: impl Future<Output = T>) -> T {
+async fn send_until<T>(mut send: impl FnMut(), answered: impl Future<Output = T>) -> T {
     let mut answered = pin!(answered);
     loop {
         send();
@@ -275,13 +275,13 @@ async fn request(connected: Connected) {
             mut receive,
             mut send,
         } = http.accept_request().await.unwrap();
-        let head = receive.next_frame::<RequestStreamFrame<_>>().await.unwrap();
+        let head = receive.next_frame::<Headers>().await.unwrap();
         let Some(RequestStreamFrame::Headers(head)) = head else {
             panic!("a request starts with its headers");
         };
-        assert_eq!(head, get());
-        send.write_headers(ok()).await.unwrap();
-        send.write_data(DirectAccess(answer())).await.unwrap();
+        assert_eq!(head.headers.unwrap(), get());
+        HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
+        Data(answer()).encode_into(&mut send).await.unwrap();
         send.finish().unwrap();
     };
     exchange(connected, serve, async |http| {
@@ -289,17 +289,17 @@ async fn request(connected: Connected) {
             mut receive,
             mut send,
         } = http.open_request().await.unwrap();
-        send.write_headers(get()).await.unwrap();
+        HeadersFrame(get()).encode_into(&mut send).await.unwrap();
         send.finish().unwrap();
-        let head = receive.next_frame::<RequestStreamFrame<_>>().await.unwrap();
+        let head = receive.next_frame::<Headers>().await.unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         let mut received = Vec::new();
-        while let Some(frame) = receive.next_frame::<RequestStreamFrame<_>>().await.unwrap() {
-            let RequestStreamFrame::Data(Data(mut payload)) = frame else {
+        while let Some(frame) = receive.next_frame::<Headers>().await.unwrap() {
+            let RequestStreamFrame::Data(mut payload) = frame else {
                 panic!("an answer goes on with its content");
             };
             let room = NonZeroUsize::new(4096).unwrap();
-            while let Some(segment) = payload.read_chunk_unpin(room).await.unwrap() {
+            while let Some(segment) = payload.read_chunk(room).await.unwrap() {
                 let mut chunk = segment.chunk;
                 received.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
             }
@@ -314,36 +314,32 @@ async fn request(connected: Connected) {
 /// path takes.
 async fn datagrams(connected: Connected) {
     let serve = async |http: Http3Handle<Http3Server>| {
-        let BidirectionalStream {
-            mut receive,
-            mut send,
-        } = http.accept_request().await.unwrap();
-        let head = receive.next_frame::<RequestStreamFrame<_>>().await.unwrap();
+        let BidirectionalStream { mut receive, send } = http.accept_request().await.unwrap();
+        let head = receive.next_frame::<Headers>().await.unwrap();
         let Some(RequestStreamFrame::Headers(head)) = head else {
             panic!("a request starts with its headers");
         };
-        assert_eq!(head, connect_with("connect-udp"));
+        assert_eq!(head.headers.unwrap(), connect_with("connect-udp"));
         // datagrams may be sent once the client announced that it takes them
         http.peer_settings(|_| ()).await.unwrap();
-        let arrived = receive.datagram_receiver().unwrap();
-        let sender = send.datagram_sender().unwrap();
-        arrived.declare(DatagramDeclaration::Use).unwrap();
-        send.write_headers(ok()).await.unwrap();
+        let Removed {
+            value: mut arrived,
+            rest,
+        } = receive.into_end().take::<DatagramReceiveTag, _>();
+        let mut receive = RequestStreamReader::new(rest);
+        let Removed {
+            value: mut sender,
+            rest,
+        } = send.into_end().take::<DatagramSendTag, _>();
+        let mut send = RequestStreamWriter::new(rest);
+        HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
         let echo = async {
-            while let Some(mut datagram) = arrived.receive().await.unwrap() {
-                sender
-                    .send(datagram.copy_to_bytes(datagram.remaining()))
-                    .unwrap();
+            while let Some(datagram) = arrived.receive_item_unpin().await.unwrap() {
+                sender.sync_send_unpin(datagram.value, ()).unwrap();
             }
         };
         let end = async {
-            assert!(
-                receive
-                    .next_frame::<RequestStreamFrame<_>>()
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(receive.next_frame::<Headers>().await.unwrap().is_none());
         };
         tokio::join!(echo, end);
         send.finish().unwrap();
@@ -351,17 +347,22 @@ async fn datagrams(connected: Connected) {
     exchange(connected, serve, async |http| {
         // an extended CONNECT request waits for the server to announce it
         http.peer_settings(|_| ()).await.unwrap();
-        let BidirectionalStream {
-            mut receive,
-            mut send,
-        } = http.open_request().await.unwrap();
-        let arrived = receive.datagram_receiver().unwrap();
-        let sender = send.datagram_sender().unwrap();
-        arrived.declare(DatagramDeclaration::Use).unwrap();
-        send.write_headers(connect_with("connect-udp"))
+        let BidirectionalStream { receive, send } = http.open_request().await.unwrap();
+        let Removed {
+            value: mut arrived,
+            rest,
+        } = receive.into_end().take::<DatagramReceiveTag, _>();
+        let mut receive = RequestStreamReader::new(rest);
+        let Removed {
+            value: mut sender,
+            rest,
+        } = send.into_end().take::<DatagramSendTag, _>();
+        let mut send = RequestStreamWriter::new(rest);
+        HeadersFrame(connect_with("connect-udp"))
+            .encode_into(&mut send)
             .await
             .unwrap();
-        let head = receive.next_frame::<RequestStreamFrame<_>>().await.unwrap();
+        let head = receive.next_frame::<Headers>().await.unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
 
         let largest = sender.limits().unwrap().unwrap().guaranteed;
@@ -370,8 +371,7 @@ async fn datagrams(connected: Connected) {
             let payload = answer().slice(..length);
             let returned = async {
                 loop {
-                    let mut datagram = arrived.receive().await.unwrap().unwrap();
-                    let datagram = datagram.copy_to_bytes(datagram.remaining());
+                    let datagram = arrived.receive_item_unpin().await.unwrap().unwrap().value;
                     if datagram == payload {
                         break;
                     }
@@ -379,14 +379,15 @@ async fn datagrams(connected: Connected) {
                     assert!(datagram.len() < length && payload.starts_with(&datagram));
                 }
             };
-            send_until(|| sender.send(payload.clone()).unwrap(), returned).await;
+            let send = || sender.sync_send_unpin(payload.clone(), ()).unwrap();
+            send_until(send, returned).await;
         }
 
         send.finish().unwrap();
-        let end = receive.next_frame::<RequestStreamFrame<_>>().await.unwrap();
+        let end = receive.next_frame::<Headers>().await.unwrap();
         assert!(end.is_none());
-        while let Some(mut datagram) = arrived.receive().await.unwrap() {
-            let datagram = datagram.copy_to_bytes(datagram.remaining());
+        while let Some(datagram) = arrived.receive_item_unpin().await.unwrap() {
+            let datagram = datagram.value;
             assert!(datagram.len() <= largest && answer().starts_with(&datagram));
         }
     })
@@ -396,11 +397,7 @@ async fn datagrams(connected: Connected) {
 /// Accepts the request of the client, and establishes a session on it.
 async fn accept_session(http: &Http3Handle<Http3Server>) -> SessionOf<Http3Server, Server> {
     let mut request = http.accept_request().await.unwrap();
-    let head = request
-        .receive
-        .next_frame::<RequestStreamFrame<_>>()
-        .await
-        .unwrap();
+    let head = request.receive.next_frame::<Headers>().await.unwrap();
     assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
     // the session takes what the client announced, which may arrive later
     http.peer_settings(|_| ()).await.unwrap();
@@ -414,9 +411,8 @@ async fn open_session(http: &Http3Handle<Http3Client>) -> SessionOf<Http3Client,
     // an extended CONNECT request waits for the server to announce it
     http.peer_settings(|_| ()).await.unwrap();
     let mut request = http.open_request().await.unwrap();
-    request
-        .send
-        .write_headers(connect_with("webtransport-h3"))
+    HeadersFrame(connect_with("webtransport-h3"))
+        .encode_into(&mut request.send)
         .await
         .unwrap();
     let mut session = Session::declare(request).unwrap();
@@ -464,16 +460,12 @@ async fn session(connected: Connected) {
         let session = accept_session(&http).await;
 
         // the client opens its first stream once a datagram came back
+        let mut arrived = session.datagram_receiver().clone();
+        let mut sender = session.datagram_sender().clone();
         let echo = async {
             loop {
-                let mut datagram = session
-                    .datagram_receiver()
-                    .receive()
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let payload = datagram.copy_to_bytes(datagram.remaining());
-                session.datagram_sender().send(payload).unwrap();
+                let datagram = arrived.receive_item_unpin().await.unwrap().unwrap();
+                sender.sync_send_unpin(datagram.value, ()).unwrap();
             }
         };
         let finished = tokio::select! {
@@ -496,17 +488,18 @@ async fn session(connected: Connected) {
     exchange(connected, serve, async |http| {
         let session = open_session(http).await;
 
+        let mut arrived = session.datagram_receiver().clone();
+        let mut sender = session.datagram_sender().clone();
         let ping = || {
-            session
-                .datagram_sender()
-                .send(Bytes::from_static(b"ping"))
+            sender
+                .sync_send_unpin(Bytes::from_static(b"ping"), ())
                 .unwrap();
         };
-        let mut datagram = send_until(ping, session.datagram_receiver().receive())
+        let datagram = send_until(ping, arrived.receive_item_unpin())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(datagram.copy_to_bytes(datagram.remaining()), "ping");
+        assert_eq!(datagram.value, "ping");
 
         let mut stream = session.open_unidirectional().await.unwrap();
         stream.write_all_unpin(&b"finished"[..], ()).await.unwrap();

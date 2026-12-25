@@ -37,10 +37,14 @@ fn a_write_that_waits_for_its_payload_is_woken_once_by_the_end_and_fails_with_it
         for end in [End::Close, End::DriverDropped] {
             // The room of the stream is enough: only the payload is waited for.
             let (mut case, mut stream, _peer) = responding(64);
-            complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+            complete(
+                &mut case.driver,
+                HeadersFrame(ok()).encode_into(&mut stream.send),
+            )
+            .unwrap();
             let wakes = Arc::new(Wakes::default());
             let waker = Waker::from(wakes.clone());
-            let mut write = pin!(stream.send.write_data(silent(length)));
+            let mut write = pin!(Data(silent(length)).encode_into(&mut stream.send));
             assert!(
                 write
                     .as_mut()
@@ -89,7 +93,8 @@ fn a_write_that_waits_for_room_is_woken_by_the_end_and_fails_with_it() {
     for end in [End::Close, End::DriverDropped] {
         // Part of the HEADERS frame fits.
         let (case, mut stream, _peer) = responding(2);
-        let (written, cause) = woken_by_the_end(case, end, stream.send.write_headers(ok()));
+        let (written, cause) =
+            woken_by_the_end(case, end, HeadersFrame(ok()).encode_into(&mut stream.send));
         assert!(matches!(
             written,
             Err(WriteRequestStreamError::ConnectionEnded { source }) if source.end == cause
@@ -97,15 +102,24 @@ fn a_write_that_waits_for_room_is_woken_by_the_end_and_fails_with_it() {
 
         // All of it, and part of the DATA frame.
         let (mut case, mut stream, _peer) = responding(OK.len() + 1);
-        complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
-        let (written, cause) = woken_by_the_end(case, end, stream.send.write_data(*b"hello"));
+        complete(
+            &mut case.driver,
+            HeadersFrame(ok()).encode_into(&mut stream.send),
+        )
+        .unwrap();
+        let (written, cause) =
+            woken_by_the_end(case, end, Data(*b"hello").encode_into(&mut stream.send));
         assert!(matches!(
             written,
             Err(WriteRequestStreamError::ConnectionEnded { source }) if source.end == cause
         ));
 
         let (mut case, mut stream, _peer) = responding(OK.len() + 1);
-        complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+        complete(
+            &mut case.driver,
+            HeadersFrame(ok()).encode_into(&mut stream.send),
+        )
+        .unwrap();
         let sink = stream.send.data_frame_writer();
         let mut buffer = pin!(UnitWriteBuffer::new(sink, [0_u8; 5]).unwrap());
         let write = buffer.as_mut().write_all(&b"hello world"[..], ());
@@ -161,7 +175,7 @@ fn an_end_just_before_a_write_leaves_its_waker_is_found() {
             *shared.driver.borrow_mut() = Some(case.driver);
             shared.left.set(Some(borrow));
             // Dropping the write borrows the connection as well.
-            let mut write = pin!(stream.send.write_data(silent(length)));
+            let mut write = pin!(Data(silent(length)).encode_into(&mut stream.send));
             let written = poll(write.as_mut());
             if shared.left.take().is_some() {
                 assert!(written.is_pending());

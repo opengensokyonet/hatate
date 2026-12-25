@@ -2,7 +2,7 @@
 use super::{
     ConnectReader, ConnectWriter, InactiveSessionError, MetadataOf, NextEventError, ReceiveErrorOf,
     ReceivedClose, Session, SessionEnd, TerminatedSessionError, WebTransportConnection,
-    event::Progress, forget,
+    WtDatagramReceiver, WtDatagramSender, event::Progress, forget,
 };
 use alloc::boxed::Box;
 use core::{
@@ -11,11 +11,10 @@ use core::{
     task::{Context, Poll, ready},
 };
 use hatate_connection::{
-    ConnectionHandle, DataFrames, ReadRequestStreamError, RequestStreamReader, RequestStreamRole,
+    ConnectionHandle, ContentView, HttpReceive, ReadRequestStreamError, RequestStreamRole,
     driver_declarations::{HeldWakes, Steps, Wakes, catch},
     quic::StreamId,
 };
-use hatate_connection_datagram::{DatagramSender, DeferredDatagrams};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use iku_capsule::CapsuleHeader;
@@ -24,6 +23,8 @@ use snafu::Snafu;
 
 mod closing;
 mod given_up;
+#[cfg(test)]
+mod tests;
 mod tree;
 mod waits;
 use closing::Closing;
@@ -132,12 +133,17 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
         }
         let session = self.share();
         let ConnectReader::Handshake {
-            reader: Some(reader),
+            reader: Some(mut reader),
         } = self.reader
         else {
             unreachable!("only a rejected session can have lent its body")
         };
-        let connection = reader.connection_handle().clone();
+        // The driver reads while the state of the session is borrowed. A stop of
+        // the peer, or the release of the stream, may wake a task that uses the
+        // session, so the reader keeps both until it is dropped, which is when
+        // nothing borrows the state ([`GivenUpConnect`]).
+        reader.defer_stops();
+        let connection = self.connection;
         let work = Work {
             reader: BodyReader::Ready(reader),
             writer: self.writer,
@@ -170,8 +176,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
 pub(super) struct Work<S: WebTransportConnection, R: RequestStreamRole> {
     pub(super) reader: BodyReader<S, R>,
     pub(super) writer: ConnectWriter<S, R>,
-    delivery: DeferredDatagrams<S>,
-    _sender: DatagramSender<S>,
+    delivery: WtDatagramReceiver<S>,
+    _sender: WtDatagramSender<S>,
     pub(super) life: Life<S>,
     pub(super) read: ReadTurn<MetadataOf<S>>,
     pub(super) unread: u64,
@@ -184,7 +190,7 @@ pub(super) struct Work<S: WebTransportConnection, R: RequestStreamRole> {
 // poll holds the reader, the driver can still accept a termination and
 // record which STOP_SENDING to issue on return.
 pub(super) enum BodyReader<S: WebTransportConnection, R: RequestStreamRole> {
-    Ready(RequestStreamReader<S, R>),
+    Ready(HttpReceive<S, R>),
     Polling {
         id: StreamId,
         stop: Option<ErrorCode>,
@@ -193,7 +199,7 @@ pub(super) enum BodyReader<S: WebTransportConnection, R: RequestStreamRole> {
     /// it no longer does, or leaves that to the driver after a close of this
     /// endpoint.
     Stopping {
-        reader: RequestStreamReader<S, R>,
+        reader: HttpReceive<S, R>,
         code: ErrorCode,
     },
     /// The reader was taken, to stop the peer or to wait for its end.
@@ -210,14 +216,14 @@ impl<S: WebTransportConnection, R: RequestStreamRole> BodyReader<S, R> {
         }
     }
 
-    pub(super) fn data_frames(&mut self) -> DataFrames<'_, S> {
+    pub(super) fn content(&mut self) -> ContentView<'_, S, R> {
         let Self::Ready(reader) = self else {
             unreachable!("only the owner of the read turn can lend DATA")
         };
-        reader.data_frames()
+        reader.content_view()
     }
 
-    pub(super) fn take_for_poll(&mut self) -> RequestStreamReader<S, R> {
+    pub(super) fn take_for_poll(&mut self) -> HttpReceive<S, R> {
         let loan = Self::Polling {
             id: self.id(),
             stop: None,
@@ -230,7 +236,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> BodyReader<S, R> {
 
     /// Takes the reader back after a poll, to be stopped if the session ended
     /// meanwhile.
-    pub(super) fn returned(&mut self, reader: RequestStreamReader<S, R>) {
+    pub(super) fn returned(&mut self, reader: HttpReceive<S, R>) {
         let Self::Polling { stop, .. } = self else {
             unreachable!("only the current poll can return the reader")
         };

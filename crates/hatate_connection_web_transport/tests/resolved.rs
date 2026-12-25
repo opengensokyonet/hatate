@@ -3,16 +3,17 @@
 mod common;
 use bytes::Bytes;
 use common::{
-    End, EstablishedPair, Locals, Wt, complete, establish, pair, poll, settle, var_int,
-    wire_connect,
+    End, EstablishedPair, Locals, Wt, complete, establish, pair, poll, receive, settle,
+    share_receiver, var_int, wire_connect,
 };
 use common::{default_pair, response, write_response};
 use hatate_connection::{
+    RequestStreamFrame,
     quic::{DatagramLayer, ResetStream, StreamIdentity},
     test_support::MemorySendStream,
 };
-use hatate_connection_datagram::{DatagramReceiveExt as _, QueueBounds};
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_datagram::QueueBounds;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::Session;
 use hatate_wire::frame::GoawayId;
 use hatate_wire_web_transport::{WT_BUFFERED_STREAM_REJECTED, WT_SESSION_GONE};
@@ -143,7 +144,7 @@ fn check_target(stale: bool, late: bool, bytes: usize, reset: bool) {
     let observed = || {
         queue(b"\x00sent");
         assert_eq!(
-            complete(&[&c, &s], barrier.receive()).unwrap(),
+            complete(&[&c, &s], receive(&mut barrier.clone())).unwrap(),
             Some(Bytes::from_static(b"sent"))
         );
     };
@@ -168,20 +169,14 @@ fn check_target(stale: bool, late: bool, bytes: usize, reset: bool) {
     observed();
     other.send.write(&wire_connect());
     let mut request = complete(&[&c, &s], s.handle.accept_request()).unwrap();
-    assert_eq!(request.receive.id(), other.send.stream_id());
+    assert_eq!(request.receive.http().id(), other.send.stream_id());
     assert!(matches!(
-        complete(
-            &[&c, &s],
-            request.receive.next_frame::<RequestStreamFrame<_>>()
-        ),
+        complete(&[&c, &s], request.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
-    let receiver = request.receive.datagram_receiver().unwrap();
-    receiver
-        .declare(hatate_connection_datagram::DatagramDeclaration::Use)
-        .unwrap();
+    let (mut receiver, _reader) = share_receiver(request.receive);
     assert_eq!(
-        poll(pin!(receiver.receive())),
+        poll(pin!(receive(&mut receiver))),
         std::task::Poll::Ready(Ok(Some(Bytes::from_static(b"keep"))))
     );
 }
@@ -274,18 +269,12 @@ fn lower_stream_datagram_waits_while_its_request_is_still_being_classified() {
     let higher = c.layer.open_bidirectional();
     higher.send.write(&head);
     let mut first = complete(&[&c, &s], accepting).unwrap();
-    assert_eq!(first.receive.id(), higher.send.stream_id());
+    assert_eq!(first.receive.http().id(), higher.send.stream_id());
     assert!(matches!(
-        complete(
-            &[&c, &s],
-            first.receive.next_frame::<RequestStreamFrame<_>>()
-        ),
+        complete(&[&c, &s], first.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
-    let barrier = first.receive.datagram_receiver().unwrap();
-    barrier
-        .declare(hatate_connection_datagram::DatagramDeclaration::Use)
-        .unwrap();
+    let (mut barrier, _reader) = share_receiver(first.receive);
     let mut second = pin!(s.handle.accept_request());
     assert!(poll(second.as_mut()).is_pending());
 
@@ -298,33 +287,30 @@ fn lower_stream_datagram_waits_while_its_request_is_still_being_classified() {
         .send_datagram(Bytes::from_static(b"\x01higher"))
         .unwrap();
     assert_eq!(
-        complete(&[&c, &s], barrier.receive()).unwrap(),
+        complete(&[&c, &s], receive(&mut barrier)).unwrap(),
         Some(Bytes::from_static(b"higher"))
     );
     assert!(poll(second.as_mut()).is_pending());
 
     lower.send.write(&head);
     let mut request = complete(&[&c, &s], second).unwrap();
-    assert_eq!(request.receive.id(), lower.send.stream_id());
+    assert_eq!(request.receive.http().id(), lower.send.stream_id());
     assert!(matches!(
-        complete(
-            &[&c, &s],
-            request.receive.next_frame::<RequestStreamFrame<_>>()
-        ),
+        complete(&[&c, &s], request.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let mut session = Session::declare(request).unwrap();
     assert_eq!(
-        poll(pin!(session.datagram_receiver().receive())),
+        poll(pin!(receive(&mut session.datagram_receiver().clone()))),
         Poll::Pending
     );
     write_response(&[&c, &s], &mut session, response(200));
     assert_eq!(
-        poll(pin!(session.datagram_receiver().receive())),
+        poll(pin!(receive(&mut session.datagram_receiver().clone()))),
         Poll::Ready(Ok(Some(Bytes::from_static(b"lower"))))
     );
     assert_eq!(
-        poll(pin!(session.datagram_receiver().receive())),
+        poll(pin!(receive(&mut session.datagram_receiver().clone()))),
         Poll::Pending
     );
 }

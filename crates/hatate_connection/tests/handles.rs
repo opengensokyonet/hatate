@@ -3,6 +3,7 @@
 //! code means (RFC 9114 §4.1, §5.2, §8).
 mod common;
 
+use nitori_codec::EncodeInto as _;
 use std::{
     cell::{Cell, RefCell},
     error::Error as _,
@@ -16,8 +17,8 @@ use common::{
     run, woken, yield_now,
 };
 use hatate_connection::{
-    AcceptRequestError, CloseError, Headers, OpenRequestError, ReadRequestStreamError,
-    WriteRequestStreamError,
+    AcceptRequestError, CloseError, Data, Headers, HeadersFrame, OpenRequestError,
+    ReadRequestStreamError, WriteRequestStreamError,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     frame,
     quic::{LayerEnd, StreamIdentity},
@@ -136,8 +137,8 @@ fn a_server_answers_after_a_goaway_frame_of_the_client() {
         vec![Box::pin(async {
             let (_reader, mut writer) = accept(&handle).await;
             assert_eq!(handle.peer_goaway(), Some(goaway_id(0)));
-            writer
-                .write_headers(&common::response_headers(200, &[]))
+            HeadersFrame(&common::response_headers(200, &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
@@ -162,8 +163,8 @@ fn a_head_is_not_written_on_a_stream_that_a_goaway_frame_turns_away() {
                 opened.push(open(&handle).await);
             }
             let (_, writer) = &mut opened[1];
-            writer
-                .write_headers(&request_headers(Method::GET, "/", &[]))
+            HeadersFrame(&request_headers(Method::GET, "/", &[]))
+                .encode_into(&mut *writer)
                 .await
                 .unwrap();
         })],
@@ -178,10 +179,13 @@ fn a_head_is_not_written_on_a_stream_that_a_goaway_frame_turns_away() {
             // The server may still process the one below, and what was
             // begun is finished.
             let (_, below) = &mut opened[0];
-            below.write_headers(&head).await.unwrap();
+            HeadersFrame(&head).encode_into(&mut *below).await.unwrap();
             let (_response, mut begun) = opened.remove(1);
             common::write_data(&mut begun, b"x").await;
-            begun.write_headers(&common::trailers(&[])).await.unwrap();
+            HeadersFrame(&common::trailers(&[]))
+                .encode_into(&mut begun)
+                .await
+                .unwrap();
             begun.finish().unwrap();
             // It would turn this one away: the writer stays as it was.
             // The head is not taken apart for that.
@@ -189,7 +193,10 @@ fn a_head_is_not_written_on_a_stream_that_a_goaway_frame_turns_away() {
             let taken = Cell::new(0);
             for _ in 0..2 {
                 let source = Counted(head.clone(), &taken);
-                let error = above.write_headers(source).await.unwrap_err();
+                let error = HeadersFrame(source)
+                    .encode_into(&mut *above)
+                    .await
+                    .unwrap_err();
                 assert!(
                     matches!(
                         error,
@@ -292,8 +299,8 @@ fn a_request_stream_skips_unknown_first_frames_and_rejects_incomplete_ones() {
         });
         assert!(poll_once(&mut pending).is_ready());
         drop(pending);
-        let pair = accepted.unwrap();
-        assert_eq!(pair.receive.id(), expected_id);
+        let mut pair = accepted.unwrap();
+        assert_eq!(pair.receive.http().id(), expected_id);
     }
 
     // The incomplete stream is not given.
@@ -327,8 +334,8 @@ fn what_waits_fails_once_the_connection_ended_and_says_how() {
     let mut opened = None;
     pair.run(vec![Box::pin(async {
         let (reader, mut writer) = open(&client).await;
-        writer
-            .write_headers(&request_headers(Method::POST, "/", &[]))
+        HeadersFrame(&request_headers(Method::POST, "/", &[]))
+            .encode_into(&mut writer)
             .await
             .unwrap();
         opened = Some((reader, writer));
@@ -369,11 +376,11 @@ fn what_waits_fails_once_the_connection_ended_and_says_how() {
     let mut sending = None;
     pair.run(vec![Box::pin(async {
         written = Some(
-            writer
-                .write_data(nitori_call::DirectAccess(bytes::Bytes::from_static(
-                    b"late",
-                )))
-                .await,
+            Data(nitori_call::DirectAccess(bytes::Bytes::from_static(
+                b"late",
+            )))
+            .encode_into(&mut writer)
+            .await,
         );
         sending = Some(client.open_request().await.map(|_| ()));
     })]);
@@ -408,8 +415,8 @@ fn a_read_that_waits_for_the_peer_fails_with_the_end_of_the_connection() {
         }),
         Box::pin(async {
             let (reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(Method::POST, "/", &[]))
+            HeadersFrame(&request_headers(Method::POST, "/", &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             kept = Some((reader, writer));
@@ -436,8 +443,8 @@ fn several_tasks_accept_requests_and_each_request_goes_to_one() {
     let mut tasks: Vec<Task<'_>> = Vec::new();
     for _ in 0..3 {
         tasks.push(Box::pin(async {
-            let (reader, _writer) = accept(&server).await;
-            accepted.borrow_mut().push(reader.id());
+            let (mut reader, _writer) = accept(&server).await;
+            accepted.borrow_mut().push(reader.http().id());
             // Kept until all are accepted.
             done.set(done.get() + 1);
             while done.get() < 3 {
@@ -450,8 +457,8 @@ fn several_tasks_accept_requests_and_each_request_goes_to_one() {
         for _ in 0..3 {
             let (reader, mut writer) = open(&client).await;
             // The server sees a stream once it has the first frame.
-            writer
-                .write_headers(&request_headers(Method::GET, "/", &[]))
+            HeadersFrame(&request_headers(Method::GET, "/", &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             opened.push((reader, writer));
@@ -513,8 +520,8 @@ fn a_task_that_waits_to_accept_is_woken_by_the_request_and_by_the_end() {
     pair.run(vec![Box::pin(async {
         let (reader, mut writer) = open(&client).await;
         // The server accepts a stream once its first frame has begun.
-        writer
-            .write_headers(&request_headers(Method::GET, "/", &[]))
+        HeadersFrame(&request_headers(Method::GET, "/", &[]))
+            .encode_into(&mut writer)
             .await
             .unwrap();
         kept = Some((reader, writer));
@@ -574,8 +581,8 @@ fn every_task_that_waits_to_accept_is_woken_by_a_request() {
     let mut kept = None;
     pair.run(vec![Box::pin(async {
         let (reader, mut writer) = open(&client).await;
-        writer
-            .write_headers(&request_headers(Method::GET, "/", &[]))
+        HeadersFrame(&request_headers(Method::GET, "/", &[]))
+            .encode_into(&mut writer)
             .await
             .unwrap();
         kept = Some((reader, writer));
@@ -619,11 +626,11 @@ fn cancelling_a_woken_accept_leaves_the_request_for_another_waiter() {
     assert!(woken(&first_count) > 0);
     assert!(woken(&second_count) > 0);
     drop(first);
-    let Poll::Ready(Ok(request)) = second.as_mut().poll(&mut second_cx) else {
+    let Poll::Ready(Ok(mut request)) = second.as_mut().poll(&mut second_cx) else {
         panic!("the second waiter gets the pending request");
     };
-    assert_eq!(request.receive.id(), raw.send.stream_id());
-    assert_eq!(request.send.id(), raw.send.stream_id());
+    assert_eq!(request.receive.http().id(), raw.send.stream_id());
+    assert_eq!(request.send.http().id(), raw.send.stream_id());
     assert!(poll_once(&mut pin!(handle.accept_request())).is_pending());
 }
 
@@ -708,8 +715,8 @@ fn a_goaway_frame_may_not_name_a_request_that_waits_to_be_accepted() {
     run(
         &mut [&mut played.driver],
         vec![Box::pin(async {
-            accepted.push(accept(&handle).await.0.id());
-            accepted.push(accept(&handle).await.0.id());
+            accepted.push(accept(&handle).await.0.http().id());
+            accepted.push(accept(&handle).await.0.http().id());
         })],
     );
     assert_eq!(
@@ -733,14 +740,14 @@ fn a_goaway_frame_may_not_name_a_request_the_application_took() {
         }),
         Box::pin(async {
             let (reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(Method::GET, "/", &[]))
+            HeadersFrame(&request_headers(Method::GET, "/", &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             opened = Some((reader, writer));
         }),
     ]);
-    let id = taken.as_ref().unwrap().0.id();
+    let id = taken.as_mut().unwrap().0.http().id();
     let zero = goaway_id(0);
     assert_eq!(
         server.send_goaway(zero),

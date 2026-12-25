@@ -10,8 +10,8 @@ use std::{
 
 use bytes::{Buf as _, Bytes};
 use hatate_connection::{
-    Data, Headers, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader,
-    RequestStreamWriter, Server, quic::BidirectionalStream,
+    Data, Headers, HeadersFrame, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame, Server,
+    quic::BidirectionalStream,
 };
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf as _};
 use iku_semantics::{
@@ -20,21 +20,19 @@ use iku_semantics::{
     method::Method,
     status::StatusCode,
 };
-use nitori_io::ReadChunkHostExt as _;
+use nitori_codec::EncodeInto as _;
+use nitori_io::ReadChunkExt as _;
 use snafu::{ResultExt as _, Snafu};
 
 use super::Layer;
 use crate::{
-    http3::{
-        FinishError, ReadContentError, ReadError, Shared, WriteContentError, WriteError, allow,
-        field,
-    },
+    http3::{self, FinishError, ReadError, WriteContentError, WriteError, allow, field},
     paths,
     pattern::Pattern,
 };
 
-type Reader = RequestStreamReader<Shared<Layer>, Server>;
-type Writer = RequestStreamWriter<Shared<Layer>, Server>;
+type Reader = http3::Reader<Layer, Server>;
+type Writer = http3::Writer<Layer, Server>;
 
 /// How much of a file or of a request is taken at once.
 const CHUNK: NonZeroUsize = NonZeroUsize::new(64 * 1024).unwrap();
@@ -47,7 +45,7 @@ pub(super) enum AnswerError {
     Read { source: ReadError<Layer> },
     /// The content of the request cannot be read.
     #[snafu(display("cannot read the content of the request"))]
-    ReadContent { source: ReadContentError<Layer> },
+    ReadContent { source: ReadError<Layer> },
     /// The answer cannot be written.
     #[snafu(display("cannot write the answer"))]
     Write { source: WriteError<Layer> },
@@ -96,7 +94,7 @@ pub(super) async fn answer(
     // what is left of the request, which is not for the answer: letting go of
     // the reader before would ask the client to stop
     while receive
-        .next_frame::<RequestStreamFrame<_>>()
+        .next_frame::<Headers>()
         .await
         .context(ReadSnafu)?
         .is_some()
@@ -106,11 +104,12 @@ pub(super) async fn answer(
 
 /// Reads the head of the request, and writes the answer up to its end.
 async fn exchange(receive: &mut Reader, send: &mut Writer, www: &Path) -> Result<(), AnswerError> {
-    let head = match receive.next_frame().await.context(ReadSnafu)? {
+    let head = match receive.next_frame::<Headers>().await.context(ReadSnafu)? {
         Some(RequestStreamFrame::Headers(head)) => head,
         // invariant: the reader gives the head first, or an error
         other => unreachable!("a request starts with its head, not {other:?}"),
     };
+    let Ok(head) = head.headers;
     let Answer {
         status,
         fields,
@@ -121,13 +120,22 @@ async fn exchange(receive: &mut Reader, send: &mut Writer, www: &Path) -> Result
         pseudo: PseudoHeaders::Response(allow(status)),
         fields,
     };
-    send.write_headers(head).await.context(WriteSnafu)?;
+    HeadersFrame(head)
+        .encode_into(&mut *send)
+        .await
+        .context(WriteSnafu)?;
     match content {
         Content::None => {}
-        Content::Text(text) => send.write_data(text).await.context(WriteContentSnafu)?,
+        Content::Text(text) => Data(text)
+            .encode_into(&mut *send)
+            .await
+            .context(WriteContentSnafu)?,
         Content::Pattern(length) => {
             for chunk in Pattern::new(length) {
-                send.write_data(chunk).await.context(WriteContentSnafu)?;
+                Data(chunk)
+                    .encode_into(&mut *send)
+                    .await
+                    .context(WriteContentSnafu)?;
             }
         }
         Content::File { file, length } => write_file(send, file, length).await?,
@@ -138,7 +146,10 @@ async fn exchange(receive: &mut Reader, send: &mut Writer, www: &Path) -> Result
             pseudo: PseudoHeaders::Trailers,
             fields,
         };
-        send.write_headers(trailers).await.context(WriteSnafu)?;
+        HeadersFrame(trailers)
+            .encode_into(&mut *send)
+            .await
+            .context(WriteSnafu)?;
     }
     Ok(())
 }
@@ -156,25 +167,27 @@ async fn write_file(send: &mut Writer, file: File, mut left: u64) -> Result<(), 
             return FileEndedSnafu { missing: left }.fail();
         }
         left -= chunk.len() as u64;
-        send.write_data(chunk).await.context(WriteContentSnafu)?;
+        Data(chunk)
+            .encode_into(&mut *send)
+            .await
+            .context(WriteContentSnafu)?;
     }
     Ok(())
 }
 
 /// Writes the content of the request as it arrives. Its trailers are left out.
 async fn echo(receive: &mut Reader, send: &mut Writer) -> Result<(), AnswerError> {
-    while let Some(frame) = receive.next_frame().await.context(ReadSnafu)? {
-        let RequestStreamFrame::Data(Data(mut payload)) = frame else {
+    while let Some(frame) = receive.next_frame::<Headers>().await.context(ReadSnafu)? {
+        let RequestStreamFrame::Data(mut payload) = frame else {
             continue;
         };
-        while let Some(segment) = payload
-            .read_chunk_unpin(CHUNK)
-            .await
-            .context(ReadContentSnafu)?
-        {
+        while let Some(segment) = payload.read_chunk(CHUNK).await.context(ReadContentSnafu)? {
             let mut chunk = segment.chunk;
             let chunk = chunk.copy_to_bytes(chunk.remaining());
-            send.write_data(chunk).await.context(WriteContentSnafu)?;
+            Data(chunk)
+                .encode_into(&mut *send)
+                .await
+                .context(WriteContentSnafu)?;
         }
     }
     Ok(())

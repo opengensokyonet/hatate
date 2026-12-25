@@ -3,19 +3,17 @@
 use core::pin::Pin;
 
 use hatate_connection::{
-    ConnectionLoan, DataStreamReader, FinishRequestStreamError, LayerOf, RequestStreamReader,
-    RequestStreamRole, RequestStreamWriter, SharedConnection,
+    ConnectionHandle, ConnectionLoan, DataStreamReader, FinishRequestStreamError, HttpReceive,
+    HttpSend, LayerOf, ReceiveEnd, RequestStreamReader, RequestStreamRole, RequestStreamWriter,
+    SendEnd, SharedConnection,
     error::ConnectionEnd,
     quic::{BidirectionalStream, Metadata, ReceiveError, SendError, StreamId},
 };
-use hatate_connection_datagram::{DatagramReceiver, DatagramSender, DeferredDatagrams};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
-use nitori_driver::nitori_hetero::list_pat;
 use snafu::{ResultExt as _, Snafu};
 
 use crate::connection::{WebTransportConnection, lend_sessions};
-use crate::sessions::{WebTransportAuthority, WebTransportSessions, WebTransportSessionsRemains};
 
 mod capsule_type;
 mod write_capsule;
@@ -23,10 +21,13 @@ use capsule_type::SessionCapsuleType;
 pub use write_capsule::WriteCapsuleError;
 mod close;
 mod connect_stream;
+mod datagrams;
 mod declare;
 mod event;
 mod response;
 mod running;
+#[cfg(test)]
+mod tests;
 pub use response::{
     ForbiddenSessionStatusError, HandshakeError, ReadResponseError, ResponseHeaders,
     WriteResponseError,
@@ -36,14 +37,18 @@ pub use running::{RunningSession, SessionDriver, SessionReader, SessionWriter, S
 
 pub use close::{CloseSessionError, RequestDrainError, WriteCloseSessionCapsuleError};
 pub use connect_stream::{ConnectStreamReader, ConnectStreamWriter};
-pub use declare::{ClientRequirement, DeclareSessionError, ServerRequirement};
+pub use datagrams::{WtDatagramReceiver, WtDatagramSender};
+pub use declare::{
+    ClientRequirement, DeclareDatagramError, DeclareSessionError, ServerRequirement,
+};
 pub use event::{
     CapsuleValue, FinishCapsule, NextEventError, ReadCapsuleValueError, ReceivedClose,
     SessionEvent, UninterpretedCapsule,
 };
 
 /// The two ends of a request stream, as the connection hands them out.
-type Request<S, R> = BidirectionalStream<RequestStreamReader<S, R>, RequestStreamWriter<S, R>>;
+type Request<S, R> =
+    BidirectionalStream<RequestStreamReader<ReceiveEnd<S, R>>, RequestStreamWriter<SendEnd<S, R>>>;
 
 pin_project_lite::pin_project! {
     /// An extended CONNECT request declared as a WebTransport session
@@ -159,12 +164,14 @@ pin_project_lite::pin_project! {
     /// [draft §5.4]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.4
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     pub struct Session<S: WebTransportConnection, R: RequestStreamRole> {
+        id: StreamId,
+        connection: ConnectionHandle<S>,
         #[pin]
         reader: ConnectReader<S, R>,
         writer: ConnectWriter<S, R>,
         end: Option<SessionEnd>,
-        datagram_sender: DatagramSender<S>,
-        datagram_receiver: DeferredDatagrams<S>,
+        datagram_sender: WtDatagramSender<S>,
+        datagram_receiver: WtDatagramReceiver<S>,
         phase: SessionState,
     }
 }
@@ -173,13 +180,13 @@ pin_project_lite::pin_project! {
 enum ConnectWriter<S: WebTransportConnection, R: RequestStreamRole> {
     /// The application writes the final response with it, and the session
     /// writes its capsules once established.
-    Open(RequestStreamWriter<S, R>),
+    Open(HttpSend<S, R>),
     /// One poll of an application encoder owns the writer. If the other
     /// task terminates the session, apply its action on return from that poll.
     Polling(AfterPoll),
     /// The session is done with it. The operation that borrows the session
     /// ends the stream when it no longer does.
-    Ending(RequestStreamWriter<S, R>, WriterEnd),
+    Ending(HttpSend<S, R>, WriterEnd),
     /// The session finished the stream: after its WT_CLOSE_SESSION capsule,
     /// in response to the end of the session that the peer sent, or for the
     /// application ([`Session::finish`]).
@@ -202,7 +209,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ConnectWriter<S, R> {
         matches!(self, Self::Polling(_))
     }
 
-    fn take_for_poll(&mut self) -> RequestStreamWriter<S, R> {
+    fn take_for_poll(&mut self) -> HttpSend<S, R> {
         let Self::Open(writer) = core::mem::replace(self, Self::Polling(AfterPoll::Return)) else {
             unreachable!("an active write owns the open sending end")
         };
@@ -211,7 +218,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ConnectWriter<S, R> {
 
     /// Takes the sending end back after a poll, to be ended if the session
     /// ended meanwhile.
-    fn returned(&mut self, writer: RequestStreamWriter<S, R>) {
+    fn returned(&mut self, writer: HttpSend<S, R>) {
         let Self::Polling(after) = core::mem::replace(self, Self::Open(writer)) else {
             unreachable!("only the current poll can return the sending end")
         };
@@ -250,7 +257,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ConnectWriter<S, R> {
     /// the writer reset it.
     fn finish(&mut self) -> Result<(), FinishRequestStreamError<SendErrorOf<S>>> {
         match core::mem::replace(self, Self::Finished) {
-            Self::Open(writer) => writer.finish().inspect_err(|_| *self = Self::Reset),
+            Self::Open(writer) => RequestStreamWriter::new(writer)
+                .finish()
+                .inspect_err(|_| *self = Self::Reset),
             Self::Polling(AfterPoll::Return) => {
                 *self = Self::Polling(AfterPoll::Finish);
                 Ok(())
@@ -265,7 +274,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ConnectWriter<S, R> {
     /// Resets the stream with `code`, if it is open.
     fn reset(&mut self, code: ErrorCode) {
         match core::mem::replace(self, Self::Reset) {
-            Self::Open(writer) => writer.reset(code),
+            Self::Open(writer) => RequestStreamWriter::new(writer).reset(code),
             Self::Polling(_) => *self = Self::Polling(AfterPoll::Reset(code)),
             done => *self = done,
         }
@@ -275,36 +284,18 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ConnectWriter<S, R> {
 pin_project_lite::pin_project! {
     #[project = ProjectReader]
     enum ConnectReader<S: WebTransportConnection, R: RequestStreamRole> {
-        Handshake { reader: Option<RequestStreamReader<S,R>> },
-        Body { #[pin] reader: DataStreamReader<S,R> },
+        Handshake { reader: Option<HttpReceive<S, R>> },
+        Body { #[pin] reader: DataStreamReader<HttpReceive<S, R>> },
     }
 }
 
 impl<S: WebTransportConnection, R: RequestStreamRole> ConnectReader<S, R> {
-    const fn id(&self) -> StreamId {
-        match self {
-            Self::Handshake { reader } => reader.as_ref().expect("handshake owns the reader").id(),
-            Self::Body { reader } => reader.id(),
-        }
-    }
-    fn connection_handle(&self) -> &hatate_connection::ConnectionHandle<S> {
-        match self {
-            Self::Handshake { reader } => reader
-                .as_ref()
-                .expect("handshake owns the reader")
-                .connection_handle(),
-            Self::Body { reader } => reader.connection_handle(),
-        }
-    }
-
     // Only a rejected session ever lends the CONNECT stream. Install its
     // pinned next-frame call on first use, and retain it across later loans.
-    fn body(mut self: Pin<&mut Self>) -> Pin<&mut DataStreamReader<S, R>> {
+    fn body(mut self: Pin<&mut Self>) -> Pin<&mut DataStreamReader<HttpReceive<S, R>>> {
         if let ProjectReader::Handshake { reader } = self.as_mut().project() {
-            let reader = reader
-                .take()
-                .expect("the conversion runs once")
-                .into_data_stream_reader();
+            let reader = reader.take().expect("the conversion runs once");
+            let reader = DataStreamReader::new(RequestStreamReader::new(reader));
             self.set(Self::Body { reader });
         }
         let ProjectReader::Body { reader } = self.project() else {
@@ -314,10 +305,10 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ConnectReader<S, R> {
     }
     fn stop(self: Pin<&mut Self>, code: ErrorCode) {
         match self.project() {
-            ProjectReader::Handshake { reader } => reader
-                .as_mut()
-                .expect("handshake owns the reader")
-                .stop_sending(code),
+            ProjectReader::Handshake { reader } => {
+                let reader = reader.as_mut().expect("handshake owns the reader");
+                RequestStreamReader::new(reader).stop_sending(code);
+            }
             ProjectReader::Body { reader } => reader.stop_sending(code),
         }
     }
@@ -432,8 +423,8 @@ pub enum SessionState {
 impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     pub(crate) fn address(&self) -> crate::streams::SessionAddress<S> {
         crate::streams::SessionAddress {
-            connection: self.reader.connection_handle().clone(),
-            session: self.id(),
+            connection: self.connection.clone(),
+            session: self.id,
         }
     }
 
@@ -441,7 +432,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     ///
     /// [draft §4]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4
     pub const fn id(&self) -> StreamId {
-        self.reader.id()
+        self.id
     }
 
     /// The local handshake state. Termination and the end of the connection
@@ -460,11 +451,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         if self.end.is_some() || self.phase != SessionState::Rejected {
             return None;
         }
-        let stream = self.id();
-        let unavailable = lend_sessions(self.reader.connection_handle(), |loan| match loan {
-            ConnectionLoan::Live(list_pat![sessions, _, _]) => {
-                sessions.state(stream) != SessionState::Rejected
-            }
+        let stream = self.id;
+        let unavailable = lend_sessions(&self.connection, |loan| match loan {
+            ConnectionLoan::Live(sessions) => sessions.state(stream) != SessionState::Rejected,
             ConnectionLoan::Ended(ended) => {
                 ended.end == ConnectionEnd::Panicked
                     || ended.kept.state(stream) != SessionState::Rejected
@@ -478,8 +467,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
             return None;
         };
         Some(ConnectStream {
-            reader: ConnectStreamReader(this.reader.body()),
-            writer: ConnectStreamWriter(writer),
+            reader: ConnectStreamReader::new(this.reader.body(), stream, this.connection),
+            writer: ConnectStreamWriter::new(writer, stream, this.connection),
         })
     }
 
@@ -503,7 +492,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     pub fn finish(self: Pin<&mut Self>) -> Result<(), FinishSessionError<SendErrorOf<S>>> {
         self.check_not_terminated()?;
-        forget(&self.datagram_receiver, self.id());
+        forget(&self.datagram_receiver, self.id);
         let this = self.project();
         let finished = this.writer.finish();
         *this.end = Some(if finished.is_ok() {
@@ -536,7 +525,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// [`WT_ALPN_ERROR`]: hatate_wire_web_transport::WT_ALPN_ERROR
     pub fn abort(self: Pin<&mut Self>, code: ErrorCode) -> Result<(), TerminatedSessionError> {
         self.check_not_terminated()?;
-        forget(&self.datagram_receiver, self.id());
+        forget(&self.datagram_receiver, self.id);
         let this = self.project();
         *this.end = Some(SessionEnd::Aborted { code });
         this.reader.stop(code);
@@ -572,7 +561,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
 
     /// Sends HTTP datagrams for this session. All clones can send as soon
     /// as the session is declared and stop on rejection or termination.
-    pub const fn datagram_sender(&self) -> &DatagramSender<S> {
+    /// Sending borrows the handle mutably, so each task has a clone.
+    pub const fn datagram_sender(&self) -> &WtDatagramSender<S> {
         &self.datagram_sender
     }
 
@@ -581,28 +571,25 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// If the session ends before then, including by rejection, the queue
     /// is discarded. Otherwise receivers can drain the datagrams already
     /// queued when the session terminates or the connection ends normally.
-    pub const fn datagram_receiver(&self) -> &DatagramReceiver<S> {
-        self.datagram_receiver.receiver()
+    /// Receiving borrows the handle mutably, so each task has a clone.
+    pub const fn datagram_receiver(&self) -> &WtDatagramReceiver<S> {
+        &self.datagram_receiver
     }
 }
 
-/// Close both datagram directions and erase the session in one connection
-/// operation. A CONNECT writer can still have a final frame to send.
-fn forget<S: WebTransportConnection>(delivery: &DeferredDatagrams<S>, stream: StreamId) {
-    delivery.with::<WebTransportSessions<
-        hatate_connection::LayerOf<S::Choices>,
-        hatate_connection::StreamShareOf<S::Choices>,
-    >, WebTransportSessionsRemains, _>(
-        WebTransportAuthority::grant(),
-        WebTransportAuthority::grant(),
-        |loan| match loan {
-            Ok(delivery) => {
-                delivery.owner.terminated(stream);
-                delivery.end();
-            }
-            Err(ended) => ended.kept.terminated(stream),
-        },
-    )
+/// Closes both directions of datagrams and has the connection forget the
+/// session on `stream`, in one operation of the connection. A CONNECT writer can
+/// still have a final frame to send. What came for a session that was not
+/// established is dropped.
+fn forget<S: WebTransportConnection>(receiver: &WtDatagramReceiver<S>, stream: StreamId) {
+    receiver.with_session(|loan| match loan {
+        Ok(mut loan) => {
+            let declared = loan.owner.state(stream) == SessionState::Declared;
+            loan.owner.terminated(stream);
+            loan.datagrams.close_datagrams_for_protocol(declared);
+        }
+        Err(ended) => ended.kept.terminated(stream),
+    });
 }
 
 /// The failure of the sending end of a stream of the connection `S`.

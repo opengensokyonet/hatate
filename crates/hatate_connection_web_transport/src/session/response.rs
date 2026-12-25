@@ -2,23 +2,21 @@
 mod relay;
 
 use super::{
-    ConnectWriter, MetadataOf, ReceiveErrorOf, SendErrorOf, Session, SessionState,
-    TerminatedSessionError, WebTransportConnection,
+    ConnectWriter, ReceiveErrorOf, SendErrorOf, Session, SessionState, TerminatedSessionError,
+    WebTransportConnection, WtDatagramReceiver,
 };
-use crate::sessions::{
-    WebTransportAuthority, WebTransportSessions, WebTransportSessionsRemains,
-    state_for_final_response,
+use crate::{
+    connection::SessionNeeds,
+    sessions::{WebTransportAuthority, state_for_final_response},
 };
 use core::{future::poll_fn, pin::pin, task::Poll};
 use hatate_connection::{
-    BuildHeaders, Client, DecoderOrigins, DecoderOriginsOf, ReadRequestStreamError,
-    ReceivedFieldLine, ReceivedStart, RequestStreamRole, Server, SharedConnection,
-    WriteRequestStreamError,
+    BuildHeaders, Client, CollectHeaders, ReadRequestStreamError, RequestStreamReader,
+    RequestStreamRole, RequestStreamWriter, Server, WriteRequestStreamError,
     frame::IntoHeaders,
-    protocol::{ReadRequest, Selected, SendRequest},
+    protocol::{HeadersWritten, Selected, SendRequest, read_response_with},
     quic::StreamId,
 };
-use hatate_connection_datagram::DeferredDatagrams;
 use hatate_connection_extended_connect::{RequestPseudoHeaders, ResponseHead};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
@@ -177,46 +175,32 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     }
 }
 
-type LineOf<S> =
-    <DecoderOriginsOf<<S as SharedConnection>::Choices> as DecoderOrigins<MetadataOf<S>>>::Line;
-type StartOf<'a, R, S> = ReceivedStart<R, MetadataOf<S>, LineOf<S>, &'a MetadataOf<S>>;
-
-/// May also be used while a queued write is under way. A pending poll
-/// releases the loan before returning control to the caller.
-fn commit<S: WebTransportConnection, T>(
-    delivery: &DeferredDatagrams<S>,
+/// Runs `poll`, a poll of the last write of an accepting response with
+/// `status`, and establishes the session if the head is written, in one
+/// operation of the connection. The poll touches the sending end only.
+fn commit<'w, S: WebTransportConnection>(
+    receiver: &WtDatagramReceiver<S>,
     stream: StreamId,
     phase: &mut SessionState,
     status: StatusCode,
-    action: impl FnOnce() -> T,
-    done: impl FnOnce(&T) -> bool,
-) -> T {
-    delivery.with::<WebTransportSessions<
-        hatate_connection::LayerOf<S::Choices>,
-        hatate_connection::StreamShareOf<S::Choices>,
-    >, WebTransportSessionsRemains, _>(
-        WebTransportAuthority::grant(),
-        WebTransportAuthority::grant(),
-        |loan| {
-            let result = action();
-            if done(&result) {
-                *phase = state_for_final_response(status);
-                match loan {
-                    Ok(queue) => {
-                        if queue.owner.final_response(stream, status) {
-                            queue.end();
-                        } else {
-                            queue.accept();
-                        }
-                    }
-                    Err(ended) => {
-                        ended.kept.final_response(stream, status);
-                    }
+    poll: impl FnOnce() -> Poll<HeadersWritten<'w, S>>,
+) -> Poll<HeadersWritten<'w, S>> {
+    receiver.with_session(|loan| {
+        let written = poll();
+        if matches!(&written, Poll::Ready(written) if written.complete()) {
+            *phase = state_for_final_response(status);
+            match loan {
+                Ok(mut loan) => {
+                    loan.owner.final_response(stream, status);
+                    loan.datagrams.wake_receivers();
+                }
+                Err(ended) => {
+                    ended.kept.final_response(stream, status);
                 }
             }
-            result
-        },
-    )
+        }
+        written
+    })
 }
 
 impl<S: WebTransportConnection> Session<S, Client> {
@@ -241,14 +225,11 @@ impl<S: WebTransportConnection> Session<S, Client> {
     /// with Content-Length or Content-Type ends the session before it can
     /// release any early data. A rejecting HTTP response can describe its
     /// own content with these fields.
-    pub async fn read_response<B: BuildHeaders>(
+    pub async fn read_response<B: CollectHeaders<S>>(
         &mut self,
     ) -> Result<B::Output, ReadResponseError<ReceiveErrorOf<S>, B::Error>>
     where
         B::Output: iku_semantics::head::ResponseControl,
-        B::Start: for<'m> From<StartOf<'m, B::Request, S>>,
-        B::Line: From<ReceivedFieldLine<LineOf<S>>>,
-        Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
     {
         self.check_handshake()?;
         let super::ConnectReader::Handshake {
@@ -257,44 +238,20 @@ impl<S: WebTransportConnection> Session<S, Client> {
         else {
             unreachable!("a response precedes rejection")
         };
-        let stream = reader.id();
-        let phase = &mut self.phase;
-        let mut forbidden = None;
-        let head = hatate_connection_datagram::read_response_with::<
-            S,
-            B,
-            WebTransportSessions<
-                hatate_connection::LayerOf<S::Choices>,
-                hatate_connection::StreamShareOf<S::Choices>,
-            >,
-        >(
-            reader,
+        // The connection settles the session, its streams and its datagrams as
+        // the head is decoded, before anything else on it sees the response.
+        // What is known here follows without waiting for anything.
+        let mut settled = None;
+        let head = read_response_with::<_, S, B, SessionNeeds<S::Composition>>(
+            &mut RequestStreamReader::new(&mut *reader),
             WebTransportAuthority::grant(),
-            |delivery, status, field| {
-                let next = state_for_final_response(status);
-                if next == SessionState::Established
-                    && let Some(field) = field
-                {
-                    // Act during the decode loan, before a receiver can
-                    // obtain an early datagram or a pending stream.
-                    forbidden = Some(prohibited(field));
-                    delivery.owner.terminated(stream);
-                    delivery.end();
-                    return;
-                }
-                *phase = next;
-                if delivery.owner.final_response(stream, status) {
-                    delivery.end();
-                } else {
-                    delivery.accept();
-                }
-            },
+            |_, status, field| settled = Some((state_for_final_response(status), field)),
         )
         .await
         .inspect_err(|error| {
             // The response reader cannot recover from a stream failure.
             // A local builder error is inside the Ok result.
-            super::forget(&self.datagram_receiver, stream);
+            super::forget(&self.datagram_receiver, self.id);
             self.end = Some(super::SessionEnd::ReadFailed);
             let code = match error {
                 ReadRequestStreamError::Malformed { .. } => ErrorCode::H3_MESSAGE_ERROR,
@@ -303,11 +260,17 @@ impl<S: WebTransportConnection> Session<S, Client> {
             self.writer.reset(code);
         })
         .context(read_response_error::ReadSnafu)?;
-        if let Some(source) = forbidden {
-            self.end = Some(super::SessionEnd::ReadFailed);
-            reader.stop_sending(ErrorCode::H3_MESSAGE_ERROR);
-            self.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
-            return Err(ReadResponseError::ForbiddenField { source });
+        match settled {
+            Some((SessionState::Established, Some(field))) => {
+                self.end = Some(super::SessionEnd::ReadFailed);
+                RequestStreamReader::new(reader).stop_sending(ErrorCode::H3_MESSAGE_ERROR);
+                self.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
+                return Err(ReadResponseError::ForbiddenField {
+                    source: prohibited(field),
+                });
+            }
+            Some((state, _)) => self.phase = state,
+            None => {}
         }
         head.context(read_response_error::BuildSnafu)
     }
@@ -338,32 +301,32 @@ impl<S: WebTransportConnection> Session<S, Server> {
         let ConnectWriter::Open(writer) = &mut self.writer else {
             unreachable!("a declared session holds the writer")
         };
-        let stream = writer.id();
+        let stream = self.id;
+        let mut writer = RequestStreamWriter::new(writer);
+        // The connection learns the status as the writer takes it. It settles a
+        // refusal there and then, which holds even if the writer fails after.
+        let mut taken = None;
         let checked = writer.prepare_response(headers, |status, fields| {
+            let state = state_for_final_response(status);
             if status.class() == StatusClass::Successful {
-                if state_for_final_response(status) == SessionState::Rejected {
+                if state == SessionState::Rejected {
                     return Err(WriteResponseError::from(ForbiddenSessionStatusError {
                         status,
                     }));
                 }
                 iku_capsule::check_capsule_message_fields(fields).context(ForbiddenFieldSnafu)?;
             }
+            taken = Some(state);
             Ok(())
-        })?;
-        let Some(status) = checked.final_status() else {
-            return checked.encode()?.await.into_result().map_err(Into::into);
-        };
-        if state_for_final_response(status) == SessionState::Rejected {
-            commit(
-                &self.datagram_receiver,
-                stream,
-                &mut self.phase,
-                status,
-                || (),
-                |_| true,
-            );
-            return checked.encode()?.await.into_result().map_err(Into::into);
+        });
+        if taken == Some(SessionState::Rejected) {
+            self.phase = SessionState::Rejected;
         }
+        let checked = checked?;
+        let status = match checked.final_status() {
+            Some(status) if taken == Some(SessionState::Established) => status,
+            _ => return checked.encode()?.await.into_result().map_err(Into::into),
+        };
         let write = checked.encode()?;
         let mut send = pin!(write);
         let mut relay = relay::Relay::default();
@@ -377,7 +340,6 @@ impl<S: WebTransportConnection> Session<S, Server> {
                     &mut self.phase,
                     status,
                     || send.as_mut().poll(cx),
-                    |poll| matches!(poll, Poll::Ready(done) if done.complete()),
                 )
             })
         })

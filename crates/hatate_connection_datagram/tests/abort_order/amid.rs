@@ -59,10 +59,10 @@ fn a_read_of_frames_reports_an_abort_amid_it() {
         let _interruption = arm(&case);
         let polled = poll(async {
             loop {
-                match stream.receive.next_frame::<RequestStreamFrame<_>>().await {
-                    Ok(Some(RequestStreamFrame::Data(hatate_connection::Data(mut payload)))) => {
-                        while payload.remaining() != 0 {
-                            if let Err(error) = payload.read_chunk_unpin(MOST).await {
+                match stream.receive.next_frame::<Headers>().await {
+                    Ok(Some(RequestStreamFrame::Data(mut payload))) => {
+                        while payload.remaining_len().await.unwrap() != 0 {
+                            if let Err(error) = payload.read_chunk(MOST).await {
                                 return told(Err::<(), _>(error));
                             }
                         }
@@ -82,19 +82,15 @@ fn a_read_of_a_payload_reports_an_abort_amid_it() {
         at_each_operation(|arm| {
             let (mut case, mut stream, peer) = requesting(RESPONSE);
             read_head(&mut case, &mut stream);
-            let frame = complete(
-                &mut case.driver,
-                stream.receive.next_frame::<RequestStreamFrame<_>>(),
-            );
-            let Ok(Some(RequestStreamFrame::Data(hatate_connection::Data(mut payload)))) = frame
-            else {
+            let frame = complete(&mut case.driver, stream.receive.next_frame::<Headers>());
+            let Ok(Some(RequestStreamFrame::Data(mut payload))) = frame else {
                 panic!("expected DATA");
             };
             let _interruption = arm(&case);
             let polled = match operation {
-                0 => poll(payload.read_chunk_unpin(MOST)).map(told),
-                1 => poll(payload.read_unpin(&mut Vec::with_capacity(8))).map(told),
-                _ => poll(payload.skip_unpin(2_u64)).map(told),
+                0 => poll(payload.read_chunk(MOST)).map(told),
+                1 => poll(payload.read(&mut Vec::with_capacity(8))).map(told),
+                _ => poll(payload.skip(2_u64)).map(told),
             };
             (polled, peer)
         });
@@ -106,13 +102,10 @@ fn a_read_of_the_data_stream_reports_an_abort_amid_it() {
     at_each_operation(|arm| {
         let (mut case, mut stream, peer) = requesting(RESPONSE);
         read_head(&mut case, &mut stream);
-        let mut reader = pin!(stream.receive.into_data_stream_reader());
-        let frame = complete(
-            &mut case.driver,
-            reader.as_mut().next_frame::<RequestStreamFrame<_>>(),
-        );
+        let mut reader = pin!(DataStreamReader::new(stream.receive));
+        let frame = complete(&mut case.driver, reader.as_mut().next_frame::<Headers>());
         assert!(matches!(frame, Ok(Some(RequestStreamFrame::Data(_)))));
-        let mut data = pin!(reader.as_mut().data_stream());
+        let mut data = reader.as_mut();
         let _interruption = arm(&case);
         let polled = poll(async {
             loop {
@@ -132,12 +125,16 @@ fn a_write_reports_an_abort_amid_it() {
         at_each_operation(|arm| {
             let (mut case, mut stream, peer) = responding(64);
             if operation != 0 {
-                complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+                complete(
+                    &mut case.driver,
+                    HeadersFrame(ok()).encode_into(&mut stream.send),
+                )
+                .unwrap();
             }
             let _interruption = arm(&case);
             let polled = match operation {
-                0 => poll(stream.send.write_headers(ok())).map(told),
-                1 => poll(stream.send.write_data(*b"hello")).map(told),
+                0 => poll(HeadersFrame(ok()).encode_into(&mut stream.send)).map(told),
+                1 => poll(Data(*b"hello").encode_into(&mut stream.send)).map(told),
                 _ => {
                     let sink = stream.send.data_frame_writer();
                     let mut buffer = pin!(UnitWriteBuffer::new(sink, [0_u8; 5]).unwrap());

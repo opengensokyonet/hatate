@@ -20,9 +20,9 @@ use std::{
 use bytes::Bytes;
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, DynamicTablePolicy, Headers,
-    InsertCandidate, LayerChoices, NameListPolicy, PseudoHeaders, QpackConfig, ReferenceCandidate,
-    RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamWriter,
-    SharedConnectionDriver,
+    HeadersFrame, InsertCandidate, LayerChoices, NameListPolicy, PseudoHeaders, QpackConfig,
+    ReceiveEnd, ReferenceCandidate, RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader,
+    RequestStreamWriter, SendEnd, SharedConnectionDriver,
     error::ConnectionEnd,
     quic::{BidirectionalStream, StreamId},
     test_support::{MemoryLayer, memory_layers},
@@ -36,6 +36,7 @@ use iku_semantics::{
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use libfuzzer_sys::fuzz_target;
 use nitori_bytes::AsBuf;
+use nitori_codec::EncodeInto as _;
 use sakuya_var_int::VarInt;
 
 type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer, FuzzPolicy>>>>;
@@ -138,15 +139,15 @@ enum ServerSendStage {
 
 struct ClientSideStream {
     id: StreamId,
-    reader: Option<RequestStreamReader<Shared, hatate_connection::Client>>,
-    writer: Option<RequestStreamWriter<Shared, hatate_connection::Client>>,
+    reader: Option<RequestStreamReader<ReceiveEnd<Shared, hatate_connection::Client>>>,
+    writer: Option<RequestStreamWriter<SendEnd<Shared, hatate_connection::Client>>>,
     send_stage: ClientSendStage,
 }
 
 struct ServerSideStream {
     id: StreamId,
-    reader: Option<RequestStreamReader<Shared, hatate_connection::Server>>,
-    writer: Option<RequestStreamWriter<Shared, hatate_connection::Server>>,
+    reader: Option<RequestStreamReader<ReceiveEnd<Shared, hatate_connection::Server>>>,
+    writer: Option<RequestStreamWriter<SendEnd<Shared, hatate_connection::Server>>>,
     send_stage: ServerSendStage,
 }
 
@@ -364,10 +365,10 @@ fuzz_target!(|data: &[u8]| {
             // Client opens a request stream.
             1 => {
                 if client_streams.len() < MAX_STREAMS
-                    && let Poll::Ready(Ok(BidirectionalStream { receive, send })) =
+                    && let Poll::Ready(Ok(BidirectionalStream { receive, mut send })) =
                         pin!(client.handle.open_request()).poll(&mut cx)
                 {
-                    let id = send.id();
+                    let id = send.http().id();
                     expected.entry(id).or_default();
                     client_streams.push(ClientSideStream {
                         id,
@@ -380,10 +381,10 @@ fuzz_target!(|data: &[u8]| {
             // Server accepts a request stream.
             2 => {
                 if server_streams.len() < MAX_STREAMS
-                    && let Poll::Ready(Ok(BidirectionalStream { receive, send })) =
+                    && let Poll::Ready(Ok(BidirectionalStream { receive, mut send })) =
                         pin!(server.handle.accept_request()).poll(&mut cx)
                 {
-                    let id = send.id();
+                    let id = send.http().id();
                     expected.entry(id).or_default();
                     server_streams.push(ServerSideStream {
                         id,
@@ -411,7 +412,9 @@ fuzz_target!(|data: &[u8]| {
                     ClientSendStage::Body => make_trailers(&mut cursor, usize::from(arg & 0x03)),
                     ClientSendStage::Done => continue,
                 };
-                let drop_writer = match pin!(writer.write_headers(&headers)).poll(&mut cx) {
+                let drop_writer = match pin!(HeadersFrame(&headers).encode_into(writer))
+                    .poll(&mut cx)
+                {
                     Poll::Ready(Ok(())) => {
                         expected
                             .entry(cs.id)
@@ -467,18 +470,18 @@ fuzz_target!(|data: &[u8]| {
                 if exp.s2c.is_empty() {
                     continue;
                 }
-                let drop_reader =
-                    match pin!(reader.next_frame::<RequestStreamFrame<_>>()).poll(&mut cx) {
-                        Poll::Ready(Ok(Some(RequestStreamFrame::Headers(got)))) => {
-                            let want = exp.s2c.pop_front().expect("checked non-empty");
-                            assert_eq!(got, want, "client decoded mismatched response headers");
-                            false
-                        }
-                        Poll::Ready(Ok(Some(_))) => {
-                            unreachable!("fuzzer sends no DATA or extension frames");
-                        }
-                        Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => true,
-                    };
+                let drop_reader = match pin!(reader.next_frame::<Headers>()).poll(&mut cx) {
+                    Poll::Ready(Ok(Some(RequestStreamFrame::Headers(got)))) => {
+                        let Ok(got) = got.headers;
+                        let want = exp.s2c.pop_front().expect("checked non-empty");
+                        assert_eq!(got, want, "client decoded mismatched response headers");
+                        false
+                    }
+                    Poll::Ready(Ok(Some(_))) => {
+                        unreachable!("fuzzer sends no DATA or extension frames");
+                    }
+                    Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => true,
+                };
                 if drop_reader {
                     cs.reader = None;
                 }
@@ -505,18 +508,18 @@ fuzz_target!(|data: &[u8]| {
                 if exp.c2s.is_empty() {
                     continue;
                 }
-                let drop_reader =
-                    match pin!(reader.next_frame::<RequestStreamFrame<_>>()).poll(&mut cx) {
-                        Poll::Ready(Ok(Some(RequestStreamFrame::Headers(got)))) => {
-                            let want = exp.c2s.pop_front().expect("checked non-empty");
-                            assert_eq!(got, want, "server decoded mismatched request headers");
-                            false
-                        }
-                        Poll::Ready(Ok(Some(_))) => {
-                            unreachable!("fuzzer sends no DATA or extension frames");
-                        }
-                        Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => true,
-                    };
+                let drop_reader = match pin!(reader.next_frame::<Headers>()).poll(&mut cx) {
+                    Poll::Ready(Ok(Some(RequestStreamFrame::Headers(got)))) => {
+                        let Ok(got) = got.headers;
+                        let want = exp.c2s.pop_front().expect("checked non-empty");
+                        assert_eq!(got, want, "server decoded mismatched request headers");
+                        false
+                    }
+                    Poll::Ready(Ok(Some(_))) => {
+                        unreachable!("fuzzer sends no DATA or extension frames");
+                    }
+                    Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => true,
+                };
                 if drop_reader {
                     ss.reader = None;
                 }
@@ -560,18 +563,19 @@ fuzz_target!(|data: &[u8]| {
                     ),
                     ServerSendStage::Done => continue,
                 };
-                let drop_writer = match pin!(writer.write_headers(&headers)).poll(&mut cx) {
-                    Poll::Ready(Ok(())) => {
-                        expected
-                            .entry(ss.id)
-                            .or_default()
-                            .s2c
-                            .push_back(expected_decoded(&headers));
-                        ss.send_stage = next_stage;
-                        false
-                    }
-                    Poll::Ready(Err(_)) | Poll::Pending => true,
-                };
+                let drop_writer =
+                    match pin!(HeadersFrame(&headers).encode_into(writer)).poll(&mut cx) {
+                        Poll::Ready(Ok(())) => {
+                            expected
+                                .entry(ss.id)
+                                .or_default()
+                                .s2c
+                                .push_back(expected_decoded(&headers));
+                            ss.send_stage = next_stage;
+                            false
+                        }
+                        Poll::Ready(Err(_)) | Poll::Pending => true,
+                    };
                 if drop_writer {
                     ss.writer = None;
                 }

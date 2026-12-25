@@ -4,9 +4,10 @@ use super::{
     RequestStreamRole, SendErrorOf, SessionCapsuleType, SessionWriter, TerminatedSessionError,
     WebTransportConnection,
 };
-use hatate_connection::{DataFramesSink, WriteRequestStreamError, frame::Data};
+use hatate_connection::{Data, HttpSendSource, WriteRequestStreamError};
 use iku_capsule::{Capsule, CapsuleHeader, CapsuleOutput, CapsuleType};
-use nitori_call::{LentSlot, Operation, Start};
+use nitori_call::ReceiverSlot;
+use nitori_codec::EncodeInto;
 use nitori_io::{KnownLen, Value};
 use nitori_sync::Synchronization;
 use sakuya_var_int::{OutOfRangeError, VarInt, VarIntField, VarIntWidthError};
@@ -81,11 +82,11 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     ) -> Result<CapsuleOutput<H, O>, WriteCapsuleError<SendErrorOf<S>, E>>
     where
         T: Copy + Into<VarInt>,
-        Data<Capsule<CapsuleType, P, M>>: Operation<
-                DataFramesSink<S>,
-                Output = Result<CapsuleOutput<H, O>, WriteRequestStreamError<SendErrorOf<S>, !, E>>,
-                Yield = !,
-            > + for<'a> Start<'a, LentSlot<'a, DataFramesSink<S>>>,
+        Data<Capsule<CapsuleType, P, M>>: for<'s> EncodeInto<
+                ReceiverSlot<'s, HttpSendSource<S, R>>,
+                Output = CapsuleOutput<H, O>,
+                Error = WriteRequestStreamError<SendErrorOf<S>, !, E>,
+            >,
     {
         // Convert once and send that number. The application supplies T
         // and cannot change the checked code point in a later conversion.

@@ -3,16 +3,19 @@
 //! §3.5).
 mod common;
 
+use nitori_codec::EncodeInto as _;
 use std::num::NonZeroUsize;
 
 use bytes::Buf as _;
 use common::{
     Played, accept, open, played, read_head, request_headers, response_headers, run, write_data,
 };
-use hatate_connection::{Data, RequestStreamFrame, test_support::MemoryBidirectionalStream};
+use hatate_connection::{
+    Headers, HeadersFrame, RequestStreamFrame, test_support::MemoryBidirectionalStream,
+};
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::method::Method;
-use nitori_io::ReadChunkHostExt as _;
+use nitori_io::ReadChunkExt as _;
 
 /// A HEADERS frame with ":method GET, :scheme https, :authority x, :path /".
 fn get_request_bytes() -> Vec<u8> {
@@ -92,8 +95,8 @@ fn a_request_reader_dropped_after_the_response_was_finished_stops_the_client_wit
         &mut [&mut played.driver],
         vec![Box::pin(async {
             let (reader, mut writer) = accept(&handle).await;
-            writer
-                .write_headers(&response_headers(200, &[("content-length", "0")]))
+            HeadersFrame(&response_headers(200, &[("content-length", "0")]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
@@ -113,8 +116,8 @@ fn a_request_reader_dropped_before_the_response_was_finished_stops_the_client_wi
         vec![Box::pin(async {
             let (mut reader, mut writer) = accept(&handle).await;
             read_head(&mut reader).await;
-            writer
-                .write_headers(&response_headers(200, &[]))
+            HeadersFrame(&response_headers(200, &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             write_data(&mut writer, b"part").await;
@@ -142,8 +145,8 @@ fn a_response_writer_dropped_before_it_finished_resets_the_stream() {
         &mut [&mut played.driver],
         vec![Box::pin(async {
             let (_reader, mut writer) = accept(&handle).await;
-            writer
-                .write_headers(&response_headers(200, &[]))
+            HeadersFrame(&response_headers(200, &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             write_data(&mut writer, b"par").await;
@@ -168,8 +171,8 @@ fn a_client_that_drops_the_reader_or_the_writer_ends_both_ways() {
         &mut [&mut played.driver],
         vec![Box::pin(async {
             let (reader, mut writer) = open(&handle).await;
-            writer
-                .write_headers(&request_headers(Method::POST, "/", &[]))
+            HeadersFrame(&request_headers(Method::POST, "/", &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             kept = Some((reader, writer));
@@ -201,8 +204,8 @@ fn a_response_reader_dropped_before_the_end_stops_the_server_with_h3_request_can
         &mut [&mut played.driver],
         vec![Box::pin(async {
             let (reader, mut writer) = open(&handle).await;
-            writer
-                .write_headers(&request_headers(Method::GET, "/", &[]))
+            HeadersFrame(&request_headers(Method::GET, "/", &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             kept = Some((reader, writer));
@@ -220,13 +223,13 @@ fn a_response_reader_dropped_before_the_end_stops_the_server_with_h3_request_can
         &mut [&mut played.driver],
         vec![Box::pin(async {
             read_head(&mut reader).await;
-            let Some(RequestStreamFrame::Data(Data(mut payload))) =
-                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+            let Some(RequestStreamFrame::Data(mut payload)) =
+                reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("a DATA frame");
             };
             let chunk = payload
-                .read_chunk_unpin(NonZeroUsize::new(8).unwrap())
+                .read_chunk(NonZeroUsize::new(8).unwrap())
                 .await
                 .unwrap();
             assert_eq!(chunk.unwrap().chunk.remaining(), 2);

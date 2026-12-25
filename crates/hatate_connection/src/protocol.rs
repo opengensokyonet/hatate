@@ -26,7 +26,10 @@ use nitori_driver::nitori_hetero::list::{FullList, List, NonEmpty, for_list_shap
 use nitori_io::Value;
 
 #[doc(hidden)]
-pub use crate::{exclusive::take_bidirectional, request_reader::read_response_with};
+pub use crate::{
+    exclusive::take_bidirectional,
+    request_stream::{CheckedHeaders, EncodedHeaders, HeadersWritten, read_response_with},
+};
 
 /// A choice of implementations and a list of protocol parts.
 ///
@@ -375,7 +378,6 @@ pub enum StreamSide {
 pub use crate::request_record::{ContentField, RequestAbortHandle};
 
 mod track;
-pub(crate) use track::request_end_is_exclusive;
 pub use track::{RequestAbort, SettledRequestHead, TrackRequestStreams};
 
 pub(crate) mod positions;

@@ -20,7 +20,6 @@ use hatate_connection::{
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::{SessionId, StreamErrorCode, StreamHeader, WT_SESSION_GONE};
 use nitori_call::{Receiver, family_receiver};
-use nitori_driver::nitori_hetero::list_pat;
 use nitori_io::{ChunkResult, Min, Read, ReadChunk, ReadResult, Skip, Write, WriteResult};
 use nitori_sync::IntoShared;
 use sakuya_var_int::VarInt;
@@ -360,7 +359,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
         op: impl FnOnce(&mut SessionStreams<Layer<S>, Share<S>>, bool) -> R,
     ) -> Result<R, StreamsEndedError> {
         lend_sessions(&self.connection, |loan| {
-            let ConnectionLoan::Live(list_pat![sessions, _, _]) = loan else {
+            let ConnectionLoan::Live(sessions) = loan else {
                 return Err(StreamsEndedError);
             };
             let active = match sessions.state(self.session) {

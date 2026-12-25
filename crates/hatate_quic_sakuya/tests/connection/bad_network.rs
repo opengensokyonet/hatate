@@ -27,9 +27,10 @@ use std::{
 
 use bytes::{Buf as _, Bytes};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, Http, LayerChoices,
-    OpenRequestError, QpackConfig, ReadRequestStreamError, RequestStreamReader,
-    RequestStreamWriter, SharedConnectionDriver, WriteRequestStreamError,
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http, LayerChoices,
+    OpenRequestError, QpackConfig, ReadRequestStreamError, ReceiveEnd, Removed, RequestStreamFrame,
+    RequestStreamReader, RequestStreamWriter, SendEnd, SharedConnectionDriver,
+    WriteRequestStreamError,
     error::ConnectionEnd,
     quic::{
         BidirectionalStream, CloseReason, ConnectionClose, LayerEnd, PeerResetCode as _,
@@ -37,23 +38,19 @@ use hatate_connection::{
     },
 };
 use hatate_connection_datagram::{
-    DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _, SendHttpDatagramError,
+    DatagramReceiveTag, DatagramSendTag, HttpDatagramControl as _, SendHttpDatagramError,
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     ReadResponseError, ResponseHeaders, RunningSession, Session, SessionEnd, SessionEvent,
 };
-use hatate_wire::{
-    Role,
-    error_code::ErrorCode,
-    frame::{GoawayId, payload::PayloadError},
-};
+use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 use hatate_wire_web_transport::StreamErrorCode;
-use nitori_call::DirectAccess;
+use nitori_codec::EncodeInto as _;
 use nitori_hetero::list::list;
 use nitori_io::{
-    ReadChunkHostExt as _,
-    calls::{WriteAllError, WriteAllHostExt as _},
+    ReadChunkExt as _, ReadChunkHostExt as _, ReceiveItemHostExt as _,
+    calls::{SendError, SendHostExt as _, WriteAllError, WriteAllHostExt as _},
 };
 use nitori_sync::RefCellSynchronization;
 use sakuya_connection::prelude::*;
@@ -152,15 +149,15 @@ macro_rules! read_content {
                 }
                 _ => Ending::of(None, &error),
             };
-            let mut payload = match $receive.next_frame::<RequestStreamFrame<_>>().await {
-                Ok(Some(RequestStreamFrame::Data(Data(payload)))) => payload,
+            let mut payload = match $receive.next_frame::<Headers>().await {
+                Ok(Some(RequestStreamFrame::Data(payload))) => payload,
                 Ok(Some(_)) => break Ending::Failed("another frame".into()),
                 Ok(None) if read == content.len() => break Ending::Whole,
                 Ok(None) => break Ending::Failed(format!("an end after {read} bytes")),
                 Err(error) => break failed(error),
             };
             loop {
-                match payload.read_chunk_unpin(ROOM).await {
+                match payload.read_chunk(ROOM).await {
                     Ok(Some(segment)) => {
                         let mut chunk = segment.chunk;
                         let chunk = chunk.copy_to_bytes(chunk.remaining());
@@ -172,8 +169,7 @@ macro_rules! read_content {
                         }
                     }
                     Ok(None) => break,
-                    Err(PayloadError::Host { source }) => break 'content failed(source),
-                    Err(error) => break 'content Ending::of(None, &error),
+                    Err(error) => break 'content failed(error),
                 }
             }
         }
@@ -192,7 +188,7 @@ macro_rules! write_content {
             }
             length = length * 5 % 20_011;
             let piece = content.split_to(length.min(content.len()));
-            match $send.write_data(DirectAccess(piece)).await {
+            match Data(piece).encode_into(&mut $send).await {
                 Ok(()) => {}
                 Err(WriteRequestStreamError::Payload {
                     source: WriteAllError::Receiver { source, .. },
@@ -223,7 +219,7 @@ macro_rules! failed_write {
 /// Writes the headers `$head`, `$content` and the end of a message.
 macro_rules! write_message {
     ($layer:ty, $send:expr, $head:expr, $content:expr) => {{
-        match $send.write_headers($head).await {
+        match HeadersFrame($head).encode_into(&mut $send).await {
             Ok(()) => match write_content!($layer, $send, $content) {
                 Ending::Whole => match $send.finish() {
                     Ok(()) => Ending::Whole,
@@ -292,11 +288,14 @@ pub struct Report {
 
 /// Whether the layer took a datagram to send: it may have no room for more
 /// while the connection is slow, and the datagram is then lost.
-fn queued<E: Debug>(sent: Result<(), SendHttpDatagramError<E>>) -> bool {
+fn queued<E: Debug>(sent: Result<(), SendError<SendHttpDatagramError<E>>>) -> bool {
     match sent {
         Ok(()) => true,
-        Err(SendHttpDatagramError::Layer {
-            source: SendDatagramError::QueueFull,
+        Err(SendError::Receiver {
+            source:
+                SendHttpDatagramError::Layer {
+                    source: SendDatagramError::QueueFull,
+                },
         }) => false,
         Err(error) => panic!("the datagram is not sent: {error:?}"),
     }

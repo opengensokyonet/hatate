@@ -191,15 +191,6 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
         Ok(())
     }
 
-    /// Forgets the session on `stream` that [`declare`](Self::declare)
-    /// kept, for a declaration that did not complete.
-    pub(crate) fn withdraw(&mut self, stream: StreamId) {
-        if self.of(stream).is_some() {
-            self.streams.end(stream, true);
-            self.session = None;
-        }
-    }
-
     /// The session on `stream` was terminated ([draft §6]): it no longer
     /// counts as the session of the connection, and another may be
     /// declared.
@@ -210,6 +201,21 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
             self.streams.end(stream, true);
             self.session = None;
         }
+    }
+
+    /// Whether the session on `stream` is kept.
+    pub(crate) fn keeps(&self, stream: StreamId) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.stream == stream)
+    }
+
+    /// The CONNECT stream of a session that waits for its final response.
+    pub(crate) fn declared(&self) -> Option<StreamId> {
+        self.session
+            .as_ref()
+            .filter(|session| session.phase == Phase::Declared)
+            .map(|session| session.stream)
     }
 
     /// The state of the session on `stream`, which the application holds

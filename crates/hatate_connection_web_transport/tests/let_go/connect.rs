@@ -12,15 +12,16 @@ use std::{
 };
 
 use hatate_connection::{
-    Client, ConnectionHandle, Data, RequestStreamReader, Server, SharedConnection,
+    Client, ConnectionHandle, Data, HeadersFrame, RequestStreamFrame, Server, SharedConnection,
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     ResponseHeaders, RunningSession, Session, SessionEnd, SessionEvent,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_web_transport::{ApplicationErrorMessage, CloseSession};
 use nitori_call::DirectAccess;
+use nitori_codec::EncodeInto as _;
 use nitori_io::{ReadChunkHostExt as _, prelude::*};
 
 use super::{
@@ -54,14 +55,19 @@ impl Case {
         client.layer.limit_next_write(200);
         let handle = ConnectionHandle::new(Connection(client.shared.clone()));
         let mut request = complete(&ends, handle.open_request()).unwrap();
-        complete(&ends, request.send.write_headers(connect("/session"))).unwrap();
-        let mut accepted = complete(&ends, server.handle.accept_request()).unwrap();
-        let head = complete(
+        complete(
             &ends,
-            accepted.receive.next_frame::<RequestStreamFrame<_>>(),
-        );
+            HeadersFrame(connect("/session")).encode_into(&mut request.send),
+        )
+        .unwrap();
+        let mut accepted = complete(&ends, server.handle.accept_request()).unwrap();
+        let head = complete(&ends, accepted.receive.next_frame::<Headers>());
         assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
-        complete(&ends, accepted.send.write_headers(response(200))).unwrap();
+        complete(
+            &ends,
+            HeadersFrame(response(200)).encode_into(&mut accepted.send),
+        )
+        .unwrap();
         let mut session = Session::declare(request).unwrap();
         complete(&ends, session.read_response::<ResponseHeaders>()).unwrap();
         let shared = client.shared.clone();
@@ -143,7 +149,11 @@ fn stopping_the_connect_stream_wakes_a_read_outside_the_state_of_the_session() {
     let wire = capsule(5, b"abc");
     let (first, _) = wire.split_at(wire.len() - 2);
     // A DATA frame that is longer than what came of it.
-    complete(&ends, request.send.write_data(DirectAccess(first))).unwrap();
+    complete(
+        &ends,
+        Data(DirectAccess(first)).encode_into(&mut request.send),
+    )
+    .unwrap();
     assert!(poll(pin!(&mut session.driver)).is_pending());
     let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(mut value))) =
         poll(pin!(session.reader.next_event()))
@@ -188,15 +198,13 @@ fn an_abort_wakes_a_blocked_data_stream_outside_the_state_of_the_session() {
 }
 
 /// Reads what the session writes on the CONNECT stream, until it ends.
-async fn read_to_end(
-    receive: &mut RequestStreamReader<common::Shared<Wt>, Server>,
-) -> Result<(), ()> {
+async fn read_to_end(receive: &mut common::Reader<Wt, Server>) -> Result<(), ()> {
     loop {
-        let frame = receive.next_frame::<RequestStreamFrame<_>>().await;
+        let frame = receive.next_frame::<Headers>().await;
         let Some(frame) = frame.map_err(drop)? else {
             return Ok(());
         };
-        let RequestStreamFrame::Data(Data(mut payload)) = frame else {
+        let RequestStreamFrame::Data(mut payload) = frame else {
             panic!("the session writes DATA");
         };
         let mut body = Vec::new();

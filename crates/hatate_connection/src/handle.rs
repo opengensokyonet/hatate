@@ -16,13 +16,18 @@ use nitori_driver::{
 use snafu::Snafu;
 
 use crate::{
-    Client, ConnectionComposition, ConnectionEnded, ConnectionLoan, KeptOutside,
-    RequestStreamReader, RequestStreamWriter, Server, SharedConnection,
+    Client, ConnectionComposition, ConnectionEnded, ConnectionLoan, KeptOutside, ReceiveEnd,
+    RequestStreamReader, RequestStreamRole, RequestStreamWriter, SendEnd, Server, SharedConnection,
     composition::RequestLayerError,
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, SharedBidirectionalStreamError},
-    protocol::PartListStart,
+    message::SendStreamOf,
+    protocol::{
+        PartListStart,
+        stream_ends::{ReceiveStart, SendStart, StartedStream},
+    },
     quic::{
-        BidirectionalStream, QuicLayer as _, ResetStream, StopSending as _, StreamIdentity as _,
+        BidirectionalStream, QuicLayer as _, ResetStream, StopSending as _, StreamId,
+        StreamIdentity as _,
     },
     request_record::RequestRecord,
     shared::Operate as _,
@@ -31,6 +36,10 @@ use crate::{
 
 /// The error codes that the protocol parts of the connection `S` define.
 type DefinedCodes<S> = <<<S as SharedConnection>::Composition as ConnectionComposition>::Protocol as PartListStart>::Wires;
+
+/// The reader and the writer of a request stream of the connection `S`.
+type RequestEndsOf<S, R> =
+    BidirectionalStream<RequestStreamReader<ReceiveEnd<S, R>>, RequestStreamWriter<SendEnd<S, R>>>;
 
 /// Why a request could not be accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Snafu)]
@@ -185,7 +194,10 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     pub async fn accept_request(
         &self,
     ) -> Result<
-        BidirectionalStream<RequestStreamReader<S, Server>, RequestStreamWriter<S, Server>>,
+        BidirectionalStream<
+            RequestStreamReader<ReceiveEnd<S, Server>>,
+            RequestStreamWriter<SendEnd<S, Server>>,
+        >,
         AcceptRequestError,
     > {
         if self.shared.operate(|driver| driver.role()) != Role::Server {
@@ -199,16 +211,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         } = poll_fn(|cx| self.shared.operate(|driver| driver.poll_request(cx)))
             .await
             .map_err(|end| ConnectionEndedError { end })?;
-        Ok(BidirectionalStream {
-            receive: RequestStreamReader::new(
-                self.shared.clone(),
-                id,
-                Server,
-                frames,
-                request.clone(),
-            ),
-            send: RequestStreamWriter::new(self.shared.clone(), send, Server, request),
-        })
+        Ok(self.request_ends(id, StartedStream::Frames(frames), send, request))
     }
 
     /// Opens a request stream ([RFC 9114 §4.1]), waiting while the server
@@ -259,7 +262,10 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     pub async fn open_request(
         &self,
     ) -> Result<
-        BidirectionalStream<RequestStreamReader<S, Client>, RequestStreamWriter<S, Client>>,
+        BidirectionalStream<
+            RequestStreamReader<ReceiveEnd<S, Client>>,
+            RequestStreamWriter<SendEnd<S, Client>>,
+        >,
         OpenRequestError,
     > {
         if self.shared.operate(|driver| driver.role()) != Role::Client {
@@ -304,16 +310,29 @@ impl<S: SharedConnection> ConnectionHandle<S> {
                 return Err(to_error(error));
             }
         };
-        Ok(BidirectionalStream {
-            receive: RequestStreamReader::unread(
-                self.shared.clone(),
-                id,
-                Client,
-                receive,
-                request.clone(),
-            ),
-            send: RequestStreamWriter::new(self.shared.clone(), send, Client, request),
-        })
+        Ok(self.request_ends(id, StartedStream::Unread(receive), send, request))
+    }
+
+    /// The two ends of the stream `id`, with the components of the protocol
+    /// parts, which share `request`.
+    fn request_ends<R: RequestStreamRole>(
+        &self,
+        id: StreamId,
+        receive: StartedStream<S>,
+        send: SendStreamOf<S>,
+        request: RequestRecord,
+    ) -> RequestEndsOf<S, R> {
+        let receive = ReceiveEnd::new(&mut ReceiveStart::new(
+            self.clone(),
+            id,
+            receive,
+            request.clone(),
+        ));
+        let send = SendEnd::new(&mut SendStart::new(self.clone(), send, request));
+        BidirectionalStream {
+            receive: RequestStreamReader::new(receive),
+            send: RequestStreamWriter::new(send),
+        }
     }
 
     /// Has the connection send a GOAWAY frame with `id` on its control
@@ -515,10 +534,13 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// ```compile_fail,E0599
     /// use std::{cell::RefCell, rc::Rc};
-    /// use hatate_connection::{ConnectionDriver, LayerChoices, RequestStreamReader, test_support::MemoryLayer};
+    /// use hatate_connection::{
+    ///     ConnectionDriver, LayerChoices, ReceiveEnd, RequestStreamReader, Server,
+    ///     test_support::MemoryLayer,
+    /// };
     ///
     /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
-    /// fn bypass(reader: &RequestStreamReader<Shared, hatate_connection::Server>) {
+    /// fn bypass(reader: &RequestStreamReader<ReceiveEnd<Shared, Server>>) {
     ///     let _ = reader.shared_connection();
     /// }
     /// ```

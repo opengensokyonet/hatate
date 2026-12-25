@@ -3,6 +3,7 @@
 //! stay in the dynamic table.
 mod common;
 
+use nitori_codec::EncodeInto as _;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
@@ -17,7 +18,7 @@ use common::{
     qpack::{accepted, read_step, static_get, step},
 };
 use hatate_connection::{
-    Headers, PseudoHeaders, Server,
+    Headers, HeadersFrame, PseudoHeaders, Server,
     quic::{BidirectionalStream, StopSending as _, StreamIdentity as _},
     test_support::{MemoryReceiveStream, MemorySendStream},
 };
@@ -125,7 +126,7 @@ impl Encoding {
         list: &[(&'static str, &'static str)],
     ) {
         let head = response(status, list);
-        let mut write = Box::pin(writer.write_headers(&head));
+        let mut write = Box::pin(HeadersFrame(&head).encode_into(writer));
         assert!(matches!(step(&mut self.p, &mut write), Poll::Ready(Ok(()))));
     }
 }
@@ -279,7 +280,7 @@ fn a_head_dropped_after_octets_were_taken_keeps_its_references() {
         id,
     } = server.request_granting(Some(12));
     let head = referring_head();
-    let mut write = Box::pin(writer.write_headers(&head));
+    let mut write = Box::pin(HeadersFrame(&head).encode_into(&mut writer));
     assert!(step(&mut server.p, &mut write).is_pending());
     drop(write);
     // The octet of the reference is among those the stream took.
@@ -303,7 +304,7 @@ fn a_head_dropped_before_any_octet_was_taken_releases_its_references() {
         ..
     } = server.request_granting(Some(0));
     let head = referring_head();
-    let mut write = Box::pin(writer.write_headers(&head));
+    let mut write = Box::pin(HeadersFrame(&head).encode_into(&mut writer));
     assert!(step(&mut server.p, &mut write).is_pending());
     drop(write);
     assert!(receive.read_available().is_empty());
@@ -319,7 +320,7 @@ fn a_head_whose_write_fails_releases_its_references() {
         ..
     } = server.request_granting(Some(12));
     let head = referring_head();
-    let mut write = Box::pin(writer.write_headers(&head));
+    let mut write = Box::pin(HeadersFrame(&head).encode_into(&mut writer));
     assert!(step(&mut server.p, &mut write).is_pending());
     receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
     assert!(matches!(
@@ -361,7 +362,7 @@ fn inserted_after(cancellation: Cancellation) -> usize {
         receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
     }
     let head = response(200, &[("server", "aa0")]);
-    let mut write = Box::pin(writer.write_headers(&head));
+    let mut write = Box::pin(HeadersFrame(&head).encode_into(&mut writer));
     let Poll::Ready(written) = step(&mut server.p, &mut write) else {
         panic!("the write is not held up");
     };
@@ -430,7 +431,7 @@ fn a_head_whose_write_unwinds_after_octets_were_taken_keeps_its_references() {
             .is_pending()
     );
     let head = referring_head();
-    let mut write = Box::pin(writer.write_headers(&head));
+    let mut write = Box::pin(HeadersFrame(&head).encode_into(&mut writer));
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         write
             .as_mut()

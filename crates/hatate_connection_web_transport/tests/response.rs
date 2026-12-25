@@ -20,9 +20,9 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use common::{CLIENT_CONTROL, poll, response, wire_connect};
+use common::{CLIENT_CONTROL, poll, receive, response, wire_connect};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices, RequestStreamFrame,
     quic::{
         BidirectionalStream, DatagramFrameLimits, DatagramLayer, FinishSending, QuicLayer,
         ResetStream, ResetStreamAtLayer, SendDatagramError, StopSending as _, StreamId,
@@ -32,7 +32,7 @@ use hatate_connection::{
         MemoryLayer, MemoryReceiveStream, MemorySendStream, MemoryWriteError, memory_layers,
     },
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{Session, SessionState};
 use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_call::{Receiver, family_receiver};
@@ -313,11 +313,7 @@ impl Rig {
         let request_head = wire_connect();
         stream.send.write(&request_head);
         let mut request = complete(&driver, handle.accept_request()).unwrap();
-        let head = complete(
-            &driver,
-            request.receive.next_frame::<RequestStreamFrame<_>>(),
-        )
-        .unwrap();
+        let head = complete(&driver, request.receive.next_frame::<Headers>()).unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         complete(&driver, handle.peer_settings(|_| ())).unwrap();
         Self {
@@ -380,8 +376,8 @@ fn the_last_byte_of_successful_headers_establishes_the_session() {
         .send_datagram(Bytes::from_static(b"\x00early"))
         .unwrap();
     assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
-    let receiver = rig.session.datagram_receiver().clone();
-    let mut incoming = pin!(receiver.receive());
+    let mut receiver = rig.session.datagram_receiver().clone();
+    let mut incoming = pin!(receive(&mut receiver));
     assert!(poll(incoming.as_mut()).is_pending());
     {
         let mut write = pin!(rig.session.write_response(response(200)));

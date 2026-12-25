@@ -15,32 +15,41 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Headers, Http, LayerChoices,
-    PseudoHeaders, RequestPseudoHeaders, SharedConnectionDriver,
+    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, LayerChoices,
+    LookupBy, PseudoHeaders, ReceiveEnd, Removed, RequestStreamRole, RequestStreamWriter, SendEnd,
+    Server, SharedConnectionDriver,
     driver_declarations::LocalSide,
     error::{ConnectionEnd, ConnectionEndedError},
     quic::BidirectionalStream,
-    test_support::{MemoryLayer, memory_layers},
+    test_support::{MemoryLayer, MemoryLayerError, memory_layers},
 };
 use hatate_connection_datagram::{
-    Config, DatagramDeclaration, DatagramLimitsError, DatagramReceiveExt as _,
-    DatagramSendExt as _, NoDatagramSemanticsError, Part, SendHttpDatagramError,
+    Config, DatagramLimitsAccess as _, DatagramLimitsError, DatagramReceiveTag, DatagramReceiver,
+    DatagramSendTag, DatagramSender, HttpDatagramControl as _, HttpDatagramReceiveComponent as _,
+    HttpDatagramSendComponent as _, NoDatagramSemanticsError, Part, SendHttpDatagramError,
     StreamDatagramsRemains,
 };
+use hatate_connection_extended_connect::Headers;
 use hatate_wire::{Role, error_code::ErrorCode};
+use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
-    method::Method,
+    protocol::Protocol,
     status::StatusCode,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_codec::EncodeInto as _;
 use nitori_driver::{
     need::Ref,
-    nitori_hetero::{List, list::list},
+    nitori_hetero::{List, list::list, sum::Sum2},
 };
+use nitori_io::{calls::SendError, prelude::*};
 
 struct Datagrams;
-hatate_connection::composition!(impl for Datagrams: LayerChoices<MemoryLayer>, [Http, Part]);
+hatate_connection::composition!(
+    impl for Datagrams: LayerChoices<MemoryLayer>,
+    [Http, hatate_connection_extended_connect::Part, Part]
+);
 
 type Shared = Rc<RefCell<ConnectionDriver<Datagrams>>>;
 
@@ -74,16 +83,74 @@ fn marked<T>(value: T) -> WithIndexing<T> {
     }
 }
 
-fn get_request() -> Headers {
+/// An extended CONNECT for a protocol that no configuration lists: whether it
+/// has datagram semantics is open until the application uses or forbids its
+/// datagrams.
+fn connect_request() -> Headers {
     Headers {
-        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method: marked(Method::GET),
+        pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
+            method_indexing: FieldIndexing::Allow,
+            protocol: marked(Protocol::from_static("unlisted").unwrap()),
             scheme: marked(Scheme::HTTPS),
             authority: Some(marked(Authority::new(b"example.com").unwrap())),
             path: marked(PathAndQuery::from_static("/").unwrap()),
-        }),
+        })),
         fields: FieldSection::new(),
     }
+}
+
+type Receive<R> = ReceiveEnd<Shared, R>;
+type Send<R> = SendEnd<Shared, R>;
+
+fn poll<F: Future>(future: F) -> Poll<F::Output> {
+    pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// The client opens a request stream and sends [`connect_request`].
+fn open(client: &ConnectionHandle<Shared>) -> (Receive<Client>, Send<Client>) {
+    let Poll::Ready(Ok(BidirectionalStream { receive, mut send })) = poll(client.open_request())
+    else {
+        panic!("client opens request");
+    };
+    assert!(matches!(
+        poll(HeadersFrame(connect_request()).encode_into(&mut send)),
+        Poll::Ready(Ok(()))
+    ));
+    (receive.into_end(), send.into_end())
+}
+
+fn accept(server: &ConnectionHandle<Shared>) -> (Receive<Server>, Send<Server>) {
+    let Poll::Ready(Ok(BidirectionalStream { receive, send })) = poll(server.accept_request())
+    else {
+        panic!("server accepts request");
+    };
+    (receive.into_end(), send.into_end())
+}
+
+fn receiver_of<R: RequestStreamRole>(end: &mut Receive<R>) -> DatagramReceiver<Shared> {
+    LookupBy::<DatagramReceiveTag, _>::get_by_mut(end).share_receiver()
+}
+
+fn sender_of<R: RequestStreamRole>(end: &mut Send<R>) -> DatagramSender<Shared> {
+    LookupBy::<DatagramSendTag, _>::get_by_mut(end).share_sender()
+}
+
+fn send(
+    sender: &mut DatagramSender<Shared>,
+    payload: &'static [u8],
+) -> Result<(), SendHttpDatagramError<MemoryLayerError>> {
+    match sender.sync_send_unpin(Bytes::from_static(payload), ()) {
+        Ok(()) => Ok(()),
+        Err(SendError::Receiver { source }) => Err(source),
+        Err(other) => panic!("a sender does not wait: {other:?}"),
+    }
+}
+
+async fn receive(
+    receiver: &mut DatagramReceiver<Shared>,
+) -> Result<Option<Bytes>, NoDatagramSemanticsError> {
+    let received = receiver.receive_item_unpin().await?;
+    Ok(received.map(|datagram| datagram.value))
 }
 
 fn payload_bytes(mut received: Bytes) -> Vec<u8> {
@@ -103,13 +170,13 @@ fn setup_pair() -> (
         client_layer,
         Role::Client,
         ConnectionConfig::default(),
-        list![(), Config::default()],
+        list![(), Default::default(), Config::default()],
     )));
     let server_shared = Rc::new(RefCell::new(ConnectionDriver::<Datagrams>::with_settings(
         server_layer,
         Role::Server,
         ConnectionConfig::default(),
-        list![(), Config::default()],
+        list![(), Default::default(), Config::default()],
     )));
     let client = ConnectionHandle::new(client_shared.clone());
     let server = ConnectionHandle::new(server_shared.clone());
@@ -145,33 +212,14 @@ fn queued_datagrams_drain_after_clean_close_and_driver_dropped() {
     for driver_dropped in [false, true] {
         let (client_shared, client, server_shared, server) = setup_pair();
 
-        let Poll::Ready(Ok(BidirectionalStream {
-            receive: client_reader,
-            send: mut client_writer,
-        })) = pin!(client.open_request()).poll(&mut Context::from_waker(Waker::noop()))
-        else {
-            panic!("client opens request");
-        };
-        assert!(matches!(
-            pin!(client_writer.write_headers(&get_request()))
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Ok(()))
-        ));
+        let (mut client_receive, _client_send) = open(&client);
         settle(&client_shared, &server_shared);
-        let Poll::Ready(Ok(BidirectionalStream {
-            receive: _server_reader,
-            send: server_writer,
-        })) = pin!(server.accept_request()).poll(&mut Context::from_waker(Waker::noop()))
-        else {
-            panic!("server accepts request");
-        };
+        let (_server_receive, mut server_send) = accept(&server);
 
-        let receiver = client_reader.datagram_receiver().unwrap();
-        receiver.declare(DatagramDeclaration::Use).unwrap();
-        let sender = server_writer.datagram_sender().unwrap();
-        sender.declare(DatagramDeclaration::Use).unwrap();
-        sender.send(Bytes::from_static(b"first")).unwrap();
-        sender.send(Bytes::from_static(b"second")).unwrap();
+        let mut receiver = receiver_of(&mut client_receive);
+        let mut sender = sender_of(&mut server_send);
+        send(&mut sender, b"first").unwrap();
+        send(&mut sender, b"second").unwrap();
         settle(&client_shared, &server_shared);
 
         if driver_dropped {
@@ -190,21 +238,17 @@ fn queued_datagrams_drain_after_clean_close_and_driver_dropped() {
         }
 
         // Retained outside the tree: both queued datagrams drain in order, then None.
-        let cloned = receiver.clone();
-        let Poll::Ready(Ok(Some(one))) =
-            pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop()))
-        else {
+        let mut cloned = receiver.clone();
+        let Poll::Ready(Ok(Some(one))) = poll(receive(&mut receiver)) else {
             panic!("first datagram retained");
         };
         assert_eq!(payload_bytes(one), b"first");
-        let Poll::Ready(Ok(Some(two))) =
-            pin!(cloned.receive()).poll(&mut Context::from_waker(Waker::noop()))
-        else {
+        let Poll::Ready(Ok(Some(two))) = poll(receive(&mut cloned)) else {
             panic!("second datagram retained");
         };
         assert_eq!(payload_bytes(two), b"second");
         assert!(matches!(
-            pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop())),
+            poll(receive(&mut receiver)),
             Poll::Ready(Ok(None))
         ));
         drop(cloned);
@@ -216,25 +260,13 @@ fn queued_datagrams_drain_after_clean_close_and_driver_dropped() {
 fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading() {
     let (client_shared, client, server_shared, server) = setup_pair();
 
-    let Poll::Ready(Ok(BidirectionalStream {
-        receive: client_reader,
-        send: mut client_writer,
-    })) = pin!(client.open_request()).poll(&mut Context::from_waker(Waker::noop()))
-    else {
-        panic!("client opens request");
-    };
-    assert!(matches!(
-        pin!(client_writer.write_headers(&get_request()))
-            .poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Ok(()))
-    ));
+    let (mut client_receive, mut client_send) = open(&client);
     settle(&client_shared, &server_shared);
 
-    let sender = client_writer.datagram_sender().unwrap();
-    let receiver = client_reader.datagram_receiver().unwrap();
-    sender.declare(DatagramDeclaration::Use).unwrap();
+    let mut sender = sender_of(&mut client_send);
+    let mut receiver = receiver_of(&mut client_receive);
     let (rx_woken, rx_waker) = counting_waker();
-    let mut rx_fut = pin!(receiver.receive());
+    let mut rx_fut = pin!(receive(&mut receiver));
     assert!(
         rx_fut
             .as_mut()
@@ -258,7 +290,7 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
     ));
 
     assert_eq!(
-        sender.send(Bytes::from_static(b"after-panic")),
+        send(&mut sender, b"after-panic"),
         Err(SendHttpDatagramError::ConnectionEnded {
             source: ConnectionEndedError {
                 end: ConnectionEnd::Panicked
@@ -267,8 +299,8 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
     );
 
     // Taking new sender/receiver after panic teardown does not panic either.
-    let late_sender = client_writer.datagram_sender().unwrap();
-    let late_receiver = client_reader.datagram_receiver().unwrap();
+    let mut late_sender = sender_of(&mut client_send);
+    let mut late_receiver = receiver_of(&mut client_receive);
     assert_eq!(
         late_sender.limits(),
         Err(DatagramLimitsError::ConnectionEnded {
@@ -278,7 +310,7 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
         })
     );
     assert_eq!(
-        late_sender.send(Bytes::from_static(b"late")),
+        send(&mut late_sender, b"late"),
         Err(SendHttpDatagramError::ConnectionEnded {
             source: ConnectionEndedError {
                 end: ConnectionEnd::Panicked
@@ -286,49 +318,27 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
         })
     );
     assert!(matches!(
-        pin!(late_receiver.receive()).poll(&mut Context::from_waker(Waker::noop())),
+        poll(receive(&mut late_receiver)),
         Poll::Ready(Ok(None))
     ));
     let _ = server;
 }
 
 #[test]
-fn reader_held_without_receiver_retains_queued_datagrams_after_clean_teardown() {
+fn receiving_end_held_without_a_receiver_retains_queued_datagrams_after_clean_teardown() {
     for driver_dropped in [false, true] {
         let (client_shared, client, server_shared, server) = setup_pair();
 
-        let Poll::Ready(Ok(BidirectionalStream {
-            receive: client_reader,
-            send: mut client_writer,
-        })) = pin!(client.open_request()).poll(&mut Context::from_waker(Waker::noop()))
-        else {
-            panic!("client opens request");
-        };
-        assert!(matches!(
-            pin!(client_writer.write_headers(&get_request()))
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Ok(()))
-        ));
+        let (mut client_receive, client_send) = open(&client);
         settle(&client_shared, &server_shared);
-        let Poll::Ready(Ok(BidirectionalStream {
-            receive: _server_reader,
-            send: server_writer,
-        })) = pin!(server.accept_request()).poll(&mut Context::from_waker(Waker::noop()))
-        else {
-            panic!("server accepts request");
-        };
+        let (_server_receive, mut server_send) = accept(&server);
 
-        client_writer
-            .datagram_sender()
-            .unwrap()
-            .declare(DatagramDeclaration::Use)
-            .unwrap();
-        // Server sends datagrams before client takes datagram_receiver(), so
-        // at teardown the complete reader still holds the receive capability.
-        let sender = server_writer.datagram_sender().unwrap();
-        sender.declare(DatagramDeclaration::Use).unwrap();
-        sender.send(Bytes::from_static(b"queued-1")).unwrap();
-        sender.send(Bytes::from_static(b"queued-2")).unwrap();
+        // The server sends datagrams before the client has a receiver, so at
+        // teardown the complete end has the only component that receives them.
+        client_send.move_to_stream_queue().unwrap();
+        let mut sender = sender_of(&mut server_send);
+        send(&mut sender, b"queued-1").unwrap();
+        send(&mut sender, b"queued-2").unwrap();
         settle(&client_shared, &server_shared);
 
         if driver_dropped {
@@ -346,68 +356,44 @@ fn reader_held_without_receiver_retains_queued_datagrams_after_clean_teardown() 
             );
         }
 
-        // Taking datagram_receiver() after teardown still drains the retained queue.
-        let receiver = client_reader.datagram_receiver().unwrap();
-        let Poll::Ready(Ok(Some(one))) =
-            pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop()))
-        else {
+        // A receiver made after teardown still drains the retained queue.
+        let mut receiver = receiver_of(&mut client_receive);
+        let Poll::Ready(Ok(Some(one))) = poll(receive(&mut receiver)) else {
             panic!("expected first retained datagram");
         };
         assert_eq!(payload_bytes(one), b"queued-1");
-        let Poll::Ready(Ok(Some(two))) =
-            pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop()))
-        else {
+        let Poll::Ready(Ok(Some(two))) = poll(receive(&mut receiver)) else {
             panic!("expected second retained datagram");
         };
         assert_eq!(payload_bytes(two), b"queued-2");
         assert!(matches!(
-            pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop())),
+            poll(receive(&mut receiver)),
             Poll::Ready(Ok(None))
         ));
     }
 }
 
 #[test]
-fn without_semantics_entry_reclaimed_after_ended_when_reader_and_writer_released() {
+fn record_of_no_semantics_is_reclaimed_after_the_end_once_the_ends_and_components_are_released() {
     let (client_shared, client, server_shared, server) = setup_pair();
 
-    let Poll::Ready(Ok(BidirectionalStream {
-        receive: _client_reader,
-        send: mut client_writer,
-    })) = pin!(client.open_request()).poll(&mut Context::from_waker(Waker::noop()))
-    else {
-        panic!("client opens request");
-    };
-    assert!(matches!(
-        pin!(client_writer.write_headers(&get_request()))
-            .poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Ok(()))
-    ));
+    let (_client_receive, _client_send) = open(&client);
     settle(&client_shared, &server_shared);
 
-    let Poll::Ready(Ok(BidirectionalStream {
-        receive: server_reader,
-        send: mut server_writer,
-    })) = pin!(server.accept_request()).poll(&mut Context::from_waker(Waker::noop()))
-    else {
-        panic!("server accepts request");
-    };
+    let (mut server_receive, mut server_send) = accept(&server);
 
     // The final response leaves the decision to the application.
-    let response: Headers = Headers {
+    let response = Headers {
         pseudo: PseudoHeaders::Response(marked(StatusCode::new(200).unwrap())),
         fields: FieldSection::new(),
     };
+    let mut writer = RequestStreamWriter::new(&mut server_send);
     assert!(matches!(
-        pin!(server_writer.write_headers(&response)).poll(&mut Context::from_waker(Waker::noop())),
+        poll(HeadersFrame(response).encode_into(&mut writer)),
         Poll::Ready(Ok(()))
     ));
 
-    server_writer
-        .datagram_sender()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
+    server_send.forbid_datagrams().unwrap();
     server.close(ErrorCode::H3_NO_ERROR).unwrap();
     settle(&client_shared, &server_shared);
     assert_eq!(
@@ -417,28 +403,36 @@ fn without_semantics_entry_reclaimed_after_ended_when_reader_and_writer_released
         })
     );
 
-    // While reader/writer are still held, `without_semantics` remains retained.
-    assert_eq!(
-        server_writer.datagram_sender().err(),
-        Some(NoDatagramSemanticsError)
-    );
-    server.lend_connection::<List![], StreamDatagramsRemains<MemoryLayer>, _>(|loan| match loan {
-        hatate_connection::ConnectionLoan::Ended(ended) => {
-            assert!(!ended.kept.is_empty());
-        }
-        hatate_connection::ConnectionLoan::Live(_) => panic!("expected ended connection"),
-    });
+    // While the ends are held, the request still has no datagram semantics.
+    assert!(matches!(
+        poll(server_receive.receive_item_unpin()),
+        Poll::Ready(Err(NoDatagramSemanticsError))
+    ));
+    assert!(!nothing_is_kept(&server));
 
-    // Releasing both reader and writer after connection end reclaims the entry cleanly.
-    drop(server_reader);
-    drop(server_writer);
-    server.lend_connection::<List![], StreamDatagramsRemains<MemoryLayer>, _>(|loan| match loan {
-        hatate_connection::ConnectionLoan::Ended(ended) => {
-            assert!(
-                ended.kept.is_empty(),
-                "without_semantics entry must be reclaimed after both ends drop"
-            );
-        }
+    // The record outlasts the stream for as long as a component is held.
+    let Removed {
+        value: receiving,
+        rest: reading,
+    } = server_receive.take::<DatagramReceiveTag, _>();
+    let Removed {
+        value: sending,
+        rest: writing,
+    } = server_send.take::<DatagramSendTag, _>();
+    drop((reading, writing));
+    assert!(!nothing_is_kept(&server));
+    drop(receiving);
+    assert!(!nothing_is_kept(&server));
+    drop(sending);
+    assert!(nothing_is_kept(&server));
+}
+
+/// Whether the connection, which ended, keeps nothing of the datagrams of its
+/// requests.
+fn nothing_is_kept(connection: &ConnectionHandle<Shared>) -> bool {
+    connection.lend_connection::<List![], StreamDatagramsRemains<MemoryLayer>, _>(|loan| match loan
+    {
+        hatate_connection::ConnectionLoan::Ended(ended) => ended.kept.is_empty(),
         hatate_connection::ConnectionLoan::Live(_) => panic!("expected ended connection"),
-    });
+    })
 }

@@ -29,9 +29,6 @@ pub type RequestPseudoHeaders<S = iku_pseudo_headers::Uniform<bytes::Bytes>> = S
 /// The pseudo-headers and ordinary fields of a HEADERS frame.
 pub type Headers = hatate_connection::Headers<FieldSection, RequestPseudoHeaders>;
 
-/// The HEADERS and DATA frames of a request stream with extended CONNECT.
-pub type RequestStreamFrame<P> = hatate_connection::RequestStreamFrame<P, RequestPseudoHeaders>;
-
 /// The semantic request head, including indexing policies.
 pub type RequestHead = iku_semantics::head::RequestHead<Part>;
 

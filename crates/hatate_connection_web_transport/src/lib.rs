@@ -60,9 +60,11 @@
 //! Check that the extended CONNECT request names the intended protocol.
 //! Call [`Session::declare`] after sending the request head on a client or
 //! receiving it on a server, before the final response ([draft §3.2]).
-//! Supply both complete ends of the same request and release any separate
-//! datagram handles first. [`DeclareSessionError::SharedRequest`] returns
-//! the pair for a retry.
+//! Supply the reader and the writer of the same request, and drop any copy of
+//! their components first: [`DeclareSessionError::SharedRequest`] returns
+//! the pair for a retry. The session takes over the datagrams of the request,
+//! which the application must not have used
+//! ([`DeclareDatagramError::AlreadyOpen`]).
 //!
 //! Exchange one response head at a time with [`Session::write_response`]
 //! on the server and [`Session::read_response`] on the client. Only a
@@ -200,12 +202,13 @@ use nitori_driver::id::Numbered;
 pub use connection::{SessionNeeds, WebTransportConnection};
 pub use session::{
     CapsuleValue, ClientRequirement, CloseSessionError, ConnectStream, ConnectStreamReader,
-    ConnectStreamWriter, DeclareSessionError, FinishCapsule, FinishSessionError,
-    ForbiddenSessionStatusError, HandshakeError, InactiveSessionError, NextEventError,
-    ReadCapsuleValueError, ReadResponseError, ReceivedClose, RequestDrainError, ResponseHeaders,
-    RunningSession, ServerRequirement, Session, SessionDriver, SessionEnd, SessionEvent,
-    SessionReader, SessionState, SessionWriter, StartSessionError, TerminatedSessionError,
-    UninterpretedCapsule, WriteCapsuleError, WriteCloseSessionCapsuleError, WriteResponseError,
+    ConnectStreamWriter, DeclareDatagramError, DeclareSessionError, FinishCapsule,
+    FinishSessionError, ForbiddenSessionStatusError, HandshakeError, InactiveSessionError,
+    NextEventError, ReadCapsuleValueError, ReadResponseError, ReceivedClose, RequestDrainError,
+    ResponseHeaders, RunningSession, ServerRequirement, Session, SessionDriver, SessionEnd,
+    SessionEvent, SessionReader, SessionState, SessionWriter, StartSessionError,
+    TerminatedSessionError, UninterpretedCapsule, WriteCapsuleError, WriteCloseSessionCapsuleError,
+    WriteResponseError, WtDatagramReceiver, WtDatagramSender,
 };
 #[doc(hidden)]
 pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};

@@ -1,16 +1,16 @@
 //! A sender racing the end of the session cannot hand new bytes
 //! to QUIC after that end. Stop between connection operations.
 use crate::common::{
-    self, Shared, Wt, complete, default_pair, poll, response, settle, wire_connect,
+    self, Shared, Wt, complete, default_pair, poll, response, send, settle, wire_connect,
 };
 use crate::{Rig, SUCCESS, grant};
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, LayerChoices, Server, SharedConnection,
+    ConnectionDriver, ConnectionHandle, LayerChoices, RequestStreamFrame, Server, SharedConnection,
     quic::DatagramLayer as _, test_support::MemoryLayer,
 };
 use hatate_connection_datagram::SendHttpDatagramError;
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{Session, SessionEnd, SessionState};
 use hatate_wire::error_code::ErrorCode;
 use nitori_sync::RefCellSynchronization;
@@ -102,16 +102,18 @@ fn ending_the_session_after_the_senders_loan_leaves_no_submission_outstanding() 
     });
     let mut request = complete(&ends, handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&ends, request.receive.next_frame::<RequestStreamFrame<_>>()),
+        complete(&ends, request.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let mut session = Session::declare(request).unwrap();
     complete(&ends, session.write_response(response(200))).unwrap();
-    let sender = session.datagram_sender().clone();
+    let mut sender = session.datagram_sender().clone();
     observer.running.replace(Some(session));
-    sender
-        .send(Bytes::from_owner(Input(observer.state.clone())))
-        .unwrap();
+    send(
+        &mut sender,
+        Bytes::from_owner(Input(observer.state.clone())),
+    )
+    .unwrap();
     assert_eq!(observer.state.released.load(Ordering::Relaxed), 1);
     assert!(observer.running.borrow().is_none());
     assert!(
@@ -119,7 +121,10 @@ fn ending_the_session_after_the_senders_loan_leaves_no_submission_outstanding() 
         "the sender returned success but QUIC had not received the datagram when the session ended"
     );
     assert_eq!(
-        sender.send(Bytes::from_owner(Input(observer.state.clone()))),
+        send(
+            &mut sender,
+            Bytes::from_owner(Input(observer.state.clone()))
+        ),
         Err(SendHttpDatagramError::SendSideClosed)
     );
     assert_eq!(observer.state.released.load(Ordering::Relaxed), 2);
@@ -158,7 +163,7 @@ fn closing_disables_old_senders_before_the_first_byte_and_throughout_the_write()
         let sender = rig.session.datagram_sender().clone();
         let senders = [early, early_copy, sender.clone(), sender];
         for sender in &senders {
-            sender.send(Bytes::from_static(b"before")).unwrap();
+            send(&mut sender.clone(), Bytes::from_static(b"before")).unwrap();
             // The first client request has Quarter Stream ID zero.
             let Poll::Ready(Ok(before)) = poll(pin!(rig.peer.receive_datagram())) else {
                 panic!("expected the datagram sent before close")
@@ -169,7 +174,7 @@ fn closing_disables_old_senders_before_the_first_byte_and_throughout_the_write()
         let assert_stopped = || {
             for sender in &senders {
                 assert_eq!(
-                    sender.send(Bytes::from_static(b"late")),
+                    send(&mut sender.clone(), Bytes::from_static(b"late")),
                     Err(SendHttpDatagramError::SendSideClosed)
                 );
             }

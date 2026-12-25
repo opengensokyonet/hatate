@@ -8,7 +8,7 @@ use core::{
 };
 
 use hatate_connection::{
-    RequestStreamReader, RequestStreamRole,
+    HttpReceive, RequestStreamRole,
     protocol::request_ends::HandedReceiveOf,
     quic::{ReceiveStream, StopSending as _},
 };
@@ -36,7 +36,7 @@ impl<S: WebTransportConnection> Closing<S> {
     /// It stops the peer with `code` if it is dropped early. `None` if there is
     /// nothing to wait for: the stream ended or failed already.
     pub(super) fn new<R: RequestStreamRole>(
-        reader: RequestStreamReader<S, R>,
+        reader: HttpReceive<S, R>,
         code: ErrorCode,
     ) -> Option<Self> {
         Some(Self {

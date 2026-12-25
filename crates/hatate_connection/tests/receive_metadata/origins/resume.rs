@@ -1,11 +1,12 @@
 //! Dropping a data-stream view must not replay any part of a frame.
 use super::{
-    Chosen, Full, History, PseudoHeaders, REQUEST, Source, StreamIdentity, with_dynamic_request,
+    DataStreamReader, Full, History, PseudoHeaders, REQUEST, Source, StreamIdentity, built,
+    with_dynamic_request,
 };
 use nitori_io::{PollReadExt as _, calls::ReadToEndHostExt as _};
 use std::{
     ops::Range,
-    pin::{Pin, pin},
+    pin::pin,
     task::{Context, Poll, Waker},
 };
 
@@ -32,12 +33,8 @@ fn resume_at_every_byte_before_the_trailer_header_is_complete() {
 
 fn resume(cuts: Range<usize>) {
     with_dynamic_request::<History>(2, false, async move |mut reader, peer| {
-        reader
-            .next_frame::<Chosen<Full<Source>>>()
-            .await
-            .unwrap()
-            .unwrap();
-        let mut reader = pin!(reader.into_data_stream_reader());
+        built(reader.next_frame::<Full<Source>>().await.unwrap());
+        let mut reader = pin!(DataStreamReader::new(reader));
         let wire = [FRAMES, &TRAILER_TYPE, &TRAILER_LENGTH, SECTION].concat();
         let mut sent = 0;
         let mut body = Vec::new();
@@ -45,11 +42,11 @@ fn resume(cuts: Range<usize>) {
         for cut in cuts {
             peer.send.write(&wire[sent..cut]);
             sent = cut;
-            let mut view = reader.as_mut().data_stream();
+            let mut view = reader.as_mut();
             let mut cx = Context::from_waker(Waker::noop());
             loop {
                 let before = body.len();
-                match Pin::new(&mut view).poll_read(&mut cx, &mut body) {
+                match view.as_mut().poll_read(&mut cx, &mut body) {
                     Poll::Pending => break,
                     Poll::Ready(Ok(Some(part))) => {
                         assert_eq!(part.count.get(), body.len() - before);
@@ -68,20 +65,15 @@ fn resume(cuts: Range<usize>) {
         peer.send.write(&wire[sent..]);
         peer.send.end();
         {
-            let mut view = reader.as_mut().data_stream();
+            let mut view = reader.as_mut();
             let mut rest = Vec::new();
-            let read = Pin::new(&mut view).read_to_end(&mut rest).await.unwrap();
+            let read = view.as_mut().read_to_end(&mut rest).await.unwrap();
             assert_eq!(rest, &b"abcde"[body.len()..], "cut {sent}");
             assert_eq!(read.count, rest.len());
             assert_eq!(read.metadata.0, rest, "cut {sent}");
         }
 
-        let Chosen(trailers) = reader
-            .as_mut()
-            .next_frame::<Chosen<Full<Source>>>()
-            .await
-            .unwrap()
-            .unwrap();
+        let trailers = built(reader.as_mut().next_frame::<Full<Source>>().await.unwrap());
         let start = trailers.start;
         assert!(matches!(start.pseudo, PseudoHeaders::Trailers));
         assert_eq!(start.header.r#type.metadata.0, TRAILER_TYPE);

@@ -13,11 +13,13 @@ use std::{
 };
 
 use common::{
-    capsule, close_capsule, complete, data_frame, default_pair, poll, response, settle,
+    capsule, close_capsule, complete, data_frame, default_pair, poll, response, send, settle,
     wire_connect, write_response,
 };
-use hatate_connection::{SharedConnectionDriver, test_support::MemoryBidirectionalStream};
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection::{
+    RequestStreamFrame, SharedConnectionDriver, test_support::MemoryBidirectionalStream,
+};
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{NextEventError, Session, SessionEnd, SessionEvent};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
@@ -72,13 +74,13 @@ fn exercise(end: End) {
         .ok()
         .unwrap();
     assert!(matches!(
-        complete(&ends, request.receive.next_frame::<RequestStreamFrame<_>>()),
+        complete(&ends, request.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let mut session = Session::declare(request).unwrap();
     write_response(&ends, &mut session, response(200));
     let streams = session.share();
-    let datagrams = session.datagram_sender().clone();
+    let mut datagrams = session.datagram_sender().clone();
     let mut running = session.start::<common::Sync>().unwrap();
     let mut driver = Some(running.driver);
     let _response = connect.receive.read_available();
@@ -184,7 +186,7 @@ fn exercise(end: End) {
                     poll(pin!(streams.open_unidirectional())),
                     Poll::Ready(Err(_))
                 ));
-                assert!(datagrams.send(bytes::Bytes::from_static(b"after")).is_err());
+                assert!(send(&mut datagrams, bytes::Bytes::from_static(b"after")).is_err());
                 if end == End::LocalClose {
                     connect.receive.grant_write(256);
                     complete(&ends, closing).unwrap();

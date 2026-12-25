@@ -15,8 +15,8 @@ use std::{
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, DynamicTablePolicy, Headers,
-    LayerChoices, NameListPolicy, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
-    RequestStreamReader, RequestStreamRole, SharedConnectionDriver,
+    LayerChoices, NameListPolicy, PseudoHeaders, ReceiveEnd, ReceivedHeaders, RequestPseudoHeaders,
+    RequestStreamFrame, RequestStreamReader, RequestStreamRole, SharedConnectionDriver,
     error::ConnectionEnd,
     protocol::StreamSide,
     quic::{
@@ -747,24 +747,18 @@ pub fn spy_pair() -> (
 }
 
 pub async fn read_spy_head<P: DynamicTablePolicy + 'static, R: RequestStreamRole>(
-    reader: &mut RequestStreamReader<SpyShared<P>, R>,
+    reader: &mut RequestStreamReader<ReceiveEnd<SpyShared<P>, R>>,
 ) -> Headers {
-    match reader.next_frame::<RequestStreamFrame<_>>().await.unwrap() {
-        Some(RequestStreamFrame::Headers(h)) => h,
+    match reader.next_frame::<Headers>().await.unwrap() {
+        Some(RequestStreamFrame::Headers(ReceivedHeaders { headers: Ok(h), .. })) => h,
         other => panic!("expected HEADERS, got {other:?}"),
     }
 }
 
 pub async fn read_spy_end<P: DynamicTablePolicy + 'static, R: RequestStreamRole>(
-    reader: &mut RequestStreamReader<SpyShared<P>, R>,
+    reader: &mut RequestStreamReader<ReceiveEnd<SpyShared<P>, R>>,
 ) {
-    assert!(
-        reader
-            .next_frame::<RequestStreamFrame<_>>()
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
 }
 
 pub fn make_req(

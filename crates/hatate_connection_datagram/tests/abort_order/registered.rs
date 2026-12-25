@@ -90,7 +90,7 @@ fn a_read_that_waits_does_not_borrow_the_connection() {
         for _ in 0..heads {
             read_head(&mut case, &mut stream);
         }
-        let read = shared.poll(0, stream.receive.next_frame::<RequestStreamFrame<_>>());
+        let read = shared.poll(0, stream.receive.next_frame::<Headers>());
         assert!(read.is_none());
     }
 
@@ -103,8 +103,8 @@ fn a_read_that_waits_does_not_borrow_the_connection() {
         let shared = Interrupted::on(&case);
         let (mut stream, _peer) = requesting_on(&mut case, shared.clone(), bytes);
         read_head(&mut case, &mut stream);
-        let mut reader = pin!(stream.receive.into_data_stream_reader());
-        let mut data = pin!(reader.as_mut().data_stream());
+        let mut reader = pin!(DataStreamReader::new(stream.receive));
+        let mut data = reader.as_mut();
         let Poll::Ready(Ok(Some(_))) = poll(data.as_mut().read_chunk(MOST)) else {
             panic!("expected an octet");
         };
@@ -116,7 +116,7 @@ fn a_read_that_waits_does_not_borrow_the_connection() {
 fn an_abort_amid_a_read_of_a_field_section_is_found() {
     at_each_borrow(Role::Client, |case, shared, borrow| {
         let (mut stream, peer) = requesting_on(case, shared.clone(), &OK[..4]);
-        let read = shared.poll(borrow, stream.receive.next_frame::<RequestStreamFrame<_>>());
+        let read = shared.poll(borrow, stream.receive.next_frame::<Headers>());
         read.is_some_and(|read| {
             assert!(matches!(
                 read,
@@ -156,14 +156,18 @@ fn an_abort_just_before_a_write_leaves_its_waker_is_found() {
             };
             let (mut stream, peer) = responding_on(case, shared.clone(), room);
             if written != Written::Headers {
-                complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+                complete(
+                    &mut case.driver,
+                    HeadersFrame(ok()).encode_into(&mut stream.send),
+                )
+                .unwrap();
             }
             let aborted = match written {
                 Written::Headers => shared
-                    .poll(borrow, stream.send.write_headers(ok()))
+                    .poll(borrow, HeadersFrame(ok()).encode_into(&mut stream.send))
                     .map(is_aborted),
                 Written::Data => shared
-                    .poll(borrow, stream.send.write_data(*b"hello"))
+                    .poll(borrow, Data(*b"hello").encode_into(&mut stream.send))
                     .map(is_aborted),
                 Written::Buffered => {
                     let sink = stream.send.data_frame_writer();
@@ -172,7 +176,7 @@ fn an_abort_just_before_a_write_leaves_its_waker_is_found() {
                     shared.poll(borrow, write).map(|written| written.is_err())
                 }
                 Written::Unmeasured => shared
-                    .poll(borrow, stream.send.write_data(silent(None)))
+                    .poll(borrow, Data(silent(None)).encode_into(&mut stream.send))
                     .map(is_aborted),
             };
             aborted.is_some_and(|aborted| {
@@ -184,7 +188,7 @@ fn an_abort_just_before_a_write_leaves_its_waker_is_found() {
     }
 }
 
-fn is_aborted<W, R, E>(written: Result<(), WriteRequestStreamError<W, R, E>>) -> bool {
+fn is_aborted<T, W, R, E>(written: Result<T, WriteRequestStreamError<W, R, E>>) -> bool {
     matches!(
         written,
         Err(WriteRequestStreamError::DatagramWithoutSemantics)
@@ -198,7 +202,7 @@ fn an_abort_as_a_response_is_decoded_is_reported_at_once() {
     at_each_borrow(Role::Client, |case, shared, borrow| {
         let (mut stream, peer) = requesting_on(case, shared.clone(), OK);
         shared.left.set(Some(borrow));
-        let read = poll(stream.receive.next_frame::<RequestStreamFrame<_>>());
+        let read = poll(stream.receive.next_frame::<Headers>());
         if shared.left.take().is_some() {
             assert!(matches!(read, Poll::Ready(Ok(Some(_)))));
             return false;
@@ -219,7 +223,11 @@ fn an_abort_amid_a_finish_is_found() {
         let mut case = Case::new(Role::Server);
         let shared = Interrupted::on(&case);
         let (mut stream, peer) = responding_on(&mut case, shared.clone(), 64);
-        complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+        complete(
+            &mut case.driver,
+            HeadersFrame(ok()).encode_into(&mut stream.send),
+        )
+        .unwrap();
         shared.left.set(Some(found));
         let finished = stream.send.finish();
         if shared.left.take().is_some() {
@@ -269,7 +277,7 @@ fn the_waker_of_a_read_that_is_over_is_dropped() {
         let (mut case, mut stream, peer) = requesting(&[]);
         let more = || peer.send.write(OK);
         let wakes = over(
-            stream.receive.next_frame::<RequestStreamFrame<_>>(),
+            stream.receive.next_frame::<Headers>(),
             completes.then_some(&more),
         );
         assert_forgotten(&mut case, &wakes, more);
@@ -278,9 +286,9 @@ fn the_waker_of_a_read_that_is_over_is_dropped() {
         let (mut case, mut stream, peer) = requesting(OK);
         read_head(&mut case, &mut stream);
         let more = || peer.send.write(&[0, 1, b'a']);
-        let mut reader = pin!(stream.receive.into_data_stream_reader());
+        let mut reader = pin!(DataStreamReader::new(stream.receive));
         let wakes = {
-            let mut data = pin!(reader.as_mut().data_stream());
+            let mut data = reader.as_mut();
             over(data.as_mut().read_chunk(MOST), completes.then_some(&more))
         };
         if completes {
@@ -294,18 +302,15 @@ fn the_waker_of_a_payload_read_is_dropped_by_the_end_of_the_next_read() {
     for completes in [false, true] {
         let (mut case, mut stream, peer) = requesting(&[1, 3, 0, 0, 0xd9, 0, 2]);
         read_head(&mut case, &mut stream);
-        let frame = complete(
-            &mut case.driver,
-            stream.receive.next_frame::<RequestStreamFrame<_>>(),
-        );
-        let Ok(Some(RequestStreamFrame::Data(Data(mut payload)))) = frame else {
+        let frame = complete(&mut case.driver, stream.receive.next_frame::<Headers>());
+        let Ok(Some(RequestStreamFrame::Data(mut payload))) = frame else {
             panic!("expected DATA");
         };
         let more = || peer.send.write(b"a");
-        let wakes = over(payload.read_chunk_unpin(MOST), completes.then_some(&more));
+        let wakes = over(payload.read_chunk(MOST), completes.then_some(&more));
         if !completes {
             more();
-            assert!(poll(payload.read_chunk_unpin(MOST)).is_ready());
+            assert!(poll(payload.read_chunk(MOST)).is_ready());
         }
         assert_forgotten(&mut case, &wakes, || {});
     }
@@ -315,15 +320,12 @@ fn the_waker_of_a_payload_read_is_dropped_by_the_end_of_the_next_read() {
 fn the_waker_of_a_payload_read_is_dropped_when_the_stream_cuts_the_frame_short() {
     let (mut case, mut stream, peer) = requesting(&[1, 3, 0, 0, 0xd9, 0, 2]);
     read_head(&mut case, &mut stream);
-    let frame = complete(
-        &mut case.driver,
-        stream.receive.next_frame::<RequestStreamFrame<_>>(),
-    );
-    let Ok(Some(RequestStreamFrame::Data(Data(mut payload)))) = frame else {
+    let frame = complete(&mut case.driver, stream.receive.next_frame::<Headers>());
+    let Ok(Some(RequestStreamFrame::Data(mut payload))) = frame else {
         panic!("expected DATA");
     };
     let more = || peer.send.end();
-    let wakes = over(payload.read_chunk_unpin(MOST), Some(&more));
+    let wakes = over(payload.read_chunk(MOST), Some(&more));
     assert_eq!(Arc::strong_count(&wakes), 1);
 }
 
@@ -337,33 +339,42 @@ fn the_waker_of_a_write_that_is_over_is_dropped() {
         };
         let (mut case, mut stream, peer) = responding(room);
         if written != Written::Headers {
-            complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+            complete(
+                &mut case.driver,
+                HeadersFrame(ok()).encode_into(&mut stream.send),
+            )
+            .unwrap();
         }
         let wakes = match written {
-            Written::Headers => over(stream.send.write_headers(ok()), None),
-            Written::Data => over(stream.send.write_data(*b"hello"), None),
+            Written::Headers => over(HeadersFrame(ok()).encode_into(&mut stream.send), None),
+            Written::Data => over(Data(*b"hello").encode_into(&mut stream.send), None),
             Written::Buffered => {
                 let sink = stream.send.data_frame_writer();
                 let mut buffer = pin!(UnitWriteBuffer::new(sink, [0_u8; 5]).unwrap());
                 over(buffer.as_mut().write_all(&b"hello world"[..], ()), None)
             }
-            Written::Unmeasured => over(stream.send.write_data(silent(None)), None),
+            Written::Unmeasured => over(Data(silent(None)).encode_into(&mut stream.send), None),
         };
         assert_forgotten(&mut case, &wakes, || peer.receive.grant_write(1));
     }
 }
 
 #[test]
-fn a_declaration_of_no_semantics_wakes_both_ends_after_a_datagram() {
+fn forbidding_datagrams_wakes_both_ends_after_a_datagram() {
     let mut case = Case::new(Role::Server);
     let shared = case.shared.clone();
-    let (mut stream, peer): (_, Peer) = accept(&mut case, shared);
+    let (stream, peer): (Stream<Server>, Peer) = accept_undecided(&mut case, shared);
     peer.receive.limit_new_response(0);
-    let receiver = stream.receive.datagram_receiver().unwrap();
+    // The component of the datagrams decides while the rest of its end reads.
+    let Removed {
+        value: datagrams,
+        rest,
+    } = stream.receive.into_end().take::<DatagramReceiveTag, _>();
+    let (mut reader, mut writer) = (RequestStreamReader::new(rest), stream.send);
     case.receive_datagram();
     let (reading, writing) = (Arc::new(Wakes::default()), Arc::new(Wakes::default()));
-    let mut read = pin!(stream.receive.next_frame::<RequestStreamFrame<_>>());
-    let mut write = pin!(stream.send.write_headers(ok()));
+    let mut read = pin!(reader.next_frame::<Headers>());
+    let mut write = pin!(HeadersFrame(ok()).encode_into(&mut writer));
     let polled = read
         .as_mut()
         .poll(&mut Context::from_waker(&Waker::from(reading.clone())));
@@ -372,9 +383,7 @@ fn a_declaration_of_no_semantics_wakes_both_ends_after_a_datagram() {
         .as_mut()
         .poll(&mut Context::from_waker(&Waker::from(writing.clone())));
     assert!(polled.is_pending());
-    receiver
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
+    datagrams.forbid_datagrams().unwrap();
     // By the stream that the connection aborted.
     for wakes in [&reading, &writing] {
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
@@ -393,10 +402,14 @@ fn a_declaration_of_no_semantics_wakes_both_ends_after_a_datagram() {
 #[test]
 fn the_connection_keeps_one_waker_until_the_sending_side_closes() {
     let (mut case, mut stream, peer) = responding(64);
-    complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+    complete(
+        &mut case.driver,
+        HeadersFrame(ok()).encode_into(&mut stream.send),
+    )
+    .unwrap();
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
-    let mut write = Box::pin(stream.send.write_data(silent(None)));
+    let mut write = Box::pin(Data(silent(None)).encode_into(&mut stream.send));
     let alone = Arc::strong_count(&wakes);
     for _ in 0..2 {
         let polled = write.as_mut().poll(&mut Context::from_waker(&waker));

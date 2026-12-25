@@ -1,8 +1,10 @@
 use std::pin::Pin;
 
+use hatate_connection::HeadersFrame;
 use hatate_connection::test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers};
 use hatate_connection_web_transport::FinishCapsule as _;
 use hatate_wire_web_transport::WT_ALPN_ERROR;
+use nitori_codec::EncodeInto as _;
 
 use super::{
     End, Live, Role, Session, SessionEnd, SessionEvent, SessionState, Wt, close_session, complete,
@@ -33,7 +35,11 @@ impl BareServer {
         control.write(&SERVER_CONTROL);
         complete(&[&client], client.handle.peer_settings(|_| ())).unwrap();
         let mut request = complete(&[&client], client.handle.open_request()).unwrap();
-        complete(&[&client], request.send.write_headers(connect("/session"))).unwrap();
+        complete(
+            &[&client],
+            HeadersFrame(connect("/session")).encode_into(&mut request.send),
+        )
+        .unwrap();
         let mut session = Session::declare(request).unwrap();
         client.poll_driver();
         let stream = peer.accept_bidirectional().unwrap();

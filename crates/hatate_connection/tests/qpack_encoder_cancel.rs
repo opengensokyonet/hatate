@@ -1,5 +1,5 @@
 //! End-to-end regression test ensuring an early `STOP_SENDING` paired with
-//! `StreamCancellation` on a failed `write_headers` leaves no reference behind
+//! `StreamCancellation` on a failed write of a HEADERS frame leaves no reference behind
 //! that blocks future evictions.
 mod common;
 
@@ -13,8 +13,8 @@ use common::{
     yield_now,
 };
 use hatate_connection::{
-    ConnectionConfig, Headers, NameListPolicy, PseudoHeaders, QpackConfig, WriteRequestStreamError,
-    quic::BidirectionalStream, test_support::memory_layers,
+    ConnectionConfig, Headers, HeadersFrame, NameListPolicy, PseudoHeaders, QpackConfig,
+    WriteRequestStreamError, quic::BidirectionalStream, test_support::memory_layers,
 };
 use hatate_qpack::{encoder_instruction::EncoderInstruction, string_literal::LiteralBytes};
 use hatate_wire::Role;
@@ -22,6 +22,7 @@ use iku_semantics::{
     field::{FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue},
     status::StatusCode,
 };
+use nitori_codec::EncodeInto as _;
 use sakuya_var_int::VarInt;
 
 #[test]
@@ -32,7 +33,7 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
 
     // Entry sizes: `x-a: 111111` = 41 B, `x-b: 222222` = 41 B, `x-c: 333333` = 41 B.
     // Capacity 82 (divisor 2 -> max entry 41 B) holds two entries; inserting `x-c`
-    // must evict `x-a`, which would fail permanently if the failed `write_headers`
+    // must evict `x-a`, which would fail permanently if the failed write of a HEADERS frame
     // on stream 2 leaked `ref_count` after an early `STOP_SENDING` + `StreamCancellation`.
     let policy = NameListPolicy::new([
         Bytes::from_static(b"x-a"),
@@ -88,7 +89,10 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                     receive: mut r1,
                     send: mut w1,
                 } = client.open_request().await.unwrap();
-                w1.write_headers(&make_req("/leak/1", &[])).await.unwrap();
+                HeadersFrame(&make_req("/leak/1", &[]))
+                    .encode_into(&mut w1)
+                    .await
+                    .unwrap();
                 w1.finish().unwrap();
                 client_seen.push(read_spy_head(&mut r1).await);
                 read_spy_end(&mut r1).await;
@@ -102,7 +106,10 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                     receive: r2,
                     send: mut w2,
                 } = client.open_request().await.unwrap();
-                w2.write_headers(&make_req("/leak/2", &[])).await.unwrap();
+                HeadersFrame(&make_req("/leak/2", &[]))
+                    .encode_into(&mut w2)
+                    .await
+                    .unwrap();
                 w2.finish().unwrap();
                 drop(r2);
                 for _ in 0..12 {
@@ -114,7 +121,10 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                     receive: mut r3,
                     send: mut w3,
                 } = client.open_request().await.unwrap();
-                w3.write_headers(&make_req("/leak/3", &[])).await.unwrap();
+                HeadersFrame(&make_req("/leak/3", &[]))
+                    .encode_into(&mut w3)
+                    .await
+                    .unwrap();
                 w3.finish().unwrap();
                 client_seen.push(read_spy_head(&mut r3).await);
                 read_spy_end(&mut r3).await;
@@ -131,11 +141,11 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                 } = server.accept_request().await.unwrap();
                 let _ = read_spy_head(&mut r1).await;
                 read_spy_end(&mut r1).await;
-                w1.write_headers(&resp1).await.unwrap();
+                HeadersFrame(&resp1).encode_into(&mut w1).await.unwrap();
                 w1.finish().unwrap();
 
                 // Request 2: wait until client's early STOP_SENDING + StreamCancellation
-                // have arrived, then attempt `write_headers(&resp2)` referencing `x-a`.
+                // have arrived, then attempt to write `HeadersFrame(&resp2)` referencing `x-a`.
                 let BidirectionalStream {
                     receive: mut r2,
                     send: mut w2,
@@ -145,7 +155,7 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                 for _ in 0..10 {
                     yield_now().await;
                 }
-                resp2_err = w2.write_headers(&resp2).await.err();
+                resp2_err = HeadersFrame(&resp2).encode_into(&mut w2).await.err();
 
                 // Request 3: send resp3 inserting `x-c` (must evict `x-a`).
                 let BidirectionalStream {
@@ -154,7 +164,7 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                 } = server.accept_request().await.unwrap();
                 let _ = read_spy_head(&mut r3).await;
                 read_spy_end(&mut r3).await;
-                w3.write_headers(&resp3).await.unwrap();
+                HeadersFrame(&resp3).encode_into(&mut w3).await.unwrap();
                 w3.finish().unwrap();
             }),
         ],

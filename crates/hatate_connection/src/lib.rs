@@ -65,36 +65,79 @@
 //!
 //! # Requests and responses
 //!
-//! Both ends of a request stream carry the local role. On the client,
-//! `RequestStreamWriter<S, Client>` writes the request and
-//! `RequestStreamReader<S, Client>` reads the response. On the server,
-//! `RequestStreamReader<S, Server>` reads the request and
-//! `RequestStreamWriter<S, Server>` writes the response. A function that works
-//! with either pair can use one `R:` [`RequestStreamRole`]. Each end can be used
-//! as soon as the pair is handed over. The request direction publishes the
-//! method classification used to interpret the response. Only the response
-//! direction records the final status.
+//! [`open_request`](ConnectionHandle::open_request) and
+//! [`accept_request`](ConnectionHandle::accept_request) give a
+//! [`RequestStreamReader`] and a [`RequestStreamWriter`], over the two ends of
+//! the stream. A [`ReceiveEnd`] and a [`SendEnd`] hold what each protocol part
+//! put in them, and always an HTTP component, [`HttpReceive`] and [`HttpSend`],
+//! which has the stream. A reader or a writer works on anything that lends such
+//! a component ([`HttpReceiveEnd`], [`HttpSendEnd`]): the end that the
+//! connection made, an end that other components were taken out of, the
+//! component alone, or a borrow of one of them.
 //!
-//! The [`RequestStreamReader`] gives the frames of a message one at a time with
-//! [`next_frame`](RequestStreamReader::next_frame): a HEADERS frame decoded into
-//! [`Headers`], or a DATA frame whose payload is read from the reader and not
-//! buffered. The [`RequestStreamWriter`] writes the same frames and ends the
-//! message with [`finish`](RequestStreamWriter::finish). Their documentation
+//! Both ends carry the local role. On the client, [`SendEnd<S, Client>`](SendEnd)
+//! sends the request and [`ReceiveEnd<S, Client>`](ReceiveEnd) receives the
+//! response; on the server the directions are swapped. A function that works
+//! with either pair can use one `R:` [`RequestStreamRole`]. Each end can be used
+//! as soon as the pair is handed over, and
+//! [`SendEnd::is_paired_with`] tells whether two ends are those of one stream.
+//! The request direction publishes the method classification used to interpret
+//! the response. Only the response direction records the final status.
+//!
+//! The frames are values that the traits of `nitori_codec` decode from the
+//! reader and encode into the writer. This server answers a request with what
+//! it sent:
+//!
+//! ```
+//! use core::num::NonZeroUsize;
+//! use std::{cell::RefCell, rc::Rc};
+//! use hatate_connection::{
+//!     ConnectionDriver, ConnectionHandle, Data, Headers, HeadersFrame, LayerChoices,
+//!     RequestStreamFrame, quic::BidirectionalStream, test_support::MemoryLayer,
+//! };
+//! use nitori_codec::EncodeInto as _;
+//! use nitori_io::ReadChunkExt as _;
+//!
+//! type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+//!
+//! async fn echo(connection: &ConnectionHandle<Shared>, response: &Headers) -> Option<()> {
+//!     let BidirectionalStream { receive: mut reader, send: mut writer } =
+//!         connection.accept_request().await.ok()?;
+//!     HeadersFrame(response).encode_into(&mut writer).await.ok()?;
+//!     while let Some(frame) = reader.next_frame::<Headers>().await.ok()? {
+//!         match frame {
+//!             // The head of the request, and the trailers.
+//!             RequestStreamFrame::Headers(received) => drop(received.headers.ok()?),
+//!             RequestStreamFrame::Data(mut payload) => {
+//!                 while let Some(read) = payload.read_chunk(NonZeroUsize::MAX).await.ok()? {
+//!                     Data(read.chunk).encode_into(&mut writer).await.ok()?;
+//!                 }
+//!             }
+//!         }
+//!     }
+//!     writer.finish().ok()
+//! }
+//! ```
+//!
+//! The documentation of [`RequestStreamReader`] and [`RequestStreamWriter`]
 //! states the checks, what dropping or cancelling does, and the errors. A
 //! [`Headers`] is made from a [`RequestHead`] or a [`ResponseHead`] of
 //! `iku_semantics` with `Headers::from`, which leaves out what HTTP/3 does not
-//! carry, and converts back with `TryFrom`. A reader also becomes a
-//! [`DataStreamReader`], which lends the DATA frames as one stream of bytes, the
-//! data stream of RFC 9297 §3.1. `into_stream` and `into_send_stream` give the
-//! streams up.
+//! carry, and converts back with `TryFrom`. Code generic over the connection
+//! gets `Send` futures by bounding it with [`SendSharedConnection`].
+//! `into_stream` and `into_send_stream` give the streams up.
 //!
 //! # Reading request stream frames
 //!
-//! Use `reader.next_frame::<RequestStreamFrame<_>>().await` to receive the
-//! library's HEADERS and DATA representation. A result type supplied by the
-//! caller can also select the implementation: an application can implement
-//! [`ReceiveFrame`] and supply a [`BuildHeaders`] implementation for the head
-//! and trailers. By default the builder receives the typed pseudo-headers
+//! [`next_frame`](RequestStreamReader::next_frame) gives the next frame, a
+//! [`RequestStreamFrame`]: a HEADERS frame as [`ReceivedHeaders`], with the
+//! head that the builder chosen by the caller made of it, or a DATA frame as a
+//! [`DataPayload`]. A reader also becomes a [`DataStreamReader`], which lends the
+//! DATA frames as one stream of bytes, the data stream of RFC 9297 §3.1.
+//!
+//! `next_frame::<Headers>()` collects the library's [`Headers`]. An application
+//! can name a type of its own with a [`BuildHeaders`] implementation for the
+//! head and trailers. By default the builder receives the typed pseudo-headers
 //! followed by the ordinary field lines in order, with the indexing policy of
 //! each occurrence.
 //!
@@ -135,28 +178,28 @@
 //! construction error with the consumed HEADERS frame and can keep reading; the
 //! reader enforces the HTTP/3 message rules independently.
 //!
-//! When the reader returns `RequestStreamFrame::Data(Data(payload))`, the
-//! [`DataPayload`] borrows the reader until the application releases it. Its
-//! `header()` method borrows the original type and length, including their
-//! encoding widths and separate metadata. Each read of the payload returns the
-//! metadata of the bytes it delivers. At the wire layer,
-//! `FrameStream::frame_ref()` borrows the metadata of both header fields and
-//! `frame()` clones it. Reading or skipping bytes through either payload
-//! advances the same cursor.
+//! The [`DataPayload`] of a DATA frame borrows the reader until the application
+//! releases it, and buffers nothing. Its `header()` method borrows the original
+//! type and length, including their encoding widths and separate metadata. Each
+//! read of the payload returns the metadata of the bytes it delivers. At the
+//! wire layer, `FrameStream::frame_ref()` borrows the metadata of both header
+//! fields and `frame()` clones it. Reading or skipping bytes through either
+//! payload advances the same cursor.
 //!
 //! # Writing request stream frames
 //!
-//! Use `writer.write_frame(frame::Headers(head))` or
-//! `writer.write_frame(frame::Data(payload))`. The convenience methods
-//! [`write_headers`](RequestStreamWriter::write_headers) and
-//! [`write_data`](RequestStreamWriter::write_data) forward to the same checks and
-//! encoders. For DATA, pass a byte slice, array, `Vec<u8>`, `Bytes` or
-//! `BytesMut` directly; both methods use `nitori_call::IntoReceiverAccess` and
-//! leave an existing access unchanged. Wrap an encodable value with
-//! `nitori_io::KnownLen` in `nitori_call::DirectAccess`, or use
-//! `nitori_codec::payload::Chunks` to stream a source with an exact remaining
-//! length. If the length query fails, the writer is still usable and has
-//! written no part of the frame. To write content in DATA frames of a size the
+//! `HeadersFrame(head).encode_into(&mut writer)` writes a HEADERS frame
+//! ([`HeadersFrame`]) and `Data(payload).encode_into(&mut writer)` a whole DATA
+//! frame ([`Data`]). For DATA, pass a byte slice, array, `Vec<u8>`, `Bytes` or
+//! `BytesMut` directly; it is made an access with
+//! `nitori_call::IntoReceiverAccess`, which leaves an existing access unchanged.
+//! Wrap an encodable value with `nitori_io::KnownLen` in
+//! `nitori_call::DirectAccess`, or use `nitori_codec::payload::Chunks` to stream
+//! a source with an exact remaining length. If the length query fails, the
+//! writer is still usable and has written no part of the frame.
+//!
+//! [`DataFrameHead`] writes the head of a DATA frame alone, and gives a sink for
+//! the octets of its payload. To write content in DATA frames of a size the
 //! application chooses without allocating, see
 //! [`data_frame_writer`](RequestStreamWriter::data_frame_writer).
 //!
@@ -167,7 +210,7 @@
 //! line, which must agree with any explicit authority; converting a semantic
 //! head with an authority uses the target and omits Host. The writer consumes
 //! the input once and does not return it on failure. To keep a [`Headers`] value
-//! for a retry, pass `frame::Headers(&head)`. Rejection by the HTTP checks
+//! for a retry, pass `HeadersFrame(&head)`. Rejection by the HTTP checks
 //! leaves the writer usable. Abandoning a write in progress can leave it inside
 //! a frame.
 //!
@@ -191,7 +234,7 @@
 //! alternative at run time. A list that includes WebTransport rejects a
 //! misplaced 0x41 immediately, even without a following byte; an ordinary frame
 //! still needs its Length field before the reader reports a misplaced type. A
-//! released request reader keeps the list of its connection.
+//! stream that a request reader gave up keeps the list of its connection.
 //!
 //! Passing the choices directly to [`ConnectionDriver`] selects HTTP alone. It
 //! ignores the extended CONNECT setting and rejects `:protocol` as an unknown
@@ -285,14 +328,6 @@ mod exclusive;
 mod handle;
 mod head;
 mod headers;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the connection makes no end with these components"
-    )
-)]
-mod http_ends;
 mod message;
 mod origins;
 #[allow(
@@ -309,10 +344,9 @@ pub mod quic;
     reason = "its calls are public for the hidden driver declarations only, and the fields of a call have no documentation"
 )]
 mod request;
-mod request_reader;
 mod request_record;
 mod request_role;
-mod request_writer;
+mod request_stream;
 mod reserved_values;
 #[allow(
     missing_docs,
@@ -343,9 +377,6 @@ pub use headers::{
     Headers, HeadersKind, Http, PlainHttp, PseudoHeaders, RequestHead, RequestHeadFromHeadersError,
     RequestPseudoHeaders, ResponseHead, ResponsePseudoHeaders, WrongPseudoHeadersError,
 };
-// What borrows of the HTTP components need, for their documentation tests.
-#[doc(hidden)]
-pub use http_ends::{HttpReceiveView, HttpSendView, LendHttpReceive, LendHttpSend};
 pub use origins::{
     DecodedField, DecoderOrigins, FieldCapture, FieldRead, Insertion, RangesOnly, ReferencedEntry,
     WithReadSegments,
@@ -359,16 +390,18 @@ pub use protocol::{
     request_ends::{RequestReceiveStream, RequestSendStream},
 };
 pub use qpack_table::EncoderEntryMeta;
-pub use request_reader::{
-    BuildHeaders, Data, DataFrames, DataFramesSource, DataPayload, DataStream, DataStreamReader,
-    FrameHeader, NextDataFrame, PseudoHeaderSource, ReadRequestStreamError, ReceiveFrame,
-    ReceivedFieldLine, ReceivedRequestFrame, ReceivedStart, ReleasedReceiveStream,
-    RequestStreamFrame, RequestStreamReader,
-};
 pub use request_role::{Client, RequestStreamRole, Server};
-pub use request_writer::{
-    ConnectionSpecificFieldName, DataFrameWriter, DataFramesSink, DataPayloadSink,
-    FinishRequestStreamError, RequestStreamWriter, WriteDataFrame, WriteRequestStreamError, frame,
+pub use request_stream::{
+    BuildHeaders, CollectHeaders, ConnectionSpecificFieldName, ContentSource, ContentView, Data,
+    DataFrameHead, DataFrameWriter, DataFrameWriterView, DataFramesSink, DataPayload,
+    DataPayloadSink, DataPayloadSource, DataPayloadView, DataStreamReader,
+    FinishRequestStreamError, FrameHeader, FrameOf, HeadersFrame, HttpFamily, HttpReceive,
+    HttpReceiveEnd, HttpReceiveSource, HttpReceiveView, HttpSend, HttpSendEnd, HttpSendSource,
+    HttpSendView, LendHttpReceive, LendHttpSend, NextDataFrame, NextFrame, PseudoHeaderSource,
+    ReadRequestStreamError, ReceivedFieldLine, ReceivedHeaders, ReceivedStart,
+    ReleasedReceiveStream, RequestStreamFrame, RequestStreamReader, RequestStreamWriter,
+    SendSharedConnection, WholeDataSink, WriteDataFrame, WriteDataPayloadError,
+    WriteRequestStreamError,
 };
 pub use reserved_values::{OneReservedSetting, ReservedValuePolicy};
 pub use shared::{SharedConnection, SharedConnectionDriver};
@@ -377,6 +410,11 @@ pub use stream_ends::{
     LookupBy, ReceiveEnd, ReceiveEndFamily, Removed, SendEnd, SendEndFamily, SplitHeadAnd,
     SplitHeadAndBy, TakeBy,
 };
+
+/// What a HEADERS frame that this endpoint writes is made of.
+pub mod frame {
+    pub use crate::request_stream::IntoHeaders;
+}
 
 /// The declarations of the driver of a connection, for what
 /// [`composition!`] writes and for the driver parts of extensions: the node

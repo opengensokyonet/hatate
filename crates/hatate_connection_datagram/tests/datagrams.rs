@@ -2,12 +2,18 @@
 //! Datagrams, on the in-memory layer: what the application sends and
 //! receives on its request streams, and the requests the connection aborts
 //! for datagrams without semantics (RFC 9297 §2).
+//!
+//! Most requests here are an extended CONNECT for a protocol that no
+//! configuration lists: whether they have datagram semantics is open until the
+//! application uses or forbids their datagrams.
 #[path = "datagrams/conversion.rs"]
 mod conversion;
 #[path = "datagrams/decisions.rs"]
 mod decisions;
 #[path = "datagrams/framing.rs"]
 mod framing;
+#[path = "datagrams/limits.rs"]
+mod limits;
 #[path = "datagrams/semantics.rs"]
 mod semantics;
 #[path = "datagrams/split.rs"]
@@ -17,6 +23,7 @@ mod untouched;
 
 use std::{
     cell::{Cell, RefCell},
+    fmt::Debug,
     future::Future,
     num::NonZeroUsize,
     pin::{Pin, pin},
@@ -30,38 +37,46 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Headers,
-    Http, LayerChoices, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
-    RequestStreamReader, RequestStreamWriter, Server,
-    error::{ConnectionEnd, ConnectionEndedError},
-    frame::IntoHeaders,
-    protocol::{PartLocals, Selected, SendRequest},
-    quic::{
-        BidirectionalStream, DatagramFrameLimits, DatagramLayer as _, QuicLayer, SendDatagramError,
+    Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data,
+    HeadersFrame, Http, LayerChoices, LookupBy, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
+    Removed, RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole,
+    RequestStreamWriter, SendEnd, Server, WriteRequestStreamError,
+    error::ConnectionEndedError,
+    protocol::PartLocals,
+    quic::{BidirectionalStream, DatagramFrameLimits, DatagramLayer as _, SendDatagramError},
+    test_support::{
+        MemoryLayer, MemoryLayerError, MemoryReadError, MemoryWriteError, memory_layers,
     },
-    test_support::{MemoryLayer, MemoryLayerError, closed_by_peer, memory_layers},
 };
 use hatate_connection_datagram::{
-    Config, DatagramDeclaration, DatagramLimits, DatagramLimitsError, DatagramReceiveExt as _,
-    DatagramSendExt as _, DatagramSender, Part, QueueBounds, SendHttpDatagramError,
+    Config, DatagramConnection, DatagramLimits, DatagramLimitsAccess as _, DatagramReceive,
+    DatagramReceiveTag, DatagramReceiver, DatagramSend, DatagramSendTag, DatagramSender,
+    HttpDatagramControl as _, HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
+    NoDatagramSemanticsError, Part, QueueBounds, SendHttpDatagramError,
 };
+use hatate_connection_extended_connect::Headers;
 use hatate_wire::{Role, error_code::ErrorCode};
+use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
     method::Method,
+    protocol::Protocol,
     status::StatusCode,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_call::{DirectAccess, Receiver};
+use nitori_codec::EncodeInto as _;
 use nitori_driver::nitori_hetero::{list::list, sum::Sum2};
+use nitori_io::{SendItem, calls::SendError, prelude::*};
 
 /// HTTP/3 with HTTP Datagrams.
-struct Datagrams;
-hatate_connection::composition!(impl for Datagrams: LayerChoices<MemoryLayer>, [Http, Part]);
+struct Plain;
+hatate_connection::composition!(impl for Plain: LayerChoices<MemoryLayer>, [Http, Part]);
 
 /// HTTP/3 with extended CONNECT and HTTP Datagrams.
-struct Both;
+struct Datagrams;
 hatate_connection::composition!(
-    impl for Both: LayerChoices<MemoryLayer>,
+    impl for Datagrams: LayerChoices<MemoryLayer>,
     [Http, hatate_connection_extended_connect::Part, Part]
 );
 
@@ -117,7 +132,15 @@ fn pair<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
 
 /// A client and a server of [`Datagrams`] with the default parameters.
 fn default_pair() -> (End<Datagrams>, End<Datagrams>) {
-    pair(list![(), Config::default()], list![(), Config::default()])
+    configured_pair(Config::default(), Config::default())
+}
+
+/// A client and a server of [`Datagrams`] with parameters for HTTP Datagrams.
+fn configured_pair(client: Config, server: Config) -> (End<Datagrams>, End<Datagrams>) {
+    pair(
+        list![(), Default::default(), client],
+        list![(), Default::default(), server],
+    )
 }
 
 /// Polls the drivers of `client` and `server` a few times.
@@ -189,15 +212,16 @@ fn allow<T>(value: T) -> WithIndexing<T> {
     }
 }
 
-/// `GET https://example.com/`.
+/// An extended CONNECT for a protocol that no configuration lists.
 fn request() -> Headers {
     Headers {
-        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method: allow(Method::GET),
+        pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
+            method_indexing: FieldIndexing::Allow,
+            protocol: allow(Protocol::from_static("unlisted").unwrap()),
             scheme: allow(Scheme::HTTPS),
             authority: Some(allow(Authority::new(b"example.com").unwrap())),
             path: allow(PathAndQuery::ROOT),
-        }),
+        })),
         fields: FieldSection::new(),
     }
 }
@@ -210,38 +234,142 @@ fn response(status: u16) -> Headers {
     }
 }
 
-/// The two ends of a request stream at a client and a server.
-struct Streams<T: ConnectionComposition> {
-    client_reader: RequestStreamReader<Shared<T>, Client>,
-    client_writer: RequestStreamWriter<Shared<T>, Client>,
-    server_reader: RequestStreamReader<Shared<T>, Server>,
-    server_writer: RequestStreamWriter<Shared<T>, Server>,
+/// The receiving end of a request stream.
+type Receive<R> = ReceiveEnd<Shared<Datagrams>, R>;
+/// The sending end of a request stream.
+type Send<R> = SendEnd<Shared<Datagrams>, R>;
+
+/// The ends of a request stream at a client and a server.
+struct Streams {
+    client_receive: Receive<Client>,
+    client_send: Send<Client>,
+    server_receive: Receive<Server>,
+    server_send: Send<Server>,
 }
 
-/// The client opens a request stream and writes `request`, and the server
+/// The client opens a request stream.
+fn open(client: &End<Datagrams>, server: &End<Datagrams>) -> (Receive<Client>, Send<Client>) {
+    let BidirectionalStream { receive, send } =
+        complete(client, server, client.handle.open_request()).unwrap();
+    (receive.into_end(), send.into_end())
+}
+
+/// The server accepts a request stream.
+fn accept(client: &End<Datagrams>, server: &End<Datagrams>) -> (Receive<Server>, Send<Server>) {
+    let BidirectionalStream { receive, send } =
+        complete(client, server, server.handle.accept_request()).unwrap();
+    (receive.into_end(), send.into_end())
+}
+
+/// The client opens a request stream and writes [`request`], and the server
 /// accepts it.
-fn request_streams<T, H>(client: &End<T>, server: &End<T>, request: H) -> Streams<T>
-where
-    T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>,
-    H: IntoHeaders,
-    Selected<T>: SendRequest<H::Request>,
-{
+fn request_streams(client: &End<Datagrams>, server: &End<Datagrams>) -> Streams {
     settle(client, server);
-    let BidirectionalStream {
-        receive: client_reader,
-        send: mut client_writer,
-    } = complete(client, server, client.handle.open_request()).unwrap();
-    complete(client, server, client_writer.write_headers(request)).unwrap();
-    let BidirectionalStream {
-        receive: server_reader,
-        send: server_writer,
-    } = complete(client, server, server.handle.accept_request()).unwrap();
+    let (client_receive, mut client_send) = open(client, server);
+    write_head(client, server, &mut client_send, request()).unwrap();
+    let (server_receive, server_send) = accept(client, server);
     Streams {
-        client_reader,
-        client_writer,
-        server_reader,
-        server_writer,
+        client_receive,
+        client_send,
+        server_receive,
+        server_send,
     }
+}
+
+type WriteFailure = WriteRequestStreamError<MemoryWriteError>;
+type ReadFailure = ReadRequestStreamError<MemoryReadError>;
+
+fn write_head<R: RequestStreamRole>(
+    client: &End<Datagrams>,
+    server: &End<Datagrams>,
+    end: &mut Send<R>,
+    head: Headers,
+) -> Result<(), WriteFailure> {
+    let mut writer = RequestStreamWriter::new(end);
+    complete(client, server, HeadersFrame(head).encode_into(&mut writer))
+}
+
+/// Writes a DATA frame.
+fn write_body<R: RequestStreamRole>(
+    client: &End<Datagrams>,
+    server: &End<Datagrams>,
+    end: &mut Send<R>,
+    body: &'static [u8],
+) -> Result<(), WriteRequestStreamError<MemoryWriteError, impl Debug, impl Debug>> {
+    let mut writer = RequestStreamWriter::new(end);
+    let body = Data(DirectAccess(Bytes::from_static(body)));
+    complete(client, server, body.encode_into(&mut writer))
+}
+
+/// Reads a frame, and gives whether it is a HEADERS frame, or `None` at the
+/// end of the stream.
+fn read_frame<R: RequestStreamRole>(
+    client: &End<Datagrams>,
+    server: &End<Datagrams>,
+    end: &mut Receive<R>,
+) -> Result<Option<Frame>, ReadFailure> {
+    let mut reader = RequestStreamReader::new(end);
+    Ok(
+        complete(client, server, reader.next_frame::<Headers>())?.map(|frame| match frame {
+            RequestStreamFrame::Headers(_) => Frame::Headers,
+            RequestStreamFrame::Data(_) => Frame::Data,
+        }),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Frame {
+    Headers,
+    Data,
+}
+
+/// Reads `end` to the end of its stream, which closes the receiving side.
+fn read_to_end<R: RequestStreamRole>(
+    client: &End<Datagrams>,
+    server: &End<Datagrams>,
+    end: &mut Receive<R>,
+) {
+    while read_frame(client, server, end)
+        .expect("the stream is read to its end")
+        .is_some()
+    {}
+}
+
+/// Finishes the stream, and drops its end.
+fn finish<R: RequestStreamRole>(end: Send<R>) {
+    RequestStreamWriter::new(end).finish().unwrap();
+}
+
+/// A receiver of the datagrams of `end`.
+fn receiver_of<R: RequestStreamRole>(end: &mut Receive<R>) -> DatagramReceiver<Shared<Datagrams>> {
+    LookupBy::<DatagramReceiveTag, _>::get_by_mut(end).share_receiver()
+}
+
+/// A sender of the datagrams of `end`.
+fn sender_of<R: RequestStreamRole>(end: &mut Send<R>) -> DatagramSender<Shared<Datagrams>> {
+    LookupBy::<DatagramSendTag, _>::get_by_mut(end).share_sender()
+}
+
+type SendFailure = SendHttpDatagramError<MemoryLayerError>;
+
+/// Sends `payload` from a component, a copy of it, or a complete end.
+fn send<T>(sender: &mut T, payload: impl Into<Bytes>) -> Result<(), SendFailure>
+where
+    T: Receiver<Family: SendItem<Bytes, (), Report = (), Error = SendFailure>> + Unpin,
+{
+    match sender.sync_send_unpin(payload.into(), ()) {
+        Ok(()) => Ok(()),
+        Err(SendError::Receiver { source }) => Err(source),
+        Err(other) => panic!("a sender does not wait: {other:?}"),
+    }
+}
+
+/// Receives the payload of a datagram.
+async fn receive<S: DatagramConnection>(
+    receiver: &mut DatagramReceiver<S>,
+) -> Result<Option<Bytes>, NoDatagramSemanticsError> {
+    let received = receiver.receive_item_unpin().await?;
+    Ok(received.map(|datagram| datagram.value))
 }
 
 /// The bytes of `payload`.
@@ -249,53 +377,50 @@ fn bytes(mut payload: impl Buf) -> Vec<u8> {
     payload.copy_to_bytes(payload.remaining()).to_vec()
 }
 
-fn declared_sender(
-    writer: &RequestStreamWriter<Shared<Datagrams>, impl hatate_connection::RequestStreamRole>,
-) -> DatagramSender<Shared<Datagrams>> {
-    let sender = writer.datagram_sender().unwrap();
-    sender.declare(DatagramDeclaration::Use).unwrap();
-    sender
+/// The components of the datagrams of a request at a client and a server.
+struct Components<T: ConnectionComposition>
+where
+    Shared<T>: DatagramConnection,
+{
+    client_receive: DatagramReceive<Shared<T>>,
+    client_send: DatagramSend<Shared<T>>,
+    server_receive: DatagramReceive<Shared<T>>,
+    server_send: DatagramSend<Shared<T>>,
 }
 
-/// Both ends take a sender and a receiver, and each receives what the other
-/// sends.
-fn send_and_receive_both_ways<T, H>(client: End<T>, server: End<T>, request: H)
+/// Each end receives what the other sends.
+fn send_and_receive_both_ways<T>(client: &End<T>, server: &End<T>, components: Components<T>)
 where
     T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>,
-    H: IntoHeaders,
-    Selected<T>: SendRequest<H::Request>,
-    Shared<T>: hatate_connection_datagram::DatagramConnection,
+    Shared<T>: DatagramConnection,
 {
-    let streams = request_streams(&client, &server, request);
-    let client_sender = streams.client_writer.datagram_sender().unwrap();
-    let client_receiver = streams.client_reader.datagram_receiver().unwrap();
-    let server_sender = streams.server_writer.datagram_sender().unwrap();
-    let server_receiver = streams.server_reader.datagram_receiver().unwrap();
-
-    // Each endpoint decides once for both directions.
-    client_sender.declare(DatagramDeclaration::Use).unwrap();
-    server_receiver.declare(DatagramDeclaration::Use).unwrap();
-    client_sender.send(Bytes::from_static(b"ping")).unwrap();
-    let received = complete(&client, &server, server_receiver.receive())
-        .unwrap()
+    let Components {
+        mut client_receive,
+        mut client_send,
+        mut server_receive,
+        mut server_send,
+    } = components;
+    let mut server_receiver = server_receive.share_receiver();
+    let mut client_receiver = client_receive.share_receiver();
+    client_send
+        .sync_send_unpin(Bytes::from_static(b"ping"), ())
         .unwrap();
-    assert_eq!(bytes(received), b"ping");
-    server_sender.send(Bytes::from_static(b"pong")).unwrap();
-    server_sender.send(Bytes::new()).unwrap();
-    let received = complete(&client, &server, client_receiver.receive())
-        .unwrap()
+    let received = complete(client, server, receive(&mut server_receiver)).unwrap();
+    assert_eq!(received.unwrap(), b"ping"[..]);
+    server_send
+        .sync_send_unpin(Bytes::from_static(b"pong"), ())
         .unwrap();
-    assert_eq!(bytes(received), b"pong");
-    let received = complete(&client, &server, client_receiver.receive())
-        .unwrap()
-        .unwrap();
-    assert_eq!(bytes(received), b"");
+    server_send.sync_send_unpin(Bytes::new(), ()).unwrap();
+    let received = complete(client, server, receive(&mut client_receiver)).unwrap();
+    assert_eq!(received.unwrap(), b"pong"[..]);
+    let received = complete(client, server, receive(&mut client_receiver)).unwrap();
+    assert_eq!(received.unwrap(), b""[..]);
 
     // The Quarter Stream ID of the stream 0 takes one byte.
     let DatagramFrameLimits { guaranteed, peer } =
         client.layer.datagram_frame_limits().unwrap().unwrap();
     assert_eq!(
-        client_sender.limits().ok().flatten(),
+        client_send.limits().ok().flatten(),
         Some(DatagramLimits {
             guaranteed: guaranteed - 1,
             peer: peer - 1,
@@ -303,50 +428,96 @@ where
     );
 }
 
+/// An ordinary request carries datagrams when both applications say so
+/// before its head is written or read.
 #[test]
 fn both_roles_send_and_receive() {
-    let (client, server) = default_pair();
-    send_and_receive_both_ways(client, server, request());
-}
-
-#[test]
-fn both_roles_send_and_receive_after_extended_connect() {
-    let (client, server) = pair::<Both>(
-        list![(), Default::default(), Config::default()],
-        list![(), Default::default(), Config::default()],
-    );
-    let request: hatate_connection_extended_connect::Headers = Headers {
-        pseudo: PseudoHeaders::Request(Sum2::V0(RequestPseudoHeaders::Standard {
+    let (client, server) =
+        pair::<Plain>(list![(), Config::default()], list![(), Config::default()]);
+    settle(&client, &server);
+    let opened = complete(&client, &server, client.handle.open_request()).unwrap();
+    let Removed {
+        value: client_receive,
+        rest: _client_reading,
+    } = opened.receive.into_end().take::<DatagramReceiveTag, _>();
+    let Removed {
+        value: client_send,
+        rest,
+    } = opened.send.into_end().take::<DatagramSendTag, _>();
+    client_send.disable_fallback().unwrap();
+    let mut writer = RequestStreamWriter::new(rest);
+    let head: hatate_connection::Headers = hatate_connection::Headers {
+        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
             method: allow(Method::GET),
             scheme: allow(Scheme::HTTPS),
             authority: Some(allow(Authority::new(b"example.com").unwrap())),
             path: allow(PathAndQuery::ROOT),
-        })),
+        }),
         fields: FieldSection::new(),
     };
-    send_and_receive_both_ways(client, server, request);
+    complete(
+        &client,
+        &server,
+        HeadersFrame(head).encode_into(&mut writer),
+    )
+    .unwrap();
+
+    let accepted = complete(&client, &server, server.handle.accept_request()).unwrap();
+    let Removed {
+        value: server_receive,
+        rest,
+    } = accepted.receive.into_end().take::<DatagramReceiveTag, _>();
+    let Removed {
+        value: server_send,
+        rest: _server_writing,
+    } = accepted.send.into_end().take::<DatagramSendTag, _>();
+    server_receive.disable_fallback().unwrap();
+    let mut reader = RequestStreamReader::new(rest);
+    let head = complete(
+        &client,
+        &server,
+        reader.next_frame::<hatate_connection::Headers>(),
+    );
+    assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
+    let components = Components {
+        client_receive,
+        client_send,
+        server_receive,
+        server_send,
+    };
+    send_and_receive_both_ways(&client, &server, components);
 }
 
 #[test]
-fn an_early_datagram_waits_for_acceptance_and_declaration() {
+fn both_roles_send_and_receive_after_extended_connect() {
+    let (client, server) = default_pair();
+    let streams = request_streams(&client, &server);
+    let client_receive = streams.client_receive.take::<DatagramReceiveTag, _>();
+    let client_send = streams.client_send.take::<DatagramSendTag, _>();
+    let server_receive = streams.server_receive.take::<DatagramReceiveTag, _>();
+    let server_send = streams.server_send.take::<DatagramSendTag, _>();
+    let components = Components {
+        client_receive: client_receive.value,
+        client_send: client_send.value,
+        server_receive: server_receive.value,
+        server_send: server_send.value,
+    };
+    send_and_receive_both_ways(&client, &server, components);
+}
+
+#[test]
+fn an_early_datagram_waits_for_acceptance_and_a_receiver() {
     let (client, server) = default_pair();
     settle(&client, &server);
-    let BidirectionalStream {
-        receive: _client_reader,
-        send: mut client_writer,
-    } = complete(&client, &server, client.handle.open_request()).unwrap();
+    let (_client_receive, mut client_send) = open(&client, &server);
     // The datagram leaves before the request does.
-    let sender = declared_sender(&client_writer);
-    sender.send(Bytes::from_static(b"early")).unwrap();
+    let mut sender = sender_of(&mut client_send);
+    send(&mut sender, Bytes::from_static(b"early")).unwrap();
     settle(&client, &server);
-    complete(&client, &server, client_writer.write_headers(request())).unwrap();
-    let BidirectionalStream {
-        receive: server_reader,
-        send: _server_writer,
-    } = complete(&client, &server, server.handle.accept_request()).unwrap();
-    let receiver = server_reader.datagram_receiver().unwrap();
-    receiver.declare(DatagramDeclaration::Use).unwrap();
-    let Poll::Ready(Ok(Some(received))) = poll(pin!(receiver.receive())) else {
+    write_head(&client, &server, &mut client_send, request()).unwrap();
+    let (mut server_receive, _server_send) = accept(&client, &server);
+    let mut receiver = receiver_of(&mut server_receive);
+    let Poll::Ready(Ok(Some(received))) = poll(pin!(receive(&mut receiver))) else {
         panic!("the early datagram waits for the stream");
     };
     assert_eq!(bytes(received), b"early");
@@ -361,99 +532,94 @@ fn a_full_stream_queue_drops_the_datagram_that_comes() {
         },
         ..Config::default()
     };
-    let (client, server) = pair::<Datagrams>(list![(), Config::default()], list![(), two]);
-    let streams = request_streams(&client, &server, request());
-    let receiver = streams.server_reader.datagram_receiver().unwrap();
-    receiver.declare(DatagramDeclaration::Use).unwrap();
-    let sender = declared_sender(&streams.client_writer);
+    let (client, server) = configured_pair(Config::default(), two);
+    let mut streams = request_streams(&client, &server);
+    streams.server_receive.move_to_stream_queue().unwrap();
+    let mut receiver = receiver_of(&mut streams.server_receive);
+    let mut sender = sender_of(&mut streams.client_send);
     for payload in [&b"one"[..], b"two", b"three"] {
-        sender.send(Bytes::from_static(payload)).unwrap();
+        send(&mut sender, Bytes::from_static(payload)).unwrap();
     }
     settle(&client, &server);
     for expected in [&b"one"[..], b"two"] {
-        let Poll::Ready(Ok(Some(received))) = poll(pin!(receiver.receive())) else {
+        let Poll::Ready(Ok(Some(received))) = poll(pin!(receive(&mut receiver))) else {
             panic!("a datagram is queued");
         };
         assert_eq!(bytes(received), expected);
     }
-    assert!(poll(pin!(receiver.receive())).is_pending());
+    assert!(poll(pin!(receive(&mut receiver))).is_pending());
 }
 
 #[test]
 fn a_receiver_gives_none_once_the_receiving_side_closed_and_its_queue_is_empty() {
     let (client, server) = default_pair();
     let Streams {
-        client_reader: _client_reader,
-        client_writer,
-        mut server_reader,
-        server_writer: _server_writer,
-    } = request_streams(&client, &server, request());
-    let receiver = server_reader.datagram_receiver().unwrap();
-    receiver.declare(DatagramDeclaration::Use).unwrap();
-    let clone = receiver.clone();
-    declared_sender(&client_writer)
-        .send(Bytes::from_static(b"last"))
-        .unwrap();
+        client_receive: _client_receive,
+        mut client_send,
+        mut server_receive,
+        server_send: _server_send,
+    } = request_streams(&client, &server);
+    let mut receiver = receiver_of(&mut server_receive);
+    let mut clone = receiver.clone();
+    send(
+        &mut sender_of(&mut client_send),
+        Bytes::from_static(b"last"),
+    )
+    .unwrap();
     settle(&client, &server);
-    client_writer.finish().unwrap();
+    finish(client_send);
     // The server reads the request to its end, which closes the receiving
     // side.
-    let head = complete(
-        &client,
-        &server,
-        server_reader.next_frame::<RequestStreamFrame<_>>(),
-    );
-    assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
-    let end = complete(
-        &client,
-        &server,
-        server_reader.next_frame::<RequestStreamFrame<_>>(),
-    );
+    let head = read_frame(&client, &server, &mut server_receive);
+    assert!(matches!(head, Ok(Some(Frame::Headers))));
+    let end = read_frame(&client, &server, &mut server_receive);
     assert!(matches!(end, Ok(None)));
-    let Poll::Ready(Ok(Some(received))) = poll(pin!(clone.receive())) else {
+    let Poll::Ready(Ok(Some(received))) = poll(pin!(receive(&mut clone))) else {
         panic!("the queue is still received");
     };
     assert_eq!(bytes(received), b"last");
     assert!(matches!(
-        poll(pin!(receiver.receive())),
+        poll(pin!(receive(&mut receiver))),
         Poll::Ready(Ok(None))
     ));
-    assert!(matches!(poll(pin!(clone.receive())), Poll::Ready(Ok(None))));
+    assert!(matches!(
+        poll(pin!(receive(&mut clone))),
+        Poll::Ready(Ok(None))
+    ));
 }
 
 #[test]
 fn clones_of_a_receiver_take_from_one_queue() {
     let (client, server) = default_pair();
-    let streams = request_streams(&client, &server, request());
-    let first = streams.server_reader.datagram_receiver().unwrap();
-    first.declare(DatagramDeclaration::Use).unwrap();
-    let second = first.clone();
-    let sender = declared_sender(&streams.client_writer);
-    sender.clone().send(Bytes::from_static(b"one")).unwrap();
-    sender.send(Bytes::from_static(b"two")).unwrap();
+    let mut streams = request_streams(&client, &server);
+    let mut first = receiver_of(&mut streams.server_receive);
+    let mut second = first.clone();
+    let mut sender = sender_of(&mut streams.client_send);
+    send(&mut sender.clone(), Bytes::from_static(b"one")).unwrap();
+    send(&mut sender, Bytes::from_static(b"two")).unwrap();
     settle(&client, &server);
-    let Poll::Ready(Ok(Some(one))) = poll(pin!(second.receive())) else {
+    let Poll::Ready(Ok(Some(one))) = poll(pin!(receive(&mut second))) else {
         panic!("a datagram is queued");
     };
-    let Poll::Ready(Ok(Some(two))) = poll(pin!(first.receive())) else {
+    let Poll::Ready(Ok(Some(two))) = poll(pin!(receive(&mut first))) else {
         panic!("a datagram is queued");
     };
     assert_eq!((bytes(one), bytes(two)), (b"one".to_vec(), b"two".to_vec()));
-    assert!(poll(pin!(first.receive())).is_pending());
+    assert!(poll(pin!(receive(&mut first))).is_pending());
 }
 
 #[test]
 fn a_sender_whose_writer_finished_has_its_sending_side_closed() {
     let (client, server) = default_pair();
-    let streams = request_streams(&client, &server, request());
-    let sender = declared_sender(&streams.client_writer);
-    streams.client_writer.finish().unwrap();
+    let mut streams = request_streams(&client, &server);
+    let mut sender = sender_of(&mut streams.client_send);
+    finish(streams.client_send);
     assert_eq!(
-        sender.send(Bytes::from_static(b"late")),
+        send(&mut sender, Bytes::from_static(b"late")),
         Err(SendHttpDatagramError::SendSideClosed)
     );
     assert_eq!(
-        sender.clone().send(Bytes::from_static(b"late")),
+        send(&mut sender.clone(), Bytes::from_static(b"late")),
         Err(SendHttpDatagramError::SendSideClosed)
     );
 }
@@ -464,14 +630,20 @@ fn neither_end_sends_when_one_did_not_enable_datagrams() {
         h3_datagram: None,
         ..Config::default()
     };
-    let (client, server) = pair::<Datagrams>(list![(), Config::default()], list![(), none]);
-    let streams = request_streams(&client, &server, request());
+    let (client, server) = configured_pair(Config::default(), none);
+    let mut streams = request_streams(&client, &server);
     assert_eq!(
-        declared_sender(&streams.client_writer).send(Bytes::from_static(b"x")),
+        send(
+            &mut sender_of(&mut streams.client_send),
+            Bytes::from_static(b"x")
+        ),
         Err(SendHttpDatagramError::NotNegotiated)
     );
     assert_eq!(
-        declared_sender(&streams.server_writer).send(Bytes::from_static(b"x")),
+        send(
+            &mut sender_of(&mut streams.server_send),
+            Bytes::from_static(b"x")
+        ),
         Err(SendHttpDatagramError::NotNegotiated)
     );
 }
@@ -486,48 +658,23 @@ fn nothing_is_sent_before_the_peer_settings_arrive() {
     else {
         panic!("the request stream is opened");
     };
+    let mut client_send = writer.into_end();
     assert_eq!(
-        declared_sender(&writer).send(Bytes::from_static(b"x")),
+        send(&mut sender_of(&mut client_send), Bytes::from_static(b"x")),
         Err(SendHttpDatagramError::SettingsPending)
     );
 }
 
 #[test]
-fn a_payload_larger_than_the_peer_takes_is_not_sent() {
-    let (client, server) = default_pair();
-    client.layer.set_datagram_frame_limits(DatagramFrameLimits {
-        guaranteed: 10,
-        peer: 20,
-    });
-    let streams = request_streams(&client, &server, request());
-    let sender = declared_sender(&streams.client_writer);
-    let receiver = streams.server_reader.datagram_receiver().unwrap();
-    receiver.declare(DatagramDeclaration::Use).unwrap();
-    assert_eq!(
-        sender.limits(),
-        Ok(Some(DatagramLimits {
-            guaranteed: 9,
-            peer: 19,
-        }))
-    );
-    assert_eq!(
-        sender.send(Bytes::from_static(&[7; 20])),
-        Err(SendHttpDatagramError::TooLarge { limit: 19 })
-    );
-    sender.send(Bytes::from_static(&[7; 19])).unwrap();
-    let received = complete(&client, &server, receiver.receive())
-        .unwrap()
-        .unwrap();
-    assert_eq!(bytes(received), [7; 19]);
-}
-
-#[test]
 fn a_datagram_the_layer_does_not_take_is_reported() {
     let (client, server) = default_pair();
-    let streams = request_streams(&client, &server, request());
+    let mut streams = request_streams(&client, &server);
     client.layer.set_datagram_send_queue_full(true);
     assert_eq!(
-        declared_sender(&streams.client_writer).send(Bytes::from_static(b"x")),
+        send(
+            &mut sender_of(&mut streams.client_send),
+            Bytes::from_static(b"x")
+        ),
         Err(SendHttpDatagramError::Layer {
             source: SendDatagramError::QueueFull,
         })
@@ -537,18 +684,20 @@ fn a_datagram_the_layer_does_not_take_is_reported() {
 #[test]
 fn once_the_connection_ended_nothing_is_sent_and_the_queue_is_received_to_none() {
     let (client, server) = default_pair();
-    let streams = request_streams(&client, &server, request());
-    let sender = declared_sender(&streams.client_writer);
-    let receiver = streams.client_reader.datagram_receiver().unwrap();
-    declared_sender(&streams.server_writer)
-        .send(Bytes::from_static(b"kept"))
-        .unwrap();
+    let mut streams = request_streams(&client, &server);
+    let mut sender = sender_of(&mut streams.client_send);
+    let mut receiver = receiver_of(&mut streams.client_receive);
+    send(
+        &mut sender_of(&mut streams.server_send),
+        Bytes::from_static(b"kept"),
+    )
+    .unwrap();
     settle(&client, &server);
-    let Poll::Ready(Ok(Some(kept))) = poll(pin!(receiver.receive())) else {
+    let Poll::Ready(Ok(Some(kept))) = poll(pin!(receive(&mut receiver))) else {
         panic!("the datagram is queued");
     };
     assert_eq!(bytes(kept), b"kept");
-    let mut waiting = pin!(receiver.receive());
+    let mut waiting = pin!(receive(&mut receiver));
     assert!(poll(waiting.as_mut()).is_pending());
 
     client.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
@@ -556,165 +705,61 @@ fn once_the_connection_ended_nothing_is_sent_and_the_queue_is_received_to_none()
     assert!(client.ended.get());
     assert!(matches!(poll(waiting.as_mut()), Poll::Ready(Ok(None))));
     assert!(matches!(
-        sender.send(Bytes::from_static(b"x")),
+        send(&mut sender, Bytes::from_static(b"x")),
         Err(SendHttpDatagramError::ConnectionEnded {
             source: ConnectionEndedError { .. },
         })
     ));
 }
 
-/// Reads `reader` to the end of its stream, which closes the receiving
-/// side.
-fn read_to_end(
-    client: &End<Datagrams>,
-    server: &End<Datagrams>,
-    reader: &mut RequestStreamReader<Shared<Datagrams>, impl hatate_connection::RequestStreamRole>,
-) {
-    loop {
-        match complete(client, server, reader.next_frame::<RequestStreamFrame<_>>()) {
-            Ok(Some(_)) => {}
-            Ok(None) => return,
-            Err(error) => panic!("the stream is read to its end: {error:?}"),
-        }
-    }
-}
-
 #[test]
 fn a_datagram_of_a_request_waiting_to_be_accepted_waits_for_it() {
     let (client, server) = default_pair();
     settle(&client, &server);
-    let BidirectionalStream {
-        receive: _first_reader,
-        send: mut first,
-    } = complete(&client, &server, client.handle.open_request()).unwrap();
-    let BidirectionalStream {
-        receive: _second_reader,
-        send: mut second,
-    } = complete(&client, &server, client.handle.open_request()).unwrap();
+    let (_first_receive, mut first) = open(&client, &server);
+    let (_second_receive, mut second) = open(&client, &server);
     // The later stream reaches the queue of requests first, and is accepted
     // first.
-    complete(&client, &server, second.write_headers(request())).unwrap();
+    write_head(&client, &server, &mut second, request()).unwrap();
     settle(&client, &server);
-    complete(&client, &server, first.write_headers(request())).unwrap();
+    write_head(&client, &server, &mut first, request()).unwrap();
     settle(&client, &server);
-    let BidirectionalStream {
-        receive: accepted,
-        send: _accepted_writer,
-    } = complete(&client, &server, server.handle.accept_request()).unwrap();
-    assert_eq!(accepted.id(), second.id());
-    declared_sender(&first)
-        .send(Bytes::from_static(b"waiting"))
-        .unwrap();
+    let (mut accepted, _accepted_send) = accept(&client, &server);
+    assert_eq!(
+        RequestStreamReader::new(&mut accepted).http().id(),
+        RequestStreamWriter::new(&mut second).http().id()
+    );
+    send(&mut sender_of(&mut first), Bytes::from_static(b"waiting")).unwrap();
     settle(&client, &server);
-    let BidirectionalStream {
-        receive: accepted,
-        send: _accepted_writer,
-    } = complete(&client, &server, server.handle.accept_request()).unwrap();
-    assert_eq!(accepted.id(), first.id());
-    let receiver = accepted.datagram_receiver().unwrap();
-    receiver.declare(DatagramDeclaration::Use).unwrap();
-    let Poll::Ready(Ok(Some(received))) = poll(pin!(receiver.receive())) else {
+    let (mut accepted, _accepted_send) = accept(&client, &server);
+    assert_eq!(
+        RequestStreamReader::new(&mut accepted).http().id(),
+        RequestStreamWriter::new(&mut first).http().id()
+    );
+    let mut receiver = receiver_of(&mut accepted);
+    let Poll::Ready(Ok(Some(received))) = poll(pin!(receive(&mut receiver))) else {
         panic!("the datagram waited for the stream");
     };
     assert_eq!(bytes(received), b"waiting");
 }
 
 #[test]
-fn a_peer_that_takes_no_datagram_is_reported_by_the_layer_whatever_the_size() {
-    let (client, server) = default_pair();
-    client.layer.set_datagram_frame_limits(None);
-    let streams = request_streams(&client, &server, request());
-    let sender = declared_sender(&streams.client_writer);
-    assert_eq!(sender.limits(), Ok(None));
-    for payload in [&b"x"[..], b""] {
-        assert_eq!(
-            sender.send(Bytes::from_static(payload)),
-            Err(SendHttpDatagramError::Layer {
-                source: SendDatagramError::NotSupportedByPeer,
-            })
-        );
-    }
-}
-
-#[test]
-fn the_limits_are_not_told_once_the_layer_or_the_connection_ended() {
-    let (client, server) = default_pair();
-    let streams = request_streams(&client, &server, request());
-    let sender = declared_sender(&streams.client_writer);
-    assert!(matches!(sender.limits(), Ok(Some(_))));
-    QuicLayer::close(&server.layer, ErrorCode::H3_NO_ERROR);
-    // The driver has not run since.
-    assert_eq!(
-        sender.limits(),
-        Err(DatagramLimitsError::LayerEnded {
-            error: MemoryLayerError
-        })
-    );
-    // Even of a payload larger than the peer took.
-    assert_eq!(
-        sender.send(Bytes::from_static(&[0; 2000])),
-        Err(SendHttpDatagramError::Layer {
-            source: SendDatagramError::LayerEnded {
-                error: MemoryLayerError
-            },
-        })
-    );
-    client.poll_driver();
-    let late = streams.client_writer.datagram_sender().unwrap();
-    for sender in [sender, late] {
-        assert_eq!(
-            sender.limits(),
-            Err(DatagramLimitsError::ConnectionEnded {
-                source: ConnectionEndedError {
-                    end: ConnectionEnd::LayerEnded {
-                        end: closed_by_peer(ErrorCode::H3_NO_ERROR)
-                    }
-                }
-            })
-        );
-    }
-}
-
-#[test]
-fn a_payload_that_does_not_fit_with_its_quarter_stream_id_is_too_large() {
-    let (client, server) = default_pair();
-    // Room for the Quarter Stream ID of the stream 0 alone.
-    client.layer.set_datagram_frame_limits(DatagramFrameLimits {
-        guaranteed: 1,
-        peer: 1,
-    });
-    let streams = request_streams(&client, &server, request());
-    let sender = declared_sender(&streams.client_writer);
-    let receiver = streams.server_reader.datagram_receiver().unwrap();
-    receiver.declare(DatagramDeclaration::Use).unwrap();
-    assert_eq!(sender.limits().unwrap().unwrap().peer, 0);
-    assert_eq!(
-        sender.send(Bytes::from_static(b"x")),
-        Err(SendHttpDatagramError::TooLarge { limit: 0 })
-    );
-    sender.send(Bytes::new()).unwrap();
-    let received = complete(&client, &server, receiver.receive())
-        .unwrap()
-        .unwrap();
-    assert_eq!(bytes(received), b"");
-}
-
-#[test]
 fn a_waiting_receiver_and_its_clone_are_woken_when_a_datagram_comes() {
     let (client, server) = default_pair();
-    let streams = request_streams(&client, &server, request());
-    let first = streams.server_reader.datagram_receiver().unwrap();
-    first.declare(DatagramDeclaration::Use).unwrap();
-    let second = first.clone();
+    let mut streams = request_streams(&client, &server);
+    let mut first = receiver_of(&mut streams.server_receive);
+    let mut second = first.clone();
     let (first_woken, first_waker) = CountingWaker::new();
     let (second_woken, second_waker) = CountingWaker::new();
-    let mut first_waiting = pin!(first.receive());
-    let mut second_waiting = pin!(second.receive());
+    let mut first_waiting = pin!(receive(&mut first));
+    let mut second_waiting = pin!(receive(&mut second));
     assert!(poll_with(first_waiting.as_mut(), &first_waker).is_pending());
     assert!(poll_with(second_waiting.as_mut(), &second_waker).is_pending());
-    declared_sender(&streams.client_writer)
-        .send(Bytes::from_static(b"one"))
-        .unwrap();
+    send(
+        &mut sender_of(&mut streams.client_send),
+        Bytes::from_static(b"one"),
+    )
+    .unwrap();
     settle(&client, &server);
     assert_eq!((first_woken.woken(), second_woken.woken()), (1, 1));
     let Poll::Ready(Ok(Some(received))) = poll_with(first_waiting.as_mut(), &first_waker) else {
@@ -728,18 +773,17 @@ fn a_waiting_receiver_and_its_clone_are_woken_when_a_datagram_comes() {
 fn a_waiting_receiver_is_woken_when_the_receiving_side_closes() {
     let (client, server) = default_pair();
     let Streams {
-        client_reader: _client_reader,
-        client_writer,
-        mut server_reader,
-        server_writer: _server_writer,
-    } = request_streams(&client, &server, request());
-    let receiver = server_reader.datagram_receiver().unwrap();
-    receiver.declare(DatagramDeclaration::Use).unwrap();
+        client_receive: _client_receive,
+        client_send,
+        mut server_receive,
+        server_send: _server_send,
+    } = request_streams(&client, &server);
+    let mut receiver = receiver_of(&mut server_receive);
     let (woken, waker) = CountingWaker::new();
-    let mut waiting = pin!(receiver.receive());
+    let mut waiting = pin!(receive(&mut receiver));
     assert!(poll_with(waiting.as_mut(), &waker).is_pending());
-    client_writer.finish().unwrap();
-    read_to_end(&client, &server, &mut server_reader);
+    finish(client_send);
+    read_to_end(&client, &server, &mut server_receive);
     assert_eq!(woken.woken(), 1);
     assert!(matches!(
         poll_with(waiting.as_mut(), &waker),
@@ -750,11 +794,10 @@ fn a_waiting_receiver_is_woken_when_the_receiving_side_closes() {
 #[test]
 fn a_waiting_receiver_is_woken_when_the_connection_ends() {
     let (client, server) = default_pair();
-    let streams = request_streams(&client, &server, request());
-    let receiver = streams.client_reader.datagram_receiver().unwrap();
-    receiver.declare(DatagramDeclaration::Use).unwrap();
+    let mut streams = request_streams(&client, &server);
+    let mut receiver = receiver_of(&mut streams.client_receive);
     let (woken, waker) = CountingWaker::new();
-    let mut waiting = pin!(receiver.receive());
+    let mut waiting = pin!(receive(&mut receiver));
     assert!(poll_with(waiting.as_mut(), &waker).is_pending());
     client.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
     settle(&client, &server);
@@ -769,7 +812,7 @@ fn a_waiting_receiver_is_woken_when_the_connection_ends() {
 #[test]
 fn a_sender_whose_writer_was_reset_given_up_or_dropped_has_its_sending_side_closed() {
     let (client, server) = default_pair();
-    type Release = fn(RequestStreamWriter<Shared<Datagrams>, Client>);
+    type Release = fn(RequestStreamWriter<Send<Client>>);
     let ways: [Release; 3] = [
         |writer| writer.reset(ErrorCode::H3_REQUEST_CANCELLED),
         |writer| {
@@ -778,11 +821,11 @@ fn a_sender_whose_writer_was_reset_given_up_or_dropped_has_its_sending_side_clos
         drop,
     ];
     for give_up in ways {
-        let streams = request_streams(&client, &server, request());
-        let sender = declared_sender(&streams.client_writer);
-        give_up(streams.client_writer);
+        let mut streams = request_streams(&client, &server);
+        let mut sender = sender_of(&mut streams.client_send);
+        give_up(RequestStreamWriter::new(streams.client_send));
         assert_eq!(
-            sender.send(Bytes::from_static(b"late")),
+            send(&mut sender, Bytes::from_static(b"late")),
             Err(SendHttpDatagramError::SendSideClosed)
         );
     }

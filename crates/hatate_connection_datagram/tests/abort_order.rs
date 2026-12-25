@@ -10,30 +10,40 @@ use std::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Headers, Http, LayerChoices,
-    PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, RequestStreamFrame,
-    RequestStreamReader, RequestStreamRole, RequestStreamWriter, SharedConnection,
-    SharedConnectionDriver, WriteRequestStreamError,
+    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, DataStreamReader,
+    HeadersFrame, Http, LayerChoices, LookupBy, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
+    RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole,
+    RequestStreamWriter, SendEnd, SharedConnection, SharedConnectionDriver,
+    WriteRequestStreamError,
     error::ConnectionEnd,
     quic::{BidirectionalStream, DatagramLayer as _},
     test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
 };
-use hatate_connection_datagram::{Config, DatagramDeclaration, DatagramReceiveExt as _, Part};
+use hatate_connection_datagram::{
+    Config, DatagramReceiveTag, HttpDatagramControl as _, HttpDatagramReceiveComponent as _, Part,
+};
+use hatate_connection_extended_connect::Headers;
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::H3_DATAGRAM_ERROR;
+use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
     method::Method,
+    protocol::Protocol,
     status::StatusCode,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
-use nitori_driver::nitori_hetero::list::list;
+use nitori_codec::EncodeInto as _;
+use nitori_driver::nitori_hetero::{list::list, sum::Sum2};
 
 struct Datagrams;
-hatate_connection::composition!(impl for Datagrams: LayerChoices<MemoryLayer>, [Http, Part]);
+hatate_connection::composition!(
+    impl for Datagrams: LayerChoices<MemoryLayer>,
+    [Http, hatate_connection_extended_connect::Part, Part]
+);
 type Shared = Rc<RefCell<ConnectionDriver<Datagrams>>>;
 type Stream<R, S = Shared> =
-    BidirectionalStream<RequestStreamReader<S, R>, RequestStreamWriter<S, R>>;
+    BidirectionalStream<RequestStreamReader<ReceiveEnd<S, R>>, RequestStreamWriter<SendEnd<S, R>>>;
 
 // HEADERS with a static QPACK section for :status 200.
 const OK: &[u8] = &[1, 3, 0, 0, 0xd9];
@@ -90,12 +100,13 @@ impl Case {
             layer,
             role,
             ConnectionConfig::default(),
-            list![(), Config::default()],
+            list![(), Default::default(), Config::default()],
         )));
         let handle = ConnectionHandle::new(shared.clone());
         let mut driver = SharedConnectionDriver::new(shared.clone());
-        // Control stream, SETTINGS, H3_DATAGRAM = 1.
-        peer.open_unidirectional().write(&[0, 4, 2, 0x33, 1]);
+        // Control stream, SETTINGS, ENABLE_CONNECT_PROTOCOL = 1, H3_DATAGRAM = 1.
+        peer.open_unidirectional()
+            .write(&[0, 4, 4, 0x08, 1, 0x33, 1]);
         complete(&mut driver, handle.peer_settings(|_| ())).unwrap();
         Self {
             shared,
@@ -104,22 +115,55 @@ impl Case {
         }
     }
 
+    /// The client sends an ordinary request, which has no datagram semantics.
     fn open<S>(&mut self, shared: S) -> (Stream<Client, S>, MemoryBidirectionalStream)
+    where
+        S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
+    {
+        let get = RequestPseudoHeaders::Standard {
+            method: field(Method::GET),
+            scheme: field(Scheme::HTTPS),
+            authority: Some(field(Authority::new(b"x").unwrap())),
+            path: field(PathAndQuery::ROOT),
+        };
+        self.request(shared, Sum2::V0(get))
+    }
+
+    /// The client sends an extended CONNECT, whose datagram semantics are open
+    /// until the application uses or forbids its datagrams.
+    fn open_undecided<S>(&mut self, shared: S) -> (Stream<Client, S>, MemoryBidirectionalStream)
+    where
+        S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
+    {
+        let connect = ExtendedConnect {
+            method_indexing: FieldIndexing::Allow,
+            protocol: field(Protocol::from_static("u").unwrap()),
+            scheme: field(Scheme::HTTPS),
+            authority: Some(field(Authority::new(b"x").unwrap())),
+            path: field(PathAndQuery::ROOT),
+        };
+        self.request(shared, Sum2::V1(connect))
+    }
+
+    fn request<S>(
+        &mut self,
+        shared: S,
+        request: Sum2<RequestPseudoHeaders, ExtendedConnect>,
+    ) -> (Stream<Client, S>, MemoryBidirectionalStream)
     where
         S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
     {
         let handle = ConnectionHandle::new(shared);
         let mut stream = complete(&mut self.driver, handle.open_request()).unwrap();
-        let head: Headers = Headers {
-            pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-                method: field(Method::GET),
-                scheme: field(Scheme::HTTPS),
-                authority: Some(field(Authority::new(b"x").unwrap())),
-                path: field(PathAndQuery::ROOT),
-            }),
+        let head = Headers {
+            pseudo: PseudoHeaders::Request(request),
             fields: FieldSection::new(),
         };
-        complete(&mut self.driver, stream.send.write_headers(head)).unwrap();
+        complete(
+            &mut self.driver,
+            HeadersFrame(head).encode_into(&mut stream.send),
+        )
+        .unwrap();
         (stream, self.peer.accept_bidirectional().unwrap())
     }
 
@@ -139,12 +183,6 @@ impl Case {
         end: End,
     ) {
         self.receive_datagram();
-        stream
-            .receive
-            .datagram_receiver()
-            .unwrap()
-            .declare(DatagramDeclaration::WithoutSemantics)
-            .unwrap();
         let signals = || (peer.send.stopped(), peer.receive.reset_code());
         let aborted = (Some(H3_DATAGRAM_ERROR), Some(H3_DATAGRAM_ERROR));
         assert_eq!(signals(), aborted);
@@ -152,13 +190,13 @@ impl Case {
             First::Neither => {}
             First::Read => {
                 assert!(matches!(
-                    poll(stream.receive.next_frame::<RequestStreamFrame<_>>()),
+                    poll(stream.receive.next_frame::<Headers>()),
                     Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
                 ));
             }
             First::Write => {
                 assert!(matches!(
-                    poll(stream.send.write_data(*b"x")),
+                    poll(Data(*b"x").encode_into(&mut stream.send)),
                     Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
                 ));
             }
@@ -185,14 +223,14 @@ impl Case {
         assert_eq!(signals(), aborted);
         if !matches!(first, First::Read) {
             assert!(matches!(
-                poll(stream.receive.next_frame::<RequestStreamFrame<_>>()),
+                poll(stream.receive.next_frame::<Headers>()),
                 Poll::Ready(Err(ReadRequestStreamError::ConnectionEnded { source }))
                     if source.end == cause
             ));
         }
         if !matches!(first, First::Write) {
             assert!(matches!(
-                poll(stream.send.write_data(*b"x")),
+                poll(Data(*b"x").encode_into(&mut stream.send)),
                 Poll::Ready(Err(WriteRequestStreamError::ConnectionEnded { source }))
                     if source.end == cause
             ));
@@ -207,10 +245,7 @@ where
     S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
 {
     assert!(matches!(
-        complete(
-            &mut case.driver,
-            stream.receive.next_frame::<RequestStreamFrame<_>>(),
-        ),
+        complete(&mut case.driver, stream.receive.next_frame::<Headers>(),),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
 }
@@ -227,11 +262,15 @@ fn an_end_that_did_not_report_its_abort_reports_the_end_of_the_connection() {
             let handle = ConnectionHandle::new(server.shared.clone());
             let mut accepted = complete(&mut server.driver, handle.accept_request()).unwrap();
             read_head(&mut server, &mut accepted);
-            let head: Headers = Headers {
+            let head = Headers {
                 pseudo: PseudoHeaders::Response(field(StatusCode::new(200).unwrap())),
                 fields: FieldSection::new(),
             };
-            complete(&mut server.driver, accepted.send.write_headers(head)).unwrap();
+            complete(
+                &mut server.driver,
+                HeadersFrame(head).encode_into(&mut accepted.send),
+            )
+            .unwrap();
             server.check_teardown(accepted, peer, first, end);
 
             let mut client = Case::new(Role::Client);
@@ -246,17 +285,16 @@ fn an_end_that_did_not_report_its_abort_reports_the_end_of_the_connection() {
 #[test]
 fn a_release_after_an_abort_leaves_its_code() {
     let mut client = Case::new(Role::Client);
-    let (mut stream, peer) = client.open(client.shared.clone());
-    let receiver = stream.receive.datagram_receiver().unwrap();
+    let (mut stream, peer) = client.open_undecided(client.shared.clone());
     client.receive_datagram();
     peer.send.write(OK);
     read_head(&mut client, &mut stream);
-    receiver
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
+    let BidirectionalStream { receive, send } = stream;
+    let receive = receive.into_end();
+    receive.forbid_datagrams().unwrap();
     assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
-    drop(stream);
+    drop((receive, send));
     assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
 }
@@ -276,8 +314,10 @@ mod waiting;
 // another owner drop its driver before the reader can borrow it again.
 mod closing {
     use super::*;
-    use hatate_connection::{BuildHeaders, Data, ReceiveFrame};
+    use hatate_connection::{BuildHeaders, ReceivedHeaders};
     use iku_semantics::field::FieldLine;
+
+    type Request = Sum2<RequestPseudoHeaders, ExtendedConnect>;
 
     std::thread_local! {
         static DECODED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -286,10 +326,11 @@ mod closing {
     struct Head;
 
     impl BuildHeaders for Head {
+        type Request = Request;
         type Output = ();
         type Error = !;
 
-        fn begin(head: PseudoHeaders) -> Result<Self, !> {
+        fn begin(head: PseudoHeaders<Request>) -> Result<Self, !> {
             assert!(matches!(
                 head,
                 PseudoHeaders::Response(status) if status.value.get() == 200
@@ -304,18 +345,6 @@ mod closing {
         fn finish(self, _: Option<WithIndexing<Authority>>) -> Result<(), !> {
             DECODED.set(true);
             Ok(())
-        }
-    }
-
-    impl<P> ReceiveFrame<P> for Head {
-        type Builder = Self;
-
-        fn headers(_: Result<(), !>) -> Self {
-            Self
-        }
-
-        fn data(_: Data<P>) -> Self {
-            panic!("expected a response")
         }
     }
 
@@ -343,7 +372,7 @@ mod closing {
         for early in [false, true] {
             let mut case = Case::new(Role::Client);
             let running = Rc::new(RefCell::new(None));
-            let (mut stream, peer) = case.open(AfterDecode {
+            let (mut stream, peer) = case.open_undecided(AfterDecode {
                 shared: case.shared.clone(),
                 running: running.clone(),
             });
@@ -360,10 +389,16 @@ mod closing {
             );
             // Completing the final response cannot decline datagrams.
             // No abort was requested before the driver was released.
-            assert!(matches!(read, Poll::Ready(Ok(Some(Head)))));
+            assert!(matches!(
+                read,
+                Poll::Ready(Ok(Some(RequestStreamFrame::Headers(ReceivedHeaders {
+                    headers: Ok(()),
+                    ..
+                }))))
+            ));
             assert_eq!(peer.send.stopped(), None);
             assert!(matches!(
-                poll(stream.send.write_data(*b"x")),
+                poll(Data(*b"x").encode_into(&mut stream.send)),
                 Poll::Ready(Err(WriteRequestStreamError::ConnectionEnded { source }))
                     if source.end == ConnectionEnd::DriverDropped
             ));

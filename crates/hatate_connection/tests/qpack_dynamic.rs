@@ -9,6 +9,7 @@
 //! it accepts the stream.
 mod common;
 
+use nitori_codec::EncodeInto as _;
 use std::{
     pin::pin,
     task::{Context, Poll},
@@ -24,7 +25,8 @@ use common::{
     read_frame, request_of, status_of, woken,
 };
 use hatate_connection::{
-    Client, Headers, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, Server,
+    Client, Headers, HeadersFrame, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders,
+    Server,
     error::{ConnectionEnd, ConnectionError},
     test_support::MemoryBidirectionalStream,
 };
@@ -696,8 +698,8 @@ fn two_connections_exchange_dynamic_table_entries_and_preserve_never_index() {
                 let head = common::read_head(&mut reader).await;
                 received.push(head);
                 assert_eq!(read_frame(&mut reader).await.unwrap(), Seen::End);
-                writer
-                    .write_headers(&common::response_headers(200, &[]))
+                HeadersFrame(&common::response_headers(200, &[]))
+                    .encode_into(&mut writer)
                     .await
                     .unwrap();
                 writer.finish().unwrap();
@@ -707,7 +709,7 @@ fn two_connections_exchange_dynamic_table_entries_and_preserve_never_index() {
             // Exchange SETTINGS and send first request (inserts `:authority` and
             // `user-agent` into client's encoder dynamic table).
             let (mut reader1, mut writer1) = common::open(&client).await;
-            writer1.write_headers(&req1).await.unwrap();
+            HeadersFrame(&req1).encode_into(&mut writer1).await.unwrap();
             writer1.finish().unwrap();
             let _ = common::read_head(&mut reader1).await;
             assert_eq!(read_frame(&mut reader1).await.unwrap(), Seen::End);
@@ -720,7 +722,7 @@ fn two_connections_exchange_dynamic_table_entries_and_preserve_never_index() {
 
             // Second request can now reference acknowledged dynamic entries.
             let (mut reader2, mut writer2) = common::open(&client).await;
-            writer2.write_headers(&req2).await.unwrap();
+            HeadersFrame(&req2).encode_into(&mut writer2).await.unwrap();
             writer2.finish().unwrap();
             let _ = common::read_head(&mut reader2).await;
             assert_eq!(read_frame(&mut reader2).await.unwrap(), Seen::End);

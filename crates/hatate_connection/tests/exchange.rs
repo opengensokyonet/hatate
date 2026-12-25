@@ -2,6 +2,7 @@
 //! of a request stream (RFC 9114 §4).
 mod common;
 
+use nitori_codec::EncodeInto as _;
 use std::cell::Cell;
 
 use common::{
@@ -10,8 +11,8 @@ use common::{
     write_data, yield_now,
 };
 use hatate_connection::{
-    Headers, PseudoHeaders, ReadRequestStreamError, ResponseHead, WriteRequestStreamError,
-    quic::StreamId,
+    Data, Headers, HeadersFrame, PseudoHeaders, ReadRequestStreamError, ResponseHead,
+    WriteRequestStreamError, quic::StreamId,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_semantics::method::Method;
@@ -29,23 +30,23 @@ fn a_get_without_content_is_answered() {
             let (mut reader, mut writer) = accept(&server).await;
             let head = request_of(read_head(&mut reader).await);
             assert_eq!(read_frame(&mut reader).await.unwrap(), Seen::End);
-            served = Some((reader.id(), head));
-            writer
-                .write_headers(&response_headers(200, &[("content-length", "0")]))
+            served = Some((reader.http().id(), head));
+            HeadersFrame(&response_headers(200, &[("content-length", "0")]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
         }),
         Box::pin(async {
             let (mut reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(
-                    Method::GET,
-                    "/index",
-                    &[("accept", "*/*")],
-                ))
-                .await
-                .unwrap();
+            HeadersFrame(&request_headers(
+                Method::GET,
+                "/index",
+                &[("accept", "*/*")],
+            ))
+            .encode_into(&mut writer)
+            .await
+            .unwrap();
             writer.finish().unwrap();
             let (seen, end) = read_all(&mut reader).await;
             end.unwrap();
@@ -53,7 +54,7 @@ fn a_get_without_content_is_answered() {
             let Seen::Headers(head) = seen.into_iter().next().unwrap() else {
                 panic!("the head of the response");
             };
-            answered = Some((reader.id(), head));
+            answered = Some((reader.http().id(), head));
         }),
     ]);
     let (id, head) = served.unwrap();
@@ -77,43 +78,43 @@ fn a_post_with_content_and_trailers_is_answered_with_the_same() {
             let (seen, end) = read_all(&mut reader).await;
             end.unwrap();
             request_seen = Some(seen);
-            writer
-                .write_headers(&response_headers(200, &[("content-length", "5")]))
+            HeadersFrame(&response_headers(200, &[("content-length", "5")]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             write_data(&mut writer, b"he").await;
             // An empty payload is a DATA frame of the length 0.
             write_data(&mut writer, b"").await;
             write_data(&mut writer, b"llo").await;
-            writer
-                .write_headers(&trailers(&[("checksum", "abc")]))
+            HeadersFrame(&trailers(&[("checksum", "abc")]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
         }),
         Box::pin(async {
             let (mut reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(
-                    Method::POST,
-                    "/upload",
-                    &[
-                        ("content-length", "11"),
-                        // Not carried by HTTP/3, except TE with trailers
-                        // (RFC 9114 §4.2).
-                        ("connection", "keep-alive"),
-                        ("keep-alive", "timeout=5"),
-                        ("te", "trailers"),
-                    ],
-                ))
-                .await
-                .unwrap();
+            HeadersFrame(&request_headers(
+                Method::POST,
+                "/upload",
+                &[
+                    ("content-length", "11"),
+                    // Not carried by HTTP/3, except TE with trailers
+                    // (RFC 9114 §4.2).
+                    ("connection", "keep-alive"),
+                    ("keep-alive", "timeout=5"),
+                    ("te", "trailers"),
+                ],
+            ))
+            .encode_into(&mut writer)
+            .await
+            .unwrap();
             write_data(&mut writer, b"hello ").await;
             write_data(&mut writer, b"world").await;
             // The writer does not remove a field that HTTP/3 does not
             // carry from what it is given, and it is as it was.
-            let refused = writer
-                .write_headers(&trailers(&[("digest", "xyz"), ("connection", "close")]))
+            let refused = HeadersFrame(&trailers(&[("digest", "xyz"), ("connection", "close")]))
+                .encode_into(&mut writer)
                 .await;
             assert!(
                 matches!(
@@ -122,8 +123,8 @@ fn a_post_with_content_and_trailers_is_answered_with_the_same() {
                 ),
                 "{refused:?}"
             );
-            writer
-                .write_headers(&trailers(&[("digest", "xyz")]))
+            HeadersFrame(&trailers(&[("digest", "xyz")]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
@@ -181,14 +182,14 @@ fn a_te_that_is_not_trailers_is_not_sent() {
         }),
         Box::pin(async {
             let (_reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(
-                    Method::GET,
-                    "/",
-                    &[("te", "gzip, trailers")],
-                ))
-                .await
-                .unwrap();
+            HeadersFrame(&request_headers(
+                Method::GET,
+                "/",
+                &[("te", "gzip, trailers")],
+            ))
+            .encode_into(&mut writer)
+            .await
+            .unwrap();
             // Kept until the server has the request: a writer dropped
             // before it finished resets the stream.
             while !done.get() {
@@ -208,35 +209,37 @@ fn informational_responses_come_before_the_final_one_and_are_all_given() {
         Box::pin(async {
             let (mut reader, mut writer) = accept(&server).await;
             read_head(&mut reader).await;
-            writer
-                .write_headers(&response_headers(
-                    103,
-                    &[("link", "</style.css>; rel=preload")],
-                ))
+            HeadersFrame(&response_headers(
+                103,
+                &[("link", "</style.css>; rel=preload")],
+            ))
+            .encode_into(&mut writer)
+            .await
+            .unwrap();
+            HeadersFrame(&response_headers(102, &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
-            writer
-                .write_headers(&response_headers(102, &[]))
-                .await
-                .unwrap();
-            assert_eq!(writer.final_response_status(), None);
+            assert!(!writer.http().final_response_reached());
             // HTTP/3 has no 101; the writer is as it was.
-            let refused = writer.write_headers(&response_headers(101, &[])).await;
+            let refused = HeadersFrame(&response_headers(101, &[]))
+                .encode_into(&mut writer)
+                .await;
             assert!(
                 matches!(refused, Err(WriteRequestStreamError::SwitchingProtocols)),
                 "{refused:?}"
             );
-            writer
-                .write_headers(&response_headers(404, &[("content-length", "0")]))
+            HeadersFrame(&response_headers(404, &[("content-length", "0")]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
-            assert_eq!(writer.final_response_status().unwrap().get(), 404);
+            assert!(writer.http().final_response_reached());
             writer.finish().unwrap();
         }),
         Box::pin(async {
             let (mut reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(Method::GET, "/", &[]))
+            HeadersFrame(&request_headers(Method::GET, "/", &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
@@ -267,8 +270,8 @@ fn a_connect_tunnel_carries_bytes_both_ways() {
             let (mut reader, mut writer) = accept(&server).await;
             target = Some(request_of(read_head(&mut reader).await));
             // No Content-Length: a tunnel (RFC 9114 §4.4).
-            writer
-                .write_headers(&response_headers(200, &[]))
+            HeadersFrame(&response_headers(200, &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             write_data(&mut writer, b"220 ready").await;
@@ -280,8 +283,8 @@ fn a_connect_tunnel_carries_bytes_both_ways() {
         }),
         Box::pin(async {
             let (mut reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&Headers::from(&connect_head()))
+            HeadersFrame(&Headers::from(&connect_head()))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             let response = read_head(&mut reader).await;
@@ -318,22 +321,22 @@ fn content_that_is_longer_than_content_length_is_malformed() {
         }),
         Box::pin(async {
             let (_reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(
-                    Method::POST,
-                    "/",
-                    &[("content-length", "5")],
-                ))
-                .await
-                .unwrap();
+            HeadersFrame(&request_headers(
+                Method::POST,
+                "/",
+                &[("content-length", "5")],
+            ))
+            .encode_into(&mut writer)
+            .await
+            .unwrap();
             write_data(&mut writer, b"abcdef").await;
             // Kept until the server has read.
             while !done.get() {
                 yield_now().await;
             }
             // The server stopped the stream: more cannot be written.
-            let written = writer
-                .write_data(nitori_call::DirectAccess(bytes::Bytes::from_static(b"x")))
+            let written = Data(nitori_call::DirectAccess(bytes::Bytes::from_static(b"x")))
+                .encode_into(&mut writer)
                 .await;
             assert!(
                 matches!(written, Err(WriteRequestStreamError::Stream { .. })),
@@ -364,22 +367,22 @@ fn a_malformed_request_stops_the_reader_and_the_server_may_still_answer() {
             read = Some(read_frame(&mut reader).await);
             // The writer is not touched by the reader's failure: an error
             // response is written (RFC 9114 §4.1.2).
-            writer
-                .write_headers(&response_headers(400, &[("content-length", "0")]))
+            HeadersFrame(&response_headers(400, &[("content-length", "0")]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
         }),
         Box::pin(async {
             let (mut reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(
-                    Method::POST,
-                    "/",
-                    &[("content-length", "1")],
-                ))
-                .await
-                .unwrap();
+            HeadersFrame(&request_headers(
+                Method::POST,
+                "/",
+                &[("content-length", "1")],
+            ))
+            .encode_into(&mut writer)
+            .await
+            .unwrap();
             write_data(&mut writer, b"ab").await;
             let (seen, end) = read_all(&mut reader).await;
             end.unwrap();
@@ -409,14 +412,14 @@ fn content_that_is_shorter_than_content_length_is_malformed_at_its_end() {
         }),
         Box::pin(async {
             let (_reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(
-                    Method::POST,
-                    "/",
-                    &[("content-length", "5")],
-                ))
-                .await
-                .unwrap();
+            HeadersFrame(&request_headers(
+                Method::POST,
+                "/",
+                &[("content-length", "5")],
+            ))
+            .encode_into(&mut writer)
+            .await
+            .unwrap();
             write_data(&mut writer, b"abc").await;
             writer.finish().unwrap();
         }),
@@ -440,16 +443,16 @@ fn a_head_response_may_announce_content_it_does_not_carry() {
             let (mut reader, mut writer) = accept(&server).await;
             // The writer learns the method from the reader of the stream.
             read_head(&mut reader).await;
-            writer
-                .write_headers(&response_headers(200, &[("content-length", "1000")]))
+            HeadersFrame(&response_headers(200, &[("content-length", "1000")]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
         }),
         Box::pin(async {
             let (mut reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(Method::HEAD, "/", &[]))
+            HeadersFrame(&request_headers(Method::HEAD, "/", &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
@@ -480,8 +483,8 @@ fn a_request_the_server_rejects_is_a_reset_stream_to_the_client() {
         }),
         Box::pin(async {
             let (mut reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(Method::GET, "/", &[]))
+            HeadersFrame(&request_headers(Method::GET, "/", &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             outcome = Some(read_frame(&mut reader).await);
@@ -489,8 +492,8 @@ fn a_request_the_server_rejects_is_a_reset_stream_to_the_client() {
                 yield_now().await;
             }
             written = Some(
-                writer
-                    .write_data(nitori_call::DirectAccess(bytes::Bytes::from_static(b"x")))
+                Data(nitori_call::DirectAccess(bytes::Bytes::from_static(b"x")))
+                    .encode_into(&mut writer)
                     .await,
             );
         }),
@@ -521,14 +524,14 @@ fn a_host_field_is_not_written_for_a_request_with_an_authority() {
             // A Host that differs from the authority would make the request
             // malformed for the server, and the conversion leaves it out.
             let (_reader, mut writer) = open(&client).await;
-            writer
-                .write_headers(&request_headers(
-                    Method::GET,
-                    "/",
-                    &[("host", "other.example"), ("accept", "*/*")],
-                ))
-                .await
-                .unwrap();
+            HeadersFrame(&request_headers(
+                Method::GET,
+                "/",
+                &[("host", "other.example"), ("accept", "*/*")],
+            ))
+            .encode_into(&mut writer)
+            .await
+            .unwrap();
             while !done.get() {
                 yield_now().await;
             }
@@ -555,15 +558,18 @@ fn the_heads_of_iku_are_what_the_two_ends_give_back() {
         Box::pin(async {
             let (mut reader, mut writer) = accept(&server).await;
             served = Some(request_of(read_head(&mut reader).await));
-            writer
-                .write_headers(&response_headers(201, &[("location", "/a/b")]))
+            HeadersFrame(&response_headers(201, &[("location", "/a/b")]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
         }),
         Box::pin(async {
             let (mut reader, mut writer) = open(&client).await;
-            writer.write_headers(&Headers::from(&sent)).await.unwrap();
+            HeadersFrame(&Headers::from(&sent))
+                .encode_into(&mut writer)
+                .await
+                .unwrap();
             writer.finish().unwrap();
             let response = ResponseHead::try_from(read_head(&mut reader).await).unwrap();
             answered = Some(response);

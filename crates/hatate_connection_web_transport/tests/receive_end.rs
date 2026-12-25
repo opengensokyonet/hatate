@@ -3,13 +3,14 @@
 mod common;
 
 use bytes::Bytes;
-use common::{Shared, Wt, complete, connect, default_pair, poll, response, settle};
+use common::{Shared, Wt, complete, connect, default_pair, poll, receive, response, send, settle};
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, LayerChoices, SharedConnection, SharedConnectionDriver,
-    error::ConnectionEnd, test_support::MemoryLayer,
+    ConnectionDriver, ConnectionHandle, HeadersFrame, LayerChoices, RequestStreamFrame,
+    SharedConnection, SharedConnectionDriver, error::ConnectionEnd, test_support::MemoryLayer,
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{ReadResponseError, ResponseHeaders, Session, SessionState};
+use nitori_codec::EncodeInto as _;
 use std::{cell::Cell, pin::pin, rc::Rc, task::Poll};
 
 #[derive(Clone)]
@@ -43,27 +44,32 @@ fn exercise(status: u16, boundary: usize) -> usize {
         stop: stop.clone(),
     });
     let mut request = complete(&ends, handle.open_request()).unwrap();
-    complete(&ends, request.send.write_headers(connect("/meet"))).unwrap();
+    complete(
+        &ends,
+        HeadersFrame(connect("/meet")).encode_into(&mut request.send),
+    )
+    .unwrap();
     let mut peer = complete(&ends, s.handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&ends, peer.receive.next_frame::<RequestStreamFrame<_>>()),
+        complete(&ends, peer.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let mut client = Session::declare(request).unwrap();
     let mut server = Session::declare(peer).unwrap();
-    let old = client.datagram_receiver().clone();
+    let mut old = client.datagram_receiver().clone();
     let streams = client.share();
     let other = server.share();
     let opened = complete(&ends, other.open_unidirectional()).unwrap();
     let both = complete(&ends, other.open_bidirectional()).unwrap();
-    server
-        .datagram_sender()
-        .send(Bytes::from_static(b"early"))
-        .unwrap();
+    send(
+        &mut server.datagram_sender().clone(),
+        Bytes::from_static(b"early"),
+    )
+    .unwrap();
     c.poll_driver();
     let mut one = pin!(streams.accept_unidirectional());
     let mut two = pin!(streams.accept_bidirectional());
-    let mut receive = pin!(old.receive());
+    let mut receive = pin!(receive(&mut old));
     assert!(poll(one.as_mut()).is_pending());
     assert!(poll(two.as_mut()).is_pending());
     assert!(poll(receive.as_mut()).is_pending());
@@ -178,15 +184,19 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
     // Encoder stream and Set Dynamic Table Capacity 220.
     encoder.write(&[2, 0x3f, 0xbd, 1]);
     let mut request = complete(&[&c], handle.open_request()).unwrap();
-    complete(&[&c], request.send.write_headers(connect("/blocked"))).unwrap();
+    complete(
+        &[&c],
+        HeadersFrame(connect("/blocked")).encode_into(&mut request.send),
+    )
+    .unwrap();
     let stream = peer.accept_bidirectional().unwrap();
     let mut client = Session::declare(request).unwrap();
-    let receiver = client.datagram_receiver().clone();
+    let mut receiver = client.datagram_receiver().clone();
     let early = peer.open_unidirectional();
     early.write(&[0x40, 0x54, 0, b'k']);
     let streams = client.share();
     let mut accept = pin!(streams.accept_unidirectional());
-    let mut incoming = pin!(receiver.receive());
+    let mut incoming = pin!(receive(&mut receiver));
     peer.send_datagram(Bytes::from_static(b"\x00early"))
         .unwrap();
     c.poll_driver();

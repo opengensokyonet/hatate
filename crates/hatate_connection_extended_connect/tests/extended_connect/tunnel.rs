@@ -5,9 +5,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use hatate_connection::error::FrameOrderError;
+use hatate_connection::{Data, HeadersFrame, ReceivedHeaders, error::FrameOrderError};
 use iku_semantics::{protocol::Protocol, status::StatusCode};
 use iku_uri::{PathAndQuery, Scheme};
+use nitori_codec::EncodeInto as _;
 
 use super::{
     BidirectionalStream, ConnectionDriver, ErrorCode, FieldIndexing, FieldLine, FieldName,
@@ -100,17 +101,21 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
             receive: mut c_reader,
             send: mut c_writer,
         } = drive(drivers, ch.open_request()).unwrap();
-        drive(drivers, c_writer.write_headers(extended(b"example.com"))).unwrap();
+        drive(
+            drivers,
+            HeadersFrame(extended(b"example.com")).encode_into(&mut c_writer),
+        )
+        .unwrap();
 
         let BidirectionalStream {
             receive: mut s_reader,
             send: mut s_writer,
         } = drive(drivers, sh.accept_request()).unwrap();
         let req = drive(drivers, async {
-            let Some(RequestStreamFrame::Headers(headers)) = s_reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
+            let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+                headers: Ok(headers),
+                ..
+            })) = s_reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("expected extended CONNECT HEADERS");
             };
@@ -118,12 +123,16 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
         });
         assert_eq!(req.method(), &Method::CONNECT);
 
-        drive(drivers, s_writer.write_headers(response(200, &[]))).unwrap();
+        drive(
+            drivers,
+            HeadersFrame(response(200, &[])).encode_into(&mut s_writer),
+        )
+        .unwrap();
         drive(drivers, async {
-            let Some(RequestStreamFrame::Headers(headers)) = c_reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
+            let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+                headers: Ok(headers),
+                ..
+            })) = c_reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("expected 200 OK HEADERS");
             };
@@ -133,33 +142,37 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
             ));
         });
 
-        drive(drivers, c_writer.write_data(Bytes::from_static(c2s))).unwrap();
+        drive(
+            drivers,
+            Data(Bytes::from_static(c2s)).encode_into(&mut c_writer),
+        )
+        .unwrap();
         drive(drivers, async {
-            let Some(RequestStreamFrame::Data(data)) = s_reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
+            let Some(RequestStreamFrame::Data(data)) =
+                s_reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("expected DATA from client");
             };
-            assert_eq!(data.0.frame_length(), c2s.len() as u64);
+            assert_eq!(data.header().length.value.get().get(), c2s.len() as u64);
         });
 
-        drive(drivers, s_writer.write_data(Bytes::from_static(s2c))).unwrap();
+        drive(
+            drivers,
+            Data(Bytes::from_static(s2c)).encode_into(&mut s_writer),
+        )
+        .unwrap();
         drive(drivers, async {
-            let Some(RequestStreamFrame::Data(data)) = c_reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
+            let Some(RequestStreamFrame::Data(data)) =
+                c_reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("expected DATA from server");
             };
-            assert_eq!(data.0.frame_length(), s2c.len() as u64);
+            assert_eq!(data.header().length.value.get().get(), s2c.len() as u64);
         });
 
         let client_trailer = drive(
             drivers,
-            c_writer.write_headers(trailers(&[("x-trailer", "c")])),
+            HeadersFrame(trailers(&[("x-trailer", "c")])).encode_into(&mut c_writer),
         );
         assert!(
             matches!(
@@ -170,7 +183,7 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
         );
         let server_trailer = drive(
             drivers,
-            s_writer.write_headers(trailers(&[("x-trailer", "s")])),
+            HeadersFrame(trailers(&[("x-trailer", "s")])).encode_into(&mut s_writer),
         );
         assert!(
             matches!(
@@ -206,40 +219,36 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
             send: mut s_writer,
         } = drive(&mut [&mut driver], sh.accept_request()).unwrap();
         drive(&mut [&mut driver], async {
-            let Some(RequestStreamFrame::Headers(_)) = s_reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
+            let Some(RequestStreamFrame::Headers(_)) =
+                s_reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("expected request HEADERS");
             };
         });
         drive(
             &mut [&mut driver],
-            s_writer.write_headers(response(200, &[])),
+            HeadersFrame(response(200, &[])).encode_into(&mut s_writer),
         )
         .unwrap();
         drive(
             &mut [&mut driver],
-            s_writer.write_data(Bytes::from_static(s2c)),
+            Data(Bytes::from_static(s2c)).encode_into(&mut s_writer),
         )
         .unwrap();
         assert_single_data_frame(skip_short_frame(&raw.receive.read_available(), 0x01), s2c);
 
         drive(&mut [&mut driver], async {
-            let Some(RequestStreamFrame::Data(data)) = s_reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
+            let Some(RequestStreamFrame::Data(data)) =
+                s_reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("expected DATA from raw client");
             };
-            assert_eq!(data.0.frame_length(), c2s.len() as u64);
+            assert_eq!(data.header().length.value.get().get(), c2s.len() as u64);
         });
 
         raw.send.write(&wire_headers(&[(b"x-trailer", b"v")]));
         drive(&mut [&mut driver], async {
-            let err = s_reader.next_frame::<RequestStreamFrame<_>>().await;
+            let err = s_reader.next_frame::<Headers>().await;
             assert!(
                 matches!(
                     err,
@@ -283,12 +292,12 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
         let raw = peer.accept_bidirectional().unwrap();
         drive(
             &mut [&mut driver],
-            c_writer.write_headers(extended(b"example.com")),
+            HeadersFrame(extended(b"example.com")).encode_into(&mut c_writer),
         )
         .unwrap();
         drive(
             &mut [&mut driver],
-            c_writer.write_data(Bytes::from_static(c2s)),
+            Data(Bytes::from_static(c2s)).encode_into(&mut c_writer),
         )
         .unwrap();
         assert_single_data_frame(skip_short_frame(&raw.receive.read_available(), 0x01), c2s);
@@ -298,10 +307,10 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
         raw.send.write(&wire_headers(&[(b"x-trailer", b"v")]));
 
         drive(&mut [&mut driver], async {
-            let Some(RequestStreamFrame::Headers(headers)) = c_reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
+            let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+                headers: Ok(headers),
+                ..
+            })) = c_reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("expected 200 OK HEADERS");
             };
@@ -309,15 +318,13 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
                 headers.pseudo,
                 PseudoHeaders::Response(s) if s.value == StatusCode::new(200).unwrap()
             ));
-            let Some(RequestStreamFrame::Data(data)) = c_reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
+            let Some(RequestStreamFrame::Data(data)) =
+                c_reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("expected DATA from raw server");
             };
-            assert_eq!(data.0.frame_length(), s2c.len() as u64);
-            let err = c_reader.next_frame::<RequestStreamFrame<_>>().await;
+            assert_eq!(data.header().length.value.get().get(), s2c.len() as u64);
+            let err = c_reader.next_frame::<Headers>().await;
             assert!(
                 matches!(
                     err,
@@ -363,7 +370,11 @@ fn a_rejected_extended_connect_carries_content_length_data_and_trailers() {
         receive: mut c_reader,
         send: mut c_writer,
     } = drive(drivers, ch.open_request()).unwrap();
-    drive(drivers, c_writer.write_headers(extended(b"example.com"))).unwrap();
+    drive(
+        drivers,
+        HeadersFrame(extended(b"example.com")).encode_into(&mut c_writer),
+    )
+    .unwrap();
     c_writer.finish().unwrap();
 
     let BidirectionalStream {
@@ -371,10 +382,10 @@ fn a_rejected_extended_connect_carries_content_length_data_and_trailers() {
         send: mut s_writer,
     } = drive(drivers, sh.accept_request()).unwrap();
     drive(drivers, async {
-        let Some(RequestStreamFrame::Headers(headers)) = s_reader
-            .next_frame::<RequestStreamFrame<_>>()
-            .await
-            .unwrap()
+        let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+            headers: Ok(headers),
+            ..
+        })) = s_reader.next_frame::<Headers>().await.unwrap()
         else {
             panic!("expected extended CONNECT HEADERS");
         };
@@ -382,33 +393,30 @@ fn a_rejected_extended_connect_carries_content_length_data_and_trailers() {
             headers.pseudo,
             PseudoHeaders::Request(Sum2::V1(_))
         ));
-        assert!(
-            s_reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(s_reader.next_frame::<Headers>().await.unwrap().is_none());
     });
 
     drive(
         drivers,
-        s_writer.write_headers(response(501, &[("content-length", "11")])),
+        HeadersFrame(response(501, &[("content-length", "11")])).encode_into(&mut s_writer),
     )
     .unwrap();
-    drive(drivers, s_writer.write_data(Bytes::from_static(body))).unwrap();
     drive(
         drivers,
-        s_writer.write_headers(trailers(&[("x-reason", "unsupported")])),
+        Data(Bytes::from_static(body)).encode_into(&mut s_writer),
+    )
+    .unwrap();
+    drive(
+        drivers,
+        HeadersFrame(trailers(&[("x-reason", "unsupported")])).encode_into(&mut s_writer),
     )
     .unwrap();
     s_writer.finish().unwrap();
 
     drive(drivers, async {
-        let Some(RequestStreamFrame::Headers(head)) = c_reader
-            .next_frame::<RequestStreamFrame<_>>()
-            .await
-            .unwrap()
+        let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+            headers: Ok(head), ..
+        })) = c_reader.next_frame::<Headers>().await.unwrap()
         else {
             panic!("expected 501 response HEADERS");
         };
@@ -420,19 +428,15 @@ fn a_rejected_extended_connect_carries_content_length_data_and_trailers() {
         assert_eq!(cl.name.as_bytes(), b"content-length");
         assert_eq!(cl.value.as_bytes(), b"11");
 
-        let Some(RequestStreamFrame::Data(data)) = c_reader
-            .next_frame::<RequestStreamFrame<_>>()
-            .await
-            .unwrap()
+        let Some(RequestStreamFrame::Data(data)) = c_reader.next_frame::<Headers>().await.unwrap()
         else {
             panic!("expected DATA body on 501 response");
         };
-        assert_eq!(data.0.frame_length(), body.len() as u64);
+        assert_eq!(data.header().length.value.get().get(), body.len() as u64);
 
-        let Some(RequestStreamFrame::Headers(tail)) = c_reader
-            .next_frame::<RequestStreamFrame<_>>()
-            .await
-            .unwrap()
+        let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+            headers: Ok(tail), ..
+        })) = c_reader.next_frame::<Headers>().await.unwrap()
         else {
             panic!("expected trailing HEADERS on 501 response");
         };
@@ -441,13 +445,7 @@ fn a_rejected_extended_connect_carries_content_length_data_and_trailers() {
         assert_eq!(reason.name.as_bytes(), b"x-reason");
         assert_eq!(reason.value.as_bytes(), b"unsupported");
 
-        assert!(
-            c_reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(c_reader.next_frame::<Headers>().await.unwrap().is_none());
     });
 
     assert_eq!(client_obs.closed(), None);
@@ -524,7 +522,7 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
             send: _writer,
         } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
         drive(&mut [&mut driver], async {
-            let result = reader.next_frame::<RequestStreamFrame<_>>().await;
+            let result = reader.next_frame::<Headers>().await;
             let Err(ReadRequestStreamError::Malformed { source }) = result else {
                 panic!("expected Malformed for {lines:?}, got {result:?}");
             };
@@ -568,7 +566,10 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
         )),
         fields: FieldSection::new(),
     };
-    let err = drive(drivers, writer.write_headers(missing_authority));
+    let err = drive(
+        drivers,
+        HeadersFrame(missing_authority).encode_into(&mut writer),
+    );
     assert!(
         matches!(
             err,
@@ -601,7 +602,7 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
     };
     let converted = headers_from_request(&into_request(empty_host()).unwrap());
     assert!(converted.fields.is_empty(), "the conversion leaves it out");
-    let err = drive(drivers, writer.write_headers(empty_host()));
+    let err = drive(drivers, HeadersFrame(empty_host()).encode_into(&mut writer));
     assert!(
         matches!(
             err,
@@ -617,7 +618,7 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
         FieldName::HOST,
         FieldValue::from_static("b.example").unwrap(),
     ));
-    let err = drive(drivers, writer.write_headers(mismatched));
+    let err = drive(drivers, HeadersFrame(mismatched).encode_into(&mut writer));
     assert!(
         matches!(
             err,
@@ -672,7 +673,10 @@ fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_au
     ] {
         let mut opened = drive(drivers, ch.open_request()).unwrap();
         for host in [None, Some("")] {
-            let refused = drive(drivers, opened.send.write_headers(request(None, host)));
+            let refused = drive(
+                drivers,
+                HeadersFrame(request(None, host)).encode_into(&mut opened.send),
+            );
             assert!(
                 matches!(
                     refused,
@@ -684,13 +688,13 @@ fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_au
             );
         }
         // The refused heads wrote nothing, so the writer is still usable.
-        drive(drivers, opened.send.write_headers(request(authority, host))).unwrap();
-        let mut accepted = drive(drivers, sh.accept_request()).unwrap();
-        let frame = drive(
+        drive(
             drivers,
-            accepted.receive.next_frame::<RequestStreamFrame<_>>(),
+            HeadersFrame(request(authority, host)).encode_into(&mut opened.send),
         )
         .unwrap();
+        let mut accepted = drive(drivers, sh.accept_request()).unwrap();
+        let frame = drive(drivers, accepted.receive.next_frame::<Headers>()).unwrap();
         assert!(
             matches!(frame, Some(RequestStreamFrame::Headers(_))),
             "expected headers"

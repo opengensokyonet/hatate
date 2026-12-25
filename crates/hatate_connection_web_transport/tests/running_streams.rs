@@ -3,7 +3,7 @@ mod common;
 
 use common::{
     Signal, Sync as Local, bytes, complete, connect, default_pair, drive, establish, poll,
-    read_response, request_streams, response, settle,
+    read_response, receive, request_streams, response, send, settle,
 };
 use hatate_connection_web_transport::{
     OpenError, ReceivedClose, Session, SessionEnd, SessionEvent, StreamError, StreamsEndedError,
@@ -26,11 +26,13 @@ fn handles_from_declaration_gate_each_read_until_its_own_response() {
     let mut early = complete(&ends, opener.open_bidirectional_with(())).unwrap();
     assert_eq!(opener.id(), client.id());
     assert_eq!(listener.id(), server.id());
-    opener
-        .datagram_sender()
-        .send(bytes::Bytes::from_static(b"first"))
-        .unwrap();
-    let mut early_datagram = pin!(listener.datagram_receiver().receive());
+    send(
+        &mut opener.datagram_sender().clone(),
+        bytes::Bytes::from_static(b"first"),
+    )
+    .unwrap();
+    let mut early_receiver = listener.datagram_receiver().clone();
+    let mut early_datagram = pin!(receive(&mut early_receiver));
     complete(&ends, early.send.write_all_unpin(&b"a"[..], ())).unwrap();
     settle(&c, &s);
 
@@ -76,14 +78,12 @@ fn handles_from_declaration_gate_each_read_until_its_own_response() {
                 let after = server.session.clone();
                 assert_eq!(after.id(), incoming.id());
                 assert_eq!(client.session.id(), outgoing.id());
-                after
-                    .datagram_sender()
-                    .send(bytes::Bytes::from_static(b"reply"))
-                    .unwrap();
-                let datagram = client
-                    .session
-                    .datagram_receiver()
-                    .receive()
+                send(
+                    &mut after.datagram_sender().clone(),
+                    bytes::Bytes::from_static(b"reply"),
+                )
+                .unwrap();
+                let datagram = receive(&mut client.session.datagram_receiver().clone())
                     .await
                     .unwrap()
                     .unwrap();

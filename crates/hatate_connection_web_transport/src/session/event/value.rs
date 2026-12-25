@@ -12,12 +12,10 @@ use bytes::BufMut;
 use core::{
     fmt,
     num::NonZeroUsize,
-    pin::{Pin, pin},
+    pin::Pin,
     task::{Context, Poll, ready},
 };
-use hatate_connection::{
-    DataFrames, DataFramesSource, ReadRequestStreamError, RequestStreamReader, RequestStreamRole,
-};
+use hatate_connection::{ContentSource, HttpReceive, ReadRequestStreamError, RequestStreamRole};
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_call::{Receiver, ReceiverFamily, Segmented};
 use nitori_io::{
@@ -59,8 +57,8 @@ pub struct CapsuleValue<
     owner: Option<&'a mut SessionReader<S, R, Y>>,
 }
 
-type Source<S> = Limited<DataFramesSource<S>, u64>;
-type Payload<'a, S> = ReadLimit<DataFrames<'a, S>, u64, &'a mut u64>;
+type Source<S, R> = Limited<ContentSource<S, R>, u64>;
+type Payload<'a, S, R> = <Source<S, R> as ReceiverFamily>::ReceiverView<'a>;
 
 impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
     CapsuleValue<'a, S, R, Y>
@@ -88,7 +86,7 @@ impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchroni
 // acting on cancellation so another task never waits for a lost reader.
 struct Reading<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> {
     owner: &'a SessionReader<S, R, Y>,
-    input: Option<RequestStreamReader<S, R>>,
+    input: Option<HttpReceive<S, R>>,
     unread: u64,
 }
 
@@ -128,7 +126,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         &mut self,
         cx: &mut Context<'_>,
         poll: impl FnOnce(
-            &mut Payload<'_, S>,
+            &mut Payload<'_, S, R>,
             &mut Context<'_>,
         ) -> Poll<Result<T, ReadRequestStreamError<ReceiveErrorOf<S>>>>,
     ) -> Poll<Result<T, ReadCapsuleValueError<ReceiveErrorOf<S>>>> {
@@ -143,13 +141,11 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 let ReadTurn::Taken = work.read else {
                     unreachable!("an application value holds the read turn")
                 };
-                let mut frames = work.reader.data_frames();
+                let mut content = work.reader.content();
                 if work.unread != 0
                     && (work.waits.waits(Task::NextFrame)
-                        || DataFramesSource::<S>::next_segment(
-                            pin!(Pin::new(&mut frames).view()).as_ref(),
-                        )
-                        .is_some())
+                        || ContentSource::<S, R>::next_segment(Pin::new(&mut content).as_ref())
+                            .is_some())
                 {
                     if !work.waits.waits(Task::NextFrame) {
                         work.waits.wake(Task::Resident);
@@ -181,7 +177,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         // Neither the reader nor a reference into the tree escapes this poll.
         let result = {
             let input = loan.input.as_mut().expect("the poll owns the reader");
-            let mut value = ReadLimit::borrowing(input.data_frames(), &mut loan.unread);
+            let mut value = ReadLimit::borrowing(input.content_view(), &mut loan.unread);
             poll(&mut value, cx)
         };
         let ended = self.reader.0.visit(|work| {
@@ -267,7 +263,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     for CapsuleValue<'_, S, R, Y>
 {
     type Error = ReadCapsuleValueError<ReceiveErrorOf<S>>;
-    type Metadata = <Source<S> as Read>::Metadata;
+    type Metadata = <Source<S, R> as Read>::Metadata;
     fn poll_read<'v, B: BufMut + ?Sized>(
         view: Pin<&mut CapsuleValueView<'v, S, R, Y>>,
         cx: &mut Context<'_>,
@@ -277,14 +273,14 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         Self: 'v,
     {
         view.get_mut().with_payload(cx, |value, cx| {
-            Source::<S>::poll_read(pin!(Pin::new(value).view()), cx, destination)
+            Source::<S, R>::poll_read(Pin::new(value), cx, destination)
         })
     }
 }
 impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> ReadChunk
     for CapsuleValue<'_, S, R, Y>
 {
-    type Chunk = <Source<S> as ReadChunk>::Chunk;
+    type Chunk = <Source<S, R> as ReadChunk>::Chunk;
     fn poll_read_chunk<'v>(
         view: Pin<&mut CapsuleValueView<'v, S, R, Y>>,
         cx: &mut Context<'_>,
@@ -294,14 +290,14 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         Self: 'v,
     {
         view.get_mut().with_payload(cx, |value, cx| {
-            Source::<S>::poll_read_chunk(pin!(Pin::new(value).view()), cx, maximum)
+            Source::<S, R>::poll_read_chunk(Pin::new(value), cx, maximum)
         })
     }
 }
 impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Skip
     for CapsuleValue<'_, S, R, Y>
 {
-    type Count = <Source<S> as Skip>::Count;
+    type Count = <Source<S, R> as Skip>::Count;
     fn poll_skip<'v, M>(
         view: Pin<&mut CapsuleValueView<'v, S, R, Y>>,
         cx: &mut Context<'_>,
@@ -317,7 +313,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             }
             // Evaluate a caller-defined bound before borrowing the transport.
             let bound = Min::min(maximum, usize::MAX);
-            Source::<S>::poll_skip(pin!(Pin::new(value).view()), cx, bound)
+            Source::<S, R>::poll_skip(Pin::new(value), cx, bound)
         })
     }
 }
@@ -333,7 +329,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         Self: 'v,
     {
         view.get_mut().with_payload(cx, |value, cx| {
-            Source::<S>::poll_at_end(pin!(Pin::new(value).view()), cx)
+            Source::<S, R>::poll_at_end(Pin::new(value), cx)
         })
     }
 }

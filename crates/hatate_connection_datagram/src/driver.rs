@@ -10,18 +10,20 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use hatate_connection::{
-    ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
+    ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf, RequestStreamRole,
+    SharedConnection,
     driver_declarations::{
         Closing, Connection, ConnectionStart, Incoming, NotRequest, Quic, Wakes,
     },
     error::ConnectionError,
     protocol::{
-        FindPartKept, PartKeeps, RequestAbort, RequestAbortHandle, StreamSide, TrackRequestStreams,
-        stream_ends::PartStreamEnds,
+        ContentField, FindPartKept, PartKeeps, RequestAbort, RequestAbortHandle,
+        SettledRequestHead, StreamSide, TrackRequestStreams,
+        stream_ends::{PartStreamEnds, ReceiveStart, SendStart, StreamEndsOf},
     },
     quic::{DatagramLayer, StreamId},
 };
-use iku_semantics::protocol::Protocol;
+use iku_semantics::{protocol::Protocol, status::StatusCode};
 use nitori_call::{LentAccess, call};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds as _, RootOf},
@@ -37,7 +39,10 @@ use nitori_driver::{
 
 use crate::{
     QueueBounds,
-    connection::DatagramNeeds,
+    connection::{DatagramConnection, DatagramNeeds, MetadataOf},
+    receive::DatagramReceive,
+    send::DatagramSend,
+    store::{DatagramStore, Effects, RequestHead},
     streams::{Admission, StreamDatagrams, StreamDatagramsRemains},
 };
 
@@ -89,7 +94,7 @@ where
 {
     type Needs = List![Mut<StreamDatagrams<LayerOf<T::Choices>>>];
     fn run<P: Pos>(list_pat![datagrams]: View<'_, Self::Needs, P>, stream: StreamId) {
-        datagrams.release_unclaimed(stream);
+        datagrams.refused(stream);
     }
 }
 
@@ -198,47 +203,54 @@ hatate_connection::__composition! {
     >
 }
 
-/// Track ownership and the lifetime of each direction. The application
-/// decides whether the request supports datagrams.
+/// The connection answers for a request until the application does, or a
+/// protocol that uses datagrams.
 impl<T: LendsStreamDatagrams> TrackRequestStreams<T> for crate::Part
 where
     T::Protocol: FindPartKept<T, crate::Part>,
 {
     const TRACKS: bool = true;
 
-    fn is_exclusive(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
-        // A missing stream record cannot establish exclusive ownership.
-        with_datagrams(driver, |datagrams| datagrams.is_exclusive(stream, side))
-            .or_else(|| {
-                driver.with_part_kept_mut::<crate::Part, _>(|remains| {
-                    remains.is_exclusive(stream, side)
-                })
-            })
-            .unwrap_or(false)
+    fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId, abort: RequestAbortHandle) {
+        with_datagrams(driver, |datagrams| datagrams.delivered(stream, abort));
     }
 
-    fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId, _: RequestAbortHandle) {
-        with_datagrams(driver, |datagrams| datagrams.delivered(stream));
+    fn request_head_settled(
+        driver: &mut ConnectionDriver<T>,
+        stream: StreamId,
+        head: SettledRequestHead<'_>,
+    ) {
+        with_datagrams(driver, |datagrams| {
+            let head = match head {
+                SettledRequestHead::Ordinary | SettledRequestHead::Connect => {
+                    RequestHead::WithoutProtocol
+                }
+                SettledRequestHead::ExtendedConnect { protocol, .. } => {
+                    RequestHead::ExtendedConnect {
+                        listed: datagrams.lists(protocol) || a_part_uses_datagrams::<T>(protocol),
+                    }
+                }
+            };
+            datagrams.request_head_settled(stream, head);
+        });
     }
 
-    fn reader_converted(driver: &mut ConnectionDriver<T>, stream: StreamId) {
-        if with_datagrams(driver, |datagrams| datagrams.reader_converted(stream)).is_none() {
-            driver.with_part_kept_mut::<crate::Part, _>(|remains| {
-                remains.reader_converted(stream);
-            });
-        }
+    fn request_head_given_up(driver: &mut ConnectionDriver<T>, stream: StreamId) {
+        with_datagrams(driver, |datagrams| datagrams.request_head_given_up(stream));
     }
 
     fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
         with_datagrams(driver, |datagrams| datagrams.side_closed(stream, side));
     }
 
-    fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
-        if with_datagrams(driver, |datagrams| datagrams.released(stream, side)).is_none() {
-            driver.with_part_kept_mut::<crate::Part, _>(|remains| {
-                remains.released(stream, side);
-            });
-        }
+    fn final_response(
+        driver: &mut ConnectionDriver<T>,
+        stream: StreamId,
+        _: StreamSide,
+        status: StatusCode,
+        _: Option<ContentField>,
+    ) {
+        with_datagrams(driver, |datagrams| datagrams.final_response(stream, status));
     }
 
     fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
@@ -254,23 +266,84 @@ where
     }
 }
 
-/// HTTP Datagrams put nothing in the ends of a request stream.
-impl<T: ConnectionComposition> PartStreamEnds<T> for crate::Part {}
+/// What HTTP Datagrams puts in the ends of a request stream.
+pub enum DatagramEnds {}
+
+impl<T: LendsStreamDatagrams> PartStreamEnds<T> for crate::Part
+where
+    T::Protocol: FindPartKept<T, crate::Part>,
+{
+    type Ends = DatagramEnds;
+}
+
+impl<T: LendsStreamDatagrams> StreamEndsOf<T> for DatagramEnds
+where
+    T::Protocol: FindPartKept<T, crate::Part>,
+{
+    type Receive<S, R>
+        = DatagramReceive<S>
+    where
+        S: SharedConnection<Choices = T::Choices, Composition = T>,
+        R: RequestStreamRole;
+    type Send<S, R>
+        = DatagramSend<S>
+    where
+        S: SharedConnection<Choices = T::Choices, Composition = T>,
+        R: RequestStreamRole;
+
+    fn receive<S, R>(start: &mut ReceiveStart<S>) -> DatagramReceive<S>
+    where
+        S: SharedConnection<Choices = T::Choices, Composition = T>,
+        R: RequestStreamRole,
+    {
+        DatagramReceive::new(start.connection().clone(), start.stream_id())
+    }
+    fn send<S, R>(start: &mut SendStart<S>) -> DatagramSend<S>
+    where
+        S: SharedConnection<Choices = T::Choices, Composition = T>,
+        R: RequestStreamRole,
+    {
+        DatagramSend::new(start.connection().clone(), start.stream_id())
+    }
+}
+
+fn a_part_uses_datagrams<T: ConnectionComposition>(protocol: &Protocol) -> bool {
+    <T::Protocol as TrackRequestStreams<T>>::uses_datagrams(protocol)
+}
 
 impl<T: LendsStreamDatagrams> PartKeeps<T> for crate::Part {
     type Kept = StreamDatagramsRemains<LayerOf<T::Choices>>;
 
     fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
-        with_datagrams(driver, |datagrams| datagrams.take_remains()).unwrap_or_default()
+        with_datagrams(driver, StreamDatagrams::take_remains).unwrap_or_default()
     }
 }
 
 /// Runs `op` on the datagrams of the request streams of `driver`, or gives
-/// `None` when the driver cannot be entered: an earlier entry panicked, and
-/// the connection is not used after that.
+/// `None` when the driver cannot be entered: it ended, or an earlier entry
+/// panicked, and the connection is not used after that.
 fn with_datagrams<T: LendsStreamDatagrams, R>(
     driver: &mut ConnectionDriver<T>,
     op: impl FnOnce(&mut StreamDatagrams<LayerOf<T::Choices>>) -> R,
 ) -> Option<R> {
     driver.lend::<DatagramNeeds<T>, _>(|list_pat![datagrams, _, _]| op(datagrams))
+}
+
+/// Runs `op` on the store of the connection `S`, whose `driver` is borrowed
+/// already.
+pub(crate) fn with_store_of<S: DatagramConnection>(
+    driver: &mut ConnectionDriver<S::Composition>,
+    op: impl FnOnce(&mut DatagramStore<MetadataOf<S>>, &mut Effects),
+) {
+    let mut op = Some(op);
+    let live = with_datagrams(driver, |datagrams| {
+        if let Some(op) = op.take() {
+            datagrams.with_store(op);
+        }
+    });
+    if live.is_none()
+        && let Some(op) = op
+    {
+        driver.with_part_kept_mut::<crate::Part, _>(|kept| kept.with_store(op));
+    }
 }

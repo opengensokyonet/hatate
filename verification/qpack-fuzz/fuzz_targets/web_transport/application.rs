@@ -10,9 +10,10 @@ use std::{
 
 use bytes::Buf;
 use hatate_connection::{
-    Client, ConnectionHandle, PseudoHeaders, RequestStreamRole, Server, quic::BidirectionalStream,
+    Client, ConnectionHandle, HeadersFrame, PseudoHeaders, RequestStreamFrame, RequestStreamRole,
+    Server, quic::BidirectionalStream,
 };
-use hatate_connection_extended_connect::{Headers, RequestStreamFrame};
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     FinishCapsule as _, NextEventError, ReadCapsuleValueError, ReadResponseError, ResponseHeaders,
     RunningSession, Session, SessionEvent, SessionReader, SessionState, SessionWriter,
@@ -27,6 +28,7 @@ use iku_semantics::{
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use iku_web_transport::{ApplicationErrorMessage, CloseSession};
+use nitori_codec::EncodeInto as _;
 use nitori_hetero::sum::Sum2;
 use nitori_io::ReadChunkHostExt as _;
 
@@ -159,10 +161,10 @@ pub async fn server(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
     let Ok(BidirectionalStream { mut receive, send }) = handle.accept_request().await else {
         return;
     };
-    if common.is_arbitrary(receive.id().get().get()) {
+    if common.is_arbitrary(receive.http().id().get().get()) {
         return;
     }
-    let head = receive.next_frame::<RequestStreamFrame<_>>().await;
+    let head = receive.next_frame::<Headers>().await;
     let Ok(Some(RequestStreamFrame::Headers(_))) = head else {
         return;
     };
@@ -195,9 +197,8 @@ pub async fn client(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
         fields: FieldSection::new(),
     };
     let mut request = handle.open_request().await.expect("the connection is open");
-    request
-        .send
-        .write_headers(head)
+    HeadersFrame(head)
+        .encode_into(&mut request.send)
         .await
         .expect("a valid head");
     let mut session = Session::declare(request).expect("a request for a session");

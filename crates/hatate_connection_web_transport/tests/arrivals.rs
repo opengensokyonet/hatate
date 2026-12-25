@@ -17,12 +17,14 @@ use common::{
     request_streams, response, settle, var_int, write_response,
 };
 use hatate_connection::{
+    HeadersFrame,
     quic::{StreamId, StreamIdentity},
     test_support::{MemoryBidirectionalStream, MemorySendStream},
 };
 use hatate_connection_web_transport::Session;
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::{WT_BUFFERED_STREAM_REJECTED, WT_SESSION_GONE};
+use nitori_codec::EncodeInto as _;
 use nitori_io::{
     ReadChunkHostExt as _, SkipHostExt as _,
     calls::{ReadToEndHostExt as _, WriteAllHostExt as _},
@@ -56,8 +58,8 @@ fn rejected(stream: &MemoryBidirectionalStream, code: ErrorCode) {
 #[test]
 fn server_holds_predeclaration_streams_in_each_arrival_order_until_success() {
     let (c, s) = default_pair();
-    let request = request_streams(&c, &s, connect("/early"));
-    let id = request.server.receive.id();
+    let mut request = request_streams(&c, &s, connect("/early"));
+    let id = request.server.receive.http().id();
     let mut opened = Vec::new();
     for data in [b"first".as_slice(), b"second"] {
         let u = uni(&c, id, data);
@@ -146,7 +148,7 @@ fn rejected_or_undeclared_connect_discards_early_and_late_streams() {
     for declare in [true, false] {
         let (c, s) = default_pair();
         let mut request = request_streams(&c, &s, connect("/not-established"));
-        let id = request.server.receive.id();
+        let id = request.server.receive.http().id();
         let early = bi(&c, id, b"before");
         let u = uni(&c, id, b"queued");
         settle(&c, &s);
@@ -159,9 +161,12 @@ fn rejected_or_undeclared_connect_discards_early_and_late_streams() {
             assert!(complete(&[&c, &s], streams.accept_bidirectional()).is_err());
             rejected(&early, WT_SESSION_GONE);
         } else {
-            complete(&[&c, &s], request.server.send.write_headers(response(200)))
-                .ok()
-                .unwrap();
+            complete(
+                &[&c, &s],
+                HeadersFrame(response(200)).encode_into(&mut request.server.send),
+            )
+            .ok()
+            .unwrap();
             rejected(&early, WT_SESSION_GONE);
         }
         assert_eq!(u.stopped(), Some(WT_SESSION_GONE));
@@ -179,7 +184,7 @@ fn connection_limit_counts_both_kinds_across_connect_requests_and_rejects_only_n
     let request = request_streams(&c, &s, connect("/kept"));
     let mut server = Session::declare(request.server).unwrap();
     let streams = server.share();
-    let other_stream = uni(&c, other.server.receive.id(), b"other");
+    let other_stream = uni(&c, other.server.receive.http().id(), b"other");
     let u = uni(&c, server.id(), b"first");
     let first = bi(&c, server.id(), b"second");
     let second = bi(&c, server.id(), b"third");
@@ -201,9 +206,12 @@ fn connection_limit_counts_both_kinds_across_connect_requests_and_rejects_only_n
     }
     assert!(poll(pin!(streams.accept_bidirectional())).is_pending());
     assert!(poll(pin!(streams.accept_unidirectional())).is_pending());
-    complete(&[&c, &s], other.server.send.write_headers(response(404)))
-        .ok()
-        .unwrap();
+    complete(
+        &[&c, &s],
+        HeadersFrame(response(404)).encode_into(&mut other.server.send),
+    )
+    .ok()
+    .unwrap();
     assert_eq!(other_stream.stopped(), Some(WT_SESSION_GONE));
 }
 

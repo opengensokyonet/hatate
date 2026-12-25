@@ -1,16 +1,14 @@
 //! Collect a single response field, including its original representation.
 use crate::common::{
-    Request, Wt, complete, connect, default_pair, get, poll, request_streams, response, stop_code,
+    Request, Wt, complete, connect, default_pair, get, poll, receive, request_streams, response,
+    send, share_receiver, share_sender, stop_code,
 };
 use bytes::Bytes;
 use hatate_connection::{
-    BuildHeaders, PseudoHeaders, ReceivedFieldLine, ReleasedReceiveStream, RequestStreamRole,
-    test_support::MemoryReadError,
+    BuildHeaders, Data, HeadersFrame, PseudoHeaders, ReceivedFieldLine, ReleasedReceiveStream,
+    RequestStreamFrame, RequestStreamRole, test_support::MemoryReadError,
 };
-use hatate_connection_datagram::{
-    DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _,
-};
-use hatate_connection_extended_connect::{RequestPseudoHeaders, RequestStreamFrame};
+use hatate_connection_extended_connect::{Headers, RequestPseudoHeaders};
 use hatate_connection_web_transport::{
     DeclareSessionError, ReadResponseError, Session, SessionState, WriteResponseError,
 };
@@ -23,6 +21,7 @@ use iku_semantics::{
     status::StatusCode,
 };
 use iku_uri::Authority;
+use nitori_codec::EncodeInto as _;
 use nitori_io::{calls::ReadToEndHostExt as _, prelude::*};
 use std::pin::{Pin, pin};
 
@@ -121,7 +120,7 @@ fn running_out_of_room_during_push_preserves_the_rejection_body() {
     let mut remote = pin!(remote);
     {
         let mut writer = remote.as_mut().connect_stream().unwrap().writer;
-        complete(&ends, writer.write_data(*b"missing")).unwrap();
+        complete(&ends, Data(*b"missing").encode_into(&mut writer)).unwrap();
     }
     remote.as_mut().finish().unwrap();
 
@@ -154,17 +153,20 @@ fn forbidden() -> [(FieldLine, CapsuleMessageFieldError); 2] {
 }
 
 fn returned<R: RequestStreamRole>(
-    request: Request<Wt, R>,
+    mut request: Request<Wt, R>,
     expected: CapsuleMessageFieldError,
 ) -> Request<Wt, R> {
-    let id = request.send.id();
-    let Err(DeclareSessionError::ForbiddenField { request, source }) = Session::declare(request)
+    let id = request.send.http().id();
+    let Err(DeclareSessionError::ForbiddenField {
+        mut request,
+        source,
+    }) = Session::declare(request)
     else {
         panic!("expected the request back with a capsule field error")
     };
     assert_eq!(source, expected);
-    assert_eq!(request.send.id(), id);
-    assert!(request.send.is_paired_with(&request.receive));
+    assert_eq!(request.send.http().id(), id);
+    assert!(request.send.http().is_paired_with(request.receive.http()));
     request
 }
 
@@ -191,11 +193,15 @@ fn a_forbidden_field_returns_both_requests_and_takes_neither_session_slot() {
         let _server_session = Session::declare(next.server).unwrap();
 
         // The original pair can still carry an ordinary HTTP rejection.
-        complete(&ends, remote.send.write_headers(response(404))).unwrap();
+        complete(
+            &ends,
+            HeadersFrame(response(404)).encode_into(&mut remote.send),
+        )
+        .unwrap();
         assert!(matches!(
-            complete(&ends, local.receive.next_frame::<RequestStreamFrame<_>>()),
+            complete(&ends, local.receive.next_frame::<Headers>()),
             Ok(Some(RequestStreamFrame::Headers(head)))
-                if matches!(&head.pseudo, PseudoHeaders::Response(status) if status.value.get() == 404)
+                if matches!(&head.headers.as_ref().unwrap().pseudo, PseudoHeaders::Response(status) if status.value.get() == 404)
         ));
     }
 }
@@ -234,29 +240,27 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
     let ends = [&client, &server];
     let mut request = request_streams(&client, &server, connect("/invalid-response"));
     let mut local = Session::declare(request.client).unwrap();
-    let receiver = local.datagram_receiver().clone();
-    let sender = request.server.send.datagram_sender().unwrap();
-    sender.declare(DatagramDeclaration::Use).unwrap();
-    let marker = request_streams(&client, &server, get());
-    let marker_tx = marker.server.send.datagram_sender().unwrap();
-    let marker_rx = marker.client.receive.datagram_receiver().unwrap();
-    marker_tx.declare(DatagramDeclaration::Use).unwrap();
-    marker_rx.declare(DatagramDeclaration::Use).unwrap();
+    let mut receiver = local.datagram_receiver().clone();
+    let mut sender;
+    (sender, request.server.send) = share_sender(request.server.send);
+    let marker = request_streams(&client, &server, connect("/marker"));
+    let (mut marker_tx, _marker_writer) = share_sender(marker.server.send);
+    let (mut marker_rx, _marker_reader) = share_receiver(marker.client.receive);
 
     assert_eq!(local.id().get().get(), 0);
     let early = server.layer.open_unidirectional();
     early.write(&[0x40, 0x54, 0, b'x']);
-    sender.send(Bytes::from_static(b"early")).unwrap();
-    marker_tx.send(Bytes::from_static(b"marker")).unwrap();
+    send(&mut sender, Bytes::from_static(b"early")).unwrap();
+    send(&mut marker_tx, Bytes::from_static(b"marker")).unwrap();
     // The second HTTP datagram puts the first one before the response.
     assert_eq!(
-        complete(&ends, marker_rx.receive()).unwrap(),
+        complete(&ends, receive(&mut marker_rx)).unwrap(),
         Some(Bytes::from_static(b"marker"))
     );
     let copy = local.share();
     let mut waiting = pin!(copy.accept_unidirectional());
     assert!(poll(waiting.as_mut()).is_pending());
-    assert!(poll(pin!(receiver.receive())).is_pending());
+    assert!(poll(pin!(receive(&mut receiver))).is_pending());
     assert_eq!(early.stopped(), None);
 
     // The generic HTTP writer has no knowledge of the capsule handshake.
@@ -264,13 +268,17 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
     head.fields.append(line("x-first", "one"));
     head.fields.append(line("x-second", "two"));
     head.fields.append(field);
-    complete(&ends, request.server.send.write_headers(head)).unwrap();
+    complete(
+        &ends,
+        HeadersFrame(head).encode_into(&mut request.server.send),
+    )
+    .unwrap();
     assert!(matches!(
         complete(&ends, local.read_response::<OneLine<PROTOCOL_ONLY>>()),
         Err(ReadResponseError::ForbiddenField { source }) if source == expected
     ));
     assert_eq!(local.state(), SessionState::Declared);
-    assert!(complete(&ends, receiver.receive()).unwrap().is_none());
+    assert!(complete(&ends, receive(&mut receiver)).unwrap().is_none());
     assert!(matches!(
         poll(waiting.as_mut()),
         std::task::Poll::Ready(Err(hatate_connection_web_transport::StreamsEndedError))
@@ -295,7 +303,7 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
         }))
     ));
     assert_eq!(
-        stop_code(&mut request.server.send.into_send_stream()),
+        stop_code(&mut request.server.send.into_send_stream().unwrap()),
         Some(ErrorCode::H3_MESSAGE_ERROR)
     );
 }

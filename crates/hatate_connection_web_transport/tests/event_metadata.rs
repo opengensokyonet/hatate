@@ -19,7 +19,8 @@ use std::{
 use bytes::{BufMut, Bytes};
 use common::{CLIENT_CONTROL, Sync, data_frame, drive, poll, response, wire_connect};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices, Server,
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices, RequestStreamFrame,
+    Server,
     quic::{
         BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ResetStreamAtLayer,
         SendDatagramError, StopSending, StreamId, StreamIdentity,
@@ -29,7 +30,7 @@ use hatate_connection::{
         MemorySendStream, memory_layers,
     },
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     FinishCapsule as _, InactiveSessionError, NextEventError, ReceivedClose, RunningSession,
     Session, SessionEnd, SessionEvent, TerminatedSessionError,
@@ -309,11 +310,7 @@ impl Rig {
         let request_head = wire_connect();
         stream.send.write(&request_head);
         let mut request = complete(&driver, handle.accept_request()).unwrap();
-        let head = complete(
-            &driver,
-            request.receive.next_frame::<RequestStreamFrame<_>>(),
-        )
-        .unwrap();
+        let head = complete(&driver, request.receive.next_frame::<Headers>()).unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         complete(&driver, handle.peer_settings(|_| ())).unwrap();
         let mut session = Session::declare(request).unwrap();

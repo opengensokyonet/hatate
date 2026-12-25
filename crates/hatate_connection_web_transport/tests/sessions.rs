@@ -7,17 +7,18 @@ mod common;
 use bytes::Bytes;
 use common::{
     CLIENT_CONTROL, End, Locals, NoWt, Shared, Wt, bytes, complete, connect, connect_with_host,
-    connect_with_scheme, default_pair, get, pair, read_response, request_streams, reset_code,
-    response, settle, wire_connect, write_response,
+    connect_with_scheme, default_pair, get, pair, read_response, receive, request_streams,
+    reset_code, response, send, settle, share_receiver, wire_connect, write_response,
 };
 use hatate_connection::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
+    ConnectionComposition, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, LayerChoices,
+    RequestStreamFrame,
     protocol::Fold,
     quic::{DatagramFrameLimits, QuicLayer},
     test_support::{MemoryLayer, MemoryLayerError, memory_layers},
 };
 use hatate_connection_datagram::{Config as DatagramConfig, SendHttpDatagramError};
-use hatate_connection_extended_connect::{ConnectProtocolExt, RequestStreamFrame};
+use hatate_connection_extended_connect::{ConnectProtocolExt, Headers};
 use hatate_connection_web_transport::{
     ClientRequirement, DeclareSessionError, ServerRequirement, Session, SessionState, Settings,
     WebTransportConnection,
@@ -25,6 +26,7 @@ use hatate_connection_web_transport::{
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_web_transport::WtEnabled;
 use iku_uri::Scheme;
+use nitori_codec::EncodeInto as _;
 
 struct DatagramsFirst;
 hatate_connection::composition!(
@@ -95,25 +97,26 @@ fn both_roles_declare_and_a_2xx_response_establishes_the_session() {
     assert_eq!(client_session.state(), SessionState::Established);
 
     // The HTTP datagrams of the session go both ways.
-    client_session
-        .datagram_sender()
-        .send(Bytes::from_static(b"ping"))
-        .unwrap();
+    send(
+        &mut client_session.datagram_sender().clone(),
+        Bytes::from_static(b"ping"),
+    )
+    .unwrap();
     let received = complete(
         &[&client, &server],
-        server_session.datagram_receiver().receive(),
+        receive(&mut server_session.datagram_receiver().clone()),
     )
     .unwrap()
     .unwrap();
     assert_eq!(bytes(received), b"ping");
-    server_session
-        .datagram_sender()
-        .clone()
-        .send(Bytes::from_static(b"pong"))
-        .unwrap();
+    send(
+        &mut server_session.datagram_sender().clone(),
+        Bytes::from_static(b"pong"),
+    )
+    .unwrap();
     let received = complete(
         &[&client, &server],
-        client_session.datagram_receiver().receive(),
+        receive(&mut client_session.datagram_receiver().clone()),
     )
     .unwrap()
     .unwrap();
@@ -128,10 +131,11 @@ fn a_final_response_other_than_2xx_rejects_the_session_and_drops_its_datagrams()
     let mut client_session = Session::declare(streams.client).unwrap();
     // A datagram the client sends before the response waits for the
     // server's session.
-    client_session
-        .datagram_sender()
-        .send(Bytes::from_static(b"early"))
-        .unwrap();
+    send(
+        &mut client_session.datagram_sender().clone(),
+        Bytes::from_static(b"early"),
+    )
+    .unwrap();
     settle(&client, &server);
 
     write_response(&[&client, &server], &mut server_session, response(404));
@@ -139,24 +143,26 @@ fn a_final_response_other_than_2xx_rejects_the_session_and_drops_its_datagrams()
     assert!(
         complete(
             &[&client, &server],
-            server_session.datagram_receiver().receive()
+            receive(&mut server_session.datagram_receiver().clone())
         )
         .unwrap()
         .is_none()
     );
     assert_eq!(
-        server_session
-            .datagram_sender()
-            .send(Bytes::from_static(b"x")),
+        send(
+            &mut server_session.datagram_sender().clone(),
+            Bytes::from_static(b"x")
+        ),
         Err(SendHttpDatagramError::SendSideClosed)
     );
 
     assert_eq!(read_response(&client, &server, &mut client_session), 404);
     assert_eq!(client_session.state(), SessionState::Rejected);
     assert_eq!(
-        client_session
-            .datagram_sender()
-            .send(Bytes::from_static(b"x")),
+        send(
+            &mut client_session.datagram_sender().clone(),
+            Bytes::from_static(b"x")
+        ),
         Err(SendHttpDatagramError::SendSideClosed)
     );
 
@@ -180,7 +186,7 @@ fn a_server_resets_a_second_session_with_h3_request_rejected() {
     ));
     let read = complete(
         &[&client, &server],
-        second.client.receive.next_frame::<RequestStreamFrame<_>>(),
+        second.client.receive.next_frame::<Headers>(),
     );
     assert_eq!(reset_code(read), ErrorCode::H3_REQUEST_REJECTED);
 }
@@ -190,14 +196,14 @@ fn a_client_declares_one_session_at_a_time() {
     let (client, server) = default_pair();
     let first = request_streams(&client, &server, connect("/first"));
     let first_session = Session::declare(first.client).unwrap();
-    let second = request_streams(&client, &server, connect("/second"));
-    let stream = second.client.send.id();
-    let Err(DeclareSessionError::AnotherSession { request }) = Session::declare(second.client)
+    let mut second = request_streams(&client, &server, connect("/second"));
+    let stream = second.client.send.http().id();
+    let Err(DeclareSessionError::AnotherSession { mut request }) = Session::declare(second.client)
     else {
         panic!("expected another session");
     };
     // The two ends are given back as they were.
-    assert_eq!(request.send.id(), stream);
+    assert_eq!(request.send.http().id(), stream);
     // Once the first session is dropped, the second is declared.
     drop(first_session);
     let session = Session::declare(request).unwrap();
@@ -214,14 +220,14 @@ fn client_finds_missing(
 ) -> ServerRequirement {
     let (client, server) = pair(client, server);
     prepare(&client);
-    let streams = request_streams(&client, &server, connect("/session"));
-    let stream = streams.client.send.id();
+    let mut streams = request_streams(&client, &server, connect("/session"));
+    let stream = streams.client.send.http().id();
     match Session::declare(streams.client) {
         Err(DeclareSessionError::ServerRequirementNotMet {
             requirement,
-            request,
+            mut request,
         }) => {
-            assert_eq!(request.send.id(), stream);
+            assert_eq!(request.send.http().id(), stream);
             requirement
         }
         other => panic!("expected a missing requirement, got {:?}", other.err()),
@@ -286,7 +292,7 @@ fn server_finds_missing(client: Locals, prepare: impl FnOnce(&End<Wt>)) -> Clien
     };
     let read = complete(
         &[&client, &server],
-        streams.client.receive.next_frame::<RequestStreamFrame<_>>(),
+        streams.client.receive.next_frame::<Headers>(),
     );
     assert_eq!(reset_code(read), ErrorCode::H3_MESSAGE_ERROR);
     requirement
@@ -399,11 +405,12 @@ fn a_server_that_did_not_send_its_own_settings_declares_no_session() {
         assert_eq!(requirement, missing);
         // The request goes on, and the application can answer it.
         let ends = [&client, &server];
-        complete(&ends, request.send.write_headers(response(501))).unwrap();
-        let read = complete(
+        complete(
             &ends,
-            streams.client.receive.next_frame::<RequestStreamFrame<_>>(),
-        );
+            HeadersFrame(response(501)).encode_into(&mut request.send),
+        )
+        .unwrap();
+        let read = complete(&ends, streams.client.receive.next_frame::<Headers>());
         assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
         assert!(streams.client.send.finish().is_ok());
     }
@@ -434,11 +441,7 @@ fn a_server_declares_a_session_only_once_the_client_settings_arrived() {
     let raw = peer.open_bidirectional();
     raw.send.write(&wire_connect());
     let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
-    let head = complete(
-        &[&server],
-        request.receive.next_frame::<RequestStreamFrame<_>>(),
-    )
-    .unwrap();
+    let head = complete(&[&server], request.receive.next_frame::<Headers>()).unwrap();
     assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
 
     let Err(DeclareSessionError::SettingsPending { request }) = Session::declare(request) else {
@@ -494,12 +497,12 @@ fn a_request_of_another_scheme_than_https_is_not_a_session() {
         (streams.server, streams.client) = (refused, request);
         complete(
             &[&client, &server],
-            streams.server.send.write_headers(response(400)),
+            HeadersFrame(response(400)).encode_into(&mut streams.server.send),
         )
         .unwrap();
         let head = complete(
             &[&client, &server],
-            streams.client.receive.next_frame::<RequestStreamFrame<_>>(),
+            streams.client.receive.next_frame::<Headers>(),
         )
         .unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
@@ -522,12 +525,13 @@ fn a_request_with_a_host_field_instead_of_the_authority_is_not_a_session() {
     // Both ends come back as they were: the server can still answer.
     (streams.server, streams.client) = (refused, request);
     let ends = [&client, &server];
-    complete(&ends, streams.server.send.write_headers(response(400))).unwrap();
+    complete(
+        &ends,
+        HeadersFrame(response(400)).encode_into(&mut streams.server.send),
+    )
+    .unwrap();
     assert!(matches!(
-        complete(
-            &ends,
-            streams.client.receive.next_frame::<RequestStreamFrame<_>>()
-        ),
+        complete(&ends, streams.client.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
 }
@@ -560,18 +564,20 @@ fn cancelling_the_connect_head_does_not_allow_a_client_to_declare() {
         let mut request = complete(&[&client], client.handle.open_request()).unwrap();
         let peer = server.layer.accept_bidirectional().unwrap();
         {
-            let write = std::pin::pin!(request.send.write_headers(connect("/session")));
+            let write =
+                std::pin::pin!(HeadersFrame(connect("/session")).encode_into(&mut request.send));
             assert!(common::poll(write).is_pending());
         }
         assert_eq!(peer.receive.read_available().len(), accepted);
 
-        let id = request.send.id();
-        let Err(DeclareSessionError::NotExtendedConnect { request }) = Session::declare(request)
+        let id = request.send.http().id();
+        let Err(DeclareSessionError::NotExtendedConnect { mut request }) =
+            Session::declare(request)
         else {
             panic!("an incomplete CONNECT cannot start a session");
         };
-        assert_eq!(request.send.id(), id);
-        assert_eq!(request.receive.id(), id);
+        assert_eq!(request.send.http().id(), id);
+        assert_eq!(request.receive.http().id(), id);
         assert_eq!(peer.receive.reset_code(), None);
         assert_eq!(peer.send.stopped(), None);
     }
@@ -583,7 +589,7 @@ fn a_session_is_declared_before_the_final_response() {
     let mut streams = request_streams(&client, &server, connect("/session"));
     complete(
         &[&client, &server],
-        streams.server.send.write_headers(response(200)),
+        HeadersFrame(response(200)).encode_into(&mut streams.server.send),
     )
     .unwrap();
     // The server keeps the two ends it is given back, so that the client
@@ -596,7 +602,7 @@ fn a_session_is_declared_before_the_final_response() {
     };
     let read = complete(
         &[&client, &server],
-        streams.client.receive.next_frame::<RequestStreamFrame<_>>(),
+        streams.client.receive.next_frame::<Headers>(),
     )
     .unwrap();
     assert!(matches!(read, Some(RequestStreamFrame::Headers(_))));
@@ -609,33 +615,36 @@ fn a_session_is_declared_before_the_final_response() {
 #[test]
 fn a_failed_final_response_write_already_rules_out_a_declaration() {
     use hatate_connection::{WriteRequestStreamError, test_support::MemoryWriteError};
-    use hatate_connection_datagram::DatagramReceiveExt as _;
 
     for already_receiving in [false, true] {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server, connect("/session"));
-        let id = streams.server.send.id();
-        let _receiver =
-            already_receiving.then(|| streams.server.receive.datagram_receiver().unwrap());
+        let id = streams.server.send.http().id();
+        let mut _receiver = None;
+        if already_receiving {
+            let (receiver, reader) = share_receiver(streams.server.receive);
+            streams.server.receive = reader;
+            _receiver = Some(receiver);
+        }
         // The writer takes the final status before it tries to write the
         // HEADERS frame. STOP_SENDING makes that write fail.
         let code = ErrorCode::H3_REQUEST_CANCELLED;
         streams.client.receive.stop_sending(code);
         let result = complete(
             &[&client, &server],
-            streams.server.send.write_headers(response(200)),
+            HeadersFrame(response(200)).encode_into(&mut streams.server.send),
         );
         let Err(WriteRequestStreamError::Stream { source }) = result else {
             panic!("expected the peer to stop the response");
         };
         assert_eq!(source.source, MemoryWriteError::Stopped { code });
-        let Err(DeclareSessionError::FinalResponseReached { request }) =
+        let Err(DeclareSessionError::FinalResponseReached { mut request }) =
             Session::declare(streams.server)
         else {
             panic!("the server already took the final response");
         };
-        assert_eq!(request.send.id(), id);
-        assert_eq!(request.receive.id(), id);
+        assert_eq!(request.send.http().id(), id);
+        assert_eq!(request.receive.http().id(), id);
     }
 }
 
@@ -645,12 +654,12 @@ fn an_informational_response_still_allows_both_roles_to_declare() {
     let mut streams = request_streams(&client, &server, connect("/session"));
     complete(
         &[&client, &server],
-        streams.server.send.write_headers(response(103)),
+        HeadersFrame(response(103)).encode_into(&mut streams.server.send),
     )
     .unwrap();
     let read = complete(
         &[&client, &server],
-        streams.client.receive.next_frame::<RequestStreamFrame<_>>(),
+        streams.client.receive.next_frame::<Headers>(),
     )
     .unwrap();
     assert!(matches!(read, Some(RequestStreamFrame::Headers(_))));

@@ -11,19 +11,20 @@ use std::thread_local;
 use hatate_wire::Role;
 use iku_semantics::{field::FieldSection, method::Method, status::StatusCode};
 use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_codec::EncodeInto as _;
 use nitori_driver::id::Numbered;
 
 use super::bare_part::{bare_part, bare_part_entry as Noting};
 use crate::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, Headers, Http, LayerChoices,
-    PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame, SharedConnectionDriver,
+    ConnectionComposition, ConnectionDriver, ConnectionHandle, Headers, HeadersFrame, Http,
+    LayerChoices, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame, SharedConnectionDriver,
     protocol::{
         ContentField, RequestAbortHandle, SettledRequestHead, StreamSide, TrackRequestStreams,
         stream_ends::PartStreamEnds,
     },
     quic::StreamId,
-    request_reader::tests::{get, marked, response},
     request_record::{MethodClass, RequestRecord},
+    request_stream::tests::received::{get, marked, response},
     test_support::{MemoryLayer, memory_layers},
 };
 
@@ -155,13 +156,17 @@ fn a_reader_notes_the_final_response_before_the_parts_are_told() {
         }),
         fields: FieldSection::new(),
     };
-    run(&mut driver, stream.send.write_headers(head)).unwrap();
+    run(
+        &mut driver,
+        HeadersFrame(head).encode_into(&mut stream.send),
+    )
+    .unwrap();
     assert_eq!(NOTES.take(), [HEAD_SETTLED]);
 
     let raw = peer.accept_bidirectional().unwrap();
     for (status, reached) in [("103", false), ("200", true)] {
         raw.send.write(&response(status, &[]));
-        let read = stream.receive.next_frame::<RequestStreamFrame<_>>();
+        let read = stream.receive.next_frame::<Headers>();
         assert!(matches!(
             run(&mut driver, read),
             Ok(Some(RequestStreamFrame::Headers(_)))
@@ -179,7 +184,7 @@ fn a_writer_notes_the_final_response_before_the_parts_are_told() {
     raw.send.write(&get());
     let mut stream = run(&mut driver, handle.accept_request()).unwrap();
     assert_eq!(record().method(), None);
-    let read = stream.receive.next_frame::<RequestStreamFrame<_>>();
+    let read = stream.receive.next_frame::<Headers>();
     assert!(matches!(
         run(&mut driver, read),
         Ok(Some(RequestStreamFrame::Headers(_)))
@@ -191,7 +196,11 @@ fn a_writer_notes_the_final_response_before_the_parts_are_told() {
             pseudo: PseudoHeaders::Response(marked(StatusCode::new(status).unwrap())),
             fields: FieldSection::new(),
         };
-        run(&mut driver, stream.send.write_headers(head)).unwrap();
+        run(
+            &mut driver,
+            HeadersFrame(head).encode_into(&mut stream.send),
+        )
+        .unwrap();
         assert_eq!(record().final_response_reached(), reached);
     }
     assert_eq!(NOTES.take(), [responded(StreamSide::Send)]);

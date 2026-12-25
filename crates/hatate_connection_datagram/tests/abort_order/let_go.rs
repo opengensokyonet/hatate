@@ -4,6 +4,7 @@
 use std::{cell::Cell, pin::Pin, sync::Arc, task::Wake};
 
 use hatate_connection::Server;
+use nitori_io::prelude::*;
 
 use super::{
     waiting::{assert_both_aborted, ok, requesting, responding, silent},
@@ -69,7 +70,7 @@ fn an_abort_wakes_and_lets_go_of_a_read_outside_the_connection() {
         let (mut case, mut stream, peer) = requesting(OK);
         read_head(&mut case, &mut stream);
         leave(runs, async move {
-            let read = stream.receive.next_frame::<RequestStreamFrame<_>>().await;
+            let read = stream.receive.next_frame::<Headers>().await;
             assert!(read.is_err());
         });
         case.receive_datagram();
@@ -81,7 +82,11 @@ fn an_abort_wakes_and_lets_go_of_a_read_outside_the_connection() {
 /// A server that wrote the head of a response, whose payload never comes.
 fn answering() -> (Case, Stream<Server>, MemoryBidirectionalStream) {
     let (mut case, mut stream, peer) = responding(64);
-    complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+    complete(
+        &mut case.driver,
+        HeadersFrame(ok()).encode_into(&mut stream.send),
+    )
+    .unwrap();
     (case, stream, peer)
 }
 
@@ -91,7 +96,12 @@ fn an_abort_wakes_and_lets_go_of_a_write_outside_the_connection() {
         let (mut case, mut stream, peer) = answering();
         // The connection has the only waker, as the payload keeps none.
         leave(runs, async move {
-            assert!(stream.send.write_data(silent(None)).await.is_err());
+            assert!(
+                Data(silent(None))
+                    .encode_into(&mut stream.send)
+                    .await
+                    .is_err()
+            );
         });
         case.receive_datagram();
         assert!(GONE.get());
@@ -103,7 +113,7 @@ fn an_abort_wakes_and_lets_go_of_a_write_outside_the_connection() {
 fn a_dropped_driver_lets_go_of_a_write_outside_the_connection() {
     let (case, mut stream, _peer) = answering();
     leave(false, async move {
-        let _ = stream.send.write_data(silent(None)).await;
+        let _ = Data(silent(None)).encode_into(&mut stream.send).await;
     });
     drop(case.driver);
     assert!(GONE.get());
@@ -113,11 +123,10 @@ fn a_dropped_driver_lets_go_of_a_write_outside_the_connection() {
 fn a_datagram_wakes_its_receiver_outside_the_connection() {
     let mut case = Case::new(Role::Client);
     let shared = case.shared.clone();
-    let (stream, _peer) = case.open(shared);
-    let receiver = stream.receive.datagram_receiver().unwrap();
-    receiver.declare(DatagramDeclaration::Use).unwrap();
+    let (stream, _peer) = case.open_undecided(shared);
+    let mut receive = stream.receive.into_end();
     leave(true, async move {
-        assert!(receiver.receive().await.unwrap().is_some());
+        assert!(receive.receive_item_unpin().await.unwrap().is_some());
     });
     case.receive_datagram();
     assert!(GONE.get());
@@ -190,7 +199,7 @@ fn a_write_that_is_given_up_lets_go_of_its_waker_outside_the_connection() {
     let (case, mut stream, _peer) = answering();
     let shared = case.shared.clone();
     BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
-    let mut write = Box::pin(stream.send.write_data(silent(None)));
+    let mut write = Box::pin(Data(silent(None)).encode_into(&mut stream.send));
     wait(write.as_mut());
     assert_eq!(DROPPED.get(), 0);
     drop(write);
@@ -203,7 +212,7 @@ fn a_write_that_is_given_up_lets_go_of_its_waker_outside_the_connection() {
 fn an_abort_resets_the_stream_before_it_wakes_a_write() {
     let (mut case, mut stream, peer) = answering();
     BORROW.set(Some(Rc::new(move || assert_both_aborted(&peer))));
-    let mut write = pin!(stream.send.write_data(silent(None)));
+    let mut write = pin!(Data(silent(None)).encode_into(&mut stream.send));
     wait(write.as_mut());
     case.receive_datagram();
     assert_eq!(WOKEN.get(), 1);

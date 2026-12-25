@@ -2,8 +2,10 @@ use super::{
     EstablishedPair, Local, Session, SessionEnd, SessionEvent, Signal, capsule, complete, connect,
     default_pair, poll, request_streams, response,
 };
+use hatate_connection::Data;
 use hatate_connection_web_transport::FinishCapsule as _;
 use nitori_call::DirectAccess;
+use nitori_codec::EncodeInto as _;
 use nitori_io::prelude::*;
 use std::{num::NonZeroUsize, pin::pin, sync::Arc, task::Poll};
 
@@ -39,7 +41,11 @@ fn a_wait_for_the_next_frame_ends_with_its_capsule() {
     let mut driver = pin!(running.driver);
     let first = capsule(5, b"abc");
     let (first, rest) = first.split_at(first.len() - 2);
-    complete(&ends, streams.client.send.write_data(DirectAccess(first))).unwrap();
+    complete(
+        &ends,
+        Data(DirectAccess(first)).encode_into(&mut streams.client.send),
+    )
+    .unwrap();
     assert!(poll(driver.as_mut()).is_pending());
     let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(mut value))) =
         poll(pin!(running.reader.next_event()))
@@ -53,7 +59,7 @@ fn a_wait_for_the_next_frame_ends_with_its_capsule() {
     let rest = [rest, &capsule(6, b"")].concat();
     complete(
         &ends,
-        streams.client.send.write_data(DirectAccess(&rest[..])),
+        Data(DirectAccess(&rest[..])).encode_into(&mut streams.client.send),
     )
     .unwrap();
     assert!(poll(driver.as_mut()).is_pending());

@@ -1,11 +1,11 @@
 //! Field origins still cover the whole section after a local builder failure.
 use super::{
-    Authority, BuildHeaders, Data, DecodedField, DecoderOrigins, Insertion, Marks, PseudoHeaders,
-    Range, Rc, ReceiveFrame, ReceivedFieldLine, RefCell, RequestStreamFrame, WithIndexing,
+    Authority, BuildHeaders, DecodedField, DecoderOrigins, Headers, Insertion, Marks,
+    PseudoHeaders, Range, Rc, ReceivedFieldLine, RefCell, RequestStreamFrame, WithIndexing,
     with_dynamic_request,
 };
 
-use nitori_io::ReadChunkHostExt as _;
+use nitori_io::ReadChunkExt as _;
 use std::num::NonZeroUsize;
 
 #[derive(Debug, PartialEq)]
@@ -61,18 +61,6 @@ impl BuildHeaders for Reject {
     }
 }
 
-impl<P> ReceiveFrame<P> for Log {
-    type Builder = Reject;
-
-    fn headers(result: Result<(), Log>) -> Self {
-        result.expect_err("expected the local push error")
-    }
-
-    fn data(_: Data<P>) -> Self {
-        panic!("expected HEADERS")
-    }
-}
-
 #[test]
 fn origins_continue_after_push_rejects_the_first_ordinary_field() {
     use Event::{Convert, Field, Push};
@@ -80,7 +68,12 @@ fn origins_continue_after_push_rejects_the_first_ordinary_field() {
     with_dynamic_request::<Log>(3, false, async |mut reader, peer| {
         peer.send.write(&[0, 1, b'x']);
         peer.send.end();
-        let log = reader.next_frame::<Log>().await.unwrap().unwrap();
+        let Some(RequestStreamFrame::Headers(received)) =
+            reader.next_frame::<Reject>().await.unwrap()
+        else {
+            panic!("expected HEADERS")
+        };
+        let log = received.headers.expect_err("expected the local push error");
         assert_eq!(
             *log.0.borrow(),
             [
@@ -95,26 +88,20 @@ fn origins_continue_after_push_rejects_the_first_ordinary_field() {
                 Field(20..21),
             ]
         );
-        let Some(RequestStreamFrame::Data(Data(mut payload))) =
-            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+        let Some(RequestStreamFrame::Data(mut payload)) =
+            reader.next_frame::<Headers>().await.unwrap()
         else {
             panic!("expected DATA after the locally rejected head")
         };
         assert_eq!(payload.header().r#type.metadata.0, [0]);
         assert_eq!(payload.header().length.metadata.0, [1]);
         let part = payload
-            .read_chunk_unpin(NonZeroUsize::MIN)
+            .read_chunk(NonZeroUsize::MIN)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(&part.chunk[..], b"x");
         assert_eq!(part.metadata.0, b"x");
-        assert!(
-            reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
     });
 }

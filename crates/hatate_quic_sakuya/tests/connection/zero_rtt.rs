@@ -5,12 +5,14 @@ use std::{pin::pin, time::Duration};
 
 use bytes::Bytes;
 use hatate_connection::{
+    HeadersFrame, RequestStreamFrame,
     error::ConnectionEnd,
     quic::{BidirectionalStream, DatagramLayer as _, LayerEnd, QuicLayer as _},
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_wire_datagram::H3Datagram;
 use kasen_handshake::client::checks::encrypted_extensions::EarlyDataOutcome;
+use nitori_codec::EncodeInto as _;
 use sakuya_connection::prelude::*;
 use sakuya_var_int::VarInt;
 
@@ -30,14 +32,14 @@ async fn answer(http: &Http3Handle<Http3Server>) {
         mut receive,
         mut send,
     } = http.accept_request().await.unwrap();
-    let head = receive.next_frame::<RequestStreamFrame<_>>().await.unwrap();
+    let head = receive.next_frame::<Headers>().await.unwrap();
     let Some(RequestStreamFrame::Headers(head)) = head else {
         panic!("a request starts with its headers");
     };
-    assert_eq!(head, get());
-    let end = receive.next_frame::<RequestStreamFrame<_>>().await.unwrap();
+    assert_eq!(head.headers.unwrap(), get());
+    let end = receive.next_frame::<Headers>().await.unwrap();
     assert!(end.is_none());
-    send.write_headers(ok()).await.unwrap();
+    HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
     send.finish().unwrap();
 }
 
@@ -47,11 +49,11 @@ async fn ask(http: &Http3Handle<Http3Client>) {
         mut receive,
         mut send,
     } = http.open_request().await.unwrap();
-    send.write_headers(get()).await.unwrap();
+    HeadersFrame(get()).encode_into(&mut send).await.unwrap();
     send.finish().unwrap();
-    let head = receive.next_frame::<RequestStreamFrame<_>>().await.unwrap();
+    let head = receive.next_frame::<Headers>().await.unwrap();
     assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
-    let end = receive.next_frame::<RequestStreamFrame<_>>().await.unwrap();
+    let end = receive.next_frame::<Headers>().await.unwrap();
     assert!(end.is_none());
 }
 
@@ -86,14 +88,11 @@ async fn rejected(sessions: &Sessions, service: Service) -> Started {
         mut receive,
         mut send,
     } = http.open_request().await.unwrap();
-    send.write_headers(get()).await.unwrap();
+    HeadersFrame(get()).encode_into(&mut send).await.unwrap();
     send.finish().unwrap();
     assert_eq!(http.end(), None);
 
-    receive
-        .next_frame::<RequestStreamFrame<_>>()
-        .await
-        .unwrap_err();
+    receive.next_frame::<Headers>().await.unwrap_err();
     assert_eq!(layer.ended().await, LayerEnd::ZeroRttRejected);
     let end = http.peer_settings(|_| ()).await.unwrap_err().end;
     assert_eq!(

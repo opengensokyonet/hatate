@@ -15,8 +15,13 @@ use std::{
 use bytes::{Buf as _, Bytes, BytesMut};
 use futures_util::future::{join3, try_join, try_join_all};
 use hatate_connection::quic::BidirectionalStream;
-use hatate_connection_web_transport::{Receive, Send, SharedSession, StreamsEndedError};
-use nitori_io::{ReadChunkHostExt as _, calls::WriteAllHostExt as _};
+use hatate_connection_web_transport::{
+    Receive, Send, SharedSession, StreamsEndedError, WtDatagramSender,
+};
+use nitori_io::{
+    ReadChunkHostExt as _, ReceiveItemHostExt as _,
+    calls::{SendHostExt as _, WriteAllHostExt as _},
+};
 use snafu::{OptionExt as _, ResultExt as _, Snafu, ensure};
 use tokio::task::{JoinError, JoinSet};
 
@@ -223,26 +228,28 @@ async fn fetch_datagrams<S: Connection>(
     wanted: &Wanted,
     directory: &Path,
 ) -> Result<(), TransferError> {
-    let ask = || {
+    let mut arrived = session.datagram_receiver().clone();
+    let mut sender = session.datagram_sender().clone();
+    let mut ask = || {
         let files = wanted.missing();
         for name in &files {
-            send_datagram(session, get(name))?;
+            send_datagram(&mut sender, get(name))?;
         }
         Ok(files.len())
     };
     let mut again = 0;
     ask()?;
     while !wanted.is_empty() {
-        let received = session.datagram_receiver().receive();
+        let received = arrived.receive_item_unpin();
         let Ok(datagram) = tokio::time::timeout(ASK_AGAIN, received).await else {
             again += ask()?;
             continue;
         };
-        let mut datagram = datagram
+        let datagram = datagram
             .map_err(AnyError::from)
             .context(ReceiveDatagramSnafu)?
-            .context(NoMoreDatagramsSnafu)?;
-        let datagram = datagram.copy_to_bytes(datagram.remaining());
+            .context(NoMoreDatagramsSnafu)?
+            .value;
         let Some(push) = split_push(&datagram) else {
             return NoPushSnafu {
                 got: excerpt(&datagram),
@@ -323,15 +330,16 @@ pub(super) async fn serve<S: Connection>(session: SharedSession<S>, directory: R
         }
     };
     let datagrams = async {
-        while let Ok(Some(mut datagram)) = session.datagram_receiver().receive().await {
-            let request = datagram.copy_to_bytes(datagram.remaining());
-            let answer = || {
-                let name = parse_get(&request)?;
+        let mut arrived = session.datagram_receiver().clone();
+        let mut sender = session.datagram_sender().clone();
+        while let Ok(Some(request)) = arrived.receive_item_unpin().await {
+            let mut answer = || {
+                let name = parse_get(&request.value)?;
                 let file = fs::read(name.below(&directory))
                     .context(ReadFileSnafu { name: name.clone() })?;
                 let mut answer = BytesMut::from(push(&name));
                 answer.extend_from_slice(&file);
-                send_datagram(&session, answer.freeze())
+                send_datagram(&mut sender, answer.freeze())
             };
             tell(Ok(answer()));
         }
@@ -459,12 +467,11 @@ async fn send_whole<S: Connection>(mut send: Send<S>, message: Bytes) -> Result<
 }
 
 fn send_datagram<S: Connection>(
-    session: &SharedSession<S>,
+    sender: &mut WtDatagramSender<S>,
     message: Bytes,
 ) -> Result<(), TransferError> {
-    session
-        .datagram_sender()
-        .send(message)
+    sender
+        .sync_send_unpin(message, ())
         .map_err(AnyError::from)
         .context(SendDatagramSnafu)
 }

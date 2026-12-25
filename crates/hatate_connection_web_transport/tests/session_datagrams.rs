@@ -12,13 +12,14 @@ use std::{
 
 use bytes::Bytes;
 use common::{
-    End, Wt, WtSession, bytes, connect, default_pair, poll, read_response, request_streams,
-    response, settle, write_response,
+    End, Wt, WtSession, bytes, connect, default_pair, poll, read_response, receive,
+    request_streams, response, send, settle, write_response,
 };
-use hatate_connection::quic::DatagramLayer as _;
-use hatate_connection_datagram::{DatagramDecision, DatagramDeclaration, SendHttpDatagramError};
+use hatate_connection::{Data, quic::DatagramLayer as _};
+use hatate_connection_datagram::{SendHttpDatagramError, StopReceivingDatagrams as _};
 use hatate_connection_web_transport::{Session, SessionState};
 use hatate_wire::error_code::ErrorCode;
+use nitori_codec::EncodeInto as _;
 
 #[derive(Default)]
 struct Signal(AtomicBool);
@@ -56,12 +57,12 @@ impl Declared {
             (local.datagram_sender(), b"client"),
             (remote.datagram_sender(), b"server"),
         ] {
-            sender.clone().send(Bytes::from_static(payload)).unwrap();
+            send(&mut sender.clone(), Bytes::from_static(payload)).unwrap();
         }
         settle(&client, &server);
         // Cancel receives on the original handles after the datagrams arrived.
         for receiver in [local.datagram_receiver(), remote.datagram_receiver()] {
-            assert!(poll(pin!(receiver.receive())).is_pending());
+            assert!(poll(pin!(receive(&mut receiver.clone()))).is_pending());
         }
         Self {
             client,
@@ -80,10 +81,10 @@ fn each_side_delivers_early_datagrams_once_and_only_after_its_own_success() {
         mut local,
         mut remote,
     } = Declared::with_early_datagrams();
-    let client_rx = local.datagram_receiver().clone();
-    let server_rx = remote.datagram_receiver().clone();
-    let mut at_client = pin!(client_rx.receive());
-    let mut at_server = pin!(server_rx.receive());
+    let mut client_rx = local.datagram_receiver().clone();
+    let mut server_rx = remote.datagram_receiver().clone();
+    let mut at_client = pin!(receive(&mut client_rx));
+    let mut at_server = pin!(receive(&mut server_rx));
     assert!(poll(at_client.as_mut()).is_pending());
     let server_signal = wait_for_transition(at_server.as_mut());
 
@@ -93,7 +94,7 @@ fn each_side_delivers_early_datagrams_once_and_only_after_its_own_success() {
         panic!("server should have the client's early datagram")
     };
     assert_eq!(bytes(first), b"client");
-    assert!(poll(pin!(remote.datagram_receiver().receive())).is_pending());
+    assert!(poll(pin!(receive(&mut remote.datagram_receiver().clone()))).is_pending());
 
     // Sending the response did not establish the client's session.
     assert_eq!(local.state(), SessionState::Declared);
@@ -104,7 +105,7 @@ fn each_side_delivers_early_datagrams_once_and_only_after_its_own_success() {
         panic!("client should have the server's early datagram")
     };
     assert_eq!(bytes(second), b"server");
-    assert!(poll(pin!(local.datagram_receiver().receive())).is_pending());
+    assert!(poll(pin!(receive(&mut local.datagram_receiver().clone()))).is_pending());
 }
 
 #[test]
@@ -115,10 +116,10 @@ fn rejection_wakes_both_receivers_without_delivering_the_queue() {
         mut local,
         mut remote,
     } = Declared::with_early_datagrams();
-    let client_rx = local.datagram_receiver().clone();
-    let server_rx = remote.datagram_receiver().clone();
-    let mut at_client = pin!(client_rx.receive());
-    let mut at_server = pin!(server_rx.receive());
+    let mut client_rx = local.datagram_receiver().clone();
+    let mut server_rx = remote.datagram_receiver().clone();
+    let mut at_client = pin!(receive(&mut client_rx));
+    let mut at_server = pin!(receive(&mut server_rx));
     assert!(poll(at_client.as_mut()).is_pending());
     let server_signal = wait_for_transition(at_server.as_mut());
 
@@ -131,7 +132,7 @@ fn rejection_wakes_both_receivers_without_delivering_the_queue() {
     assert!(matches!(poll(at_client.as_mut()), Poll::Ready(Ok(None))));
     for receiver in [local.datagram_receiver(), remote.datagram_receiver()] {
         assert!(matches!(
-            poll(pin!(receiver.receive())),
+            poll(pin!(receive(&mut receiver.clone()))),
             Poll::Ready(Ok(None))
         ));
     }
@@ -143,19 +144,19 @@ fn ending_before_establishment_wakes_waiters_and_discards_early_datagrams() {
         mut session: Pin<&mut WtSession<R>>,
         end: impl FnOnce(Pin<&mut WtSession<R>>),
     ) {
-        let sender = session.datagram_sender().clone();
-        let receiver = session.datagram_receiver().clone();
-        let mut waiting = pin!(receiver.receive());
+        let mut sender = session.datagram_sender().clone();
+        let mut receiver = session.datagram_receiver().clone();
+        let mut waiting = pin!(receive(&mut receiver));
         let signal = wait_for_transition(waiting.as_mut());
         end(session.as_mut());
         assert!(signal.0.load(Ordering::Relaxed));
         assert!(matches!(poll(waiting.as_mut()), Poll::Ready(Ok(None))));
         assert!(matches!(
-            poll(pin!(session.datagram_receiver().receive())),
+            poll(pin!(receive(&mut session.datagram_receiver().clone()))),
             Poll::Ready(Ok(None))
         ));
         assert_eq!(
-            sender.send(Bytes::new()),
+            send(&mut sender, Bytes::new()),
             Err(SendHttpDatagramError::SendSideClosed)
         );
     }
@@ -169,24 +170,24 @@ fn ending_before_establishment_wakes_waiters_and_discards_early_datagrams() {
 
 #[test]
 fn a_datagram_queued_before_declaration_waits_too() {
-    use hatate_connection_datagram::DatagramSendExt as _;
-
     let (client, server) = default_pair();
     let request = request_streams(&client, &server, connect("/before"));
-    let initial = request.client.send.datagram_sender().unwrap();
-    initial.declare(DatagramDeclaration::Use).unwrap();
-    initial.send(Bytes::from_static(b"first")).unwrap();
+    client
+        .layer
+        .send_datagram(Bytes::from_static(b"\x00first"))
+        .unwrap();
     settle(&client, &server);
-    drop(initial);
     let local = Session::declare(request.client).unwrap();
     let mut remote = Session::declare(request.server).unwrap();
-    let receiver = remote.datagram_receiver().clone();
-    let mut incoming = pin!(receiver.receive());
+    let mut receiver = remote.datagram_receiver().clone();
+    let mut other = receiver.clone();
+    let mut incoming = pin!(receive(&mut other));
     assert!(poll(incoming.as_mut()).is_pending());
-    local
-        .datagram_sender()
-        .send(Bytes::from_static(b"second"))
-        .unwrap();
+    send(
+        &mut local.datagram_sender().clone(),
+        Bytes::from_static(b"second"),
+    )
+    .unwrap();
     settle(&client, &server);
     let signal = wait_for_transition(incoming.as_mut());
     write_response(&[&client, &server], &mut remote, response(200));
@@ -195,7 +196,7 @@ fn a_datagram_queued_before_declaration_waits_too() {
         panic!("expected the first queued datagram")
     };
     assert_eq!(bytes(first), b"first");
-    let Poll::Ready(Ok(Some(second))) = poll(pin!(receiver.receive())) else {
+    let Poll::Ready(Ok(Some(second))) = poll(pin!(receive(&mut receiver))) else {
         panic!("expected the second queued datagram")
     };
     assert_eq!(bytes(second), b"second");
@@ -228,14 +229,15 @@ fn an_established_session_drains_only_the_datagrams_queued_before_termination() 
         } = Declared::with_early_datagrams();
         write_response(&[&client, &server], &mut remote, response(200));
         assert_eq!(read_response(&client, &server, &mut local), 200);
-        local
-            .datagram_sender()
-            .send(Bytes::from_static(b"second"))
-            .unwrap();
+        send(
+            &mut local.datagram_sender().clone(),
+            Bytes::from_static(b"second"),
+        )
+        .unwrap();
         settle(&client, &server);
-        let receiver = remote.datagram_receiver().clone();
-        let other = receiver.clone();
-        let sender = remote.datagram_sender().clone();
+        let mut receiver = remote.datagram_receiver().clone();
+        let mut other = receiver.clone();
+        let mut sender = remote.datagram_sender().clone();
         match mode {
             EndSession::Finish => pin!(remote).finish().unwrap(),
             EndSession::Abort => pin!(remote).abort(ErrorCode::H3_REQUEST_CANCELLED).unwrap(),
@@ -262,12 +264,12 @@ fn an_established_session_drains_only_the_datagrams_queued_before_termination() 
         }
         if matches!(mode, EndSession::Connection) {
             assert!(matches!(
-                sender.send(Bytes::new()),
+                send(&mut sender, Bytes::new()),
                 Err(SendHttpDatagramError::ConnectionEnded { .. })
             ));
         } else {
             assert_eq!(
-                sender.send(Bytes::new()),
+                send(&mut sender, Bytes::new()),
                 Err(SendHttpDatagramError::SendSideClosed)
             );
             // The peer may not have learned about termination yet.
@@ -277,25 +279,28 @@ fn an_established_session_drains_only_the_datagrams_queued_before_termination() 
                 .unwrap();
             settle(&client, &server);
         }
-        for (rx, expected) in [(&receiver, b"client"), (&other, b"second")] {
-            let Poll::Ready(Ok(Some(datagram))) = poll(pin!(rx.receive())) else {
+        for (rx, expected) in [(&mut receiver, b"client"), (&mut other, b"second")] {
+            let Poll::Ready(Ok(Some(datagram))) = poll(pin!(receive(rx))) else {
                 panic!("the established session lost a queued datagram")
             };
             assert_eq!(bytes(datagram), expected);
         }
         assert!(matches!(
-            poll(pin!(receiver.receive())),
+            poll(pin!(receive(&mut receiver))),
             Poll::Ready(Ok(None))
         ));
-        assert!(matches!(poll(pin!(other.receive())), Poll::Ready(Ok(None))));
+        assert!(matches!(
+            poll(pin!(receive(&mut other))),
+            Poll::Ready(Ok(None))
+        ));
     }
 }
 
 #[test]
 fn connection_end_cannot_establish_a_declared_session_or_expose_its_queue() {
     let pair = Declared::with_early_datagrams();
-    let receiver = pair.remote.datagram_receiver().clone();
-    let mut incoming = pin!(receiver.receive());
+    let mut receiver = pair.remote.datagram_receiver().clone();
+    let mut incoming = pin!(receive(&mut receiver));
     let signal = wait_for_transition(incoming.as_mut());
     pair.server.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
     settle(&pair.client, &pair.server);
@@ -308,54 +313,51 @@ fn connection_end_cannot_establish_a_declared_session_or_expose_its_queue() {
 #[test]
 fn dropping_a_declared_session_disposes_of_the_early_queue() {
     let pair = Declared::with_early_datagrams();
-    let receiver = pair.remote.datagram_receiver().clone();
-    let sender = pair.remote.datagram_sender().clone();
-    let mut incoming = pin!(receiver.receive());
+    let mut receiver = pair.remote.datagram_receiver().clone();
+    let mut sender = pair.remote.datagram_sender().clone();
+    let mut other = receiver.clone();
+    let mut incoming = pin!(receive(&mut other));
     let signal = wait_for_transition(incoming.as_mut());
     drop(pair.remote);
     assert!(signal.0.load(Ordering::Relaxed));
     assert!(matches!(poll(incoming.as_mut()), Poll::Ready(Ok(None))));
     assert!(matches!(
-        poll(pin!(receiver.receive())),
+        poll(pin!(receive(&mut receiver))),
         Poll::Ready(Ok(None))
     ));
     assert_eq!(
-        sender.send(Bytes::new()),
+        send(&mut sender, Bytes::new()),
         Err(SendHttpDatagramError::SendSideClosed)
     );
 }
 
 #[test]
 fn a_received_close_freezes_the_queue_before_fin_and_releases_the_session_slot() {
-    use common::{close_capsule, complete, establish, stays_pending};
-    use hatate_connection_datagram::DatagramSendExt as _;
+    use common::{close_capsule, complete, establish, share_sender, stays_pending};
     use hatate_connection_web_transport::SessionEvent;
 
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let mut request = request_streams(&client, &server, connect("/old"));
     // Keep the client's HTTP writer so the capsule and FIN can arrive separately.
-    let peer = request.client.send.datagram_sender().unwrap();
-    peer.declare(DatagramDeclaration::Use).unwrap();
+    let mut peer;
+    (peer, request.client.send) = share_sender(request.client.send);
     let mut session = Session::declare(request.server).unwrap();
-    let sender = session.datagram_sender().clone();
-    let receiver = session.datagram_receiver().clone();
+    let mut sender = session.datagram_sender().clone();
+    let mut receiver = session.datagram_receiver().clone();
 
-    peer.send(Bytes::from_static(b"early")).unwrap();
+    send(&mut peer, Bytes::from_static(b"early")).unwrap();
     settle(&client, &server);
     write_response(&ends, &mut session, response(200));
     assert_eq!(session.state(), SessionState::Established);
-    peer.send(Bytes::from_static(b"open")).unwrap();
+    send(&mut peer, Bytes::from_static(b"open")).unwrap();
     settle(&client, &server);
 
     let mut running = session.start::<common::Sync>().unwrap();
     let close = close_capsule(7, b"bye");
     complete(
         &ends,
-        request
-            .client
-            .send
-            .write_data(nitori_call::DirectAccess(&close[..])),
+        Data(nitori_call::DirectAccess(&close[..])).encode_into(&mut request.client.send),
     )
     .unwrap();
     {
@@ -365,18 +367,18 @@ fn a_received_close_freezes_the_queue_before_fin_and_releases_the_session_slot()
         ));
         stays_pending(&ends, event.as_mut());
         assert_eq!(
-            sender.send(Bytes::new()),
+            send(&mut sender, Bytes::new()),
             Err(SendHttpDatagramError::SendSideClosed)
         );
-        peer.send(Bytes::from_static(b"late")).unwrap();
+        send(&mut peer, Bytes::from_static(b"late")).unwrap();
         settle(&client, &server);
         for expected in [b"early".as_slice(), b"open"] {
-            let Poll::Ready(Ok(Some(payload))) = poll(pin!(receiver.receive())) else {
+            let Poll::Ready(Ok(Some(payload))) = poll(pin!(receive(&mut receiver))) else {
                 panic!("lost a datagram queued before the close")
             };
             assert_eq!(bytes(payload), expected);
         }
-        match poll(pin!(receiver.receive())) {
+        match poll(pin!(receive(&mut receiver))) {
             Poll::Ready(Ok(None)) => {}
             Poll::Ready(Err(error)) => panic!("session lost its declaration: {error}"),
             Poll::Ready(Ok(Some(payload))) => {
@@ -402,18 +404,19 @@ fn a_received_close_freezes_the_queue_before_fin_and_releases_the_session_slot()
     };
     assert_eq!(received.application_error_code(), 7);
     assert_eq!(received.application_error_message(), "bye");
-    next_client
-        .datagram_sender()
-        .send(Bytes::from_static(b"new"))
-        .unwrap();
-    let payload = complete(&ends, next_server.datagram_receiver().receive())
+    send(
+        &mut next_client.datagram_sender().clone(),
+        Bytes::from_static(b"new"),
+    )
+    .unwrap();
+    let payload = complete(&ends, receive(&mut next_server.datagram_receiver().clone()))
         .unwrap()
         .unwrap();
     assert_eq!(bytes(payload), b"new");
 }
 
 #[test]
-fn early_receivers_can_stop_and_discard_but_cannot_decide_the_handshake() {
+fn early_receivers_can_stop_and_discard_before_the_handshake_ends() {
     for status in [200, 403] {
         let Declared {
             client,
@@ -421,46 +424,18 @@ fn early_receivers_can_stop_and_discard_but_cannot_decide_the_handshake() {
             mut local,
             mut remote,
         } = Declared::with_early_datagrams();
-        let server_rx = remote.datagram_receiver().clone();
-        let client_rx = local.datagram_receiver().clone();
-        let mut at_server = pin!(server_rx.receive());
-        let mut at_client = pin!(client_rx.receive());
+        let mut server_rx = remote.datagram_receiver().clone();
+        let mut client_rx = local.datagram_receiver().clone();
+        let mut at_server = pin!(receive(&mut server_rx));
+        let mut at_client = pin!(receive(&mut client_rx));
         let client_signal = wait_for_transition(at_client.as_mut());
-        for receiver in [&server_rx, &client_rx] {
-            assert_eq!(
-                receiver.decide(DatagramDecision::Accept),
-                Err(hatate_connection_datagram::DatagramDecisionError::ProtocolControlled)
-            );
-            assert_eq!(
-                receiver.decide(DatagramDecision::Reject),
-                Err(hatate_connection_datagram::DatagramDecisionError::ProtocolControlled)
-            );
-            assert_eq!(
-                receiver.declare(DatagramDeclaration::Defer),
-                Err(hatate_connection_datagram::DatagramDecisionError::ProtocolControlled)
-            );
-            assert_eq!(
-                receiver.declare(DatagramDeclaration::WithoutSemantics),
-                Err(hatate_connection_datagram::DatagramDecisionError::ProtocolControlled)
-            );
-        }
-        for sender in [remote.datagram_sender(), local.datagram_sender()] {
-            assert_eq!(
-                sender.decide(DatagramDecision::Accept),
-                Err(hatate_connection_datagram::DatagramDecisionError::ProtocolControlled)
-            );
-            assert_eq!(
-                sender.decide(DatagramDecision::Reject),
-                Err(hatate_connection_datagram::DatagramDecisionError::ProtocolControlled)
-            );
-        }
         remote.datagram_receiver().stop_receiving().unwrap();
         assert!(poll(at_server.as_mut()).is_pending());
         local.datagram_receiver().drain().unwrap();
         assert!(client_signal.0.load(Ordering::Relaxed));
         assert_eq!(poll(at_client), Poll::Ready(Ok(None)));
         for sender in [remote.datagram_sender(), local.datagram_sender()] {
-            sender.send(Bytes::from_static(b"after")).unwrap();
+            send(&mut sender.clone(), Bytes::from_static(b"after")).unwrap();
         }
         settle(&client, &server);
         assert!(poll(at_server.as_mut()).is_pending());
@@ -476,7 +451,11 @@ fn early_receivers_can_stop_and_discard_but_cannot_decide_the_handshake() {
             assert_eq!(poll(at_server), Poll::Ready(Ok(None)));
         }
         assert_eq!(read_response(&client, &server, &mut local), status);
-        assert_eq!(poll(pin!(client_rx.receive())), Poll::Ready(Ok(None)));
-        assert_eq!(poll(pin!(server_rx.receive())), Poll::Ready(Ok(None)));
+        for receiver in [local.datagram_receiver(), remote.datagram_receiver()] {
+            assert_eq!(
+                poll(pin!(receive(&mut receiver.clone()))),
+                Poll::Ready(Ok(None))
+            );
+        }
     }
 }

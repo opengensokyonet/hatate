@@ -46,6 +46,7 @@ iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", r
 iku_web_transport = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "2b4cf05f05d0f50b83bf771cf358e780eb7f32f5", default-features = false }
 kasen_handshake = { version = "0.0.0", git = "https://github.com/opengensokyonet/kasen", rev = "dc94d676c89e41d339593777d73f1fe99f7817c4", default-features = false, features = ["std"] }
 nitori_clock_tokio = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "55b2b8a15f1091065439f6e9a94bbdaa510de357", default-features = false }
+nitori_codec = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "55b2b8a15f1091065439f6e9a94bbdaa510de357", default-features = false }
 nitori_crypto = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "55b2b8a15f1091065439f6e9a94bbdaa510de357", default-features = false }
 nitori_crypto_aws_lc = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "55b2b8a15f1091065439f6e9a94bbdaa510de357", default-features = false }
 nitori_hetero = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "55b2b8a15f1091065439f6e9a94bbdaa510de357", default-features = false }

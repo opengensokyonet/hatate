@@ -33,7 +33,7 @@ use crate::{
     EncoderEntryMeta, Headers, HeadersKind, PseudoHeaders, RequestPseudoHeaders,
     policy::{DynamicTablePolicy, InsertCandidate},
     qpack_table::decoder::{DecoderTable, EntryBytes},
-    request_reader::tests::marked,
+    request_stream::tests::received::marked,
     test_support::{HeadersOutcome, decode_headers},
 };
 

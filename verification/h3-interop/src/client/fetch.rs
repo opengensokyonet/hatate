@@ -10,8 +10,8 @@ use std::{
 use bytes::{Buf as _, Bytes};
 use futures_util::future::try_join;
 use hatate_connection::{
-    Client, Data, Headers, OpenRequestError, PseudoHeaders, RequestPseudoHeaders,
-    RequestStreamFrame, RequestStreamReader, RequestStreamWriter, quic::BidirectionalStream,
+    Client, Data, Headers, HeadersFrame, OpenRequestError, PseudoHeaders, RequestPseudoHeaders,
+    RequestStreamFrame, quic::BidirectionalStream,
 };
 use iku_semantics::{
     field::{FieldName, FieldSection},
@@ -19,15 +19,16 @@ use iku_semantics::{
     status::{StatusClass, StatusCode},
 };
 use iku_uri::Scheme;
-use nitori_io::ReadChunkHostExt as _;
+use nitori_codec::EncodeInto as _;
+use nitori_io::ReadChunkExt as _;
 use snafu::{ResultExt as _, Snafu, ensure};
 
 use super::Layer;
 use crate::{
     environment::RequestMethod,
     http3::{
-        Connection, FinishError, ReadContentError, ReadError, Shared, WriteContentError,
-        WriteError, allow, field,
+        Connection, FinishError, ReadError, Reader, WriteContentError, WriteError, Writer, allow,
+        field,
     },
     pattern::{Pattern, first_difference},
     url::Url,
@@ -56,7 +57,7 @@ pub(super) enum FetchError {
     Read { source: ReadError<Layer> },
     /// The content of the answer cannot be read.
     #[snafu(display("cannot read the content of the answer"))]
-    ReadContent { source: ReadContentError<Layer> },
+    ReadContent { source: ReadError<Layer> },
     /// The answer has another status than 200.
     #[snafu(display("the answer has the status {}", status.get()))]
     Status { status: StatusCode },
@@ -107,7 +108,7 @@ pub(super) async fn fetch(
 }
 
 async fn write(
-    mut send: RequestStreamWriter<Shared<Layer>, Client>,
+    mut send: Writer<Layer, Client>,
     url: &Url,
     method: RequestMethod,
 ) -> Result<(), FetchError> {
@@ -123,7 +124,7 @@ async fn write(
             (Method::POST, length)
         }
     };
-    send.write_headers(Headers {
+    let head: Headers = Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
             method: allow(method),
             scheme: allow(Scheme::HTTPS),
@@ -131,47 +132,53 @@ async fn write(
             path: allow(url.path.clone()),
         }),
         fields,
-    })
-    .await
-    .context(WriteSnafu)?;
+    };
+    HeadersFrame(head)
+        .encode_into(&mut send)
+        .await
+        .context(WriteSnafu)?;
     for chunk in Pattern::new(length) {
-        send.write_data(chunk).await.context(WriteContentSnafu)?;
+        Data(chunk)
+            .encode_into(&mut send)
+            .await
+            .context(WriteContentSnafu)?;
     }
     send.finish().context(FinishSnafu)
 }
 
 async fn read(
-    mut receive: RequestStreamReader<Shared<Layer>, Client>,
+    mut receive: Reader<Layer, Client>,
     method: RequestMethod,
     path: &Path,
     progress: &Cell<Progress>,
 ) -> Result<u64, FetchError> {
     let mut saved = None;
     let mut received = 0;
-    while let Some(frame) = receive.next_frame().await.context(ReadSnafu)? {
+    while let Some(frame) = receive.next_frame::<Headers>().await.context(ReadSnafu)? {
         match frame {
-            RequestStreamFrame::Headers(head) => match head.pseudo {
-                PseudoHeaders::Response(status) => {
-                    let status = status.value;
-                    if status.class() == StatusClass::Informational {
-                        continue;
+            RequestStreamFrame::Headers(head) => {
+                let Ok(head) = head.headers;
+                match head.pseudo {
+                    PseudoHeaders::Response(status) => {
+                        let status = status.value;
+                        if status.class() == StatusClass::Informational {
+                            continue;
+                        }
+                        ensure!(status.get() == 200, StatusSnafu { status });
+                        progress.set(Progress::Receiving { received });
+                        if method != RequestMethod::Head {
+                            saved = Some(create(path).context(SaveSnafu)?);
+                        }
                     }
-                    ensure!(status.get() == 200, StatusSnafu { status });
-                    progress.set(Progress::Receiving { received });
-                    if method != RequestMethod::Head {
-                        saved = Some(create(path).context(SaveSnafu)?);
-                    }
+                    _ => eprintln!(
+                        "client: the answer has {} fields in its trailers",
+                        head.fields.len()
+                    ),
                 }
-                _ => eprintln!(
-                    "client: the answer has {} fields in its trailers",
-                    head.fields.len()
-                ),
-            },
-            RequestStreamFrame::Data(Data(mut payload)) => {
-                while let Some(segment) = payload
-                    .read_chunk_unpin(CHUNK)
-                    .await
-                    .context(ReadContentSnafu)?
+            }
+            RequestStreamFrame::Data(mut payload) => {
+                while let Some(segment) =
+                    payload.read_chunk(CHUNK).await.context(ReadContentSnafu)?
                 {
                     let mut chunk = segment.chunk;
                     let chunk: Bytes = chunk.copy_to_bytes(chunk.remaining());
@@ -187,7 +194,6 @@ async fn read(
                     progress.set(Progress::Receiving { received });
                 }
             }
-            other => unreachable!("hatate gives no other frame: {other:?}"),
         }
     }
     Ok(received)

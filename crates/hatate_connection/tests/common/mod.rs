@@ -3,6 +3,7 @@
 #![allow(dead_code, reason = "each test file uses some of the helpers")]
 pub mod qpack;
 pub mod spy;
+use nitori_codec::EncodeInto as _;
 use std::{
     cell::RefCell,
     future::Future,
@@ -20,8 +21,9 @@ use std::{
 use bytes::{Buf, Bytes};
 use hatate_connection::{
     Client, ConnectionDriver, ConnectionHandle, Data, Headers, LayerChoices,
-    ReadRequestStreamError, RequestHead, RequestStreamFrame, RequestStreamReader,
-    RequestStreamRole, RequestStreamWriter, ResponseHead, Server, SharedConnectionDriver,
+    ReadRequestStreamError, ReceiveEnd, ReceivedHeaders, RequestHead, RequestStreamFrame,
+    RequestStreamReader, RequestStreamRole, RequestStreamWriter, ResponseHead, SendEnd, Server,
+    SharedConnectionDriver,
     error::ConnectionEnd,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, MemoryReadError, MemorySendStream, memory_layers},
@@ -31,7 +33,7 @@ use iku_semantics::{
     field::{FieldIndexing, WithIndexing},
     head::{ConnectRequests, IndexedHttpRequestControl, StandardRequests},
 };
-use nitori_io::ReadChunkHostExt as _;
+use nitori_io::ReadChunkExt as _;
 
 /// The failure of a read of a request stream on the in-memory layer.
 pub type ReadError = ReadRequestStreamError<MemoryReadError>;
@@ -266,8 +268,8 @@ pub async fn yield_now() {
 /// The handle on a connection that `Connection` makes.
 pub type Handle = ConnectionHandle<Shared>;
 /// The ends of a request stream on such a connection.
-pub type Reader<R> = RequestStreamReader<Shared, R>;
-pub type Writer<R> = RequestStreamWriter<Shared, R>;
+pub type Reader<R> = RequestStreamReader<ReceiveEnd<Shared, R>>;
+pub type Writer<R> = RequestStreamWriter<SendEnd<Shared, R>>;
 
 /// A client and a server on a pair of layers, with their connections.
 pub struct Pair {
@@ -329,12 +331,15 @@ pub enum Seen {
 
 /// Reads the next frame, a DATA frame to its end.
 pub async fn read_frame<R: RequestStreamRole>(reader: &mut Reader<R>) -> Result<Seen, ReadError> {
-    match reader.next_frame::<RequestStreamFrame<_>>().await? {
-        Some(RequestStreamFrame::Headers(headers)) => Ok(Seen::Headers(headers)),
-        Some(RequestStreamFrame::Data(Data(mut payload))) => {
+    match reader.next_frame::<Headers>().await? {
+        Some(RequestStreamFrame::Headers(ReceivedHeaders {
+            headers: Ok(headers),
+            ..
+        })) => Ok(Seen::Headers(headers)),
+        Some(RequestStreamFrame::Data(mut payload)) => {
             let mut data = Vec::new();
             while let Some(segment) = payload
-                .read_chunk_unpin(NonZeroUsize::new(64).unwrap())
+                .read_chunk(NonZeroUsize::new(64).unwrap())
                 .await
                 .expect("the payload is read")
             {
@@ -403,8 +408,8 @@ pub fn data_lengths(seen: &[Seen]) -> Vec<usize> {
 ///
 /// When it cannot be written.
 pub async fn write_data<R: RequestStreamRole>(writer: &mut Writer<R>, bytes: &'static [u8]) {
-    writer
-        .write_data(nitori_call::DirectAccess(Bytes::from_static(bytes)))
+    Data(nitori_call::DirectAccess(Bytes::from_static(bytes)))
+        .encode_into(&mut *writer)
         .await
         .unwrap();
 }

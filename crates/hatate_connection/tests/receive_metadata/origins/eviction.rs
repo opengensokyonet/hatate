@@ -1,8 +1,8 @@
 //! Origins survive both instructions that evict their own source.
 use super::{
-    CONTROL_WITH_SETTINGS, Chosen, ConnectionDriver, ConnectionHandle, Full, History, Instruction,
-    LIMIT, MarkedLayer, QpackLine, Role, SharedConnectionDriver, Source, StreamId, StreamIdentity,
-    Tracked, drive, memory_layers,
+    CONTROL_WITH_SETTINGS, ConnectionDriver, ConnectionHandle, Full, History, Instruction, LIMIT,
+    MarkedLayer, QpackLine, Role, SharedConnectionDriver, Source, StreamId, StreamIdentity,
+    Tracked, built, drive, memory_layers,
 };
 use hatate_qpack::field_line::TableIndex;
 use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
@@ -44,12 +44,7 @@ fn post_base_field_and_name_retain_evicted_instruction_sources() {
 
         drive(SharedConnectionDriver::new(shared), async {
             let mut incoming = handle.accept_request().await.unwrap();
-            let Chosen(full) = incoming
-                .receive
-                .next_frame::<Chosen<Full<Source>>>()
-                .await
-                .unwrap()
-                .unwrap();
+            let full = built(incoming.receive.next_frame::<Full<Source>>().await.unwrap());
             assert_eq!(full.start.prefix.metadata.0, [4, 0x82]);
             let [indexed, named] = full.lines.as_slice() else {
                 panic!("expected one indexed field and one referenced name")

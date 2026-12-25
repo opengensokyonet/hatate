@@ -5,6 +5,7 @@
 
 mod empty_part;
 
+use nitori_codec::EncodeInto as _;
 use std::{
     cell::RefCell,
     future::Future,
@@ -20,8 +21,8 @@ use std::{
 
 use hatate_connection::{
     AcceptRequestError, CloseError, ConnectionChoices, ConnectionComposition, ConnectionConfig,
-    ConnectionDriver, ConnectionEnded, ConnectionHandle, ConnectionLoan, Headers, Http,
-    LayerChoices, OpenRequestError, PseudoHeaders, ReadRequestStreamError, RemainsOfPart,
+    ConnectionDriver, ConnectionEnded, ConnectionHandle, ConnectionLoan, Headers, HeadersFrame,
+    Http, LayerChoices, OpenRequestError, PseudoHeaders, ReadRequestStreamError, RemainsOfPart,
     RequestPseudoHeaders, SharedConnectionDriver, WriteRequestStreamError,
     driver_declarations::{Connection, ConnectionStart, PeerSide},
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError},
@@ -567,8 +568,7 @@ fn panic_in_lend_wakes_driver_drops_tree_wakes_waiters_and_never_cascades() {
         panic!("expected request to be accepted");
     };
     let (qpack_woken, qpack_waker) = counting_waker();
-    let mut read_fut =
-        Box::pin(req_reader.next_frame::<hatate_connection::RequestStreamFrame<_>>());
+    let mut read_fut = Box::pin(req_reader.next_frame::<Headers>());
     assert!(
         read_fut
             .as_mut()
@@ -779,7 +779,8 @@ fn panicking_proof_never_enters_or_poisons_driver() {
         panic!("open_request must succeed after diverging proof");
     };
     assert!(matches!(
-        pin!(send.write_headers(&get_request())).poll(&mut Context::from_waker(Waker::noop())),
+        pin!(HeadersFrame(&get_request()).encode_into(&mut send))
+            .poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Ok(()))
     ));
     let _ = server;
@@ -808,7 +809,8 @@ fn writer_and_reader_after_panic_return_panicked_without_cascading() {
     assert_eq!(client.end(), Some(ConnectionEnd::Panicked));
 
     assert!(matches!(
-        pin!(writer.write_headers(&get_request())).poll(&mut Context::from_waker(Waker::noop())),
+        pin!(HeadersFrame(&get_request()).encode_into(&mut writer))
+            .poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Err(WriteRequestStreamError::ConnectionEnded {
             source: ConnectionEndedError {
                 end: ConnectionEnd::Panicked

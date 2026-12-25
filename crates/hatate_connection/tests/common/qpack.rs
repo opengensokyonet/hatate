@@ -1,10 +1,11 @@
 //! Helpers for the tests of the QPACK decoder of a connection: the bytes of
 //! the instructions and of the field sections a peer sends, and driving the
 //! two ends of a request stream while the connection is polled.
+use nitori_codec::EncodeInto as _;
 use std::{future::Future, pin::Pin, task::Poll};
 
 use hatate_connection::{
-    Client, RequestStreamRole, Server,
+    Client, HeadersFrame, RequestStreamRole, Server,
     error::ConnectionEnd,
     test_support::{MemoryBidirectionalStream, MemoryReceiveStream, MemorySendStream},
 };
@@ -199,8 +200,8 @@ pub fn opened_request(
         &mut [&mut played.driver],
         vec![Box::pin(async {
             let (reader, mut writer) = open(&handle).await;
-            writer
-                .write_headers(&request_headers(Method::GET, "/", &[]))
+            HeadersFrame(&request_headers(Method::GET, "/", &[]))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             ends = Some((reader, writer));

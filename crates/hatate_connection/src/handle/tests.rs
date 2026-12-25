@@ -14,13 +14,14 @@ use iku_uri::{Authority, PathAndQuery, Scheme};
 use sakuya_var_int::VarInt;
 
 use crate::{
-    AcceptRequestError, ConnectionDriver, ConnectionHandle, Headers, LayerChoices,
-    OpenRequestError, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
+    AcceptRequestError, ConnectionDriver, ConnectionHandle, Headers, HeadersFrame, LayerChoices,
+    OpenRequestError, PseudoHeaders, ReceivedHeaders, RequestPseudoHeaders, RequestStreamFrame,
     SharedConnectionDriver,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError},
-    request_reader::tests::marked,
+    request_stream::tests::received::marked,
     test_support::{MemoryLayer, memory_layers},
 };
+use nitori_codec::EncodeInto as _;
 
 type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
 type Handle = ConnectionHandle<Shared>;
@@ -125,21 +126,16 @@ fn a_request_a_client_opens_is_accepted_by_the_server_and_answered() {
         Box::pin(async {
             let stream = server.accept_request().await.unwrap();
             let (mut reader, mut writer) = (stream.receive, stream.send);
-            let Some(RequestStreamFrame::Headers(head)) =
-                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+            let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+                headers: Ok(head), ..
+            })) = reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("the head of the request");
             };
-            assert!(
-                reader
-                    .next_frame::<RequestStreamFrame<_>>()
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            served = Some((reader.id(), head));
-            writer
-                .write_headers(&response(200, Some("0")))
+            assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
+            served = Some((reader.http().id(), head));
+            HeadersFrame(response(200, Some("0")))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
@@ -147,24 +143,19 @@ fn a_request_a_client_opens_is_accepted_by_the_server_and_answered() {
         Box::pin(async {
             let stream = client.open_request().await.unwrap();
             let (mut reader, mut writer) = (stream.receive, stream.send);
-            writer
-                .write_headers(&request(Method::GET, None))
+            HeadersFrame(request(Method::GET, None))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
-            let Some(RequestStreamFrame::Headers(head)) =
-                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+            let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+                headers: Ok(head), ..
+            })) = reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("the head of the response");
             };
-            assert!(
-                reader
-                    .next_frame::<RequestStreamFrame<_>>()
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            answered = Some((reader.id(), head));
+            assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
+            answered = Some((reader.http().id(), head));
         }),
     ]);
     let (id, head) = served.unwrap();
@@ -175,6 +166,22 @@ fn a_request_a_client_opens_is_accepted_by_the_server_and_answered() {
 }
 
 #[test]
+fn the_ends_of_a_request_are_a_pair_and_those_of_two_are_none() {
+    let mut pair = pair();
+    let client = pair.client.handle.clone();
+    pair.run(vec![Box::pin(async {
+        let first = client.open_request().await.unwrap();
+        let second = client.open_request().await.unwrap();
+        let (first_receive, first_send) = (first.receive.into_end(), first.send.into_end());
+        let (second_receive, second_send) = (second.receive.into_end(), second.send.into_end());
+        assert!(first_send.is_paired_with(&first_receive));
+        assert!(second_send.is_paired_with(&second_receive));
+        assert!(!first_send.is_paired_with(&second_receive));
+        assert!(!second_send.is_paired_with(&first_receive));
+    })]);
+}
+
+#[test]
 fn the_two_ends_of_a_stream_share_the_method_of_the_request() {
     let mut pair = pair();
     let (client, server) = (pair.client.handle.clone(), pair.server.handle.clone());
@@ -182,11 +189,11 @@ fn the_two_ends_of_a_stream_share_the_method_of_the_request() {
         Box::pin(async {
             let stream = server.accept_request().await.unwrap();
             let (mut reader, mut writer) = (stream.receive, stream.send);
-            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap();
+            reader.next_frame::<Headers>().await.unwrap();
             // The response to a HEAD request announces a length and has no
             // content.
-            writer
-                .write_headers(&response(200, Some("5")))
+            HeadersFrame(response(200, Some("5")))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
@@ -194,22 +201,16 @@ fn the_two_ends_of_a_stream_share_the_method_of_the_request() {
         Box::pin(async {
             let stream = client.open_request().await.unwrap();
             let (mut reader, mut writer) = (stream.receive, stream.send);
-            writer
-                .write_headers(&request(Method::HEAD, None))
+            HeadersFrame(request(Method::HEAD, None))
+                .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
             assert!(matches!(
-                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap(),
+                reader.next_frame::<Headers>().await.unwrap(),
                 Some(RequestStreamFrame::Headers(_))
             ));
-            assert!(
-                reader
-                    .next_frame::<RequestStreamFrame<_>>()
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
         }),
     ]);
 }

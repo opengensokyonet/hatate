@@ -8,8 +8,8 @@ use core::{
 };
 
 use hatate_connection::{
-    DataFramesSink, FinishRequestStreamError, RequestStreamRole, RequestStreamWriter,
-    WriteRequestStreamError, frame::Data,
+    Data, FinishRequestStreamError, HttpSend, HttpSendSource, RequestStreamRole,
+    RequestStreamWriter, WriteRequestStreamError,
 };
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use iku_capsule::{CapsuleHeader, WriteCapsuleHeaderError, WriteCapsuleHeaderExt as _};
@@ -17,10 +17,9 @@ use iku_web_transport::{
     CloseSession, DrainSession, WriteCloseSessionValueError, WriteCloseSessionValueExt as _,
 };
 use nitori_call::{
-    DirectAccess, IntoReceiverAccess, LentCall, LentSlot, Operation, Receiver, ReceiverAccess,
-    Start,
+    CallSlot, DirectAccess, IntoReceiverAccess, Receiver, ReceiverAccess, ReceiverSlot,
 };
-use nitori_codec::{EncodeOn, Widen};
+use nitori_codec::{EncodeInto, EncodeOn, Widen, host::EncodeOperation};
 use nitori_io::{Combine, KnownLen, Write};
 use nitori_sync::Synchronization;
 use snafu::{ResultExt as _, Snafu};
@@ -146,11 +145,9 @@ pub enum CloseSessionError<W> {
         source: InactiveSessionError,
     },
     /// The DATA frame of the WT_CLOSE_SESSION capsule could not be written,
-    /// as [`RequestStreamWriter::write_frame`] fails: the session reset the
+    /// as [`Data`] fails: the session reset the
     /// CONNECT stream and stopped the peer from sending on it with
     /// WT_SESSION_GONE, and is terminated.
-    ///
-    /// [`RequestStreamWriter::write_frame`]: hatate_connection::RequestStreamWriter::write_frame
     #[snafu(display("could not write the WT_CLOSE_SESSION capsule"))]
     Write {
         /// Why.
@@ -181,12 +178,10 @@ pub enum RequestDrainError<W> {
         source: InactiveSessionError,
     },
     /// The DATA frame of the WT_DRAIN_SESSION capsule could not be written,
-    /// as [`RequestStreamWriter::write_frame`] fails: the capsules of the
+    /// as [`Data`] fails: the capsules of the
     /// CONNECT stream are broken off, and the session reset the stream and
     /// stopped the peer from sending on it with WT_SESSION_GONE, and is
     /// terminated.
-    ///
-    /// [`RequestStreamWriter::write_frame`]: hatate_connection::RequestStreamWriter::write_frame
     #[snafu(display("could not write the WT_DRAIN_SESSION capsule"))]
     Write {
         /// Why.
@@ -200,7 +195,7 @@ pub enum RequestDrainError<W> {
 enum Turn<S: WebTransportConnection, R: RequestStreamRole> {
     Waiting,
     BetweenPolls,
-    Polling(RequestStreamWriter<S, R>),
+    Polling(HttpSend<S, R>),
 }
 
 struct Writing<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> {
@@ -240,7 +235,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
 
     /// Ends the session, and hands out the sending end to finish it when
     /// nothing borrows the session ([`Finishing`]).
-    fn start_finish(&mut self) -> RequestStreamWriter<S, R> {
+    fn start_finish(&mut self) -> HttpSend<S, R> {
         self.close_directions();
         self.life = Life::LocalClose;
         self.writer.take_for_poll()
@@ -287,13 +282,13 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     /// Finishes the stream with the `writer` of [`Work::start_finish`].
     fn finish_with(
         &mut self,
-        writer: RequestStreamWriter<S, R>,
+        writer: HttpSend<S, R>,
     ) -> Result<(), FinishRequestStreamError<SendErrorOf<S>>> {
         let mut finishing = Finishing {
             session: &self.0,
             finished: false,
         };
-        let result = writer.finish();
+        let result = RequestStreamWriter::new(writer).finish();
         finishing.finished = result.is_ok();
         result
     }
@@ -308,15 +303,17 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         close: bool,
         inactive: impl Fn(TerminatedSessionError) -> E,
         write_error: impl Fn(WriteRequestStreamError<SendErrorOf<S>, !, W>) -> E,
-    ) -> Result<(O, Option<RequestStreamWriter<S, R>>), E>
+    ) -> Result<(O, Option<HttpSend<S, R>>), E>
     where
-        Data<P>: Operation<
-                DataFramesSink<S>,
-                Output = Result<O, WriteRequestStreamError<SendErrorOf<S>, !, W>>,
-                Yield = !,
-            > + for<'a> Start<'a, LentSlot<'a, DataFramesSink<S>>>,
+        Data<P>: for<'s> EncodeInto<
+                ReceiverSlot<'s, HttpSendSource<S, R>>,
+                Output = O,
+                Error = WriteRequestStreamError<SendErrorOf<S>, !, W>,
+            >,
     {
-        let mut call = pin!(LentCall::<DataFramesSink<S>, _>::new(Data(payload)));
+        // The frame waits here for its first poll, and then runs in the slot.
+        let mut frame = Some(EncodeOperation::new(Data(payload)));
+        let mut call = pin!(CallSlot::<HttpSendSource<S, R>, EncodeOperation<Data<P>>>::new());
         let mut writing = Writing {
             writer: self,
             turn: Turn::Waiting,
@@ -341,9 +338,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 let Turn::Polling(writer) = &mut writing.turn else {
                     unreachable!("the write just took the sending end")
                 };
-                let mut sink = writer.data_frame_writer();
+                let mut view = Pin::new(writer).view();
                 call.as_mut()
-                    .poll_return_with_views(pin!(Pin::new(&mut sink).view()), cx)
+                    .poll_with(Pin::new(&mut view), cx, |_| frame.take())
+                    .map(|written| written.expect("the frame is written once"))
             };
             let Turn::Polling(writer) = core::mem::replace(&mut writing.turn, Turn::BetweenPolls)
             else {

@@ -239,6 +239,13 @@ impl<S: ReceiveStream, P: Position> StoppedOnDrop<S, P> {
         }
     }
 
+    /// Stops the peer with `code` when dropped, if it is to be stopped.
+    pub(crate) const fn stop_on_drop_with(&mut self, code: ErrorCode) {
+        if self.on_drop.is_some() {
+            self.on_drop = Some(code);
+        }
+    }
+
     /// Does what dropping this does, once, and keeps the stream.
     pub(crate) fn stop_as_dropped(&mut self) {
         if let Some(on_drop) = self.on_drop {

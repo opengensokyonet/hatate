@@ -8,10 +8,10 @@ use common::{
     response, wire_connect,
 };
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, SharedConnectionDriver,
-    test_support::memory_layers,
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, RequestStreamFrame,
+    SharedConnectionDriver, test_support::memory_layers,
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{FinishCapsule as _, Session, SessionEnd, SessionEvent};
 use hatate_wire::Role;
 use iku_capsule::{Capsule, CapsuleHeader, CapsuleType};
@@ -58,10 +58,7 @@ fn the_driver_reader_writer_and_their_capsule_operations_are_send() {
     stream.send.write(&wire_connect());
     let mut request = complete(&mut connection, handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(
-            &mut connection,
-            request.receive.next_frame::<RequestStreamFrame<_>>()
-        ),
+        complete(&mut connection, request.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     complete(&mut connection, handle.peer_settings(|_| ())).unwrap();

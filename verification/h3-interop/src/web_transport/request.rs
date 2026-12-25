@@ -4,10 +4,11 @@
 use core::{pin::pin, time::Duration};
 
 use hatate_connection::{
-    Client, ConnectionHandle, OpenRequestError, PseudoHeaders, RequestStreamReader,
-    RequestStreamWriter, Server, error::ConnectionEndedError, quic::BidirectionalStream,
+    Client, ConnectionHandle, HeadersFrame, OpenRequestError, PseudoHeaders, ReceiveEnd,
+    RequestStreamFrame, RequestStreamReader, RequestStreamWriter, SendEnd, Server,
+    error::ConnectionEndedError, quic::BidirectionalStream,
 };
-use hatate_connection_extended_connect::{Headers, RequestStreamFrame};
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{ResponseHeaders, Session, SessionState};
 use hatate_wire_web_transport::{WT_ALPN_ERROR, WtEnabled};
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
@@ -21,6 +22,7 @@ use iku_uri::{Authority, PathAndQuery, PathAndQueryError, Scheme};
 use iku_web_transport::{
     AvailableProtocols, AvailableProtocolsKey, SelectedProtocol, SelectedProtocolKey,
 };
+use nitori_codec::EncodeInto as _;
 use nitori_hetero::sum::Sum2;
 use snafu::{ResultExt as _, Snafu, ensure};
 
@@ -43,8 +45,8 @@ pub(super) type ClientSession = Session<ClientShared, Client>;
 pub(super) type ServerSession = Session<ServerShared, Server>;
 /// A request on its stream, at the server.
 pub(super) type ServerStream = BidirectionalStream<
-    RequestStreamReader<ServerShared, Server>,
-    RequestStreamWriter<ServerShared, Server>,
+    RequestStreamReader<ReceiveEnd<ServerShared, Server>>,
+    RequestStreamWriter<SendEnd<ServerShared, Server>>,
 >;
 
 /// Why the client has no session.
@@ -104,19 +106,19 @@ pub(super) async fn open(
     let offered: AvailableProtocols = protocols.iter().cloned().collect();
     let Ok(()) = fields.set_field(AvailableProtocolsKey, offered);
     let mut request = http.open_request().await.context(OpenSnafu)?;
-    request
-        .send
-        .write_headers(Headers {
-            pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
-                method_indexing: FieldIndexing::Allow,
-                // invariant: the name has only characters of a token
-                protocol: allow(Protocol::from_static(PROTOCOL).expect("a protocol")),
-                scheme: allow(Scheme::HTTPS),
-                authority: Some(allow(authority)),
-                path: allow(path),
-            })),
-            fields,
-        })
+    let head = Headers {
+        pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
+            method_indexing: FieldIndexing::Allow,
+            // invariant: the name has only characters of a token
+            protocol: allow(Protocol::from_static(PROTOCOL).expect("a protocol")),
+            scheme: allow(Scheme::HTTPS),
+            authority: Some(allow(authority)),
+            path: allow(path),
+        })),
+        fields,
+    };
+    HeadersFrame(head)
+        .encode_into(&mut request.send)
         .await
         .map_err(AnyError::from)
         .context(WriteSnafu)?;
@@ -208,7 +210,7 @@ fn endpoint(path: &[u8]) -> Result<FileName, FileNameError> {
 pub(super) async fn read(mut stream: ServerStream) -> Result<Request, AnswerError> {
     let head = match stream
         .receive
-        .next_frame::<RequestStreamFrame<_>>()
+        .next_frame::<Headers>()
         .await
         .map_err(AnyError::from)
         .context(ReadRequestSnafu)?
@@ -217,6 +219,7 @@ pub(super) async fn read(mut stream: ServerStream) -> Result<Request, AnswerErro
         // invariant: the reader gives the head first, or an error
         _ => unreachable!("a request starts with its head"),
     };
+    let Ok(head) = head.headers;
     let PseudoHeaders::Request(Sum2::V1(connect)) = &head.pseudo else {
         return Ok(Request::Other(stream, status(404)));
     };
@@ -283,9 +286,8 @@ pub(super) async fn refuse(
     mut stream: ServerStream,
     status: StatusCode,
 ) -> Result<(), AnswerError> {
-    stream
-        .send
-        .write_headers(response(status, FieldSection::new()))
+    HeadersFrame(response(status, FieldSection::new()))
+        .encode_into(&mut stream.send)
         .await
         .map_err(AnyError::from)
         .context(WriteAnswerSnafu)?;

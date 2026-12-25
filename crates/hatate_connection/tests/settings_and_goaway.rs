@@ -3,10 +3,12 @@ mod common;
 
 use common::{CONTROL_WITH_SETTINGS, Connection, played, settle};
 use hatate_connection::{
+    HeadersFrame,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     test_support::memory_layers,
 };
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId, registry::is_reserved};
+use nitori_codec::EncodeInto as _;
 use sakuya_var_int::VarInt;
 
 /// The settings of HTTP/3 that a connection sends.
@@ -108,8 +110,8 @@ fn a_base_client_writes_requests_before_and_after_the_ignored_setting() {
             &mut [&mut played.driver],
             vec![Box::pin(async {
                 let (_reader, mut writer) = open(&client).await;
-                writer
-                    .write_headers(&request_headers(Method::GET, "/", &[]))
+                HeadersFrame(&request_headers(Method::GET, "/", &[]))
+                    .encode_into(&mut writer)
                     .await
                     .unwrap();
                 writer.finish().unwrap();
@@ -762,8 +764,8 @@ fn encoder_table_storage_chosen_by_the_choices_holds_the_inserted_entries() {
             for _ in 0..2 {
                 let (mut reader, mut writer) = accept(&server).await;
                 let _ = read_all(&mut reader).await;
-                writer
-                    .write_headers(&response_headers(200, &[]))
+                HeadersFrame(&response_headers(200, &[]))
+                    .encode_into(&mut writer)
                     .await
                     .unwrap();
                 writer.finish().unwrap();
@@ -777,9 +779,9 @@ fn encoder_table_storage_chosen_by_the_choices_holds_the_inserted_entries() {
             for request in [&first, &second] {
                 let BidirectionalStream { receive, send } = client.open_request().await.unwrap();
                 let mut send = send;
-                ids.push(send.id());
+                ids.push(send.http().id());
                 readers.push(receive);
-                send.write_headers(request).await.unwrap();
+                HeadersFrame(request).encode_into(&mut send).await.unwrap();
                 send.finish().unwrap();
                 // the decoder acknowledges what the first request inserted
                 for _ in 0..12 {

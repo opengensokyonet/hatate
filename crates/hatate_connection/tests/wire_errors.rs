@@ -9,7 +9,7 @@ use common::{
     status_of,
 };
 use hatate_connection::{
-    AcceptRequestError, Client, ReadRequestStreamError, RequestStreamRole, Server,
+    AcceptRequestError, Client, HeadersFrame, ReadRequestStreamError, RequestStreamRole, Server,
     error::{
         ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError,
         MalformedMessageError,
@@ -18,6 +18,7 @@ use hatate_connection::{
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::method::Method;
+use nitori_codec::EncodeInto as _;
 
 /// A HEADERS frame with ":method GET, :scheme https, :authority x, :path /".
 fn get_request_bytes() -> Vec<u8> {
@@ -101,7 +102,10 @@ fn client_answered_with(
             let (reader, mut writer) = open(&handle).await;
             // The request is written first: the reader of the response
             // learns its method from the writer.
-            writer.write_headers(request).await.unwrap();
+            HeadersFrame(request)
+                .encode_into(&mut writer)
+                .await
+                .unwrap();
             ends = Some((reader, writer));
         })],
     );

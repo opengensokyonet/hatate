@@ -10,7 +10,7 @@ use nitori_driver::{
     },
 };
 
-use super::{Choices, Counted, connection, handle, stream};
+use super::{Choices, Counted, connection, starts};
 use crate::{
     ConnectionComposition, ConnectionDriver, ConnectionHandle, LookupBy, Removed,
     RequestStreamRole, Server, SharedConnection, SplitHeadAnd, SplitHeadAndBy, TakeBy,
@@ -207,15 +207,14 @@ where
     L: FindPartEnd<Choices, P>,
     P: PartStreamEnds<Choices, Ends = PutsAt<N>>,
 {
-    let (connection, ..) = connection::<Choices>();
-    let mut start = ReceiveStart::new(handle(&connection), stream(0));
+    let (connection, own, _) = connection::<Choices>();
+    let (mut start, mut send_start) = starts(&connection, &own);
     let mut ends = <L as PartListStreamEnds<Choices>>::receive::<Counted, Server>(&mut start);
     <L as FindPartEnd<Choices, P>>::receive_mut::<Counted, Server>(&mut ends).0 += 1000;
     let end: &At<N> = <L as FindPartEnd<Choices, P>>::receive::<Counted, Server>(&ends);
     assert_eq!(end.0, N + 1000);
 
-    let mut start = SendStart::new(handle(&connection), stream(0));
-    let mut ends = <L as PartListStreamEnds<Choices>>::send::<Counted, Server>(&mut start);
+    let mut ends = <L as PartListStreamEnds<Choices>>::send::<Counted, Server>(&mut send_start);
     <L as FindPartEnd<Choices, P>>::send_mut::<Counted, Server>(&mut ends).0 += 1000;
     let end: &At<N> = <L as FindPartEnd<Choices, P>>::send::<Counted, Server>(&ends);
     assert_eq!(end.0, N + 1100);

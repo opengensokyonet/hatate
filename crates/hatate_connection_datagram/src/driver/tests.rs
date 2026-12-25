@@ -11,9 +11,9 @@ use core::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Headers, Http,
-    LayerChoices, PseudoHeaders, ReadRequestStreamError, RequestStreamFrame,
-    WriteRequestStreamError,
+    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, Headers,
+    HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
+    RequestStreamReader, RequestStreamWriter, SendEnd, Server, WriteRequestStreamError,
     driver_declarations::PeerSide,
     error::{ConnectionEnd, ConnectionError},
     quic::{BidirectionalStream, DatagramLayer as _, StreamId},
@@ -26,6 +26,7 @@ use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
     status::StatusCode,
 };
+use nitori_codec::EncodeInto as _;
 use nitori_driver::{
     call::RootOf,
     driver::Lend,
@@ -34,7 +35,7 @@ use nitori_driver::{
 };
 use sakuya_var_int::VarInt;
 
-use crate::{Config, DatagramDeclaration, streams::StreamDatagrams};
+use crate::{Config, HttpDatagramControl as _, streams::StreamDatagrams};
 
 /// HTTP/3 with HTTP Datagrams.
 struct Datagrams;
@@ -47,7 +48,7 @@ hatate_connection::composition!(
     [Http, hatate_connection_extended_connect::Part, crate::Part]
 );
 
-type Shared = Rc<RefCell<ConnectionDriver<Datagrams>>>;
+type Shared<T = Datagrams> = Rc<RefCell<ConnectionDriver<T>>>;
 
 fn poll<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
@@ -86,7 +87,13 @@ fn datagram(quarter: u8, payload: &[u8]) -> Bytes {
 
 /// What the server keeps of the stream `stream`, and of the unclaimed
 /// datagrams.
-fn kept(shared: &Shared, stream: StreamId) -> (Option<(usize, usize)>, Vec<StreamId>) {
+fn kept<T: ConnectionComposition>(
+    shared: &Shared<T>,
+    stream: StreamId,
+) -> (Option<(usize, usize)>, Vec<StreamId>)
+where
+    T::Driver: Lend<RootOf<T::Driver>, Ref<StreamDatagrams<MemoryLayer>>>,
+{
     shared
         .borrow_mut()
         .lend::<Ref<StreamDatagrams<MemoryLayer>>, _>(|datagrams| {
@@ -202,8 +209,7 @@ fn open_request(
 }
 
 #[test]
-fn unclaimed_datagrams_move_when_the_application_declares_after_accept() {
-    use crate::DatagramReceiveExt as _;
+fn unclaimed_datagrams_move_when_the_application_says_so_after_accept() {
     let (client, shared) = server(Config::default());
     client.send_datagram(datagram(0, b"early")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
@@ -223,9 +229,9 @@ fn unclaimed_datagrams_move_when_the_application_declares_after_accept() {
         panic!("the request is accepted");
     };
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
-    let receiver = reader.datagram_receiver().unwrap();
+    let receive = reader.into_end();
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
-    receiver.declare(DatagramDeclaration::Use).unwrap();
+    receive.move_to_stream_queue().unwrap();
     assert_eq!(kept(&shared, stream(0)), (Some((1, 5)), vec![]));
 
     client.send_datagram(datagram(0, b"later")).unwrap();
@@ -269,6 +275,16 @@ fn a_malformed_datagram_fails_the_connection_with_h3_datagram_error() {
     }
 }
 
+type Reader<T = Datagrams> = RequestStreamReader<ReceiveEnd<Shared<T>, Server>>;
+type Writer<T = Datagrams> = RequestStreamWriter<SendEnd<Shared<T>, Server>>;
+
+/// Says that the request of `writer` has no datagram semantics.
+fn forbid(writer: Writer) -> Writer {
+    let end = writer.into_end();
+    end.forbid_datagrams().unwrap();
+    RequestStreamWriter::new(end)
+}
+
 fn final_response() -> Headers {
     Headers {
         pseudo: PseudoHeaders::Response(WithIndexing {
@@ -281,7 +297,6 @@ fn final_response() -> Headers {
 
 #[test]
 fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
-    use crate::DatagramSendExt as _;
     let (client, shared) = server(Config::default());
     let opened = open_request(&client);
     client.send_datagram(datagram(0, b"early")).unwrap();
@@ -289,25 +304,23 @@ fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
     let handle = ConnectionHandle::new(shared.clone());
     let Poll::Ready(Ok(BidirectionalStream {
         receive: mut reader,
-        send: mut writer,
+        send: writer,
     })) = poll(pin!(handle.accept_request()))
     else {
         panic!("the request is accepted");
     };
-    writer
-        .datagram_sender()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
+    let mut writer = forbid(writer);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
-    let written = poll(pin!(writer.write_headers(final_response())));
+    let written = poll(pin!(
+        HeadersFrame(final_response()).encode_into(&mut writer)
+    ));
     assert!(matches!(
         written,
         Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
     ));
     assert_eq!(opened.receive.read_available(), Vec::<u8>::new());
-    let read = poll(pin!(reader.next_frame::<RequestStreamFrame<_>>()));
+    let read = poll(pin!(reader.next_frame::<Headers>()));
     assert!(matches!(
         read,
         Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
@@ -337,21 +350,18 @@ fn a_datagram_after_the_final_response_aborts_at_once() {
     else {
         panic!("the request is accepted");
     };
-    let written = poll(pin!(writer.write_headers(final_response())));
+    let written = poll(pin!(
+        HeadersFrame(final_response()).encode_into(&mut writer)
+    ));
     assert!(matches!(written, Poll::Ready(Ok(()))));
-    // An explicit declaration is still possible after the final response.
-    use crate::DatagramSendExt as _;
-    writer
-        .datagram_sender()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
+    // This is still possible after the final response.
+    let mut writer = forbid(writer);
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     let written = poll(pin!(
-        writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body")))
+        Data(nitori_call::DirectAccess(Bytes::from_static(b"body"))).encode_into(&mut writer)
     ));
     assert!(matches!(
         written,
@@ -392,8 +402,7 @@ fn status_frame(index: u8) -> [u8; 5] {
 }
 
 #[test]
-fn a_client_declaring_no_semantics_after_an_informational_response_aborts_both_ends() {
-    use crate::DatagramReceiveExt as _;
+fn a_client_forbidding_datagrams_after_an_informational_response_aborts_both_ends() {
     let (client, server) = memory_layers();
     let shared: Shared = Rc::new(RefCell::new(ConnectionDriver::<Datagrams>::new(
         client,
@@ -416,27 +425,25 @@ fn a_client_declaring_no_semantics_after_an_informational_response_aborts_both_e
 
     // An informational response does not judge (`:status 103`).
     opened.send.write(&status_frame(24));
-    let read = poll(pin!(reader.next_frame::<RequestStreamFrame<_>>()));
+    let read = poll(pin!(reader.next_frame::<Headers>()));
     assert!(matches!(read, Poll::Ready(Ok(Some(_)))));
     assert_eq!(opened.send.stopped(), None);
 
-    // The declaration finds the early datagram, and aborts both ends. The
+    // This finds the early datagram, and aborts both ends. The
     // next operation of each says why.
-    reader
-        .datagram_receiver()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
+    let receive = reader.into_end();
+    receive.forbid_datagrams().unwrap();
+    let mut reader = RequestStreamReader::new(receive);
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     opened.send.write(&status_frame(25));
-    let read = poll(pin!(reader.next_frame::<RequestStreamFrame<_>>()));
+    let read = poll(pin!(reader.next_frame::<Headers>()));
     assert!(matches!(
         read,
         Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
     ));
     let written = poll(pin!(
-        writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body")))
+        Data(nitori_call::DirectAccess(Bytes::from_static(b"body"))).encode_into(&mut writer)
     ));
     assert!(matches!(
         written,
@@ -451,8 +458,8 @@ fn aborted_after_the_response() -> (
     MemoryLayer,
     Shared,
     hatate_connection::test_support::MemoryBidirectionalStream,
-    hatate_connection::RequestStreamReader<Shared, hatate_connection::Server>,
-    hatate_connection::RequestStreamWriter<Shared, hatate_connection::Server>,
+    Reader,
+    Writer,
 ) {
     let (client, shared) = server(Config::default());
     let opened = open_request(&client);
@@ -465,15 +472,12 @@ fn aborted_after_the_response() -> (
     else {
         panic!("the request is accepted");
     };
-    let written = poll(pin!(writer.write_headers(final_response())));
+    let written = poll(pin!(
+        HeadersFrame(final_response()).encode_into(&mut writer)
+    ));
     assert!(matches!(written, Poll::Ready(Ok(()))));
-    // An explicit declaration is still possible after the final response.
-    use crate::DatagramSendExt as _;
-    writer
-        .datagram_sender()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
+    // This is still possible after the final response.
+    let writer = forbid(writer);
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));

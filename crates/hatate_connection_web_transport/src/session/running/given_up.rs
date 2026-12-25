@@ -1,7 +1,8 @@
 //! The ends of the CONNECT stream that a session is done with, for when nothing
 //! borrows its state.
 use hatate_connection::{
-    RequestStreamReader, RequestStreamRole, RequestStreamWriter, driver_declarations::Steps,
+    HttpReceive, HttpSend, RequestStreamReader, RequestStreamRole, RequestStreamWriter,
+    driver_declarations::Steps,
 };
 use hatate_wire::error_code::ErrorCode;
 
@@ -34,10 +35,11 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Drop for GivenUpConnect<S,
     }
 }
 
-/// Stops the peer when it is dropped.
+/// Stops the peer when it is dropped, with `code` unless a read that failed
+/// already said with which. Dropping the reader then does what it deferred.
 pub(super) struct StoppedReader<S: WebTransportConnection, R: RequestStreamRole> {
     /// Waiting for the peer takes it.
-    reader: Option<RequestStreamReader<S, R>>,
+    reader: Option<HttpReceive<S, R>>,
     code: ErrorCode,
 }
 
@@ -68,7 +70,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> StoppedReader<S, R> {
 impl<S: WebTransportConnection, R: RequestStreamRole> Drop for StoppedReader<S, R> {
     fn drop(&mut self) {
         if let Some(reader) = &mut self.reader {
-            reader.stop_sending(self.code);
+            RequestStreamReader::new(reader).stop_sending(self.code);
         }
     }
 }
@@ -76,7 +78,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Drop for StoppedReader<S, 
 /// Finishes or resets the stream when it is dropped.
 struct EndedWriter<S: WebTransportConnection, R: RequestStreamRole> {
     /// Ending it takes it.
-    writer: Option<RequestStreamWriter<S, R>>,
+    writer: Option<HttpSend<S, R>>,
     end: WriterEnd,
 }
 
@@ -85,6 +87,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Drop for EndedWriter<S, R>
         let Some(writer) = self.writer.take() else {
             return;
         };
+        let writer = RequestStreamWriter::new(writer);
         match self.end {
             // The writer resets the stream if it cannot finish it.
             WriterEnd::Finish => drop(writer.finish()),

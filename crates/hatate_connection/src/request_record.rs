@@ -373,22 +373,16 @@ impl RequestRecord {
     }
 
     /// Whether the final response was decoded, or taken for encoding.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the reader and the writer keep this themselves")
-    )]
     pub(crate) fn final_response_reached(&self) -> bool {
         self.0.state.load(Ordering::Acquire) & FINAL_RESPONSE != 0
     }
 
     /// Notes that the head of the request was written to its last octet.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the writer keeps this itself"))]
     pub(crate) fn note_head_written(&self) {
         self.0.state.fetch_or(HEAD_WRITTEN, Ordering::AcqRel);
     }
 
     /// Whether the head of the request was written to its last octet.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the writer keeps this itself"))]
     pub(crate) fn head_written(&self) -> bool {
         self.0.state.load(Ordering::Acquire) & HEAD_WRITTEN != 0
     }

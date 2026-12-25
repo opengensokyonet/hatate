@@ -9,8 +9,8 @@ use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_io::prelude::*;
 
 use super::{
-    CloseSessionError, End, ErrorCode, InactiveSessionError, Live, NextEventError, ReceivedClose,
-    RequestDrainError, RequestStreamFrame, Role, Session, SessionEnd, SessionEvent,
+    CloseSessionError, End, ErrorCode, Headers, InactiveSessionError, Live, NextEventError,
+    ReceivedClose, RequestDrainError, RequestStreamFrame, Role, Session, SessionEnd, SessionEvent,
     TerminatedSessionError, Wt, bytes, close_session, complete, drive, expect_closed, poll,
     response, sends_no_datagrams, terminated, write_response,
 };
@@ -47,15 +47,11 @@ impl BareClient {
         let stream = peer.open_bidirectional();
         stream.send.write(&wire_connect());
         let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
-        let head = complete(
-            &[&server],
-            request.receive.next_frame::<RequestStreamFrame<_>>(),
-        )
-        .unwrap();
+        let head = complete(&[&server], request.receive.next_frame::<Headers>()).unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         stream.send.write(bytes);
         {
-            let read = std::pin::pin!(request.receive.next_frame::<RequestStreamFrame<_>>());
+            let read = std::pin::pin!(request.receive.next_frame::<Headers>());
             server.poll_driver();
             assert!(common::poll(read).is_pending());
         }

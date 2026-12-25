@@ -3,6 +3,7 @@
 //! them, and they fail with it.
 mod common;
 
+use nitori_codec::EncodeInto as _;
 use std::{
     cell::Cell,
     fmt::Debug,
@@ -19,20 +20,20 @@ use common::{
     Counting, Played, Reader, Writer, counting, played, poll_once, request_headers, woken,
 };
 use hatate_connection::{
-    Client, Data, DataFramesSink, RequestStreamWriter, WriteRequestStreamError,
+    Client, Data, HeadersFrame, HttpSendEnd, HttpSendSource, HttpSendView, LendHttpSend,
+    RequestStreamWriter, SendEnd, WriteRequestStreamError,
     driver_declarations::LocalSide,
     error::ConnectionEnd,
-    frame,
     quic::{BidirectionalStream, QuicLayer as _},
     test_support::{MemoryWriteError, closed_by_peer},
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::method::Method;
 use nitori_call::{
-    AccessPlan, AtHand, BorrowedReceiver, Direct, DirectAccess, Lent, LentCall, ProvideAccess,
-    Receiver as _, ViewLoan, ViewProjection, project_access,
+    AccessPlan, AtHand, BorrowedReceiver, CallSlot, Direct, DirectAccess, Lent, ProvideAccess,
+    ViewLoan, ViewProjection, project_access,
 };
-use nitori_codec::{EncodeOn, payload::Chunks};
+use nitori_codec::{EncodeOn, host::EncodeOperation, payload::Chunks};
 use nitori_driver::need::Ref;
 use nitori_io::{AtEnd, ChunkResult, ChunkSegment, ExactLen, Read, ReadChunk, ReadResult};
 
@@ -265,7 +266,7 @@ fn requesting() -> (Played, Reader<Client>, Writer<Client>) {
         panic!("the stream opens at once");
     };
     let head = request_headers(Method::POST, "/", &[]);
-    let written = poll_once(&mut pin!(send.write_headers(&head)));
+    let written = poll_once(&mut pin!(HeadersFrame(&head).encode_into(&mut send)));
     assert!(matches!(written, Poll::Ready(Ok(()))));
     (played, receive, send)
 }
@@ -305,8 +306,8 @@ where
 }
 
 /// A later write fails with the end as well.
-fn later_fails(writer: &mut RequestStreamWriter<common::Shared, Client>) {
-    let later = poll_once(&mut pin!(writer.write_data(*b"late")));
+fn later_fails(writer: &mut RequestStreamWriter<SendEnd<common::Shared, Client>>) {
+    let later = poll_once(&mut pin!(Data(*b"late").encode_into(&mut *writer)));
     assert!(
         matches!(
             later,
@@ -322,7 +323,7 @@ fn a_write_that_waits_for_its_payload_fails_when_the_connection_ends() {
         for end in ENDS {
             let case = format!("{waits:?}, {end:?}");
             let (played, _reader, mut writer) = requesting();
-            let write = writer.write_data(Held::new(waits));
+            let write = Data(Held::new(waits)).encode_into(&mut writer);
             fails_with_the_end(played, end, &case, write);
             later_fails(&mut writer);
         }
@@ -331,14 +332,15 @@ fn a_write_that_waits_for_its_payload_fails_when_the_connection_ends() {
 
 /// What `write` waits for comes once the connection ended, and before it is
 /// polled again: it fails with the end all the same.
-fn fails_with_the_end_late<F, L, E>(
+fn fails_with_the_end_late<F, T, L, E>(
     played: Played,
     end: End,
     case: &str,
     come: &Cell<bool>,
     write: F,
 ) where
-    F: Future<Output = Result<(), WriteRequestStreamError<MemoryWriteError, L, E>>>,
+    F: Future<Output = Result<T, WriteRequestStreamError<MemoryWriteError, L, E>>>,
+    T: Debug,
     L: Debug,
     E: Debug,
 {
@@ -365,10 +367,11 @@ fn a_payload_that_comes_after_the_end_of_the_connection_fails_with_it() {
             let (played, _reader, mut writer) = requesting();
             let source = Held::new(waits).octets(b"hello");
             let come = source.source.come.clone();
-            let write = writer.write_data(Chunks {
+            let write = Data(Chunks {
                 source,
                 chunk_maximum: NonZeroUsize::MAX,
-            });
+            })
+            .encode_into(&mut writer);
             fails_with_the_end_late(played, end, &case, &come, write);
             later_fails(&mut writer);
         }
@@ -384,7 +387,7 @@ fn a_payload_that_ends_short_after_the_end_of_the_connection_fails_with_it() {
             // It has the length of the octets, and encodes none of them.
             let payload = Held::new(waits).octets(b"hello");
             let come = payload.source.come.clone();
-            let write = writer.write_data(payload);
+            let write = Data(payload).encode_into(&mut writer);
             fails_with_the_end_late(played, end, &case, &come, write);
             later_fails(&mut writer);
         }
@@ -397,26 +400,34 @@ fn a_frame_that_waits_for_its_payload_fails_when_the_connection_ends() {
         for end in ENDS {
             let case = format!("{waits:?}, {end:?}");
             let (played, _reader, mut writer) = requesting();
-            let write = writer.write_frame(frame::Data(Held::new(waits)));
+            let write = Data(Held::new(waits)).encode_into(&mut writer);
             fails_with_the_end(played, end, &case, write);
         }
     }
 }
 
-/// The operation that borrows the writer anew on each poll.
+/// What `end` lends to one poll.
+fn lend<E: HttpSendEnd>(
+    end: &mut E,
+) -> HttpSendView<'_, <E::Family as LendHttpSend>::Connection, <E::Family as LendHttpSend>::Role> {
+    <E::Family as LendHttpSend>::http_send(Pin::new(end).view())
+}
+
+/// The operation that borrows the end anew on each poll.
 #[test]
-fn a_payload_on_the_lent_sink_that_waits_fails_when_the_connection_ends() {
+fn a_payload_on_the_lent_end_that_waits_fails_when_the_connection_ends() {
     for waits in WAITS {
         for end in ENDS {
             let case = format!("{waits:?}, {end:?}");
-            let (played, _reader, mut writer) = requesting();
-            let mut call = pin!(LentCall::<DataFramesSink<common::Shared>, _>::new(Data(
-                Held::new(waits)
-            )));
+            let (played, _reader, writer) = requesting();
+            let mut send = writer.into_end();
+            let mut data = Some(EncodeOperation::new(Data(Held::new(waits))));
+            let mut call = pin!(CallSlot::<HttpSendSource<common::Shared, Client>, _>::new());
             let write = std::future::poll_fn(|cx| {
-                let mut sink = writer.data_frame_writer();
+                let mut view = lend(&mut send);
                 call.as_mut()
-                    .poll_return_with_views(pin!(Pin::new(&mut sink).view()), cx)
+                    .poll_with(Pin::new(&mut view), cx, |_| data.take())
+                    .map(|written| written.expect("the operation is started"))
             });
             fails_with_the_end(played, end, &case, write);
         }
@@ -429,7 +440,8 @@ fn a_payload_that_ends_the_connection_and_waits_fails_at_once() {
         let (played, _reader, mut writer) = requesting();
         let payload = Held::new(waits).meanwhile(move || drop(played));
         let (counter, waker) = counting();
-        let written = pin!(writer.write_data(payload)).poll(&mut Context::from_waker(&waker));
+        let written =
+            pin!(Data(payload).encode_into(&mut writer)).poll(&mut Context::from_waker(&waker));
         assert!(
             matches!(
                 &written,
@@ -452,7 +464,7 @@ fn the_connection_drops_the_waker_of_a_write_that_is_over() {
             let payload = Held::new(waits);
             let come = payload.source.come.clone();
             let counter = {
-                let mut write = pin!(writer.write_data(payload));
+                let mut write = pin!(Data(payload).encode_into(&mut writer));
                 let counter = wait(write.as_mut());
                 assert_eq!(Arc::strong_count(&counter), 2, "the connection has it");
                 if completes {
@@ -479,11 +491,11 @@ fn the_connection_keeps_the_waker_of_each_stream_apart() {
             panic!("the stream opens at once");
         };
         let head = request_headers(Method::POST, "/", &[]);
-        let written = poll_once(&mut pin!(send.write_headers(&head)));
+        let written = poll_once(&mut pin!(HeadersFrame(&head).encode_into(&mut send)));
         assert!(matches!(written, Poll::Ready(Ok(()))));
 
-        let mut dropped = Box::pin(writer.write_data(Held::new(waits)));
-        let mut stays = pin!(send.write_data(Held::new(waits)));
+        let mut dropped = Box::pin(Data(Held::new(waits)).encode_into(&mut writer));
+        let mut stays = pin!(Data(Held::new(waits)).encode_into(&mut send));
         let (gone, kept) = (wait(dropped.as_mut()), wait(stays.as_mut()));
         drop(dropped);
         assert_eq!(Arc::strong_count(&gone), 1, "{waits:?}");
@@ -499,7 +511,7 @@ fn the_connection_keeps_the_waker_of_each_stream_apart() {
 fn the_waker_of_a_forgotten_write_stays_until_the_connection_ends() {
     for waits in WAITS {
         let (played, reader, mut writer) = requesting();
-        let mut write = Box::pin(writer.write_data(Held::new(waits)));
+        let mut write = Box::pin(Data(Held::new(waits)).encode_into(&mut writer));
         let counter = wait(write.as_mut());
         std::mem::forget(write);
         drop((reader, writer));

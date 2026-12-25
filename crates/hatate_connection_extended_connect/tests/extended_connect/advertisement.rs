@@ -7,14 +7,16 @@ use std::{
 };
 
 use hatate_connection::{
+    ReceivedHeaders,
     quic::QuicLayer,
     test_support::{MemoryReceiveStream, MemorySendStream},
 };
 
 use super::{
-    BidirectionalStream, ConnectionDriver, ErrorCode, Http, LayerChoices, MalformedMessageError,
-    MemoryLayer, Part, PseudoHeaders, ReadRequestStreamError, RequestStreamFrame, Role, Sum2,
-    WEBSOCKET, drive, extended_setting, memory_layers, share, wire_headers,
+    BidirectionalStream, ConnectionDriver, ErrorCode, Headers, Http, LayerChoices,
+    MalformedMessageError, MemoryLayer, Part, PseudoHeaders, ReadRequestStreamError,
+    RequestStreamFrame, Role, Sum2, WEBSOCKET, drive, extended_setting, memory_layers, share,
+    wire_headers,
 };
 
 /// HTTP/3 with extended CONNECT on a layer that holds back its control
@@ -113,7 +115,7 @@ fn a_server_with_an_enabled_setting_rejects_until_it_advertises() {
     } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
     assert!(peer.accept_unidirectional().is_none());
     drive(&mut [&mut driver], async {
-        let received = reader.next_frame::<RequestStreamFrame<_>>().await;
+        let received = reader.next_frame::<Headers>().await;
         assert!(
             matches!(
                 received,
@@ -137,8 +139,10 @@ fn a_server_with_an_enabled_setting_rejects_until_it_advertises() {
         send: _writer,
     } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
     drive(&mut [&mut driver], async {
-        let Some(RequestStreamFrame::Headers(headers)) =
-            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+        let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+            headers: Ok(headers),
+            ..
+        })) = reader.next_frame::<Headers>().await.unwrap()
         else {
             panic!("expected request HEADERS after advertising");
         };

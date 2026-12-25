@@ -23,20 +23,19 @@ use std::{
 
 use bytes::Buf;
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, DataPayload,
-    DataStreamReader, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError,
-    RequestPseudoHeaders, RequestStreamReader, RequestStreamRole, Server,
+    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, DataStreamReader, FrameOf,
+    HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
+    RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole, Server,
     error::ConnectionEnd,
     quic::{BidirectionalStream, ResetStream as _},
     test_support::{
         MemoryLayer, MemoryReadError, MemoryReceiveStream, MemorySendStream, memory_layers,
     },
 };
-use hatate_connection_extended_connect::{Headers, Part, RequestStreamFrame, Settings};
+use hatate_connection_extended_connect::{Headers, Part, Settings};
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf as _},
-    frame::payload::PayloadError,
 };
 use hatate_wire_extended_connect::EnableConnectProtocol;
 use hostile::{Endpoint, Input, Shared, dropped, field_lines, frame, prefixed, var_int};
@@ -49,16 +48,18 @@ use iku_semantics::{
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use libfuzzer_sys::fuzz_target;
 use model::{Item, Line, Outcome, Request, Stream, content};
+use nitori_codec::EncodeInto as _;
 use nitori_hetero::{list::list, sum::Sum2};
-use nitori_io::ReadChunkHostExt as _;
+use nitori_io::{ReadChunkExt as _, ReadChunkHostExt as _};
 
 struct Selected;
 hatate_connection::composition!(impl for Selected: LayerChoices<MemoryLayer>, [Http, Part]);
 
 type Connection = Shared<Selected>;
-type Reader<R> = RequestStreamReader<Connection, R>;
+type End<R> = ReceiveEnd<Connection, R>;
+type Reader<R> = RequestStreamReader<End<R>>;
 type ReadError = ReadRequestStreamError<MemoryReadError>;
-type Received<'a> = RequestStreamFrame<DataPayload<'a, Connection>>;
+type Received<'a, R> = FrameOf<Headers, &'a mut Reader<R>>;
 
 const STREAMS: usize = 4;
 /// Few enough that the table evicts none.
@@ -77,14 +78,14 @@ fn outcome(error: &ReadError) -> Outcome {
 
 enum Reads<R: RequestStreamRole> {
     Frames(Box<Reader<R>>),
-    Stream(Pin<Box<DataStreamReader<Connection, R>>>),
+    Stream(Pin<Box<DataStreamReader<End<R>>>>),
 }
 
 impl<R: RequestStreamRole> Reads<R> {
-    async fn next(&mut self) -> Result<Option<Received<'_>>, ReadError> {
+    async fn next(&mut self) -> Result<Option<Received<'_, R>>, ReadError> {
         match self {
-            Self::Frames(reader) => reader.next_frame().await,
-            Self::Stream(reader) => reader.as_mut().next_frame().await,
+            Self::Frames(reader) => reader.next_frame::<Headers>().await,
+            Self::Stream(reader) => reader.as_mut().next_frame::<Headers>().await,
         }
     }
 
@@ -93,8 +94,8 @@ impl<R: RequestStreamRole> Reads<R> {
         let Self::Stream(reader) = self else {
             unreachable!("only of a data stream");
         };
-        let mut stream = reader.as_mut().data_stream();
-        Ok(stream.read_chunk_unpin(most).await?.map(|segment| {
+        let read = reader.as_mut().read_chunk(most).await?;
+        Ok(read.map(|segment| {
             let mut chunk = segment.chunk;
             chunk.copy_to_bytes(chunk.remaining()).to_vec()
         }))
@@ -127,7 +128,7 @@ async fn read<R: RequestStreamRole>(
     let mut reader = if script() & 1 == 0 {
         Reads::Frames(Box::new(reader))
     } else {
-        Reads::Stream(Box::pin(reader.into_data_stream_reader()))
+        Reads::Stream(Box::pin(DataStreamReader::new(reader)))
     };
     let streamed = matches!(reader, Reads::Stream(_));
     loop {
@@ -149,9 +150,12 @@ async fn read<R: RequestStreamRole>(
                         let reading = reading();
                         let mut stream = stream.borrow_mut();
                         stream.next = stream.next.max(reading.frames.len());
+                        // It can have been on the way to the next frame.
+                        stream.advancing = true;
                     }
                     Some(Err(error)) => return ended(&mut reader, &error).await,
                     Some(Ok(Some(octets))) => {
+                        stream.borrow_mut().advancing = false;
                         assert!((1..=count.get()).contains(&octets.len()));
                         let reading = reading();
                         stream.borrow_mut().took(&octets, &reading);
@@ -160,6 +164,7 @@ async fn read<R: RequestStreamRole>(
                         // At the end of the content, or before it.
                         let reading = reading();
                         let mut stream = stream.borrow_mut();
+                        stream.advancing = false;
                         if !stream.unknown
                             && let Some(&(start, length)) = reading.frames.last()
                             && stream.heads >= reading.until_content
@@ -196,15 +201,20 @@ async fn read<R: RequestStreamRole>(
                         let reading = reading();
                         let mut stream = stream.borrow_mut();
                         stream.abandoned |= stream.midway || stream.unknown || reading.blocked;
-                        // Inside of a section, or of the head of a frame. What
-                        // reads a data stream keeps what it read of either.
-                        stream.lost |= !streamed && (reading.blocked || stream.inside_a_head());
+                        // Inside of a section, or of the head of a frame, unless
+                        // a read of the data stream began that head: the reader
+                        // keeps what such a read got of it.
+                        stream.lost |=
+                            reading.blocked || !stream.advancing && stream.inside_a_head();
                         stream.skipped = true;
                     }
                     frame
                 } else {
                     Some(reader.next().await)
                 };
+                if frame.is_some() {
+                    stream.borrow_mut().advancing = false;
+                }
                 match frame {
                     None => {}
                     Some(Ok(None)) => {
@@ -218,20 +228,20 @@ async fn read<R: RequestStreamRole>(
                         let reading = reading();
                         let mut stream = stream.borrow_mut();
                         stream.heads += 1;
+                        let Ok(headers) = headers.headers;
                         if matches!(headers.pseudo, PseudoHeaders::Trailers) {
                             stream.given_trailers(&reading, streamed);
                         }
                     }
-                    Some(Ok(Some(RequestStreamFrame::Data(Data(mut payload))))) => {
+                    Some(Ok(Some(RequestStreamFrame::Data(mut payload)))) => {
                         let reading_now = reading();
-                        stream
-                            .borrow_mut()
-                            .given(payload.frame_length(), &reading_now, streamed);
+                        let length = payload.header().length.value.get().get();
+                        stream.borrow_mut().given(length, &reading_now, streamed);
                         // Some of it, and the rest is skipped, or read by the
                         // data stream.
                         let mut left = usize::from(script());
                         while let Some(most) = NonZeroUsize::new(left) {
-                            match payload.read_chunk_unpin(most).await {
+                            match payload.read_chunk(most).await {
                                 Ok(Some(segment)) => {
                                     let mut chunk = segment.chunk;
                                     let octets = chunk.copy_to_bytes(chunk.remaining());
@@ -244,17 +254,17 @@ async fn read<R: RequestStreamRole>(
                                     let again = reader.next().await.map(|_| ());
                                     assert!(again.is_err());
                                     return match error {
-                                        PayloadError::Truncated { .. } => {
-                                            Outcome::Breach(ErrorCode::H3_FRAME_ERROR)
+                                        ReadRequestStreamError::Truncated
+                                        | ReadRequestStreamError::Stream { .. }
+                                        | ReadRequestStreamError::ConnectionEnded { .. } => {
+                                            outcome(&error)
                                         }
-                                        PayloadError::Host { .. } => Outcome::Reset,
                                         error => panic!("{error:?}"),
                                     };
                                 }
                             }
                         }
                     }
-                    Some(Ok(Some(_))) => unreachable!("there are no other frames"),
                     Some(Err(error)) => {
                         return ended(&mut reader, &error).await;
                     }
@@ -579,8 +589,8 @@ fn close(raw: &mut Raw, reset: bool, common: &Common) {
 type Accepted = Rc<RefCell<Vec<(u64, Reader<Server>, Box<dyn core::any::Any>)>>>;
 
 async fn accept(handle: ConnectionHandle<Connection>, accepted: Accepted) {
-    while let Ok(BidirectionalStream { receive, send }) = handle.accept_request().await {
-        let id = receive.id().get().get();
+    while let Ok(BidirectionalStream { mut receive, send }) = handle.accept_request().await {
+        let id = receive.http().id().get().get();
         accepted.borrow_mut().push((id, receive, Box::new(send)));
     }
 }
@@ -719,7 +729,10 @@ fuzz_target!(|data: &[u8]| {
                     endpoint.spawn(async move {
                         let BidirectionalStream { receive, mut send } =
                             handle.open_request().await.expect("the connection is open");
-                        send.write_headers(headers).await.expect("valid headers");
+                        HeadersFrame(headers)
+                            .encode_into(&mut send)
+                            .await
+                            .expect("valid headers");
                         send.finish().expect("nothing is stopped");
                         *kept.borrow_mut() = Some(receive);
                     });

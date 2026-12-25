@@ -8,12 +8,12 @@ use common::{
     request_streams, settle, wire_connect,
 };
 use hatate_connection::{
-    ConnectionComposition, Http, LayerChoices, ReleasedReceiveStream,
+    ConnectionComposition, Http, LayerChoices, ReleasedReceiveStream, RequestStreamFrame,
     driver_declarations::{PeerUnidirectional, RequestStream},
     quic::{StreamId, StreamIdentity as _},
     test_support::{MemoryLayer, memory_layers},
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{Receive, Session, WebTransportConnection};
 use hatate_wire::{
     Role,
@@ -179,9 +179,9 @@ fn without_wt_a_client_stream_starting_with_0x41_skips_it_as_an_unknown_frame() 
     raw.send.write(&[0x40, 0x41, 2, b'w', b't']);
     raw.send.write(&wire_connect());
     let mut request = complete(&[&s], s.handle.accept_request()).unwrap();
-    assert_eq!(request.receive.id(), raw.send.stream_id());
+    assert_eq!(request.receive.http().id(), raw.send.stream_id());
     assert!(matches!(
-        complete(&[&s], request.receive.next_frame::<RequestStreamFrame<_>>()),
+        complete(&[&s], request.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let incomplete = cl.open_bidirectional();
@@ -359,20 +359,11 @@ fn a_signal_in_a_later_http_frame_is_rejected_without_waiting_for_its_length() {
     raw.send.write(&wire_connect());
     let mut stream = complete(&[&c, &s], s.handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(
-            &[&c, &s],
-            stream.receive.next_frame::<RequestStreamFrame<_>>()
-        ),
+        complete(&[&c, &s], stream.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     raw.send.write(&[0x40, 0x41]);
-    assert!(
-        complete(
-            &[&c, &s],
-            stream.receive.next_frame::<RequestStreamFrame<_>>()
-        )
-        .is_err()
-    );
+    assert!(complete(&[&c, &s], stream.receive.next_frame::<Headers>()).is_err());
     settle(&c, &s);
     assert_eq!(
         s.layer.closed(),
@@ -570,10 +561,7 @@ fn wt_can_follow_another_stream_part_and_precede_datagrams() {
     connect.send.write(&wire_connect());
     let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(
-            &[&server],
-            request.receive.next_frame::<RequestStreamFrame<_>>()
-        ),
+        complete(&[&server], request.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     complete(&[&server], server.handle.peer_settings(|_| ())).unwrap();

@@ -25,7 +25,7 @@ use crate::{
     ConnectionComposition, LayerOf, ReservedValuePolicyOf,
     qpack_table::QpackTablesOf,
     quic::{QuicLayer, ResetStream, StreamIdentity},
-    request_reader::stop_on_drop,
+    request_stream::stop_on_drop,
     reserved_values::ReservedValues,
     state::{Closing, DispatchedRequest, Incoming, Layer, LocalSide},
     structure::{Connection, FinishStart, RequestStart, RequestStream, WakePriority},

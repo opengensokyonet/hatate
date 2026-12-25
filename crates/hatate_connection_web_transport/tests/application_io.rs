@@ -16,7 +16,7 @@ use bytes::{BufMut, Bytes};
 use common::{CLIENT_CONTROL, poll, response, wire_connect};
 use hatate_connection::Server;
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http,
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, RequestStreamFrame,
     quic::{
         BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ResetStreamAtLayer,
         SendDatagramError, StopSending, StreamId, StreamIdentity,
@@ -25,7 +25,7 @@ use hatate_connection::{
         MemoryLayer, MemoryReadError, MemoryReceiveStream, MemorySendStream, memory_layers,
     },
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{RunningSession, Session, SharedSession};
 use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_call::{Receiver, family_receiver};
@@ -539,11 +539,7 @@ impl Rig {
         let stream = peer.open_bidirectional();
         stream.send.write(&wire_connect());
         let mut request = complete(&driver, handle.accept_request()).unwrap();
-        let head = complete(
-            &driver,
-            request.receive.next_frame::<RequestStreamFrame<_>>(),
-        )
-        .unwrap();
+        let head = complete(&driver, request.receive.next_frame::<Headers>()).unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         complete(&driver, handle.peer_settings(|_| ())).unwrap();
         let mut session = Session::declare(request).unwrap();

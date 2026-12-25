@@ -3,8 +3,8 @@
 mod common;
 
 use common::{CLIENT_CONTROL, End, SERVER_CONTROL, Wt, complete, wire_connect};
-use hatate_connection::test_support::memory_layers;
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection::{RequestStreamFrame, test_support::memory_layers};
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{Session, SessionState};
 use hatate_wire::Role;
 use hatate_wire_web_transport::WtEnabled;
@@ -44,10 +44,7 @@ fn a_server_ignores_any_value_the_client_sends() {
         assert!(server.handle.end().is_none(), "{value}");
         let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
         assert!(matches!(
-            complete(
-                &[&server],
-                request.receive.next_frame::<RequestStreamFrame<_>>()
-            ),
+            complete(&[&server], request.receive.next_frame::<Headers>()),
             Ok(Some(RequestStreamFrame::Headers(_)))
         ));
         let kept = complete(

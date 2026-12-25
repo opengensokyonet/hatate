@@ -6,11 +6,13 @@ use nitori_driver::{
 };
 use nitori_sync::IsExclusive as _;
 
-use super::{Counted, connection, handle, stream};
+use super::{Counted, connection, starts};
 use crate::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, Http, LayerChoices, ReceiveEnd,
-    Removed, RequestStreamRole, SendEnd, Server, SharedConnection,
-    composition::tests::bare_part::{bare_part, bare_part_entry as Linking},
+    ConnectionComposition, ConnectionDriver, ConnectionHandle, Http, HttpReceive, LayerChoices,
+    ReceiveEnd, Removed, RequestStreamRole, SendEnd, Server, SharedConnection,
+    composition::tests::bare_part::{
+        bare_part, bare_part_entry as Linking, bare_part_entry as Silent,
+    },
     protocol::{
         TrackRequestStreams,
         stream_ends::{
@@ -34,6 +36,15 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Linking {}
 impl<T: ConnectionComposition> PartStreamEnds<T> for Linking {
     type Ends = Links;
 }
+
+/// Puts nothing in the ends.
+#[derive(Numbered)]
+struct Silent;
+
+bare_part!(Silent);
+
+impl<T: ConnectionComposition> TrackRequestStreams<T> for Silent {}
+impl<T: ConnectionComposition> PartStreamEnds<T> for Silent {}
 
 enum Links {}
 
@@ -119,37 +130,39 @@ mod composition {
     use super::*;
 
     pub(super) struct WithLinks;
+    pub(super) struct WithSilent;
     crate::composition!(impl for WithLinks: LayerChoices<MemoryLayer>, [Http, Linking]);
+    crate::composition!(impl for WithSilent: LayerChoices<MemoryLayer>, [Http, Silent]);
 }
-use composition::WithLinks;
+use composition::{WithLinks, WithSilent};
 
 type Shared = Counted<WithLinks>;
 
 #[test]
 fn a_complete_end_has_the_component_of_each_part() {
-    let (connection, ..) = connection::<WithLinks>();
-    let mut start = ReceiveStart::new(handle(&connection), stream(4));
+    let (connection, own, _) = connection::<WithLinks>();
+    let (mut start, mut send_start) = starts(&connection, &own);
+    let id = start.stream_id();
     let mut end = ReceiveEnd::<Shared, Server>::new(&mut start);
-    let (): &() = end.part_end::<Http>();
+    assert_eq!(end.part_end::<Http>().id(), id);
     assert_eq!(end.part_end::<Linking>().mark, Role::Server);
     end.part_end_mut::<Linking>().mark = Role::Client;
-    assert_eq!(end.stream_id(), stream(4));
+    assert_eq!(end.stream_id(), id);
     assert!(core::ptr::eq(
         end.connection_handle(),
-        &raw const end.part_end::<Linking>().connection
+        end.part_end::<Http>().connection_handle()
     ));
     assert!(!end.is_exclusive());
 
     let Removed { value, rest } = end.take::<Linked, _>();
     assert_eq!(value.mark, Role::Client);
-    let rest: ReceiveEnd<Shared, Server, List1<()>> = rest;
+    let rest: ReceiveEnd<Shared, Server, List1<HttpReceive<Shared, Server>>> = rest;
     assert!(rest.is_exclusive());
 
-    let mut start = SendStart::new(handle(&connection), stream(8));
-    let mut end = SendEnd::<Shared, Server>::new(&mut start);
-    let (): &mut () = end.part_end_mut::<Http>();
+    let end = SendEnd::<Shared, Server>::new(&mut send_start);
+    assert_eq!(end.part_end::<Http>().id(), id);
     let () = end.part_end::<Linking>().mark;
-    assert_eq!(end.stream_id(), stream(8));
+    assert_eq!(end.stream_id(), id);
     drop(end);
     assert_eq!(connection.borrows.get(), 0);
 }
@@ -158,6 +171,13 @@ fn a_complete_end_has_the_component_of_each_part() {
 #[test]
 fn the_ends_have_a_place_for_each_part() {
     fn same<T>(_: Option<T>, _: Option<T>) {}
-    same::<ReceiveParts<Shared, Server>>(None, None::<List2<(), Link<Shared, Role>>>);
-    same::<ReceiveParts<Counted, Server>>(None, None::<List1<()>>);
+    same::<ReceiveParts<Shared, Server>>(
+        None,
+        None::<List2<HttpReceive<Shared, Server>, Link<Shared, Role>>>,
+    );
+    same::<ReceiveParts<Counted, Server>>(None, None::<List1<HttpReceive<Counted, Server>>>);
+    same::<ReceiveParts<Counted<WithSilent>, Server>>(
+        None,
+        None::<List2<HttpReceive<Counted<WithSilent>, Server>, ()>>,
+    );
 }

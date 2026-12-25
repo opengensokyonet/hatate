@@ -17,8 +17,8 @@ use crate::{
     protocol::{AuthorityData, ReadRequest},
     qpack_table::DecoderTable,
     quic::StreamId,
-    request_reader::{ReceivedLineOf, StartOf},
     request_record::{ContentField, ExtendedConnectFacts, ExtendedConnectMarks, RequestFacts},
+    request_stream::{ReceivedLineOf, StartOf},
 };
 use iku_pseudo_headers::{PseudoHeaderCollector, PseudoHeaderKind, ReadPseudoHeaderError};
 use iku_semantics::{

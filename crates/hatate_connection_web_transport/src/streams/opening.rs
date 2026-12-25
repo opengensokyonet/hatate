@@ -80,7 +80,7 @@ pub(super) type Failure<S, H> = OpenError<<Layer<S> as QuicLayer>::Error, H, Pre
 impl<S: WebTransportConnection> SessionAddress<S> {
     fn with_layer<R>(&self, f: impl FnOnce(&Layer<S>) -> R) -> Option<R> {
         lend_sessions(&self.connection, |loan| match loan {
-            ConnectionLoan::Live(list_pat![sessions, _, _])
+            ConnectionLoan::Live(sessions)
                 if sessions.state(self.session) != SessionState::Rejected =>
             {
                 Some(f(&sessions.layer))
@@ -136,7 +136,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             FirstWrite::Whole | FirstWrite::Refused => None,
         };
         let kept = lend_sessions(&self.connection, |loan| {
-            let ConnectionLoan::Live(list_pat![sessions, _, _]) = loan else {
+            let ConnectionLoan::Live(sessions) = loan else {
                 return None;
             };
             let live = sessions.state(self.session) != SessionState::Rejected;

@@ -20,6 +20,7 @@ use hatate_connection::{
     },
     quic::{StreamId, WtLayer},
 };
+use hatate_connection_datagram::ProtocolNeeds;
 use iku_semantics::{protocol::Protocol, status::StatusCode};
 use nitori_driver::{
     call::RootOf,
@@ -33,8 +34,9 @@ use nitori_driver::{
 };
 
 use crate::{
-    connection::SessionNeeds,
-    sessions::{WebTransportSessions, WebTransportSessionsRemains},
+    SessionState,
+    connection::{SessionNeeds, SessionsOf},
+    sessions::{WebTransportSessions, WebTransportSessionsRemains, state_for_final_response},
     streams::given_up::GivenUp,
 };
 
@@ -86,13 +88,6 @@ where
 {
 }
 
-type TrackNeeds<T> = Mut<
-    WebTransportSessions<
-        LayerOf<<T as ConnectionComposition>::Choices>,
-        StreamShareOf<<T as ConnectionComposition>::Choices>,
-    >,
->;
-
 hatate_connection::__composition! {
     @capability
     #[diagnostic::on_unimplemented(
@@ -111,7 +106,8 @@ hatate_connection::__composition! {
     )]
     trait LendsSessionAndDatagrams: ConnectionComposition<
         Choices: ConnectionChoices<Layer: WtLayer<StreamShareOf<<Self as ConnectionComposition>::Choices>>>,
-        Driver: Lend<RootOf<Self::Driver>, TrackNeeds<Self>>
+        Driver: Lend<RootOf<Self::Driver>, SessionNeeds<Self>>
+            + Lend<RootOf<Self::Driver>, ProtocolNeeds<Self, SessionsOf<Self>>>
             + Lend<RootOf<Self::Driver>, hatate_connection_datagram::DatagramNeeds<Self>>,
     >
 }
@@ -140,34 +136,96 @@ where
     }
 
     fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId, _: RequestAbortHandle) {
-        driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.streams.delivered(stream));
+        driver.lend::<SessionNeeds<T>, _>(|sessions| sessions.streams.delivered(stream));
     }
 
+    /// A client has the whole head of the response here, which settles the
+    /// session. A server took the status: a refusal settles it at once, and an
+    /// acceptance once the head is written.
     fn final_response(
         driver: &mut ConnectionDriver<T>,
         stream: StreamId,
-        _: StreamSide,
-        _: StatusCode,
-        _: Option<ContentField>,
+        side: StreamSide,
+        status: StatusCode,
+        content_field: Option<ContentField>,
     ) {
-        driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.unclaimed_response(stream));
+        let accepts = state_for_final_response(status) == SessionState::Established;
+        let unwritten = accepts && side == StreamSide::Send;
+        // A response that enables the Capsule Protocol has no content field
+        // ([RFC 9297 §3.2]): the session is not established by it.
+        //
+        // [RFC 9297 §3.2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-3.2
+        let forbidden = accepts && content_field.is_some();
+        let live = driver.lend::<ProtocolNeeds<T, SessionsOf<T>>, _>(
+            |list_pat![sessions, datagrams, _peer, _local]| {
+                if !sessions.keeps(stream) {
+                    sessions.unclaimed_response(stream);
+                    return;
+                }
+                if unwritten {
+                    return;
+                }
+                let mut datagrams = datagrams.request(stream);
+                if forbidden {
+                    sessions.terminated(stream);
+                    datagrams.close_datagrams_for_protocol(true);
+                } else if sessions.final_response(stream, status) {
+                    datagrams.close_datagrams_for_protocol(true);
+                } else {
+                    datagrams.wake_receivers();
+                }
+            },
+        );
+        if live.is_none() && !unwritten {
+            driver.with_part_kept_mut::<crate::Part, _>(|remains| {
+                if forbidden {
+                    remains.terminated(stream);
+                } else {
+                    remains.final_response(stream, status);
+                }
+            });
+        }
+    }
+
+    /// A session that is not established by then never is: nobody can receive
+    /// what came for it early. The application still ends it.
+    fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, _: StreamSide) {
+        driver.lend::<ProtocolNeeds<T, SessionsOf<T>>, _>(
+            |list_pat![sessions, datagrams, _peer, _local]| {
+                if sessions.state(stream) == SessionState::Declared {
+                    datagrams.request(stream).close_datagrams_for_protocol(true);
+                }
+            },
+        );
     }
 
     fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
         if driver
-            .lend::<TrackNeeds<T>, _>(|sessions| sessions.released(stream, side))
+            .lend::<SessionNeeds<T>, _>(|sessions| sessions.released(stream, side))
             .is_none()
         {
             driver.with_part_kept_mut::<crate::Part, _>(|remains| remains.released(stream, side));
         }
     }
 
+    /// Datagrams that came for a session before it was established are not
+    /// received once the connection ended.
+    fn connection_ended(driver: &mut ConnectionDriver<T>) {
+        driver.lend::<ProtocolNeeds<T, SessionsOf<T>>, _>(
+            |list_pat![sessions, datagrams, _peer, _local]| {
+                if let Some(stream) = sessions.declared() {
+                    datagrams.request(stream).close_datagrams_for_protocol(true);
+                }
+            },
+        );
+    }
+
     fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
-        driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.streams.give_wakes(wakes));
+        driver.lend::<SessionNeeds<T>, _>(|sessions| sessions.streams.give_wakes(wakes));
     }
 
     fn collect_later(driver: &mut ConnectionDriver<T>, later: &mut Self::Later) {
-        driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.streams.live.give_up_to(later));
+        driver.lend::<SessionNeeds<T>, _>(|sessions| sessions.streams.live.give_up_to(later));
     }
 }
 
@@ -179,9 +237,7 @@ impl<T: LendsWebTransportSessions> PartKeeps<T> for crate::Part {
 
     fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
         driver
-            .lend::<SessionNeeds<T>, _>(|list_pat![sessions, _peer, _datagrams]| {
-                sessions.take_remains()
-            })
+            .lend::<SessionNeeds<T>, _>(WebTransportSessions::take_remains)
             .unwrap_or_default()
     }
 }

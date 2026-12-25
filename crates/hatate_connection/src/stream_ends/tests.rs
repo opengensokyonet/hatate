@@ -5,12 +5,14 @@ use core::cell::{Cell, RefCell};
 use std::panic::panic_any;
 
 use hatate_wire::Role;
-use sakuya_var_int::VarInt;
 
 use crate::{
     ConnectionComposition, ConnectionDriver, ConnectionHandle, LayerChoices, SharedConnection,
     composition::DriverComposition,
-    quic::StreamId,
+    protocol::stream_ends::{ReceiveStart, SendStart, StartedStream},
+    quic::StreamIdentity as _,
+    request_record::RequestRecord,
+    state::KeptRequestEnds,
     test_support::{MemoryLayer, memory_layers},
 };
 
@@ -81,8 +83,28 @@ pub(crate) fn handle<T: ConnectionComposition>(
     ConnectionHandle::new(connection.clone())
 }
 
-fn stream(id: u32) -> StreamId {
-    StreamId::new(VarInt::from_u32(id))
+/// What the ends of a new stream of `connection` on the layer `own` are made
+/// from.
+fn starts<T>(
+    connection: &Counted<T>,
+    own: &MemoryLayer,
+) -> (ReceiveStart<Counted<T>>, SendStart<Counted<T>>)
+where
+    T: ConnectionComposition<Choices = Choices>,
+{
+    let stream = own.open_bidirectional();
+    let id = stream.receive.stream_id();
+    let request = RequestRecord::new();
+    let (receive, send, _) = KeptRequestEnds::<T>::share(stream.receive, stream.send);
+    (
+        ReceiveStart::new(
+            handle(connection),
+            id,
+            StartedStream::Unread(receive),
+            request.clone(),
+        ),
+        SendStart::new(handle(connection), send, request),
+    )
 }
 
 /// What was done, in order.

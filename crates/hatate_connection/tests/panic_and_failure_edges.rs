@@ -4,11 +4,12 @@
 //! - `PanickingProofCap` in `lend_connection_with` and on `Ended` connections
 //! - `Arc<Mutex<...>>` poisoned mutex recovery across threads
 //! - In-flight `open_request()` blocked on stream quota waking with `Panicked`,
-//!   and `write_data()` / `DataFrameWriter` returning `ConnectionEnd::Panicked`
+//!   and a write of `Data` / `DataFrameWriter` returning `ConnectionEnd::Panicked`
 #![feature(impl_trait_in_assoc_type)]
 
 mod empty_part;
 
+use nitori_codec::EncodeInto as _;
 use std::{
     cell::RefCell,
     future::{Future, poll_fn},
@@ -24,8 +25,8 @@ use std::{
 
 use hatate_connection::{
     AcceptRequestError, ConnectionChoices, ConnectionComposition, ConnectionConfig,
-    ConnectionDriver, ConnectionHandle, Headers, Http, LayerChoices, OpenRequestError,
-    PseudoHeaders, RemainsOfPart, RequestPseudoHeaders, SharedConnectionDriver,
+    ConnectionDriver, ConnectionHandle, Data, Headers, HeadersFrame, Http, LayerChoices,
+    OpenRequestError, PseudoHeaders, RemainsOfPart, RequestPseudoHeaders, SharedConnectionDriver,
     WriteRequestStreamError,
     driver_declarations::{Connection, ConnectionStart, LocalSide},
     error::{ConnectionEnd, ConnectionEndedError},
@@ -648,7 +649,7 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
         panic!("first open_request must succeed");
     };
     assert!(matches!(
-        pin!(open_writer.write_headers(&get_request()))
+        pin!(HeadersFrame(&get_request()).encode_into(&mut open_writer))
             .poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Ok(()))
     ));
@@ -685,7 +686,8 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
 
     // Writing DATA frames on the already-open stream fails cleanly with ConnectionEnd::Panicked.
     assert!(matches!(
-        pin!(open_writer.write_data(&b"payload"[..])).poll(&mut Context::from_waker(Waker::noop())),
+        pin!(Data(&b"payload"[..]).encode_into(&mut open_writer))
+            .poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Err(WriteRequestStreamError::ConnectionEnded {
             source: ConnectionEndedError {
                 end: ConnectionEnd::Panicked

@@ -5,32 +5,18 @@ use std::pin::Pin;
 
 use bytes::Bytes;
 use hatate_connection::{
-    Client, ReleasedReceiveStream, RequestReceiveStream, RequestSendStream, RequestStreamWriter,
-    Server,
+    Client, ReleasedReceiveStream, RequestReceiveStream, RequestSendStream, RequestStreamReader,
+    RequestStreamWriter, Server,
     quic::{AbortReading as _, DatagramLayer as _, FinishSending as _, ResetStream as _},
 };
-use hatate_connection_datagram::{
-    DatagramDeclaration, DatagramSendExt as _, SendHttpDatagramError,
-};
+use hatate_connection_datagram::{HttpDatagramControl as _, SendHttpDatagramError};
 use hatate_wire_datagram::H3_DATAGRAM_ERROR;
-use nitori_call::DirectAccess;
 use nitori_io::prelude::*;
 
 use super::{
-    Datagrams, End, ErrorCode, RequestStreamReader, Shared, Streams, complete, declared_sender,
-    default_pair, request, request_streams, response, semantics, settle,
+    Datagrams, End, ErrorCode, Receive, Send, Shared, Streams, complete, default_pair, finish,
+    request_streams, response, semantics, send, sender_of, settle, write_body, write_head,
 };
-
-type Reader<R> = RequestStreamReader<Shared<Datagrams>, R>;
-type Writer<R> = RequestStreamWriter<Shared<Datagrams>, R>;
-
-fn without_semantics(writer: &Writer<Server>) {
-    writer
-        .datagram_sender()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
-}
 
 /// The client sends a datagram for the request on the stream 0, which has no
 /// datagram semantics.
@@ -46,54 +32,56 @@ fn send_unwanted(client: &End<Datagrams>, server: &End<Datagrams>) {
 fn assert_aborted(
     client: &End<Datagrams>,
     server: &End<Datagrams>,
-    reader: &mut Reader<Client>,
-    writer: &mut Writer<Client>,
+    receive: &mut Receive<Client>,
+    send: &mut Send<Client>,
 ) {
     assert_eq!(
-        semantics::reset_code_after_frames(client, server, reader),
+        semantics::reset_code_after_frames(client, server, receive),
         H3_DATAGRAM_ERROR
     );
-    let written = complete(
-        client,
-        server,
-        writer.write_data(DirectAccess(Bytes::from_static(b"x"))),
-    );
+    let written = write_body(client, server, send, b"x");
     assert_eq!(semantics::stop_code(written), H3_DATAGRAM_ERROR);
 }
 
-fn raw_receive(reader: Reader<Server>) -> RequestReceiveStream<Shared<Datagrams>> {
-    match reader.into_stream() {
+fn raw_receive(end: Receive<Server>) -> RequestReceiveStream<Shared<Datagrams>> {
+    match RequestStreamReader::new(end).into_stream() {
         Some(ReleasedReceiveStream::Frames(frames)) => frames.into_io(),
         Some(ReleasedReceiveStream::Unread(stream)) => stream,
         None => panic!("the reader has its stream"),
     }
 }
 
+fn raw_send(end: Send<Server>) -> RequestSendStream<Shared<Datagrams>> {
+    RequestStreamWriter::new(end)
+        .into_send_stream()
+        .expect("the writer has its stream")
+}
+
 #[test]
 fn the_ends_that_nobody_touches_are_aborted() {
     let (client, server) = default_pair();
-    let mut streams = request_streams(&client, &server, request());
-    without_semantics(&streams.server_writer);
+    let mut streams = request_streams(&client, &server);
+    streams.server_send.forbid_datagrams().unwrap();
     send_unwanted(&client, &server);
     assert_aborted(
         &client,
         &server,
-        &mut streams.client_reader,
-        &mut streams.client_writer,
+        &mut streams.client_receive,
+        &mut streams.client_send,
     );
 }
 
 #[test]
 fn declining_the_datagrams_that_came_aborts_the_ends_that_nobody_touches() {
     let (client, server) = default_pair();
-    let mut streams = request_streams(&client, &server, request());
+    let mut streams = request_streams(&client, &server);
     send_unwanted(&client, &server);
-    without_semantics(&streams.server_writer);
+    streams.server_send.forbid_datagrams().unwrap();
     assert_aborted(
         &client,
         &server,
-        &mut streams.client_reader,
-        &mut streams.client_writer,
+        &mut streams.client_receive,
+        &mut streams.client_send,
     );
 }
 
@@ -101,16 +89,16 @@ fn declining_the_datagrams_that_came_aborts_the_ends_that_nobody_touches() {
 fn the_ends_that_the_reader_and_the_writer_gave_up_are_aborted() {
     let (client, server) = default_pair();
     let Streams {
-        mut client_reader,
-        mut client_writer,
-        server_reader,
-        server_writer,
-    } = request_streams(&client, &server, request());
-    without_semantics(&server_writer);
-    let mut receive = raw_receive(server_reader);
-    let mut send = server_writer.into_send_stream();
+        mut client_receive,
+        mut client_send,
+        server_receive,
+        server_send,
+    } = request_streams(&client, &server);
+    server_send.forbid_datagrams().unwrap();
+    let mut receive = raw_receive(server_receive);
+    let mut send = raw_send(server_send);
     send_unwanted(&client, &server);
-    assert_aborted(&client, &server, &mut client_reader, &mut client_writer);
+    assert_aborted(&client, &server, &mut client_receive, &mut client_send);
     assert!(receive.reading_ended());
     assert!(
         complete(
@@ -134,32 +122,32 @@ fn the_ends_that_the_reader_and_the_writer_gave_up_are_aborted() {
 fn a_datagram_after_the_application_read_the_stream_to_its_end_aborts_nothing() {
     let (client, server) = default_pair();
     let Streams {
-        mut client_reader,
-        client_writer,
-        server_reader,
-        mut server_writer,
-    } = request_streams(&client, &server, request());
-    without_semantics(&server_writer);
-    let mut receive = raw_receive(server_reader);
-    client_writer.finish().unwrap();
+        mut client_receive,
+        client_send,
+        server_receive,
+        mut server_send,
+    } = request_streams(&client, &server);
+    server_send.forbid_datagrams().unwrap();
+    let mut receive = raw_receive(server_receive);
+    finish(client_send);
     let mut left = Vec::new();
     while complete(&client, &server, Pin::new(&mut receive).read(&mut left))
         .unwrap()
         .is_some()
     {}
     send_unwanted(&client, &server);
-    complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
-    server_writer.finish().unwrap();
-    super::read_to_end(&client, &server, &mut client_reader);
+    write_head(&client, &server, &mut server_send, response(200)).unwrap();
+    finish(server_send);
+    super::read_to_end(&client, &server, &mut client_receive);
 }
 
 #[test]
 fn a_sending_end_that_was_given_up_closes_its_side_when_it_is_dropped() {
     let (client, server) = default_pair();
-    let streams = request_streams(&client, &server, request());
-    let sender = declared_sender(&streams.server_writer);
-    let send = |payload: &'static [u8]| sender.send(Bytes::from_static(payload));
-    let stream: RequestSendStream<_> = streams.server_writer.into_send_stream();
+    let mut streams = request_streams(&client, &server);
+    let mut sender = sender_of(&mut streams.server_send);
+    let mut send = |payload: &'static [u8]| send(&mut sender, Bytes::from_static(payload));
+    let stream = raw_send(streams.server_send);
     assert_eq!(send(b"the side is open"), Ok(()));
     drop(stream);
     assert_eq!(send(b"late"), Err(SendHttpDatagramError::SendSideClosed));
@@ -174,12 +162,12 @@ fn a_sending_end_that_was_given_up_closes_its_side_when_it_ends() {
     ];
     for end in ways {
         let (client, server) = default_pair();
-        let streams = request_streams(&client, &server, request());
-        let sender = declared_sender(&streams.server_writer);
-        let mut stream = streams.server_writer.into_send_stream();
+        let mut streams = request_streams(&client, &server);
+        let mut sender = sender_of(&mut streams.server_send);
+        let mut stream = raw_send(streams.server_send);
         end(&mut stream);
         assert_eq!(
-            sender.send(Bytes::from_static(b"late")),
+            send(&mut sender, Bytes::from_static(b"late")),
             Err(SendHttpDatagramError::SendSideClosed)
         );
     }

@@ -17,13 +17,15 @@ type ClientLayer = Layer<ClientComposition>;
 type ServerLayer = Layer<ServerComposition>;
 type Client = Http3Handle<Http3Client>;
 type Server = Http3Handle<Http3Server>;
+type ServerReader = RequestStreamReader<ReceiveEnd<Shared<Http3Server>, hatate_connection::Server>>;
+type ServerWriter = RequestStreamWriter<SendEnd<Shared<Http3Server>, hatate_connection::Server>>;
 
 /// Reads the headers of an answer and what follows them, as `read_content`.
 macro_rules! read_answer {
     ($receive:expr, $content:expr, $stop:expr) => {
-        match $receive.next_frame::<RequestStreamFrame<_>>().await {
+        match $receive.next_frame::<Headers>().await {
             Ok(Some(RequestStreamFrame::Headers(head))) => {
-                assert_eq!(head, ok());
+                assert_eq!(head.headers.unwrap(), ok());
                 read_content!(ClientLayer, $receive, $content, $stop)
             }
             Ok(_) => Ending::Failed("an answer without headers".into()),
@@ -37,21 +39,23 @@ macro_rules! read_answer {
 }
 
 /// Sends back the datagrams of a request until its end.
-async fn echo_datagrams(
-    http: &Server,
-    mut receive: RequestStreamReader<Shared<Http3Server>, hatate_connection::Server>,
-    mut send: RequestStreamWriter<Shared<Http3Server>, hatate_connection::Server>,
-) {
+async fn echo_datagrams(http: &Server, receive: ServerReader, send: ServerWriter) {
     // datagrams may be sent once the client announced that it takes them
     http.peer_settings(|_| ()).await.unwrap();
-    let arrived = receive.datagram_receiver().unwrap();
-    let sender = send.datagram_sender().unwrap();
-    arrived.declare(DatagramDeclaration::Use).unwrap();
-    send.write_headers(ok()).await.unwrap();
+    let Removed {
+        value: mut arrived,
+        rest,
+    } = receive.into_end().take::<DatagramReceiveTag, _>();
+    let mut receive = RequestStreamReader::new(rest);
+    let Removed {
+        value: mut sender,
+        rest,
+    } = send.into_end().take::<DatagramSendTag, _>();
+    let mut send = RequestStreamWriter::new(rest);
+    HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
     let echo = async {
-        while let Some(mut datagram) = arrived.receive().await.unwrap() {
-            let payload = datagram.copy_to_bytes(datagram.remaining());
-            queued(sender.send(payload));
+        while let Some(datagram) = arrived.receive_item_unpin().await.unwrap() {
+            queued(sender.sync_send_unpin(datagram.value, ()));
         }
     };
     let end = async { read_content!(ServerLayer, receive, Bytes::new(), usize::MAX) };
@@ -63,10 +67,7 @@ async fn echo_datagrams(
 /// Answers one request.
 async fn answer(
     http: Server,
-    request: BidirectionalStream<
-        RequestStreamReader<Shared<Http3Server>, hatate_connection::Server>,
-        RequestStreamWriter<Shared<Http3Server>, hatate_connection::Server>,
-    >,
+    request: BidirectionalStream<ServerReader, ServerWriter>,
     plan: Rc<Plan>,
     progress: Rc<Progress>,
 ) {
@@ -74,8 +75,8 @@ async fn answer(
         mut receive,
         mut send,
     } = request;
-    let head = match receive.next_frame::<RequestStreamFrame<_>>().await {
-        Ok(Some(RequestStreamFrame::Headers(head))) => head,
+    let head = match receive.next_frame::<Headers>().await {
+        Ok(Some(RequestStreamFrame::Headers(head))) => head.headers.unwrap(),
         Ok(_) => panic!("a request starts with its headers"),
         Err(error) => {
             // the client may reset a request before all of its headers came
@@ -140,7 +141,7 @@ async fn answer(
             let ending = read_content!(ServerLayer, receive, none, usize::MAX);
             assert_eq!(ending, Ending::Whole);
             step("answering");
-            send.write_headers(ok()).await.unwrap();
+            HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
             let ending = write_content!(ServerLayer, send, content(index, down));
             assert_eq!(ending, Ending::Whole);
             send.reset(ErrorCode::H3_INTERNAL_ERROR);
@@ -304,7 +305,7 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
             (up, vec![Ending::Whole], down, vec![Ending::Enough])
         }
         Action::UploadReset { up } => {
-            let up = match send.write_headers(head).await {
+            let up = match HeadersFrame(head).encode_into(&mut send).await {
                 Ok(()) => write_content!(ClientLayer, send, content(index, up)),
                 Err(error) => failed_write!(ClientLayer, error),
             };
@@ -323,14 +324,21 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
             length,
             every,
         } => {
-            let arrived = receive.datagram_receiver().unwrap();
-            let sender = send.datagram_sender().unwrap();
-            arrived.declare(DatagramDeclaration::Use).unwrap();
+            let Removed {
+                value: mut arrived,
+                rest,
+            } = receive.into_end().take::<DatagramReceiveTag, _>();
+            let mut receive = RequestStreamReader::new(rest);
+            let Removed {
+                value: mut sender,
+                rest,
+            } = send.into_end().take::<DatagramSendTag, _>();
+            let mut send = RequestStreamWriter::new(rest);
             let payload = |number: u32| -> Bytes {
                 let rest = content(index, length - 4);
                 number.to_be_bytes().into_iter().chain(rest).collect()
             };
-            let written = match send.write_headers(head).await {
+            let written = match HeadersFrame(head).encode_into(&mut send).await {
                 Ok(()) => Ending::Whole,
                 Err(error) => failed_write!(ClientLayer, error),
             };
@@ -343,7 +351,7 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
                 step("sending datagrams");
                 let numbers = async {
                     for number in 0..count {
-                        if queued(sender.send(payload(number))) {
+                        if queued(sender.sync_send_unpin(payload(number), ())) {
                             progress.sent.update(|sent| sent + 1);
                         }
                         sleep(every).await;
@@ -352,8 +360,8 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
                 };
                 let echoes = async {
                     let mut seen = BTreeSet::new();
-                    while let Some(mut datagram) = arrived.receive().await.unwrap() {
-                        let datagram = datagram.copy_to_bytes(datagram.remaining());
+                    while let Some(datagram) = arrived.receive_item_unpin().await.unwrap() {
+                        let datagram = datagram.value;
                         let number = u32::from_be_bytes(datagram[..4].try_into().unwrap());
                         assert!(number < count && datagram == payload(number));
                         assert!(seen.insert(number), "datagram {number} came twice");
@@ -371,7 +379,7 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
             bidirectional,
             length,
         } => {
-            let written = match send.write_headers(head).await {
+            let written = match HeadersFrame(head).encode_into(&mut send).await {
                 Ok(()) => Ending::Whole,
                 Err(error) => failed_write!(ClientLayer, error),
             };
@@ -495,28 +503,37 @@ async fn use_session(
 /// address.
 async fn beat(http: &Client, mut done: watch::Receiver<bool>) -> JoinHandle<()> {
     http.peer_settings(|_| ()).await.unwrap();
-    let BidirectionalStream {
-        mut receive,
-        mut send,
-    } = http.open_request().await.unwrap();
-    let arrived = receive.datagram_receiver().unwrap();
-    let sender = send.datagram_sender().unwrap();
-    arrived.declare(DatagramDeclaration::Use).unwrap();
-    send.write_headers(heartbeat()).await.unwrap();
+    let BidirectionalStream { receive, send } = http.open_request().await.unwrap();
+    let Removed {
+        value: mut arrived,
+        rest,
+    } = receive.into_end().take::<DatagramReceiveTag, _>();
+    let mut receive = RequestStreamReader::new(rest);
+    let Removed {
+        value: mut sender,
+        rest,
+    } = send.into_end().take::<DatagramSendTag, _>();
+    let mut send = RequestStreamWriter::new(rest);
+    // they wait for long, and are not to displace those of other requests
+    arrived.move_to_stream_queue().unwrap();
+    HeadersFrame(heartbeat())
+        .encode_into(&mut send)
+        .await
+        .unwrap();
     assert_eq!(read_answer!(receive, Bytes::new(), 0), Ending::Enough);
     spawn_local(async move {
         while timeout(Duration::from_secs(1), done.wait_for(|done| *done))
             .await
             .is_err()
         {
-            queued(sender.send(Bytes::from_static(b"beat")));
+            queued(sender.sync_send_unpin(Bytes::from_static(b"beat"), ()));
         }
         send.finish().unwrap();
         // no more datagrams come once the end was read
         let end = read_content!(ClientLayer, receive, Bytes::new(), usize::MAX);
         assert_eq!(end, Ending::Whole);
-        while let Some(mut datagram) = arrived.receive().await.unwrap() {
-            assert_eq!(datagram.copy_to_bytes(datagram.remaining()), "beat");
+        while let Some(datagram) = arrived.receive_item_unpin().await.unwrap() {
+            assert_eq!(datagram.value, "beat");
         }
     })
 }

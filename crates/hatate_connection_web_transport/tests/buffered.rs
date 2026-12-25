@@ -1,8 +1,8 @@
 //! Compare admission at a single connection-wide limit.
 mod common;
 use common::{
-    End, Locals, Wt, complete, connect, poll, request_streams, response, settle, var_int,
-    write_response,
+    End, Locals, Wt, complete, connect, poll, receive, request_streams, response, settle,
+    share_receiver, var_int, write_response,
 };
 use hatate_connection::{
     quic::StreamIdentity,
@@ -196,8 +196,8 @@ fn rejecting_one_session_keeps_unclaimed_streams_for_the_next() {
     write_response(&[&c, &s], &mut no, response(404));
     assert_eq!(a.stopped(), Some(WT_SESSION_GONE));
     assert_eq!(b.stopped(), None);
-    let next = request_streams(&c, &s, connect("/yes"));
-    assert_eq!(next.server.receive.id().get().get(), 4);
+    let mut next = request_streams(&c, &s, connect("/yes"));
+    assert_eq!(next.server.receive.http().id().get().get(), 4);
     let mut yes = Session::declare(next.server).unwrap();
     let extra = bi(&c, 4);
     settle(&c, &s);
@@ -245,9 +245,7 @@ fn establishment_returns_the_entire_early_budget_before_the_first_accept() {
 fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
     use bytes::Bytes;
     use hatate_connection::quic::DatagramLayer as _;
-    use hatate_connection_datagram::{
-        Config as DatagramConfig, DatagramReceiveExt as _, QueueBounds,
-    };
+    use hatate_connection_datagram::{Config as DatagramConfig, QueueBounds};
     use hatate_connection_web_transport::EarlyStreams;
     use std::{num::NonZeroUsize, task::Poll};
 
@@ -278,10 +276,10 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
                 }
             ],
         );
-        let first = request_streams(&c, &s, connect("/one"));
-        let second = request_streams(&c, &s, connect("/two"));
-        assert_eq!(first.server.receive.id().get(), VarInt::ZERO);
-        assert_eq!(second.server.receive.id().get(), VarInt::from_u32(4));
+        let mut first = request_streams(&c, &s, connect("/one"));
+        let mut second = request_streams(&c, &s, connect("/two"));
+        assert_eq!(first.server.receive.http().id().get(), VarInt::ZERO);
+        assert_eq!(second.server.receive.http().id().get(), VarInt::from_u32(4));
 
         // While nobody has declared, protect the newest unclaimed datagram.
         let older = uni(&c, 4);
@@ -290,8 +288,9 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
         send(b"\0b");
         s.poll_driver();
         let mut session = Session::declare(first.server).unwrap();
-        let receive = session.datagram_receiver().clone();
-        let mut waiting = pin!(receive.receive());
+        let mut receiver = session.datagram_receiver().clone();
+        let mut early = receiver.clone();
+        let mut waiting = pin!(receive(&mut early));
         assert!(poll(waiting.as_mut()).is_pending());
 
         // Now a declared request already has its own full datagram queue.
@@ -307,12 +306,9 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
             full(&newer);
             assert_eq!(older.stopped(), None);
         }
-        let other = second.server.receive.datagram_receiver().unwrap();
-        other
-            .declare(hatate_connection_datagram::DatagramDeclaration::Use)
-            .unwrap();
+        let (mut other, _reader) = share_receiver(second.server.receive);
         assert_eq!(
-            poll(pin!(other.receive())),
+            poll(pin!(receive(&mut other))),
             Poll::Ready(Ok(Some(Bytes::from_static(b"d"))))
         );
         assert!(poll(waiting.as_mut()).is_pending());
@@ -321,7 +317,7 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
             poll(waiting),
             Poll::Ready(Ok(Some(Bytes::from_static(b"b"))))
         );
-        assert!(poll(pin!(receive.receive())).is_pending());
+        assert!(poll(pin!(receive(&mut receiver))).is_pending());
         let handles = session.share();
         let mut accepted = pin!(handles.accept_bidirectional());
         if prefer_declared {

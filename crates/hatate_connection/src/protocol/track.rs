@@ -4,7 +4,7 @@
 use super::{RequestAbortHandle, StreamSide};
 use crate::{
     ConnectionComposition, ConnectionDriver, Http, quic::StreamId, request_record::ContentField,
-    shared::Operate as _, wakes::Wakes,
+    wakes::Wakes,
 };
 use iku_semantics::{protocol::Protocol, status::StatusCode};
 use nitori_driver::nitori_hetero::list::{FullList, for_list_shapes};
@@ -56,17 +56,16 @@ impl RequestAbort {
 /// nothing implements it empty, which is the default of every method. The
 /// list of the parts of a composition tells each part in turn. Not stable.
 ///
-/// The connection tells the parts from its handles and from the readers
-/// and writers of the streams, while they borrow it
+/// The connection tells the parts from its handles and from the ends of the
+/// streams, while they borrow it
 /// ([`SharedConnection::with`](crate::SharedConnection::with)): a method
 /// reaches what its part keeps through
 /// [`ConnectionDriver::lend`](crate::ConnectionDriver::lend), and does not
 /// borrow the shared connection again.
 #[doc(hidden)]
 pub trait TrackRequestStreams<T: ConnectionComposition> {
-    /// Whether the part tracks requests, including any rights it shares.
-    /// When no part tracks requests, the connection skips notifications
-    /// and exclusivity queries without borrowing the driver.
+    /// Whether the part is told of the request streams. If no part is, the
+    /// connection does not borrow the driver to tell it.
     const TRACKS: bool = false;
 
     /// What the part leaves to do when nothing borrows the connection,
@@ -74,19 +73,6 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// the QUIC layer may wake the tasks that wait on the stream there and
     /// then.
     type Later: Default = ();
-
-    /// Whether this part leaves the complete end of `stream` as the only
-    /// holder of the right to operate `side`. A part that can give out
-    /// independent handles sets [`TRACKS`](Self::TRACKS) and accounts for
-    /// them here, including after connection end. This query must not
-    /// acquire a handle or change the request's state.
-    fn is_exclusive(
-        _driver: &mut ConnectionDriver<T>,
-        _stream: StreamId,
-        _side: StreamSide,
-    ) -> bool {
-        true
-    }
 
     /// Whether a request for `protocol`, extended CONNECT with this value of
     /// `:protocol`, has datagram semantics that this part knows of
@@ -100,8 +86,8 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
 
     /// The application took over the request stream `stream`: a server
     /// accepted it, or a client opened it. A part that may stop the request
-    /// later keeps `abort`, with which it leaves the reason for the reader and
-    /// the writer of this request.
+    /// later keeps `abort`, with which it leaves the reason for the two ends of
+    /// this request.
     ///
     /// The connection keeps its share of the ends only after this returned:
     /// [`ConnectionDriver::abort_request_end`] finds nothing to abort here. A
@@ -112,8 +98,8 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     }
 
     /// The head of the request on `stream` is known: a server decoded it, or
-    /// a client encoded it for writing. The reader and the writer know the
-    /// method by then. A client may write another head after one of which
+    /// a client encoded it for writing. The two ends know the method by
+    /// then. A client may write another head after one of which
     /// nothing was written, so this can come more than once for a stream: the
     /// last one counts, unless [`request_head_given_up`] comes after it.
     ///
@@ -133,23 +119,17 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// told then does not count.
     fn request_head_given_up(_driver: &mut ConnectionDriver<T>, _stream: StreamId) {}
 
-    /// The reader now lends DATA segments and can no longer issue new
-    /// handles for an extension. Previously issued handles remain valid.
-    /// The HTTP receiving direction may still be open.
-    fn reader_converted(_driver: &mut ConnectionDriver<T>, _stream: StreamId) {}
-
     /// The `side` of the request stream `stream` closed, as far as the
-    /// application is concerned: its reader read it to its end, stopped it,
-    /// gave it up or was dropped, or the peer reset it; its writer finished
-    /// it, reset it, gave it up or was dropped.
+    /// application is concerned: the receiving end was read to the end of the
+    /// stream, stopped or dropped, or the peer reset it; the sending end was
+    /// finished, reset or dropped. A side whose stream was handed out closes
+    /// when that stream is done with.
     fn side_closed(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
 
-    /// The application no longer holds the reader or the writer of the
-    /// request stream `stream`, as `side` names it: it was dropped, or a
-    /// method that consumes it is done with it, whatever the method did to
-    /// the stream. Told after the side closed
-    /// ([`side_closed`](Self::side_closed)); a side may close well before,
-    /// while the application still holds its reader or writer.
+    /// The application no longer holds the end of the request stream `stream`
+    /// that `side` names: it was dropped, or the stream that it handed out was.
+    /// Told after the side closed ([`side_closed`](Self::side_closed)); a side
+    /// may close well before, while the application still holds its end.
     fn released(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
 
     /// The final response of the request on `stream` is known, with the
@@ -196,20 +176,6 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
 /// HTTP/3 itself keeps nothing of the request streams beyond the core.
 impl<T: ConnectionComposition> TrackRequestStreams<T> for Http {}
 
-// HTTP/3 checked the original QUIC ends before taking them over. Only
-// the parts can share additional rights while the application holds a
-// complete end.
-pub(crate) fn request_end_is_exclusive<S: crate::SharedConnection>(
-    shared: &S,
-    stream: StreamId,
-    side: StreamSide,
-) -> bool {
-    !ConnectionDriver::<S::Composition>::TRACKS
-        || shared.operate(|driver| {
-            <S::Composition as ConnectionComposition>::Protocol::is_exclusive(driver, stream, side)
-        })
-}
-
 macro_rules! track_request_streams {
     (empty $empty:path) => {
         impl<T: ConnectionComposition> TrackRequestStreams<T> for $empty {}
@@ -225,11 +191,6 @@ macro_rules! track_request_streams {
         {
             const TRACKS: bool = $head::TRACKS $(|| $ty::TRACKS)* || $r::TRACKS;
             type Later = ($head::Later, $($ty::Later,)* $r::Later);
-            fn is_exclusive(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
-                $head::is_exclusive(driver, stream, side)
-                    $(&& $ty::is_exclusive(driver, stream, side))*
-                    && $r::is_exclusive(driver, stream, side)
-            }
             fn uses_datagrams(protocol: &Protocol) -> bool {
                 $head::uses_datagrams(protocol)
                     $(|| $ty::uses_datagrams(protocol))*
@@ -253,11 +214,6 @@ macro_rules! track_request_streams {
                 $head::request_head_given_up(driver, stream);
                 $($ty::request_head_given_up(driver, stream);)*
                 $r::request_head_given_up(driver, stream);
-            }
-            fn reader_converted(driver: &mut ConnectionDriver<T>, stream: StreamId) {
-                $head::reader_converted(driver, stream);
-                $($ty::reader_converted(driver, stream);)*
-                $r::reader_converted(driver, stream);
             }
             fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
                 $head::side_closed(driver, stream, side);

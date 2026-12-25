@@ -85,20 +85,6 @@ fn a_session_is_forgotten_once_neither_end_of_its_stream_is_held() {
 }
 
 #[test]
-fn a_withdrawn_declaration_is_forgotten() {
-    let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
-        hatate_connection::test_support::memory_layers().0,
-        crate::EarlyStreams::default(),
-        Default::default,
-    );
-    sessions.declare(stream(0)).unwrap();
-    sessions.withdraw(stream(4));
-    assert_eq!(sessions.state(stream(0)), SessionState::Declared);
-    sessions.withdraw(stream(0));
-    sessions.declare(stream(4)).unwrap();
-}
-
-#[test]
 fn a_terminated_session_is_forgotten() {
     let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
         hatate_connection::test_support::memory_layers().0,

@@ -1,6 +1,6 @@
 //! The same response releases both stream queues and the early datagram.
 use super::super::{Rig, SUCCESS, grant};
-use crate::common::{Signal, poll, response};
+use crate::common::{Signal, poll, receive, response};
 use bytes::Bytes;
 use hatate_connection::quic::{DatagramLayer as _, StreamIdentity as _};
 use hatate_connection_web_transport::{SessionState, StreamsEndedError};
@@ -21,7 +21,7 @@ enum Response {
 fn exercise(outcome: Response) {
     let mut rig = Rig::declared();
     let streams = rig.session.share();
-    let receiver = rig.session.datagram_receiver().clone();
+    let mut receiver = rig.session.datagram_receiver().clone();
     let uni = rig.peer.open_unidirectional();
     let bi = rig.peer.open_bidirectional();
     uni.write(&[0x40, 0x54, 0, b'u']);
@@ -34,7 +34,7 @@ fn exercise(outcome: Response) {
 
     let mut one = pin!(streams.accept_unidirectional());
     let mut two = pin!(streams.accept_bidirectional());
-    let mut datagram = pin!(receiver.receive());
+    let mut datagram = pin!(receive(&mut receiver));
     let one_ready = Arc::new(Signal::default());
     let two_ready = Arc::new(Signal::default());
     let datagram_ready = Arc::new(Signal::default());

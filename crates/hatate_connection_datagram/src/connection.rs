@@ -1,72 +1,43 @@
-//! What the senders and receivers of the application reach of their
-//! connection: the datagrams of the request streams and the settings of the
-//! two endpoints, lent through [`ConnectionHandle::lend_connection_with`]
-//! ([`DatagramConnection`]); and the declaration that a request has semantics
-//! for HTTP datagrams.
+//! How the components and their copies reach the datagrams of their request:
+//! in the tree of the connection while it lives, and in what is left after
+//! that.
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionHandle, ConnectionLoan, LayerOf,
     SharedConnection,
     driver_declarations::{LocalSide, PeerSide},
-    protocol::FindPartKept,
-    quic::DatagramLayer,
+    protocol::{FindPartKept, StreamSide},
+    quic::{DatagramLayer, QuicLayer, StreamId},
 };
+use hatate_wire_datagram::QuarterStreamId;
 use nitori_driver::{
     call::RootOf,
     driver::Lend,
     need::{Mut, Ref},
-    nitori_hetero::{List, list},
+    nitori_hetero::{List, list, list_pat},
 };
+use sakuya_var_int::VarIntField;
 use snafu::Snafu;
 
-use crate::streams::{DatagramAuthority, StreamDatagrams, StreamDatagramsRemains};
+use crate::{
+    store::{DatagramStore, Effects, WaiterKey},
+    streams::{DatagramAuthority, StreamDatagrams, StreamDatagramsRemains},
+};
 
-/// The application declared that this request has no semantics for
-/// HTTP datagrams ([RFC 9297 §2]).
+/// The request has no semantics for HTTP datagrams ([RFC 9297 §2]).
 ///
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(display("the request has no semantics for HTTP datagrams"))]
 pub struct NoDatagramSemanticsError;
 
-/// A negotiation ended with both datagram directions closed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-#[snafu(display("the application rejected datagram delivery"))]
-pub struct DatagramsRejectedError;
+/// What the layer of the connection `S` tells of each datagram.
+pub(crate) type MetadataOf<S> =
+    <LayerOf<<S as SharedConnection>::Choices> as DatagramLayer>::DatagramMetadata;
 
-/// Why a protocol cannot acquire datagrams when taking over a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-#[snafu(module)]
-pub enum TakeDatagramsError {
-    /// The application declared that the request does not support datagrams.
-    #[snafu(transparent)]
-    WithoutSemantics {
-        /// The negative declaration.
-        source: NoDatagramSemanticsError,
-    },
-    /// The application closed both directions by rejecting the negotiation.
-    #[snafu(transparent)]
-    Rejected {
-        /// The decision.
-        source: DatagramsRejectedError,
-    },
-}
+/// How the layer of the connection `S` fails.
+pub(crate) type LayerErrorOf<S> = <LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::Error;
 
-/// The caller has no permission to send or receive datagrams on this request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-#[snafu(module)]
-pub enum DatagramUseError {
-    /// Neither direction has declared how the request uses datagrams.
-    #[snafu(display("the request has not declared HTTP datagram semantics"))]
-    Undeclared,
-    /// The application explicitly opted out.
-    #[snafu(transparent)]
-    WithoutSemantics {
-        /// The decision on this request.
-        source: NoDatagramSemanticsError,
-    },
-}
-
-/// What the driver lends the senders and receivers of a connection of the
+/// What the driver lends the components and copies of a connection of the
 /// composition `T`, together. Not stable.
 #[doc(hidden)]
 pub type DatagramNeeds<T> = List![
@@ -76,9 +47,9 @@ pub type DatagramNeeds<T> = List![
 ];
 
 /// A shared connection whose composition lists HTTP Datagrams
-/// ([`Part`](crate::Part)): its layer sends and receives datagrams, its
-/// protocol list retains [`StreamDatagramsRemains`] outside the tree, and its
-/// driver has the driver part of HTTP Datagrams. Not stable.
+/// ([`Part`](crate::Part)): its layer sends and receives datagrams, and its
+/// driver has the datagrams of the request streams, of which it leaves
+/// [`StreamDatagramsRemains`] outside the tree. Not stable.
 #[doc(hidden)]
 pub trait DatagramConnection:
     SharedConnection<
@@ -105,8 +76,8 @@ where
 {
 }
 
-/// Borrows the datagrams and control state from `connection`, or the outside
-/// [`StreamDatagramsRemains`] once the connection tree has ended.
+/// Borrows the datagrams and the settings of `connection`, or what it left of
+/// the datagrams once it ended.
 pub(crate) fn lend_datagrams<S: DatagramConnection, R>(
     connection: &ConnectionHandle<S>,
     op: impl for<'a> FnOnce(
@@ -125,15 +96,49 @@ pub(crate) fn lend_datagrams<S: DatagramConnection, R>(
     )
 }
 
-/// The last independent holder of a detached direction released its share.
-pub(crate) fn forget_if_done<S: DatagramConnection>(
+/// Borrows the store of `connection`, which itself knows whether the
+/// connection ended.
+pub(crate) fn with_store<S: DatagramConnection, R>(
     connection: &ConnectionHandle<S>,
-    stream: hatate_connection::quic::StreamId,
-) {
+    op: impl FnOnce(&mut DatagramStore<MetadataOf<S>>, &mut Effects) -> R,
+) -> R {
     lend_datagrams(connection, |loan| match loan {
-        ConnectionLoan::Live(nitori_driver::nitori_hetero::list_pat![datagrams, _, _]) => {
-            datagrams.forget_if_done(stream)
-        }
-        ConnectionLoan::Ended(ended) => ended.kept.forget_if_done(stream),
-    });
+        ConnectionLoan::Live(list_pat![datagrams, _, _]) => datagrams.with_store(op),
+        ConnectionLoan::Ended(ended) => ended.kept.with_store(op),
+    })
+}
+
+/// A component or a copy lets go of the direction `side` of `stream`: it
+/// withdraws what it registered as `waiter`, and lets go of the direction
+/// itself if it is the `last` that had it.
+pub(crate) fn let_go<M>(
+    store: &mut DatagramStore<M>,
+    effects: &mut Effects,
+    stream: StreamId,
+    side: StreamSide,
+    last: bool,
+    waiter: Option<WaiterKey>,
+) {
+    if let Some(waiter) = waiter {
+        store.withdraw(stream, waiter, effects);
+    }
+    if last {
+        store.let_go(stream, side, effects);
+    }
+}
+
+/// The Quarter Stream ID of the request stream `stream`, in its shortest
+/// encoding, which begins each of its datagrams.
+pub(crate) fn quarter_stream_id(stream: StreamId) -> VarIntField<QuarterStreamId> {
+    VarIntField::shortest(
+        QuarterStreamId::of_stream_id(stream.get())
+            // invariant: a request stream is a client-initiated bidirectional
+            // stream, whose ID is four times a Quarter Stream ID.
+            .expect("a request stream has a Quarter Stream ID"),
+    )
+}
+
+/// The request stream that `id` names.
+pub(crate) const fn stream_of(id: VarIntField<QuarterStreamId>) -> StreamId {
+    StreamId::new(id.get().stream_id())
 }

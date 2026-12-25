@@ -227,6 +227,7 @@ dependencies = [
  "iku_web_transport",
  "kasen_handshake",
  "nitori_clock_tokio",
+ "nitori_codec",
  "nitori_crypto",
  "nitori_crypto_aws_lc",
  "nitori_hetero",

@@ -4,13 +4,12 @@ use super::{
     Layer, Receive, Send, SessionAddress, StreamsEndedError, WebTransportConnection,
     opening::{Access, Failure, Options, SharedUnidirectionalStreamError},
 };
-use crate::Session;
+use crate::{Session, WtDatagramReceiver, WtDatagramSender};
 use hatate_connection::{
     RequestStreamRole,
     error::SharedBidirectionalStreamError,
     quic::{BidirectionalStream, StreamCredit, StreamDirection, StreamId},
 };
-use hatate_connection_datagram::{DatagramReceiver, DatagramSender};
 
 /// The operations that can be shared between tasks on the same session.
 /// Each copy can send and receive HTTP datagrams, and open and accept
@@ -23,8 +22,8 @@ use hatate_connection_datagram::{DatagramReceiver, DatagramSender};
 /// the handshake, drive the CONNECT stream, or start a second session driver.
 pub struct SharedSession<S: WebTransportConnection> {
     address: SessionAddress<S>,
-    sender: DatagramSender<S>,
-    receiver: DatagramReceiver<S>,
+    sender: WtDatagramSender<S>,
+    receiver: WtDatagramReceiver<S>,
 }
 
 impl<S: WebTransportConnection> Clone for SharedSession<S> {
@@ -162,14 +161,16 @@ impl<S: WebTransportConnection> SharedSession<S> {
         self.address.session
     }
 
-    /// Send from declaration until rejection or termination.
-    pub const fn datagram_sender(&self) -> &DatagramSender<S> {
+    /// Send from declaration until rejection or termination. Sending borrows the
+    /// handle mutably, so each task has a clone.
+    pub const fn datagram_sender(&self) -> &WtDatagramSender<S> {
         &self.sender
     }
 
     /// Receive datagrams after the local handshake succeeds. An established
-    /// session's existing queue remains available after termination.
-    pub const fn datagram_receiver(&self) -> &DatagramReceiver<S> {
+    /// session's existing queue remains available after termination. Receiving
+    /// borrows the handle mutably, so each task has a clone.
+    pub const fn datagram_receiver(&self) -> &WtDatagramReceiver<S> {
         &self.receiver
     }
 

@@ -1,42 +1,43 @@
+//! Requests that the application says have no datagram semantics.
+use std::{fmt::Debug, pin::pin};
+
 use bytes::Bytes;
 use hatate_connection::{
-    ReadRequestStreamError, WriteRequestStreamError,
+    ReadRequestStreamError, RequestStreamRole, WriteRequestStreamError,
     error::{StreamReadError, StreamWriteError},
     quic::DatagramLayer as _,
     test_support::{MemoryReadError, MemoryWriteError},
 };
 use hatate_connection_datagram::{
-    DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _, DatagramUseError,
-    NoDatagramSemanticsError, SendHttpDatagramError,
+    DatagramReceiver, DatagramSender, HttpDatagramControl as _, NoDatagramSemanticsError,
+    SendHttpDatagramError,
 };
 use hatate_wire_datagram::H3_DATAGRAM_ERROR;
 
 use super::{
-    Datagrams, End, ErrorCode, RequestStreamFrame, RequestStreamReader, Shared, Streams, bytes,
-    complete, declared_sender, default_pair, read_to_end, request, request_streams, response,
-    settle,
+    Datagrams, End, ErrorCode, Frame, ReadFailure, Receive, Shared, Streams, bytes, complete,
+    default_pair, finish, poll, read_frame, read_to_end, receive, receiver_of, request_streams,
+    response, send, sender_of, settle, write_body, write_head,
 };
 
-/// Reads `reader` until a read fails, and gives the code of the reset it
+/// Reads `end` until a read fails, and gives the code of the reset it
 /// failed with: the frames before it may not be read, as the layer drops
 /// what a reset stream had not delivered.
-pub(super) fn reset_code_after_frames(
+pub(super) fn reset_code_after_frames<R: RequestStreamRole>(
     client: &End<Datagrams>,
     server: &End<Datagrams>,
-    reader: &mut RequestStreamReader<Shared<Datagrams>, impl hatate_connection::RequestStreamRole>,
+    end: &mut Receive<R>,
 ) -> ErrorCode {
     loop {
-        match complete(client, server, reader.next_frame::<RequestStreamFrame<_>>()) {
-            Ok(Some(RequestStreamFrame::Headers(_))) => {}
+        match read_frame(client, server, end) {
+            Ok(Some(Frame::Headers)) => {}
             other => return reset_code(other),
         }
     }
 }
 
 /// The code of the reset that a read failed with.
-fn reset_code<E: core::fmt::Debug>(
-    read: Result<E, ReadRequestStreamError<MemoryReadError>>,
-) -> ErrorCode {
+fn reset_code(read: Result<Option<Frame>, ReadFailure>) -> ErrorCode {
     match read {
         Err(ReadRequestStreamError::Stream {
             source:
@@ -49,7 +50,7 @@ fn reset_code<E: core::fmt::Debug>(
 }
 
 /// The code of the STOP_SENDING that a write failed with.
-pub(super) fn stop_code<L: core::fmt::Debug, E: core::fmt::Debug>(
+pub(super) fn stop_code<L: Debug, E: Debug>(
     written: Result<(), WriteRequestStreamError<MemoryWriteError, L, E>>,
 ) -> ErrorCode {
     match written {
@@ -63,52 +64,57 @@ pub(super) fn stop_code<L: core::fmt::Debug, E: core::fmt::Debug>(
     }
 }
 
+/// Neither `sender` nor `receiver` finds datagram semantics.
+fn assert_none(
+    client: &End<Datagrams>,
+    server: &End<Datagrams>,
+    sender: &mut DatagramSender<Shared<Datagrams>>,
+    receiver: &mut DatagramReceiver<Shared<Datagrams>>,
+) {
+    assert_eq!(
+        send(sender, Bytes::new()),
+        Err(SendHttpDatagramError::WithoutSemantics {
+            source: NoDatagramSemanticsError,
+        })
+    );
+    assert_eq!(
+        complete(client, server, receive(receiver)),
+        Err(NoDatagramSemanticsError)
+    );
+}
+
 #[test]
 fn a_server_declining_early_datagrams_aborts_before_writing_the_response() {
     let (client, server) = default_pair();
     let Streams {
-        mut client_reader,
-        mut client_writer,
-        mut server_reader,
-        mut server_writer,
-    } = request_streams(&client, &server, request());
-    declared_sender(&client_writer)
-        .send(Bytes::from_static(b"unwanted"))
-        .unwrap();
+        mut client_receive,
+        mut client_send,
+        mut server_receive,
+        mut server_send,
+    } = request_streams(&client, &server);
+    send(
+        &mut sender_of(&mut client_send),
+        Bytes::from_static(b"unwanted"),
+    )
+    .unwrap();
     settle(&client, &server);
-    server_writer
-        .datagram_sender()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
-    let written = complete(&client, &server, server_writer.write_headers(response(200)));
+    server_send.forbid_datagrams().unwrap();
+    let written = write_head(&client, &server, &mut server_send, response(200));
     assert!(matches!(
         written,
         Err(WriteRequestStreamError::DatagramWithoutSemantics)
     ));
     // The response was not written: the client sees the reset.
-    let read = complete(
-        &client,
-        &server,
-        client_reader.next_frame::<RequestStreamFrame<_>>(),
-    );
+    let read = read_frame(&client, &server, &mut client_receive);
     assert_eq!(reset_code(read), H3_DATAGRAM_ERROR);
     // The reader of the server stops the request at its next read.
-    let read = complete(
-        &client,
-        &server,
-        server_reader.next_frame::<RequestStreamFrame<_>>(),
-    );
+    let read = read_frame(&client, &server, &mut server_receive);
     assert!(matches!(
         read,
         Err(ReadRequestStreamError::DatagramWithoutSemantics)
     ));
     settle(&client, &server);
-    let written = complete(
-        &client,
-        &server,
-        client_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
-    );
+    let written = write_body(&client, &server, &mut client_send, b"body");
     assert_eq!(stop_code(written), H3_DATAGRAM_ERROR);
 }
 
@@ -116,32 +122,26 @@ fn a_server_declining_early_datagrams_aborts_before_writing_the_response() {
 fn a_datagram_after_the_final_response_and_denial_aborts_the_next_operation() {
     let (client, server) = default_pair();
     let Streams {
-        mut client_reader,
-        client_writer,
-        server_reader: _server_reader,
-        mut server_writer,
-    } = request_streams(&client, &server, request());
-    complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
-    server_writer
-        .datagram_sender()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
-    declared_sender(&client_writer)
-        .send(Bytes::from_static(b"late"))
-        .unwrap();
+        mut client_receive,
+        mut client_send,
+        server_receive: _server_receive,
+        mut server_send,
+    } = request_streams(&client, &server);
+    write_head(&client, &server, &mut server_send, response(200)).unwrap();
+    server_send.forbid_datagrams().unwrap();
+    send(
+        &mut sender_of(&mut client_send),
+        Bytes::from_static(b"late"),
+    )
+    .unwrap();
     settle(&client, &server);
-    let written = complete(
-        &client,
-        &server,
-        server_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
-    );
+    let written = write_body(&client, &server, &mut server_send, b"body");
     assert!(matches!(
         written,
         Err(WriteRequestStreamError::DatagramWithoutSemantics)
     ));
     assert_eq!(
-        reset_code_after_frames(&client, &server, &mut client_reader),
+        reset_code_after_frames(&client, &server, &mut client_receive),
         H3_DATAGRAM_ERROR
     );
 }
@@ -150,126 +150,87 @@ fn a_datagram_after_the_final_response_and_denial_aborts_the_next_operation() {
 fn the_client_can_read_both_response_heads_before_declining_early_datagrams() {
     let (client, server) = default_pair();
     let Streams {
-        mut client_reader,
-        mut client_writer,
-        mut server_reader,
-        mut server_writer,
-    } = request_streams(&client, &server, request());
-    declared_sender(&server_writer)
-        .send(Bytes::from_static(b"unwanted"))
-        .unwrap();
+        mut client_receive,
+        mut client_send,
+        mut server_receive,
+        mut server_send,
+    } = request_streams(&client, &server);
+    send(
+        &mut sender_of(&mut server_send),
+        Bytes::from_static(b"unwanted"),
+    )
+    .unwrap();
     settle(&client, &server);
     // Neither response decides whether this request uses datagrams.
-    complete(&client, &server, server_writer.write_headers(response(103))).unwrap();
-    let read = complete(
-        &client,
-        &server,
-        client_reader.next_frame::<RequestStreamFrame<_>>(),
-    );
-    assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
-    complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
-    let read = complete(
-        &client,
-        &server,
-        client_reader.next_frame::<RequestStreamFrame<_>>(),
-    );
-    assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
-    let receiver = client_reader.datagram_receiver().unwrap();
-    assert_eq!(
-        complete(&client, &server, receiver.receive()),
-        Err(DatagramUseError::Undeclared)
-    );
-    receiver
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
-    let read = complete(
-        &client,
-        &server,
-        client_reader.next_frame::<RequestStreamFrame<_>>(),
-    );
+    write_head(&client, &server, &mut server_send, response(103)).unwrap();
+    let read = read_frame(&client, &server, &mut client_receive);
+    assert!(matches!(read, Ok(Some(Frame::Headers))));
+    write_head(&client, &server, &mut server_send, response(200)).unwrap();
+    let read = read_frame(&client, &server, &mut client_receive);
+    assert!(matches!(read, Ok(Some(Frame::Headers))));
+    client_receive.forbid_datagrams().unwrap();
+    let read = read_frame(&client, &server, &mut client_receive);
     assert!(
         matches!(read, Err(ReadRequestStreamError::DatagramWithoutSemantics)),
         "{read:?}"
     );
     settle(&client, &server);
-    let written = complete(
-        &client,
-        &server,
-        server_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
-    );
+    let written = write_body(&client, &server, &mut server_send, b"body");
     assert_eq!(stop_code(written), H3_DATAGRAM_ERROR);
     // The writer of the client resets the request at its next operation.
-    let written = complete(
-        &client,
-        &server,
-        client_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
-    );
+    let written = write_body(&client, &server, &mut client_send, b"body");
     assert!(matches!(
         written,
         Err(WriteRequestStreamError::DatagramWithoutSemantics)
     ));
     assert_eq!(
-        reset_code_after_frames(&client, &server, &mut server_reader),
+        reset_code_after_frames(&client, &server, &mut server_receive),
         H3_DATAGRAM_ERROR
     );
 }
 
 #[test]
-fn no_sender_or_receiver_is_taken_after_the_request_was_judged_without_semantics() {
+fn the_datagrams_of_a_request_are_not_used_after_it_was_judged_without_semantics() {
     let (client, server) = default_pair();
     let Streams {
-        client_reader: _client_reader,
-        client_writer: _client_writer,
-        server_reader,
-        mut server_writer,
-    } = request_streams(&client, &server, request());
-    complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
-    let sender = server_writer.datagram_sender().unwrap();
-    let receiver = server_reader.datagram_receiver().unwrap();
-    assert_eq!(
-        sender.send(Bytes::new()),
-        Err(SendHttpDatagramError::Declaration {
-            source: DatagramUseError::Undeclared,
-        })
+        client_receive: _client_receive,
+        client_send: _client_send,
+        mut server_receive,
+        mut server_send,
+    } = request_streams(&client, &server);
+    write_head(&client, &server, &mut server_send, response(200)).unwrap();
+    let mut sender = sender_of(&mut server_send);
+    let mut receiver = receiver_of(&mut server_receive);
+    server_receive.forbid_datagrams().unwrap();
+    assert_none(&client, &server, &mut sender, &mut receiver);
+    assert_none(
+        &client,
+        &server,
+        &mut sender_of(&mut server_send),
+        &mut receiver_of(&mut server_receive),
     );
-    receiver
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
-    assert!(matches!(
-        server_writer.datagram_sender(),
-        Err(NoDatagramSemanticsError)
-    ));
-    assert!(matches!(
-        server_reader.datagram_receiver(),
-        Err(NoDatagramSemanticsError)
-    ));
 }
 
 #[test]
-fn a_declared_request_is_not_aborted() {
+fn a_request_whose_datagrams_are_used_is_not_aborted() {
     let (client, server) = default_pair();
     let Streams {
-        client_reader: _client_reader,
-        client_writer,
-        server_reader,
-        mut server_writer,
-    } = request_streams(&client, &server, request());
-    let receiver = server_reader.datagram_receiver().unwrap();
-    let sender = declared_sender(&client_writer);
-    receiver.declare(DatagramDeclaration::Use).unwrap();
-    sender.send(Bytes::from_static(b"before")).unwrap();
+        client_receive: _client_receive,
+        mut client_send,
+        mut server_receive,
+        mut server_send,
+    } = request_streams(&client, &server);
+    let mut receiver = receiver_of(&mut server_receive);
+    let mut sender = sender_of(&mut client_send);
+    assert!(poll(pin!(receive(&mut receiver))).is_pending());
+    send(&mut sender, Bytes::from_static(b"before")).unwrap();
     settle(&client, &server);
-    complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
-    sender.send(Bytes::from_static(b"after")).unwrap();
+    write_head(&client, &server, &mut server_send, response(200)).unwrap();
+    send(&mut sender, Bytes::from_static(b"after")).unwrap();
     settle(&client, &server);
-    complete(
-        &client,
-        &server,
-        server_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
-    )
-    .unwrap();
+    write_body(&client, &server, &mut server_send, b"body").unwrap();
     for expected in [&b"before"[..], b"after"] {
-        let received = complete(&client, &server, receiver.receive())
+        let received = complete(&client, &server, receive(&mut receiver))
             .unwrap()
             .unwrap();
         assert_eq!(bytes(received), expected);
@@ -277,33 +238,18 @@ fn a_declared_request_is_not_aborted() {
 }
 
 #[test]
-fn a_server_can_accept_queued_datagrams_after_its_final_response() {
+fn a_server_can_use_queued_datagrams_after_its_final_response() {
     let (client, server) = default_pair();
-    let mut streams = request_streams(&client, &server, request());
-    let sender = declared_sender(&streams.client_writer);
-    let receiver = streams.server_reader.datagram_receiver().unwrap();
-    sender.send(Bytes::from_static(b"before")).unwrap();
+    let mut streams = request_streams(&client, &server);
+    let mut sender = sender_of(&mut streams.client_send);
+    let mut receiver = receiver_of(&mut streams.server_receive);
+    send(&mut sender, Bytes::from_static(b"before")).unwrap();
     settle(&client, &server);
-    complete(
-        &client,
-        &server,
-        streams.server_writer.write_headers(response(200)),
-    )
-    .unwrap();
-    sender.send(Bytes::from_static(b"after")).unwrap();
+    write_head(&client, &server, &mut streams.server_send, response(200)).unwrap();
+    send(&mut sender, Bytes::from_static(b"after")).unwrap();
     settle(&client, &server);
-    assert_eq!(
-        complete(&client, &server, receiver.receive()),
-        Err(DatagramUseError::Undeclared)
-    );
-    streams
-        .server_writer
-        .datagram_sender()
-        .unwrap()
-        .declare(DatagramDeclaration::Use)
-        .unwrap();
     for expected in [b"before".as_slice(), b"after"] {
-        let received = complete(&client, &server, receiver.receive())
+        let received = complete(&client, &server, receive(&mut receiver))
             .unwrap()
             .unwrap();
         assert_eq!(bytes(received), expected);
@@ -311,107 +257,99 @@ fn a_server_can_accept_queued_datagrams_after_its_final_response() {
 }
 
 #[test]
-fn a_judged_request_takes_no_sender_or_receiver_while_its_reader_or_writer_is_held() {
+fn a_judged_request_sends_and_receives_nothing_while_its_ends_are_held() {
     let (client, server) = default_pair();
     let Streams {
-        client_reader: _client_reader,
-        client_writer,
-        mut server_reader,
-        mut server_writer,
-    } = request_streams(&client, &server, request());
-    declared_sender(&client_writer)
-        .send(Bytes::from_static(b"unwanted"))
-        .unwrap();
+        client_receive: _client_receive,
+        mut client_send,
+        mut server_receive,
+        mut server_send,
+    } = request_streams(&client, &server);
+    send(
+        &mut sender_of(&mut client_send),
+        Bytes::from_static(b"unwanted"),
+    )
+    .unwrap();
     settle(&client, &server);
-    client_writer.finish().unwrap();
+    finish(client_send);
     // The datagram arrived before FIN. Declining after FIN still aborts
     // the open sending side when the server tries to write the response.
-    read_to_end(&client, &server, &mut server_reader);
-    server_writer
-        .datagram_sender()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
-    let written = complete(&client, &server, server_writer.write_headers(response(200)));
+    read_to_end(&client, &server, &mut server_receive);
+    server_send.forbid_datagrams().unwrap();
+    let written = write_head(&client, &server, &mut server_send, response(200));
     assert!(matches!(
         written,
         Err(WriteRequestStreamError::DatagramWithoutSemantics)
     ));
-    assert!(matches!(
-        server_writer.datagram_sender(),
-        Err(NoDatagramSemanticsError)
-    ));
-    assert!(matches!(
-        server_reader.datagram_receiver(),
-        Err(NoDatagramSemanticsError)
-    ));
+    assert_none(
+        &client,
+        &server,
+        &mut sender_of(&mut server_send),
+        &mut receiver_of(&mut server_receive),
+    );
 }
 
 #[test]
-fn a_server_that_finished_its_response_takes_no_receiver_while_its_reader_is_held() {
+fn a_server_that_finished_its_response_receives_nothing_while_its_receiving_end_is_held() {
     let (client, server) = default_pair();
     let Streams {
-        client_reader: _client_reader,
-        client_writer,
-        mut server_reader,
-        mut server_writer,
-    } = request_streams(&client, &server, request());
-    client_writer.finish().unwrap();
-    read_to_end(&client, &server, &mut server_reader);
-    complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
-    server_reader
-        .datagram_receiver()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
-    server_writer.finish().unwrap();
-    assert!(matches!(
-        server_reader.datagram_receiver(),
+        client_receive: _client_receive,
+        client_send,
+        mut server_receive,
+        mut server_send,
+    } = request_streams(&client, &server);
+    finish(client_send);
+    read_to_end(&client, &server, &mut server_receive);
+    write_head(&client, &server, &mut server_send, response(200)).unwrap();
+    server_receive.forbid_datagrams().unwrap();
+    finish(server_send);
+    assert_eq!(
+        complete(
+            &client,
+            &server,
+            receive(&mut receiver_of(&mut server_receive))
+        ),
         Err(NoDatagramSemanticsError)
-    ));
+    );
 }
 
 #[test]
-fn a_client_that_read_its_response_takes_no_receiver_while_its_reader_is_held() {
+fn a_client_that_read_its_response_receives_nothing_while_its_receiving_end_is_held() {
     let (client, server) = default_pair();
     let Streams {
-        mut client_reader,
-        client_writer,
-        server_reader: _server_reader,
-        mut server_writer,
-    } = request_streams(&client, &server, request());
-    client_writer.finish().unwrap();
-    complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
-    server_writer.finish().unwrap();
-    client_reader
-        .datagram_receiver()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
-    read_to_end(&client, &server, &mut client_reader);
-    assert!(matches!(
-        client_reader.datagram_receiver(),
+        mut client_receive,
+        client_send,
+        server_receive: _server_receive,
+        mut server_send,
+    } = request_streams(&client, &server);
+    finish(client_send);
+    write_head(&client, &server, &mut server_send, response(200)).unwrap();
+    finish(server_send);
+    client_receive.forbid_datagrams().unwrap();
+    read_to_end(&client, &server, &mut client_receive);
+    assert_eq!(
+        complete(
+            &client,
+            &server,
+            receive(&mut receiver_of(&mut client_receive))
+        ),
         Err(NoDatagramSemanticsError)
-    ));
+    );
 }
 
 #[test]
 fn a_datagram_after_the_receiving_side_closed_is_dropped_without_aborting() {
     let (client, server) = default_pair();
     let Streams {
-        mut client_reader,
-        client_writer,
-        mut server_reader,
-        mut server_writer,
-    } = request_streams(&client, &server, request());
-    client_writer.finish().unwrap();
-    read_to_end(&client, &server, &mut server_reader);
-    complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
-    server_writer
-        .datagram_sender()
-        .unwrap()
-        .declare(DatagramDeclaration::WithoutSemantics)
-        .unwrap();
+        mut client_receive,
+        client_send,
+        mut server_receive,
+        mut server_send,
+    } = request_streams(&client, &server);
+    finish(client_send);
+    read_to_end(&client, &server, &mut server_receive);
+    write_head(&client, &server, &mut server_send, response(200)).unwrap();
+    server_send.forbid_datagrams().unwrap();
     // The peer sends one for the stream 0 although the request has no
     // datagram semantics, after the server read the request to its end.
     client
@@ -419,12 +357,7 @@ fn a_datagram_after_the_receiving_side_closed_is_dropped_without_aborting() {
         .send_datagram(Bytes::from_static(&[0, b'x']))
         .unwrap();
     settle(&client, &server);
-    complete(
-        &client,
-        &server,
-        server_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
-    )
-    .unwrap();
-    server_writer.finish().unwrap();
-    read_to_end(&client, &server, &mut client_reader);
+    write_body(&client, &server, &mut server_send, b"body").unwrap();
+    finish(server_send);
+    read_to_end(&client, &server, &mut client_receive);
 }

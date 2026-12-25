@@ -4,12 +4,13 @@ use std::{error::Error as _, time::Duration};
 
 use bytes::Bytes;
 use hatate_connection::{
-    ReadRequestStreamError,
+    HeadersFrame, ReadRequestStreamError,
     error::ConnectionEnd,
     quic::{BidirectionalStream, CloseReason, ConnectionClose, LayerEnd, QuicLayer as _},
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_wire::error_code::ErrorCode;
+use nitori_codec::EncodeInto as _;
 use sakuya_connection::prelude::CloseConnection as _;
 use sakuya_var_int::VarInt;
 
@@ -48,13 +49,13 @@ fn a_request_tells_the_code_the_peer_closed_with() {
             mut receive,
             mut send,
         } = http.open_request().await.unwrap();
-        send.write_headers(get()).await.unwrap();
+        HeadersFrame(get()).encode_into(&mut send).await.unwrap();
         send.finish().unwrap();
         // the server closes instead of answering
         let code = ErrorCode::H3_EXCESSIVE_LOAD;
         connected.server.connection.close(Http3Close { code });
 
-        let failed = receive.next_frame::<RequestStreamFrame<_>>().await;
+        let failed = receive.next_frame::<Headers>().await;
         let Err(ReadRequestStreamError::ConnectionEnded { source }) = failed else {
             panic!("the request fails with the connection");
         };

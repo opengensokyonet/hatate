@@ -9,16 +9,19 @@ use std::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, LayerChoices, SharedConnection, SharedConnectionDriver,
+    ConnectionDriver, ConnectionHandle, LayerChoices, RequestStreamFrame, SharedConnection,
+    SharedConnectionDriver,
     error::ConnectionEnd,
     quic::DatagramLayer as _,
     test_support::{MemoryLayer, MemoryReceiveStream},
 };
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{Session, SessionState};
 use hatate_wire::error_code::ErrorCode;
 
-use crate::common::{Shared, Wt, complete, default_pair, poll, response, settle, wire_connect};
+use crate::common::{
+    Shared, Wt, complete, default_pair, poll, receive, response, send, settle, wire_connect,
+};
 use crate::{Rig, SUCCESS, grant};
 
 struct Response {
@@ -78,17 +81,18 @@ fn an_early_datagram_survives_driver_drop_as_soon_as_the_response_is_visible() {
     });
     let mut request = complete(&ends, handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&ends, request.receive.next_frame::<RequestStreamFrame<_>>()),
+        complete(&ends, request.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let mut session = Session::declare(request).unwrap();
-    let receiver = session.datagram_receiver().clone();
+    let mut receiver = session.datagram_receiver().clone();
     client
         .layer
         .send_datagram(Bytes::from_static(b"\x00early"))
         .unwrap();
     settle(&client, &server);
-    let mut incoming = pin!(receiver.receive());
+    let mut early = receiver.clone();
+    let mut incoming = pin!(receive(&mut early));
     assert!(poll(incoming.as_mut()).is_pending());
 
     assert!(matches!(
@@ -103,7 +107,7 @@ fn an_early_datagram_survives_driver_drop_as_soon_as_the_response_is_visible() {
         poll(incoming.as_mut()),
         Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
     );
-    assert_eq!(poll(pin!(receiver.receive())), Poll::Ready(Ok(None)));
+    assert_eq!(poll(pin!(receive(&mut receiver))), Poll::Ready(Ok(None)));
 }
 
 #[test]
@@ -141,9 +145,10 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
     for complete_response in [false, true] {
         let mut rig = Rig::declared();
         let handle = ConnectionHandle::new(rig.driver.clone());
-        let sender = rig.session.datagram_sender().clone();
-        let receiver = rig.session.datagram_receiver().clone();
-        let mut incoming = pin!(receiver.receive());
+        let mut sender = rig.session.datagram_sender().clone();
+        let mut receiver = rig.session.datagram_receiver().clone();
+        let mut early = receiver.clone();
+        let mut incoming = pin!(receive(&mut early));
         rig.peer
             .send_datagram(Bytes::from_static(b"\x00early"))
             .unwrap();
@@ -162,7 +167,7 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
                 .unwrap();
             assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
             assert!(poll(incoming.as_mut()).is_pending());
-            sender.send(Bytes::from_static(b"still open")).unwrap();
+            send(&mut sender, Bytes::from_static(b"still open")).unwrap();
 
             if complete_response {
                 grant(&rig.window, 1);
@@ -182,7 +187,7 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
         }
 
         assert!(matches!(
-            sender.send(Bytes::new()),
+            send(&mut sender, Bytes::new()),
             Err(SendHttpDatagramError::ConnectionEnded { .. })
         ));
         if complete_response {
@@ -192,13 +197,13 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
                 Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
             );
             assert_eq!(
-                poll(pin!(receiver.receive())),
+                poll(pin!(receive(&mut receiver))),
                 Poll::Ready(Ok(Some(Bytes::from_static(b"prefix"))))
             );
         } else {
             assert_eq!(rig.session.state(), SessionState::Declared);
             assert_eq!(poll(incoming.as_mut()), Poll::Ready(Ok(None)));
         }
-        assert_eq!(poll(pin!(receiver.receive())), Poll::Ready(Ok(None)));
+        assert_eq!(poll(pin!(receive(&mut receiver))), Poll::Ready(Ok(None)));
     }
 }

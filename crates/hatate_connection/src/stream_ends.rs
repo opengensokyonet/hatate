@@ -92,13 +92,9 @@ type Marker<T> = PhantomData<fn(T) -> T>;
 
 /// What both ends have.
 macro_rules! stream_end {
-    ($end:ident $family:ident $start:ident $make:ident $of:ident $find:ident $find_mut:ident) => {
+    ($end:ident $family:ident $start:ident $make:ident $of:ident $find:ident $find_mut:ident $into:ident) => {
         impl<S: SharedConnection, R: RequestStreamRole> $end<S, R> {
             /// The end with the component of every protocol part.
-            #[cfg_attr(
-                not(test),
-                expect(dead_code, reason = "the connection makes no composed end")
-            )]
             pub(crate) fn new(start: &mut $start<S>) -> Self {
                 Self::from_parts(
                     <<S::Composition as ConnectionComposition>::Protocol as PartListStreamEnds<
@@ -133,6 +129,20 @@ macro_rules! stream_end {
                     Q,
                 >>::$find_mut::<S, R>(self.parts_mut())
             }
+
+            /// The same by value. The other components are dropped, each on its
+            /// own. Not stable.
+            #[doc(hidden)]
+            pub fn into_part_end<Q>(self) -> $of<S::Composition, Q, S, R>
+            where
+                Q: PartStreamEnds<S::Composition>,
+                <S::Composition as ConnectionComposition>::Protocol: FindPartEnd<S::Composition, Q>,
+            {
+                <<S::Composition as ConnectionComposition>::Protocol as FindPartEnd<
+                    S::Composition,
+                    Q,
+                >>::$into::<S, R>(self.into_parts())
+            }
         }
 
         impl<S: SharedConnection, R: RequestStreamRole, P: StreamEndParts<S>> $end<S, R, P> {
@@ -144,7 +154,7 @@ macro_rules! stream_end {
                 }
             }
 
-            const fn parts(&self) -> &P {
+            pub(crate) const fn parts(&self) -> &P {
                 // invariant: only what consumes the end or drops it takes them.
                 self.parts.as_ref().expect("the end has its components")
             }
@@ -287,5 +297,5 @@ macro_rules! stream_end {
         }
     };
 }
-stream_end!(ReceiveEnd ReceiveEndFamily ReceiveStart receive ReceiveOf receive receive_mut);
-stream_end!(SendEnd SendEndFamily SendStart send SendOf send send_mut);
+stream_end!(ReceiveEnd ReceiveEndFamily ReceiveStart receive ReceiveOf receive receive_mut into_receive);
+stream_end!(SendEnd SendEndFamily SendStart send SendOf send send_mut into_send);

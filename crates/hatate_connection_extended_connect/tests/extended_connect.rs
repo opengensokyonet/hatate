@@ -16,16 +16,15 @@ use std::{
 };
 
 use hatate_connection::{
-    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Http,
-    LayerChoices, PseudoHeaders, ReadRequestStreamError, SharedConnectionDriver,
-    WriteRequestStreamError,
+    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame,
+    Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceivedHeaders, RequestStreamFrame,
+    SharedConnectionDriver, WriteRequestStreamError,
     error::MalformedMessageError,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_connection_extended_connect::{
-    ConnectProtocolExt as _, Headers, Part, RequestStreamFrame, Settings, headers_from_request,
-    into_request,
+    ConnectProtocolExt as _, Headers, Part, Settings, headers_from_request, into_request,
 };
 use hatate_qpack::{
     field_line::FieldLine as WireFieldLine,
@@ -47,7 +46,10 @@ use iku_semantics::{
     protocol::Protocol,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
-use nitori_codec::host::{DecodeHostExt as _, EncodeHostExt as _};
+use nitori_codec::{
+    EncodeInto as _,
+    host::{DecodeHostExt as _, EncodeHostExt as _},
+};
 use nitori_driver::nitori_hetero::{
     list::list,
     sum::{Sum2, Sum4},
@@ -184,7 +186,7 @@ fn incomplete_setting_defers_extended_connect_without_writing_and_the_same_strea
     assert!(handle.peer_enable_connect_protocol().is_none());
     let refused = drive(
         &mut [&mut driver],
-        writer.write_headers(extended(b"example.com")),
+        HeadersFrame(extended(b"example.com")).encode_into(&mut writer),
     );
     assert!(
         matches!(refused, Err(WriteRequestStreamError::SettingsPending)),
@@ -205,7 +207,11 @@ fn incomplete_setting_defers_extended_connect_without_writing_and_the_same_strea
         &headers.pseudo,
         PseudoHeaders::Request(Sum2::V1(_))
     ));
-    drive(&mut [&mut driver], writer.write_headers(&headers)).unwrap();
+    drive(
+        &mut [&mut driver],
+        HeadersFrame(&headers).encode_into(&mut writer),
+    )
+    .unwrap();
     writer.finish().unwrap();
 
     let wire = raw.receive.read_available();
@@ -228,18 +234,14 @@ fn incomplete_setting_defers_extended_connect_without_writing_and_the_same_strea
         send: _writer,
     } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
     let received = drive(&mut [&mut driver], async {
-        let Some(RequestStreamFrame::Headers(headers)) =
-            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+        let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+            headers: Ok(headers),
+            ..
+        })) = reader.next_frame::<Headers>().await.unwrap()
         else {
             panic!("expected extended CONNECT HEADERS");
         };
-        assert!(
-            reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
         into_request(headers).unwrap()
     });
     assert_eq!(received, sent);
@@ -279,7 +281,7 @@ fn absent_or_disabled_setting_rejects_without_writing_and_allows_get_on_the_same
         let raw = peer.accept_bidirectional().unwrap();
         let refused = drive(
             &mut [&mut driver],
-            writer.write_headers(extended(b"example.com")),
+            HeadersFrame(extended(b"example.com")).encode_into(&mut writer),
         );
         assert!(
             matches!(
@@ -290,7 +292,11 @@ fn absent_or_disabled_setting_rejects_without_writing_and_allows_get_on_the_same
         );
         assert!(raw.receive.read_available().is_empty());
 
-        drive(&mut [&mut driver], writer.write_headers(ordinary())).unwrap();
+        drive(
+            &mut [&mut driver],
+            HeadersFrame(ordinary()).encode_into(&mut writer),
+        )
+        .unwrap();
         writer.finish().unwrap();
         assert_eq!(raw.receive.read_available().first(), Some(&0x01));
         assert_eq!(peer.closed(), None);
@@ -405,7 +411,7 @@ fn a_client_setting_cannot_authorize_extended_connect_on_a_server() {
             send: _writer,
         } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
         drive(&mut [&mut driver], async {
-            let received = reader.next_frame::<RequestStreamFrame<_>>().await;
+            let received = reader.next_frame::<Headers>().await;
             assert!(
                 matches!(
                     received,
@@ -434,18 +440,14 @@ fn raw_websocket_request_preserves_protocol_target_and_regular_field() {
         send: _writer,
     } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
     let request = drive(&mut [&mut driver], async {
-        let Some(RequestStreamFrame::Headers(headers)) =
-            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+        let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+            headers: Ok(headers),
+            ..
+        })) = reader.next_frame::<Headers>().await.unwrap()
         else {
             panic!("expected request HEADERS");
         };
-        assert!(
-            reader
-                .next_frame::<RequestStreamFrame<_>>()
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
         into_request(headers).unwrap()
     });
     assert_eq!(request.method(), &Method::CONNECT);
@@ -522,25 +524,21 @@ fn selected_peers_round_trip_extended_indexing_and_ordinary_requests_on_one_conn
             receive: _answer,
             send: mut writer,
         } = drive(drivers, client_handle.open_request()).unwrap();
-        drive(drivers, writer.write_headers(headers)).unwrap();
+        drive(drivers, HeadersFrame(headers).encode_into(&mut writer)).unwrap();
         writer.finish().unwrap();
         let BidirectionalStream {
             receive: mut reader,
             send: _response,
         } = drive(drivers, server_handle.accept_request()).unwrap();
         let received = drive(drivers, async {
-            let Some(RequestStreamFrame::Headers(headers)) =
-                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+            let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+                headers: Ok(headers),
+                ..
+            })) = reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("expected request HEADERS");
             };
-            assert!(
-                reader
-                    .next_frame::<RequestStreamFrame<_>>()
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
             into_request(headers).unwrap()
         });
         assert_eq!(received, expected);
@@ -634,7 +632,7 @@ fn malformed_extended_request_retains_the_exact_rule_or_qpack_line() {
             send: _writer,
         } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
         drive(&mut [&mut driver], async {
-            let result = reader.next_frame::<RequestStreamFrame<_>>().await;
+            let result = reader.next_frame::<Headers>().await;
             let Err(ReadRequestStreamError::Malformed { source }) = result else {
                 panic!("expected a malformed request for {lines:?}, got {result:?}");
             };
@@ -673,7 +671,10 @@ fn an_empty_path_is_for_other_schemes_than_http() {
     );
     let mut request = drive(drivers, ch.open_request()).unwrap();
     for scheme in [&b"http"[..], b"HTTPS"] {
-        let refused = drive(drivers, request.send.write_headers(pathless(scheme)));
+        let refused = drive(
+            drivers,
+            HeadersFrame(pathless(scheme)).encode_into(&mut request.send),
+        );
         assert!(
             matches!(
                 refused,
@@ -684,13 +685,17 @@ fn an_empty_path_is_for_other_schemes_than_http() {
             "{refused:?}"
         );
     }
-    drive(drivers, request.send.write_headers(pathless(b"coap"))).unwrap();
-    let mut stream = drive(drivers, sh.accept_request()).unwrap();
-    let Some(RequestStreamFrame::Headers(headers)) = drive(
+    drive(
         drivers,
-        stream.receive.next_frame::<RequestStreamFrame<_>>(),
+        HeadersFrame(pathless(b"coap")).encode_into(&mut request.send),
     )
-    .unwrap() else {
+    .unwrap();
+    let mut stream = drive(drivers, sh.accept_request()).unwrap();
+    let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+        headers: Ok(headers),
+        ..
+    })) = drive(drivers, stream.receive.next_frame::<Headers>()).unwrap()
+    else {
         panic!("expected headers")
     };
     assert!(
@@ -707,13 +712,17 @@ fn protocol_pseudo_header_in_a_response_keeps_its_line_number() {
         receive: mut reader,
         send: mut writer,
     } = drive(&mut [&mut driver], handle.open_request()).unwrap();
-    drive(&mut [&mut driver], writer.write_headers(ordinary())).unwrap();
+    drive(
+        &mut [&mut driver],
+        HeadersFrame(ordinary()).encode_into(&mut writer),
+    )
+    .unwrap();
     writer.finish().unwrap();
     let raw = peer.accept_bidirectional().unwrap();
     raw.send
         .write(&wire_headers(&[(b":status", b"200"), (b":protocol", b"x")]));
     drive(&mut [&mut driver], async {
-        let received = reader.next_frame::<RequestStreamFrame<_>>().await;
+        let received = reader.next_frame::<Headers>().await;
         assert!(
             matches!(
                 received,
@@ -778,17 +787,17 @@ fn borrowed_extended_request_keeps_its_host_fallback_when_forwarded() {
     let second = drive(drivers, ch.open_request()).unwrap();
     let mut borrowed = first.send;
     let mut owned = second.send;
-    drive(drivers, borrowed.write_headers(&input)).unwrap();
-    drive(drivers, owned.write_headers(input)).unwrap();
+    drive(drivers, HeadersFrame(&input).encode_into(&mut borrowed)).unwrap();
+    drive(drivers, HeadersFrame(input).encode_into(&mut owned)).unwrap();
     borrowed.finish().unwrap();
     owned.finish().unwrap();
     for _ in 0..2 {
         let mut stream = drive(drivers, sh.accept_request()).unwrap();
-        let Some(RequestStreamFrame::Headers(headers)) = drive(
-            drivers,
-            stream.receive.next_frame::<RequestStreamFrame<_>>(),
-        )
-        .unwrap() else {
+        let Some(RequestStreamFrame::Headers(ReceivedHeaders {
+            headers: Ok(headers),
+            ..
+        })) = drive(drivers, stream.receive.next_frame::<Headers>()).unwrap()
+        else {
             panic!("expected headers")
         };
         assert!(

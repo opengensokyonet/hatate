@@ -13,8 +13,10 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use hatate_connection::{Client, SharedConnection as _, SharedConnectionDriver, quic::QuicLayer};
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection::{
+    Client, RequestStreamFrame, SharedConnection as _, SharedConnectionDriver, quic::QuicLayer,
+};
+use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{OpenError, Session, StreamAccessError};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::{StreamErrorCode, WT_SESSION_GONE};
@@ -463,7 +465,7 @@ fn a_blocked_response_lets_go_of_a_waker_outside_the_connection() {
     let peer = client.layer.open_bidirectional();
     peer.send.write(&wire_connect());
     let mut request = complete(&ends, server.handle.accept_request()).unwrap();
-    let head = complete(&ends, request.receive.next_frame::<RequestStreamFrame<_>>());
+    let head = complete(&ends, request.receive.next_frame::<Headers>());
     assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
     peer.receive.limit_new_response(1);
     let mut session = Session::declare(request).unwrap();

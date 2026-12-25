@@ -34,12 +34,18 @@ fn shares(peer: &MemoryBidirectionalStream) -> (usize, usize) {
 /// the driver of the connection.
 fn answered() -> (Case, Stream<Server>, MemoryBidirectionalStream) {
     let (mut case, mut stream, peer) = responding(64);
-    complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+    complete(
+        &mut case.driver,
+        HeadersFrame(ok()).encode_into(&mut stream.send),
+    )
+    .unwrap();
     assert_eq!(shares(&peer), (2, 2));
     (case, stream, peer)
 }
 
-fn raw_receive(stream: RequestStreamReader<Shared, Server>) -> RequestReceiveStream<Shared> {
+fn raw_receive(
+    stream: RequestStreamReader<ReceiveEnd<Shared, Server>>,
+) -> RequestReceiveStream<Shared> {
     match stream.into_stream() {
         Some(ReleasedReceiveStream::Frames(frames)) => frames.into_io(),
         _ => panic!("the reader is in its stream"),
@@ -71,7 +77,7 @@ fn nothing_is_kept_of_an_end_that_the_reader_or_the_writer_is_done_with() {
 fn nothing_is_kept_of_an_end_that_was_given_up_and_is_dropped() {
     let (_case, stream, peer) = answered();
     let receive = raw_receive(stream.receive);
-    let send = stream.send.into_send_stream();
+    let send = stream.send.into_send_stream().unwrap();
     assert_eq!(shares(&peer), (2, 2));
     drop(receive);
     assert_eq!(shares(&peer), (0, 2));
@@ -100,7 +106,7 @@ fn a_sending_end_that_was_given_up_closes_when_it_ends() {
     ];
     for end in ends {
         let (_case, stream, peer) = answered();
-        let mut send = stream.send.into_send_stream();
+        let mut send = stream.send.into_send_stream().unwrap();
         end(&mut send);
         assert_eq!(shares(&peer), (2, 1));
     }
@@ -128,8 +134,8 @@ fn a_task_that_panics_as_one_end_is_aborted_does_not_keep_the_other() {
             }
         };
         let (reader, writer) = (waker(reader_panics), waker(writer_panics));
-        let mut read = pin!(stream.receive.next_frame::<RequestStreamFrame<_>>());
-        let mut write = pin!(stream.send.write_headers(ok()));
+        let mut read = pin!(stream.receive.next_frame::<Headers>());
+        let mut write = pin!(HeadersFrame(ok()).encode_into(&mut stream.send));
         let polled = read.as_mut().poll(&mut Context::from_waker(&reader));
         assert!(polled.is_pending());
         let polled = write.as_mut().poll(&mut Context::from_waker(&writer));

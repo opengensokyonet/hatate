@@ -308,12 +308,12 @@ pub enum FrameOrderError {
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     #[snafu(display("a DATA or HEADERS frame follows the trailers of a message"))]
     FrameAfterTrailers,
-    /// A HEADERS frame comes on a stream that carries a CONNECT tunnel, after
-    /// the head: once the method has completed, only DATA frames are
-    /// permitted ([RFC 9114 §4.4]).
+    /// A known frame other than DATA, such as HEADERS or PUSH_PROMISE, comes on
+    /// a stream that carries a CONNECT tunnel, after the head: once the method
+    /// has completed, only DATA frames are permitted ([RFC 9114 §4.4]).
     ///
     /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
-    #[snafu(display("a HEADERS frame comes in a CONNECT tunnel"))]
+    #[snafu(display("a known frame other than DATA comes in a CONNECT tunnel"))]
     FrameInTunnel,
 }
 

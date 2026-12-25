@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use hatate_connection::{
     ConnectionDriver, ConnectionHandle, FinishRequestStreamError, LayerChoices,
-    ReadRequestStreamError, SharedConnectionDriver, WriteRequestStreamError,
+    ReadRequestStreamError, ReceiveEnd, RequestStreamReader, RequestStreamWriter, SendEnd,
+    SharedConnectionDriver, WriteRequestStreamError,
     error::ConnectionEnd,
     quic::{Metadata, QuicLayer, ReceiveError, SendError},
 };
 use hatate_quic_sakuya::LayerAdapter;
-use hatate_wire::{Role, frame::payload::PayloadError};
+use hatate_wire::Role;
 use iku_semantics::field::{FieldIndexing, FieldLine, FieldName, FieldValue, WithIndexing};
 use nitori_io::{Combine, calls::WriteAllError};
 use sakuya_connection::v1::application_handles::established_layer::EstablishedLayerHandle;
@@ -28,11 +29,13 @@ pub(crate) type Layer<C> = LayerAdapter<EstablishedLayerHandle<SharedQuic<C>>>;
 pub(crate) type Shared<Y> = Arc<Mutex<ConnectionDriver<LayerChoices<Y>>>>;
 /// The handle of a connection.
 pub(crate) type Connection<Y> = ConnectionHandle<Shared<Y>>;
+/// The reader of a request stream, for the side `R`.
+pub(crate) type Reader<Y, R> = RequestStreamReader<ReceiveEnd<Shared<Y>, R>>;
+/// The writer of a request stream, for the side `R`.
+pub(crate) type Writer<Y, R> = RequestStreamWriter<SendEnd<Shared<Y>, R>>;
 
-/// A frame of a request stream cannot be read.
+/// A frame of a request stream, or the content of one, cannot be read.
 pub(crate) type ReadError<Y> = ReadRequestStreamError<ReceiveError<Y>>;
-/// The content of a DATA frame cannot be read.
-pub(crate) type ReadContentError<Y> = PayloadError<ReadError<Y>>;
 /// A HEADERS frame of a request stream cannot be written.
 pub(crate) type WriteError<Y> = WriteRequestStreamError<SendError<Y>>;
 /// A DATA frame of a request stream cannot be written.
