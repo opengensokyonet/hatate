@@ -35,7 +35,7 @@ const ROOM: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 /// Opens a stream from `from` to `to` that starts with `start`, of which the
 /// transport keeps the first `prefix` bytes in the resets it chooses.
-async fn open<F, T>(
+pub async fn open<F, T>(
     from: &F,
     to: &T,
     prefix: Option<u32>,

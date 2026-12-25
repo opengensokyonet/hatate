@@ -7,6 +7,7 @@ mod bad_network;
 mod close_reasons;
 mod endpoints;
 mod ends;
+mod views;
 mod zero_rtt;
 
 use core::{fmt::Debug, future::Future, pin::pin};

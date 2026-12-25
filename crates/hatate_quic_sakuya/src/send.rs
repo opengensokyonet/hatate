@@ -1,6 +1,7 @@
 //! The sending end of a stream.
 use core::{
     future::Future as _,
+    num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -12,8 +13,8 @@ use hatate_connection::quic::{
     ResetStream, ResetStreamAt, StreamId, StreamIdentity,
 };
 use hatate_wire::error_code::ErrorCode;
-use nitori_call::{Receiver, family_receiver};
-use nitori_io::{Write, WriteSegment};
+use nitori_call::{Receiver, ReceiverFamily};
+use nitori_io::{Filled, LentBuffer, Write, WriteLent, WriteLentResult, WriteSegment};
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 use sakuya_connection::{
     prelude::{self as sakuya, CloseStream as _, ConnectionCloseCause, StreamWrite},
@@ -73,7 +74,33 @@ where
     }
 }
 
-family_receiver!(impl [E: StreamWrite] for SendAdapter<E>);
+/// The view is that of the writer of sakuya, for a whole poll: short writes
+/// through it go to the stream together, when it is dropped at the latest. If
+/// the stream ends before that, they are lost though they were reported as
+/// written, and the next write or `finish` tells why.
+impl<E: StreamWrite> ReceiverFamily for SendAdapter<E>
+where
+    StreamWriter<E>: ReceiverFamily,
+{
+    type ReceiverView<'visit>
+        = <StreamWriter<E> as ReceiverFamily>::ReceiverView<'visit>
+    where
+        Self: 'visit;
+}
+
+impl<E: StreamWrite> Receiver for SendAdapter<E>
+where
+    StreamWriter<E>: Receiver<Family = StreamWriter<E>> + ReceiverFamily + Unpin,
+{
+    type Family = Self;
+
+    fn view<'visit>(self: Pin<&'visit mut Self>) -> <Self as ReceiverFamily>::ReceiverView<'visit>
+    where
+        Self: 'visit,
+    {
+        Pin::new(&mut self.get_mut().writer).view()
+    }
+}
 
 /// A write to a stream, or its end, fails.
 ///
@@ -130,10 +157,8 @@ type FailureOf<E> =
 
 impl<E> Write<()> for SendAdapter<E>
 where
-    E: StreamWrite + Unpin,
-    StreamWriter<E>: Receiver<Family = StreamWriter<E>>
-        + Write<(), Error = WriteError<E::WriteLimitReason, E::CloseCause>>
-        + Unpin,
+    E: StreamWrite,
+    StreamWriter<E>: Write<(), Error = WriteError<E::WriteLimitReason, E::CloseCause>>,
     WriteError<E::WriteLimitReason, E::CloseCause>: core::error::Error + 'static,
     CloseError<E::CloseCause>: core::error::Error + 'static,
 {
@@ -149,9 +174,32 @@ where
     where
         Self: 'visit,
     {
-        let this = host.get_pin_mut().get_mut();
-        let view = core::pin::pin!(Pin::new(&mut this.writer).view());
-        <StreamWriter<E> as Write<()>>::poll_write(view, cx, input, options)
+        <StreamWriter<E> as Write<()>>::poll_write(host, cx, input, options)
+            .map(|written| written.context(WriteSnafu))
+    }
+}
+
+/// The storage is that of the writer of sakuya.
+impl<E> WriteLent<()> for SendAdapter<E>
+where
+    E: StreamWrite,
+    StreamWriter<E>: WriteLent<(), Error = WriteError<E::WriteLimitReason, E::CloseCause>>,
+    WriteError<E::WriteLimitReason, E::CloseCause>: core::error::Error + 'static,
+    CloseError<E::CloseCause>: core::error::Error + 'static,
+{
+    type Buffer<'l> = <StreamWriter<E> as WriteLent<()>>::Buffer<'l>;
+
+    fn poll_write_lent<'visit, T, A, Fill>(
+        host: Pin<&mut Self::ReceiverView<'visit>>,
+        cx: &mut Context<'_>,
+        wanted: NonZeroUsize,
+        fill: Fill,
+    ) -> Poll<WriteLentResult<Self, (), T, A>>
+    where
+        Self: 'visit,
+        Fill: for<'l> FnOnce(&mut LentBuffer<Self::Buffer<'l>>) -> Result<Filled<T, ()>, A>,
+    {
+        <StreamWriter<E> as WriteLent<()>>::poll_write_lent(host, cx, wanted, fill)
             .map(|written| written.context(WriteSnafu))
     }
 }
