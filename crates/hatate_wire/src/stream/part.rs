@@ -3,7 +3,8 @@
 //! A stream of each class of QUIC stream ([`class`](super::class)) starts
 //! with a variable-length integer: the type of a unidirectional stream, or
 //! the type of the first frame of a bidirectional one, after any reserved
-//! frames. Each part gives its verdict on the value ([`StreamPart::judge`]);
+//! frames (and, on a client-initiated bidirectional stream, any unclaimed
+//! unknown frames). Each part gives its verdict on the value ([`StreamPart::judge`]);
 //! the part that claims it then reads what follows the value and gives its
 //! own stream ([`StreamPart::read`]). A part never touches a stream that is
 //! not its own.
@@ -69,8 +70,8 @@ pub trait StreamPart<C: StreamClass, L> {
     ) -> Self::Stream<U, M>;
 
     /// The verdict on `value` at the start of a stream of class `C`.
-    /// `skipped` tells whether reserved frames preceded it, on a
-    /// bidirectional stream.
+    /// `skipped` tells whether any reserved frames (or, on a client-initiated
+    /// bidirectional stream, any unclaimed unknown frames) preceded it.
     ///
     /// A part gives [`StreamVerdict::Claimed`] or [`StreamVerdict::Error`]
     /// only for values of its own: on a unidirectional stream the stream

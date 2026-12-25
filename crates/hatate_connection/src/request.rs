@@ -1,6 +1,8 @@
 //! The node of a peer-initiated bidirectional stream. Classify it, then
 //! queue an HTTP request, hand off an extension stream, or refuse it.
 mod start;
+#[cfg(test)]
+mod unknown_first_frame_tests;
 
 use crate::protocol::streams::{Dispatch, Extensions, NotRequest, Wires};
 use hatate_wire::{
@@ -61,34 +63,34 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, RequestStream<T>>
 /// stream to its owner as this node ends. For a request, queue the stream
 /// for the application or refuse it ([RFC 9114 §4.1]).
 ///
-/// An HTTP request is read only through the type and Length of the first
-/// frame that is not reserved. The frames themselves, from that frame on, are read by
+/// Reserved frames ([RFC 9114 §7.2.8]) and unknown extension frames
+/// ([RFC 9114 §4.1], [RFC 9114 §9]) before the first recognized frame on a
+/// client-initiated stream are skipped streamingly with constant memory. An
+/// HTTP request is read only through the type and Length of that first
+/// recognized frame. The frames themselves, from that frame on, are read by
 /// the reader the application takes over, so that a client that is slow to
 /// send its first frame holds up no other request, and what is read of the
 /// stream here is a few octets. What the reasons to refuse a stream are, and
-/// with what: a stream that ends before its first frame is incomplete
+/// with what: a stream that ends at a frame boundary before any recognized
+/// frame (including after reserved or unknown frames) is incomplete
 /// (H3_REQUEST_INCOMPLETE, [RFC 9114 §4.1]); one that fails or that the peer
-/// resets is cancelled (H3_REQUEST_CANCELLED, [RFC 9114 §4.1.1]); a first
-/// frame that no part of the connection has is refused with
-/// H3_STREAM_CREATION_ERROR. A first frame of a type that no request stream
-/// has, one that starts with a DATA frame, or one whose head is cut short,
-/// fails the connection. A stream whose
-/// first frame is read after a GOAWAY frame that names it was asked for is
-/// turned away as well, unprocessed ([RFC 9114 §5.2]).
+/// resets is cancelled (H3_REQUEST_CANCELLED, [RFC 9114 §4.1.1]). A first
+/// recognized frame of a type that no request stream has, one that starts with
+/// a DATA frame, or a frame whose head or skipped payload is cut short, fails
+/// the connection. A stream whose first recognized frame is read after a
+/// GOAWAY frame that names it was asked for is turned away as well,
+/// unprocessed ([RFC 9114 §5.2]).
 ///
 /// A stream refused with an error of the stream, or turned away, is a stream
 /// this endpoint stops reading, which the peer's encoder is told of
 /// ([RFC 9204 §2.2.2.2], [RFC 9204 §4.4.2]): it may have field sections that
 /// refer to the dynamic table, and the stream is no longer read to
-/// acknowledge them. One that ended before its first frame is not.
-///
-/// A first frame that no part has is refused although [RFC 9114 §4.1] and
-/// [RFC 9114 §9] have the endpoint ignore such frames: this deviates from
-/// them (see `read_stream_start`).
+/// acknowledge them. One that ended before its first recognized frame is not.
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
+/// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
 /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 /// [RFC 9204 §2.2.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2
 /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
@@ -223,15 +225,15 @@ mod tests {
     };
 
     /// A server, whose peer the test plays through the client's layer.
-    struct Played {
-        driver: ConnectionDriver<LayerChoices<MemoryLayer>>,
-        end: Option<ConnectionEnd>,
+    pub(super) struct Played {
+        pub(super) driver: ConnectionDriver<LayerChoices<MemoryLayer>>,
+        pub(super) end: Option<ConnectionEnd>,
         /// The layer of the server, to see how it closed.
         observer: MemoryLayer,
         client: MemoryLayer,
     }
 
-    fn played(role: Role) -> Played {
+    pub(super) fn played(role: Role) -> Played {
         let (client, server) = memory_layers();
         let (own, peer) = match role {
             Role::Client => (client, server),
@@ -247,7 +249,7 @@ mod tests {
 
     impl Played {
         /// Polls until nothing changes; whether the connection ended.
-        fn settle(&mut self) -> bool {
+        pub(super) fn settle(&mut self) -> bool {
             for _ in 0..30 {
                 if self.end.is_some() {
                     break;
@@ -262,7 +264,7 @@ mod tests {
         }
 
         /// The code the connection closed its layer with, if it did.
-        fn closed_with(&self) -> Option<ErrorCode> {
+        pub(super) fn closed_with(&self) -> Option<ErrorCode> {
             self.observer.closed().map(|(by_this_end, code)| {
                 assert!(by_this_end, "the connection closed it, not the peer");
                 code
@@ -270,14 +272,14 @@ mod tests {
         }
 
         /// Opens a request stream as the peer, with `bytes` written to it.
-        fn request(&self, bytes: &[u8]) -> MemoryBidirectionalStream {
+        pub(super) fn request(&self, bytes: &[u8]) -> MemoryBidirectionalStream {
             let stream = self.client.open_bidirectional();
             stream.send.write(bytes);
             stream
         }
     }
 
-    fn id_of(stream: &MemoryBidirectionalStream) -> StreamId {
+    pub(super) fn id_of(stream: &MemoryBidirectionalStream) -> StreamId {
         stream.send.stream_id()
     }
 
@@ -290,13 +292,13 @@ mod tests {
     /// The payload of a HEADERS frame with the request of `GET
     /// https://example.com/`: a prefix with no dynamic table, and field lines
     /// of the static table.
-    fn get_payload() -> Vec<u8> {
+    pub(super) fn get_payload() -> Vec<u8> {
         let mut payload = vec![0x00, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x0b];
         payload.extend(b"example.com");
         payload
     }
 
-    fn headers_frame(payload: &[u8]) -> Vec<u8> {
+    pub(super) fn headers_frame(payload: &[u8]) -> Vec<u8> {
         // The length in two bytes: the high bits 01, and the number.
         let length = u16::try_from(payload.len()).unwrap();
         assert!(length < 0x4000);
@@ -308,40 +310,25 @@ mod tests {
 
     // The type of a frame no part of the connection has, which is not
     // reserved ([RFC 9114 §7.2.8]) either.
-    const UNKNOWN_FRAME: [u8; 3] = [0x2a, 0x01, b'a'];
-
-    #[test]
-    fn a_request_stream_whose_first_frame_is_unknown_is_refused_with_a_stream_creation_error() {
-        let mut played = played(Role::Server);
-        let stream = played.request(&UNKNOWN_FRAME);
-        assert!(!played.settle());
-        assert_eq!(
-            stream.send.stopped(),
-            Some(ErrorCode::H3_STREAM_CREATION_ERROR)
-        );
-        assert_eq!(
-            stream.receive.reset_code(),
-            Some(ErrorCode::H3_STREAM_CREATION_ERROR)
-        );
-        assert!(!played.driver.request_node_live(id_of(&stream)));
-        assert!(played.driver.take_request().is_none());
-        assert_eq!(
-            played.closed_with(),
-            None,
-            "it is no failure of the connection"
-        );
-    }
+    pub(super) const UNKNOWN_FRAME: [u8; 3] = [0x2a, 0x01, b'a'];
+    // WebTransport's bidirectional signal (0x41) is an unknown frame when
+    // WebTransport is not selected in the connection's parts.
+    pub(super) const UNKNOWN_WT_SIGNAL_FRAME: [u8; 4] = [0x40, 0x41, 0x01, b'a'];
 
     #[test]
     fn a_request_stream_that_ends_before_its_first_frame_is_incomplete() {
         let mut played = played(Role::Server);
         let empty = played.request(&[]);
         empty.send.end();
-        // Reserved frames before it do not count as a first frame.
+        // Reserved and unknown frames before it do not count as a first frame.
         let reserved = played.request(&[0x21, 0x01, b'a']);
         reserved.send.end();
+        let unknown = played.request(&UNKNOWN_FRAME);
+        unknown.send.end();
+        let wt_signal = played.request(&UNKNOWN_WT_SIGNAL_FRAME);
+        wt_signal.send.end();
         assert!(!played.settle());
-        for stream in [&empty, &reserved] {
+        for stream in [&empty, &reserved, &unknown, &wt_signal] {
             assert_eq!(
                 stream.receive.reset_code(),
                 Some(ErrorCode::H3_REQUEST_INCOMPLETE)
@@ -445,14 +432,18 @@ mod tests {
     #[test]
     fn a_first_frame_that_arrives_late_holds_up_no_other_request() {
         let mut played = played(Role::Server);
-        // The type of a frame, and not its Length.
+        // The type of a frame, and not its Length; and an unknown frame whose
+        // payload has not finished arriving.
         let slow = played.request(&[0x01]);
+        let slow_unknown = played.request(&[0x2a, 0x02, b'a']);
         let quick = played.request(&UNKNOWN_FRAME);
+        quick.send.end();
         assert!(!played.settle());
         assert!(played.driver.request_node_live(id_of(&slow)));
+        assert!(played.driver.request_node_live(id_of(&slow_unknown)));
         assert_eq!(
             quick.receive.reset_code(),
-            Some(ErrorCode::H3_STREAM_CREATION_ERROR)
+            Some(ErrorCode::H3_REQUEST_INCOMPLETE)
         );
     }
 
@@ -472,9 +463,8 @@ mod tests {
         for (index, stream) in streams.iter().enumerate() {
             if index % 2 == 0 {
                 stream.send.write(&UNKNOWN_FRAME);
-            } else {
-                stream.send.end();
             }
+            stream.send.end();
         }
         assert!(!played.settle());
         for (index, stream) in streams.iter().enumerate() {

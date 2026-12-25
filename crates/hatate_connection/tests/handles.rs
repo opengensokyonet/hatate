@@ -251,24 +251,52 @@ fn a_request_after_the_goaway_frame_of_a_server_is_turned_away() {
 }
 
 #[test]
-fn a_request_stream_whose_first_frame_is_unknown_is_refused_and_not_given() {
+fn a_request_stream_skips_unknown_first_frames_and_rejects_incomplete_ones() {
     let mut played = played(Role::Server);
     let handle = played.driver.handle();
-    // A frame of a type no part of the connection has, which is not a
-    // reserved one (RFC 9114 §7.2.8): no request starts with it.
-    let raw = played.peer.open_bidirectional();
-    raw.send.write(&[0x2a, 0x01, b'a']);
+    let get_headers = {
+        let mut payload = vec![0x00, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x0b];
+        payload.extend(b"example.com");
+        let mut frame = vec![0x01, u8::try_from(payload.len()).unwrap()];
+        frame.extend(payload);
+        frame
+    };
+
+    // Unknown frame (0x2a) and 0x41 (without WebTransport) before HEADERS are
+    // both skipped and delivered as requests (RFC 9114 §4.1, §9).
+    let with_unknown = played.peer.open_bidirectional();
+    with_unknown.send.write(&[0x2a, 0x01, b'a']);
+    with_unknown.send.write(&get_headers);
+    let with_wt_signal = played.peer.open_bidirectional();
+    with_wt_signal.send.write(&[0x40, 0x41, 0x02, b'w', b't']);
+    with_wt_signal.send.write(&get_headers);
+    // Only an unknown frame before FIN is an incomplete request.
+    let incomplete = played.peer.open_bidirectional();
+    incomplete.send.write(&[0x2a, 0x01, b'a']);
+    incomplete.send.end();
     played.settle();
+
     assert_eq!(
-        raw.send.stopped(),
-        Some(ErrorCode::H3_STREAM_CREATION_ERROR)
+        incomplete.receive.reset_code(),
+        Some(ErrorCode::H3_REQUEST_INCOMPLETE)
     );
-    assert_eq!(
-        raw.receive.reset_code(),
-        Some(ErrorCode::H3_STREAM_CREATION_ERROR)
-    );
-    // It is no failure of the connection, and nothing is given.
     assert_eq!(played.closed_with(), None);
+
+    for expected_id in [
+        with_unknown.send.stream_id(),
+        with_wt_signal.send.stream_id(),
+    ] {
+        let mut accepted = None;
+        let mut pending = Box::pin(async {
+            accepted = Some(handle.accept_request().await.unwrap());
+        });
+        assert!(poll_once(&mut pending).is_ready());
+        drop(pending);
+        let pair = accepted.unwrap();
+        assert_eq!(pair.receive.id(), expected_id);
+    }
+
+    // The incomplete stream is not given.
     let mut outcome = None;
     let mut pending = Box::pin(async {
         outcome = Some(handle.accept_request().await.map(|_| ()));

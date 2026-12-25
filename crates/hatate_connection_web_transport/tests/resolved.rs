@@ -55,7 +55,13 @@ fn verify_released(reason: Target) {
     assert_eq!(blocked_bi.send.stopped(), None);
     match reason {
         Target::Data => target.send.write(&[0x40, 0x41, 0]),
-        Target::Unknown => target.send.write(&[0x10]),
+        Target::Unknown => {
+            target.send.write(&[0x10, 0x00]);
+            settle(c, s);
+            assert_eq!(blocked.stopped(), None);
+            assert_eq!(blocked_bi.send.stopped(), None);
+            target.send.end();
+        }
         Target::Empty => target.send.end(),
         Target::ResetBeforeBytes => target
             .send

@@ -442,18 +442,35 @@ fn bidirectional_streams_agree_across_receivers() {
         );
         assert_eq!(log.last().unwrap(), "again: end");
         assert_eq!(rest, Some(vec![]));
-        // An unknown stream.
+        // An unknown frame before HEADERS is skipped, just like a reserved frame.
+        let (log, rest) = agree_start!(
+            sync_bidi_in_call_unpin,
+            bidi_in_call_unpin,
+            bidi_in_call,
+            bidi_on_receiver,
+            &[0x0a, 0x01, 0xaa, 0x01, 0x01, 0xbb],
+            discard
+        );
+        assert_eq!(log.last().unwrap(), "again: end");
+        assert_eq!(rest, Some(vec![]));
+        // Only an unknown frame before stream end -> EndedBeforeType.
         let (log, _) = agree_start!(
             sync_bidi_in_call_unpin,
             bidi_in_call_unpin,
             bidi_in_call,
             bidi_on_receiver,
-            &[0x0a, 0x00, 0xaa],
+            &[0x0a, 0x01, 0xaa],
             discard
         );
-        assert_eq!(log[0], "unknown 10");
-        // Cut starts, and an empty stream.
-        for wire in [&[0x40][..], &[0x21, 0x02, 0xaa], &[0x01], &[]] {
+        assert_eq!(log[0], "no stream");
+        // Cut starts (including truncated unknown frame), and an empty stream.
+        for wire in [
+            &[0x40][..],
+            &[0x21, 0x02, 0xaa],
+            &[0x0a, 0x02, 0xaa],
+            &[0x01],
+            &[],
+        ] {
             agree_start!(
                 sync_bidi_in_call_unpin,
                 bidi_in_call_unpin,

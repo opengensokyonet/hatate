@@ -411,12 +411,13 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
             },
-            // Streams that start with a frame no request starts with, which
-            // the endpoint refuses, and cancels for the encoder.
+            // Streams that are reset before any request starts, which the
+            // endpoint cancels for the encoder.
             13 if role == Role::Server => {
                 for _ in 0..cut {
-                    let streams = peer.layer.open_bidirectional();
+                    let mut streams = peer.layer.open_bidirectional();
                     streams.send.write(&frame(0x4242, &[]));
+                    streams.send.reset(ErrorCode::H3_INTERNAL_ERROR);
                     drop(streams);
                     if peer.held.is_some() {
                         peer.cancelled += 1;

@@ -240,11 +240,12 @@ fn the_value_identifying_a_request_stream_is_the_first_frame_type() {
         }
     }
 
-    // The reserved payload repeats the HEADERS type. The HEADERS payload
+    // Reserved and unknown payloads repeat the HEADERS type. The HEADERS payload
     // and the following empty DATA frame also have identical bytes.
     let reserved = [0x21, 2, 0x40, 1];
+    let unknown = [0x2a, 2, 0x40, 1];
     let frames = [0x40, 1, 0x80, 0, 0, 2, 0, 0, 0, 0];
-    for prefix in [&[][..], &reserved[..]] {
+    for prefix in [&[][..], &reserved[..], &unknown[..]] {
         let start = prefix.len();
         let wire = [prefix, &frames].concat();
         let io = PacedSlice::new(&wire).with_metadata(|i| Offsets(vec![i]));

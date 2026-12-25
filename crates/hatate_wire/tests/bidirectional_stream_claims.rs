@@ -121,7 +121,7 @@ parts!(Listing, false);
 enum Whose {
     Http3,
     Claiming,
-    Unknown(u64),
+    Empty,
     Rejected(u64, ErrorCode, Rule),
 }
 
@@ -159,8 +159,10 @@ macro_rules! start {
                     let $known = known.into_stream();
                     $whose
                 }
-                Ok(ReceivedStream::Unknown(unknown)) => Whose::Unknown(unknown.value().get()),
-                Err(ReadBidirectionalStreamError::EndedBeforeType) => panic!("the stream is empty"),
+                Ok(ReceivedStream::Unknown(_)) => {
+                    unreachable!("client-initiated streams skip unclaimed frames")
+                }
+                Err(ReadBidirectionalStreamError::EndedBeforeType) => Whose::Empty,
                 Err(ReadBidirectionalStreamError::Rejected { value, source }) => {
                     let code: Option<ErrorCode> = source.error_code();
                     let code = code.expect("a rejection has a code");
@@ -259,9 +261,15 @@ fn the_frames_of_http3_and_of_http2_keep_their_verdicts_beside_a_claiming_part()
             )
         );
     }
+    // An unclaimed frame type is skipped on a client-initiated stream.
+    let mut input = PacedSlice::new(&[0x33, 0x00, 0x01, 0x00]);
+    assert_eq!(input.sync_read_with_claiming_unpin(), Whose::Http3);
     let mut input = PacedSlice::new(&[0x33, 0x00]);
-    assert_eq!(input.sync_read_with_claiming_unpin(), Whose::Unknown(0x33));
-    // Without the part, 0x41 is a frame no part has.
-    let mut input = PacedSlice::new(&WIRE);
-    assert_eq!(input.sync_read_alone_unpin(), Whose::Unknown(0x41));
+    assert_eq!(input.sync_read_with_claiming_unpin(), Whose::Empty);
+    // Without the part, 0x41 is an unknown frame type: skipped as a frame
+    // before HEADERS (RFC 9114 §4.1, §9).
+    let mut input = PacedSlice::new(&[0x40, 0x41, 0x01, 0xaa, 0x01, 0x00]);
+    assert_eq!(input.sync_read_alone_unpin(), Whose::Http3);
+    let mut input = PacedSlice::new(&[0x40, 0x41, 0x01, 0xaa]);
+    assert_eq!(input.sync_read_alone_unpin(), Whose::Empty);
 }

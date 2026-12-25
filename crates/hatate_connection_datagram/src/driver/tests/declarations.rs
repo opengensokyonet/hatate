@@ -393,13 +393,15 @@ fn a_non_request_gives_back_an_eviction_mark_and_unclaimed_capacity() {
         assert_eq!(lost(), usize::from(!refused_before_read));
         if !refused_before_read {
             assert_eq!(kept(&shared, stream(0)), (None, vec![stream(0)]));
-            // The complete, unrecognized type is a stream refusal. A
-            // truncated type followed by FIN would end the connection.
-            lower.send.write(&[0x10]);
+            // Completing the unknown frame (Length = 0) followed by FIN ends
+            // the stream as an incomplete request. A truncated type followed
+            // by FIN would end the connection.
+            lower.send.write(&[0x10, 0x00]);
+            lower.send.end();
             assert_eq!(settle(&mut shared.borrow_mut()), None);
             assert_eq!(
                 lower.receive.reset_code(),
-                Some(hatate_wire::error_code::ErrorCode::H3_STREAM_CREATION_ERROR)
+                Some(hatate_wire::error_code::ErrorCode::H3_REQUEST_INCOMPLETE)
             );
         }
         assert_eq!(lost(), 0);

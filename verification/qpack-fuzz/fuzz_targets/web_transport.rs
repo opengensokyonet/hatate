@@ -556,8 +556,10 @@ fuzz_target!(|data: &[u8]| {
                 };
                 let mut header = Vec::new();
                 if operation & 0x80 != 0 && role == Role::Server && receive.is_some() {
-                    // Only the first frame may be the signal (draft §4.3).
-                    header.extend(frame(0x21, &[]));
+                    // Only the first frame may be the signal (draft §4.3),
+                    // whether preceded by a reserved or an unknown frame.
+                    let prefix = if choice & 0x80 == 0 { 0x21 } else { 0x2a };
+                    header.extend(frame(prefix, &[]));
                     peer.failed = Some(ErrorCode::H3_FRAME_UNEXPECTED);
                 }
                 header.extend(var_int(stream_type));

@@ -492,12 +492,14 @@ fn write(
             (octets, Item::Reserved { whole: true }, 0)
         }
         7 => {
-            let octets = frame(0x4242, input.bytes(cut & 7));
+            let payload = input.bytes(cut & 7);
+            let octets = frame(0x4242, payload);
+            let head = octets.len() - payload.len();
             let item = Item::Unknown {
                 head: true,
                 whole: true,
             };
-            (octets, item, var_int(0x4242).len())
+            (octets, item, head)
         }
         8 => {
             let types = [5, 5, 4, 7, 3, 0x0d, 2, 6, 8, 9];
@@ -639,9 +641,6 @@ fn check(endpoint: &Endpoint<Selected>, streams: &[Raw], common: &Common) {
                 }
                 (Some(Outcome::Interrupted | Outcome::Dropped), Role::Client) => {
                     Some(ErrorCode::H3_REQUEST_CANCELLED)
-                }
-                (None, _) if expected.outcome == Some(Outcome::NoRequest) => {
-                    Some(ErrorCode::H3_STREAM_CREATION_ERROR)
                 }
                 _ => None,
             };

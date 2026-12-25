@@ -4,10 +4,12 @@
 //! QPACK encoder and decoder streams, accepts the peer's unidirectional
 //! streams, reads the peer's control stream (SETTINGS, GOAWAY, MAX_PUSH_ID)
 //! and QPACK streams, and discards a stream of an unknown type. It reads the
-//! start of each request a client opens on a bidirectional stream, the type and
-//! the length of its first frame and no more. A server turns away a request
-//! whose first frame it reads after its GOAWAY names the stream, refuses a
-//! stream that starts with a frame of a type no part has, and fails the
+//! start of each request a client opens on a bidirectional stream, skipping
+//! reserved and unclaimed unknown extension frames before reading the type and
+//! the length of its first recognized frame and no more. A server turns away a
+//! request whose first recognized frame it reads after its GOAWAY names the
+//! stream, refuses a stream that ends at a frame boundary before any
+//! recognized frame as incomplete (H3_REQUEST_INCOMPLETE), and fails the
 //! connection for one that starts with a DATA frame. When the peer breaks a
 //! rule of them, the connection closes with the code of RFC 9114 §8 or
 //! RFC 9204 §6.

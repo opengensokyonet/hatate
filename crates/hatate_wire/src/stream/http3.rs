@@ -291,15 +291,19 @@ unidirectional_part!(
 unidirectional_part!(ServerInitiatedUnidirectional, !, StreamVerdict::Claimed);
 
 /// A client-initiated bidirectional stream is a request stream when its
-/// first frame that is not reserved has a type the list has on request
-/// streams ([RFC 9114 §6.1]); HTTP/3 does not take a stream that starts with
-/// any other frame, so an application that reads such frames adds the part
-/// that has them on request streams. A type of HTTP/2, a frame type of
+/// first recognized frame (after any reserved or unclaimed unknown frames,
+/// [RFC 9114 §4.1], [RFC 9114 §7.2.8], [RFC 9114 §9]) has a type the list has
+/// on request streams ([RFC 9114 §6.1]). A type of HTTP/2, a frame type of
 /// HTTP/3 for other streams, or one the server does not receive, is a
 /// connection error of type H3_FRAME_UNEXPECTED; so is a frame type another
-/// part has for other streams, unless a part claims the stream.
+/// part has for other streams, unless a part claims the stream. Unclaimed
+/// types return [`StreamVerdict::NotClaimed`] so the bidirectional stream
+/// decoder skips them as unknown extension frames.
 ///
+/// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
+/// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
+/// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 impl<L: FrameSetOn<RequestStreamKind>> StreamPart<ClientInitiatedBidirectional, L> for Part {
     type Claimed = ();
     type Rejection = UnexpectedFrameTypeError;

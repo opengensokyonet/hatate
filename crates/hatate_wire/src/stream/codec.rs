@@ -6,6 +6,7 @@ use super::{
     part::{StreamSet, StreamVerdict},
 };
 use crate::{
+    Role,
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{
         codec::{ReadFrameError, read_length, read_type},
@@ -292,18 +293,29 @@ impl<E: ErrorCodeOf<ErrorCode>, P: ErrorCodeOf<ErrorCode>, R: ErrorCodeOf<ErrorC
 
 /// A bidirectional stream of class `C` that the peer opened, read up to
 /// where the part of `L` that claims it can use it, or an [`UnknownStream`]
-/// if no part claims it.
+/// if no part claims it (only on server-initiated streams whose parts give no
+/// fallback rejection).
 ///
-/// Reserved frames at the start are skipped; the first value that is not
-/// the type of a reserved frame is judged by the parts, which are told
-/// whether anything was skipped. A request stream comes back at its first
-/// frame, keeping the access or receiver `io`. Decode with
+/// Reserved frames at the start are skipped ([RFC 9114 §7.2.8]). On a
+/// client-initiated bidirectional stream, frames whose type no part claims or
+/// rejects are also skipped as unknown extension frames ([RFC 9114 §4.1],
+/// [RFC 9114 §9]); payloads are skipped streamingly with constant memory.
+/// Parts are told via `skipped` whether any reserved or unknown frame came
+/// before the value they judge, so extension stream signals that must be at
+/// the very start of the stream (such as WebTransport's 0x41) still reject
+/// streams after skipped frames. A request stream comes back at its first
+/// claimed frame, keeping the access or receiver `io`. Decode with
 /// `ReceivedBidirectionalStream::<Parts, ClientInitiatedBidirectional, _>::decode_from(io)`.
 ///
 /// Decoding fails with [`ReadBidirectionalStreamError`]. If the stream ends
-/// before the first byte of a non-reserved frame type, the caller handles
+/// at a frame boundary before any claimed or rejected type (including after
+/// skipping reserved or unknown frames), the caller handles
 /// [`EndedBeforeType`](ReadBidirectionalStreamError::EndedBeforeType) according
 /// to the stream's class.
+///
+/// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+/// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
+/// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 pub type ReceivedBidirectionalStream<L, C, I, M = ()> =
     ReceivedStream<KnownStream<L, C, I, M>, UnknownStream<I>>;
 
@@ -323,15 +335,39 @@ where
     fn decode_on(io: &'x mut A) -> Self::DecodingOn {
         async move {
             let mut skipped = false;
-            let field = loop {
+            let stream: ReceivedBidirectionalStream<L, C, &mut A, M> = loop {
                 let Some(field) = read_type(&mut *io)
                     .await
                     .context(read_bidirectional_stream_error::HeadSnafu)?
                 else {
                     return Err(ReadBidirectionalStreamError::EndedBeforeType);
                 };
-                if !is_reserved(field.value.get()) {
-                    break field;
+                let value = field.value.get();
+                if !is_reserved(value) {
+                    match L::judge(value, skipped) {
+                        StreamVerdict::Claimed(claimed) => {
+                            break ReceivedStream::Known(KnownStream {
+                                stream: L::read(claimed, field, io)
+                                    .await
+                                    .map_err(PartsError::new)
+                                    .context(read_bidirectional_stream_error::PartSnafu)?,
+                                parts: PhantomData,
+                            });
+                        }
+                        // RFC 9114 §4.1, §9: frames of unknown types MAY precede
+                        // the request's HEADERS frame and MUST be ignored.
+                        StreamVerdict::NotClaimed if C::INITIATOR == Role::Client => {}
+                        StreamVerdict::NotClaimed => {
+                            break ReceivedStream::Unknown(UnknownStream::new(value, io));
+                        }
+                        StreamVerdict::Error(rejection)
+                        | StreamVerdict::ErrorUnlessClaimed(rejection) => {
+                            return Err(ReadBidirectionalStreamError::Rejected {
+                                value,
+                                source: PartsError::new(rejection),
+                            });
+                        }
+                    }
                 }
                 let length = read_length(&mut *io)
                     .await
@@ -339,30 +375,9 @@ where
                 FramePayload::new(&mut *io, length.value.get().get())
                     .finish::<OnAccess, _>()
                     .await
-                    .context(read_bidirectional_stream_error::ReservedPayloadSnafu)?;
+                    .context(read_bidirectional_stream_error::SkippedPayloadSnafu)?;
                 skipped = true;
             };
-            let value = field.value.get();
-            let stream: ReceivedBidirectionalStream<L, C, &mut A, M> =
-                match L::judge(value, skipped) {
-                    StreamVerdict::Claimed(claimed) => ReceivedStream::Known(KnownStream {
-                        stream: L::read(claimed, field, io)
-                            .await
-                            .map_err(PartsError::new)
-                            .context(read_bidirectional_stream_error::PartSnafu)?,
-                        parts: PhantomData,
-                    }),
-                    StreamVerdict::NotClaimed => {
-                        ReceivedStream::Unknown(UnknownStream::new(value, io))
-                    }
-                    StreamVerdict::Error(rejection)
-                    | StreamVerdict::ErrorUnlessClaimed(rejection) => {
-                        return Err(ReadBidirectionalStreamError::Rejected {
-                            value,
-                            source: PartsError::new(rejection),
-                        });
-                    }
-                };
             Ok(KeepsIo::new(|vacant| stream.map_io(|_| vacant)))
         }
     }
@@ -373,11 +388,12 @@ where
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum ReadBidirectionalStreamError<E, P, R> {
-    /// The stream ended before the first byte of a non-reserved frame type,
-    /// including after skipping reserved frames. The caller handles this
-    /// according to the stream's class. On a client-initiated HTTP/3 request
-    /// stream, this is an incomplete request, and a server should abort its
-    /// response with H3_REQUEST_INCOMPLETE ([RFC 9114 §4.1]). On a
+    /// The stream ended at a frame boundary before any claimed or rejected
+    /// type, including after skipping reserved frames (and, on a
+    /// client-initiated stream, unknown extension frames). The caller handles
+    /// this according to the stream's class. On a client-initiated HTTP/3
+    /// request stream, this is an incomplete request, and a server should
+    /// abort its response with H3_REQUEST_INCOMPLETE ([RFC 9114 §4.1]). On a
     /// server-initiated bidirectional stream, the receiver treats any
     /// such stream as a connection error of type H3_STREAM_CREATION_ERROR,
     /// unless an extension negotiated with the peer uses such streams
@@ -385,7 +401,7 @@ pub enum ReadBidirectionalStreamError<E, P, R> {
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
-    #[snafu(display("stream ended before its first non-reserved frame type"))]
+    #[snafu(display("stream ended before its first recognized frame type"))]
     EndedBeforeType,
     /// The head of a frame at the start could not be read.
     #[snafu(display("could not read the start of the stream"))]
@@ -393,9 +409,10 @@ pub enum ReadBidirectionalStreamError<E, P, R> {
         /// The failure of reading it.
         source: ReadFrameError<E>,
     },
-    /// The payload of a reserved frame at the start could not be skipped.
-    #[snafu(display("could not skip a reserved frame"))]
-    ReservedPayload {
+    /// The payload of a reserved or unknown frame skipped at the start could
+    /// not be skipped.
+    #[snafu(display("could not skip a frame at the start of the stream"))]
+    SkippedPayload {
         /// The failure of skipping it.
         source: PayloadError<E>,
     },
@@ -428,7 +445,7 @@ impl<E: ErrorCodeOf<ErrorCode>, P: ErrorCodeOf<ErrorCode>, R: ErrorCodeOf<ErrorC
         match self {
             Self::EndedBeforeType => None,
             Self::Head { source } => source.error_code(),
-            Self::ReservedPayload { source } => source.error_code(),
+            Self::SkippedPayload { source } => source.error_code(),
             Self::Rejected { source, .. } => source.error_code(),
             Self::Part { source } => source.error_code(),
         }

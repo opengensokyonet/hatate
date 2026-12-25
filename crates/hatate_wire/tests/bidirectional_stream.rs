@@ -1,7 +1,8 @@
 #![feature(impl_trait_in_assoc_type)]
-//! The start of a bidirectional stream (RFC 9114 §6.1): reserved frames are
-//! skipped and told to the parts, which judge the first value that is not
-//! reserved; a request stream comes back at its first frame.
+//! The start of a bidirectional stream (RFC 9114 §6.1): reserved frames (and,
+//! on client-initiated streams, unclaimed unknown frames) are skipped and told
+//! to the parts, which judge each non-reserved value until one is claimed or
+//! rejected; a request stream comes back at its first recognized frame.
 use hatate_wire::test_support::{PacedSlice, PacedSliceError};
 use hatate_wire::{
     Part,
@@ -26,6 +27,7 @@ use nitori_codec::DecodeFrom as _;
 use nitori_codec::{payload::Buffered, prelude::*};
 use nitori_hetero::{
     List,
+    list::List0,
     sum::{Sum0, Sum1, Sum2},
 };
 use nitori_io::{Combine, Read, Skip, Value, Write, prelude::*};
@@ -144,8 +146,8 @@ enum Started {
 enum Failed {
     /// The head of a reserved frame at the start was cut; the code.
     Head(Option<ErrorCode>),
-    /// The payload of a reserved frame at the start was cut; the code.
-    ReservedPayload(Option<ErrorCode>),
+    /// The payload of a reserved or unknown frame skipped at the start was cut; the code.
+    SkippedPayload(Option<ErrorCode>),
     /// A part rejected the value, for this reason.
     Rejected {
         value: u64,
@@ -169,6 +171,12 @@ enum Reason {
 /// The reason in a sum of rejections.
 trait Classify {
     fn reason(&self) -> Reason;
+}
+
+impl Classify for Sum0 {
+    fn reason(&self) -> Reason {
+        match *self {}
+    }
 }
 
 impl<T: Classify> Classify for Sum1<T> {
@@ -224,7 +232,7 @@ fn failed<
             unreachable!("a stream that ended before its type is no failure here")
         }
         ReadBidirectionalStreamError::Head { .. } => Failed::Head(code),
-        ReadBidirectionalStreamError::ReservedPayload { .. } => Failed::ReservedPayload(code),
+        ReadBidirectionalStreamError::SkippedPayload { .. } => Failed::SkippedPayload(code),
         ReadBidirectionalStreamError::Rejected { value, source } => Failed::Rejected {
             value: value.get(),
             code: code.expect("a rejection has a code"),
@@ -379,6 +387,43 @@ start!(
     }
 );
 
+type ProbeOnly = List![Probe];
+
+start!(
+    read_client_probe_only,
+    ProbeOnly,
+    ClientInitiatedBidirectional,
+    |known| match known {
+        Sum1::V0(probe) => Started::Probe {
+            skipped: probe.skipped
+        },
+        Sum1::Next(none) => match none {},
+    }
+);
+start!(
+    read_server_probe_only,
+    ProbeOnly,
+    ServerInitiatedBidirectional,
+    |known| match known {
+        Sum1::V0(probe) => Started::Probe {
+            skipped: probe.skipped
+        },
+        Sum1::Next(none) => match none {},
+    }
+);
+start!(
+    read_client_empty,
+    List0,
+    ClientInitiatedBidirectional,
+    |_known| match _known {}
+);
+start!(
+    read_server_empty,
+    List0,
+    ServerInitiatedBidirectional,
+    |_known| match _known {}
+);
+
 type Outcome = (Result<Option<Started>, Failed>, usize);
 
 fn client(wire: &[u8], discard: bool) -> Outcome {
@@ -456,12 +501,15 @@ fn only_the_head_of_the_first_frame_is_read_when_the_stream_comes_back() {
     assert!(matches!(started, Ok(Some(Started::Request { .. }))));
     assert_eq!(rest, 0);
 
-    // Unknown: nothing after the value.
-    let (started, rest) = client(&[0x33, 0x01, 0xaa], false);
-    assert_eq!(started.unwrap().unwrap(), Started::Unknown { value: 0x33 });
-    assert_eq!(rest, 2);
-    let (_, rest) = client(&[0x33, 0x01, 0xaa], true);
+    // Unknown frame before HEADERS is skipped; payload of HEADERS is still there.
+    let wire = [0x33, 0x01, 0xaa, 0x01, 0x03, 0xaa, 0xbb, 0xcc];
+    let (started, rest) = client(&wire, false);
     assert_eq!(rest, 0);
+    let Started::Request { frames, end } = started.unwrap().unwrap() else {
+        panic!("not a request stream");
+    };
+    assert_eq!(end, None);
+    assert_eq!(frames, [frame(0x01, &[0xaa, 0xbb, 0xcc])]);
 }
 
 #[test]
@@ -501,9 +549,10 @@ fn reserved_frames_at_the_start_are_skipped_and_the_part_is_told() {
         assert_eq!(started.unwrap().unwrap(), Started::Probe { skipped: true });
         assert_eq!(rest, 1);
 
-        let wire = [&prefix[..], &[0x33]].concat();
-        let (started, _) = client(&wire, true);
-        assert_eq!(started.unwrap().unwrap(), Started::Unknown { value: 0x33 });
+        let wire = [&prefix[..], &[0x33, 0x00]].concat();
+        let (started, rest) = client(&wire, false);
+        assert_eq!(started.unwrap(), None);
+        assert_eq!(rest, 0);
     }
     // Nothing skipped: the part is told so.
     let (started, rest) = client_probing(&[0x2a, 0xff]);
@@ -511,9 +560,22 @@ fn reserved_frames_at_the_start_are_skipped_and_the_part_is_told() {
     assert_eq!(rest, 1);
     let (started, _) = server_probing(&[0x2a]);
     assert_eq!(started.unwrap().unwrap(), Started::Probe { skipped: false });
-    // The value 0x2a means nothing to a list without the probe.
-    let (started, _) = client(&[0x2a, 0x00], false);
-    assert_eq!(started.unwrap().unwrap(), Started::Unknown { value: 0x2a });
+    // An unknown frame before the probe's signal is also skipped on a
+    // client-initiated stream, and sets `skipped = true`.
+    let (started, rest) = client_probing(&[0x33, 0x01, 0xaa, 0x2a, 0xff]);
+    assert_eq!(started.unwrap().unwrap(), Started::Probe { skipped: true });
+    assert_eq!(rest, 1);
+    // Without the probe, 0x2a is an unknown frame: skipped before HEADERS,
+    // and EndedBeforeType if nothing follows.
+    let (started, rest) = client(&[0x2a, 0x01, 0xaa, 0x01, 0x01, 0xee], false);
+    assert_eq!(rest, 0);
+    let Started::Request { frames, .. } = started.unwrap().unwrap() else {
+        panic!("not a request stream");
+    };
+    assert_eq!(frames, [frame(0x01, &[0xee])]);
+    let (started, rest) = client(&[0x2a, 0x00], false);
+    assert_eq!(started.unwrap(), None);
+    assert_eq!(rest, 0);
 }
 
 #[test]
@@ -577,27 +639,78 @@ fn frame_types_a_request_stream_may_not_start_with_are_rejected() {
 }
 
 #[test]
-fn values_no_part_claims_are_unknown_streams_that_are_discarded_to_the_end() {
-    let values: [(&[u8], u64); 6] = [
-        (&[0x0a], 0x0a),
-        (&[0x20], 0x20),
-        (&[0x22], 0x22),
-        (&[0x33], 0x33),
-        (&[0x7f, 0xff], 0x3fff),
-        (&[0xff; 8], (1 << 62) - 1),
+fn unclaimed_frames_at_the_start_of_a_client_stream_are_skipped() {
+    // Unclaimed frame types of every encoding width (including 0x41 when no
+    // WebTransport part is selected), followed by HEADERS or stream end.
+    let types: [&[u8]; 7] = [
+        &[0x0a],
+        &[0x20],
+        &[0x22],
+        &[0x33],
+        &[0x40, 0x41],
+        &[0x7f, 0xff],
+        &[0xff; 8],
     ];
-    for (value, expected) in values {
-        let wire = [value, &[0x00, 0xaa, 0xbb]].concat();
-        let (started, rest) = client(&wire, false);
-        assert_eq!(
-            started.unwrap().unwrap(),
-            Started::Unknown { value: expected }
-        );
-        assert_eq!(rest, 3);
-        let (started, rest) = client(&wire, true);
-        assert!(matches!(started, Ok(Some(Started::Unknown { .. }))));
+    for frame_type in types {
+        let with_headers = [frame_type, &[0x02, 0xaa, 0xbb, 0x01, 0x01, 0xcc]].concat();
+        let (started, rest) = client(&with_headers, false);
         assert_eq!(rest, 0);
+        let Started::Request { frames, end } = started.unwrap().unwrap() else {
+            panic!("not a request stream for {frame_type:x?}");
+        };
+        assert_eq!(end, None);
+        assert_eq!(frames, [frame(0x01, &[0xcc])]);
+
+        // Only the unknown frame before stream end -> EndedBeforeType.
+        let only_unknown = [frame_type, &[0x02, 0xaa, 0xbb]].concat();
+        let (started, rest) = client(&only_unknown, false);
+        assert_eq!(started.unwrap(), None, "{frame_type:x?}");
+        assert_eq!(rest, 0);
+
+        // Truncated unknown frame length or payload -> H3_FRAME_ERROR.
+        let (started, _) = client(frame_type, false);
+        assert_eq!(
+            started.unwrap_err(),
+            Failed::Head(Some(ErrorCode::H3_FRAME_ERROR)),
+            "{frame_type:x?}"
+        );
+        let truncated_payload = [frame_type, &[0x02, 0xaa]].concat();
+        let (started, _) = client(&truncated_payload, false);
+        assert_eq!(
+            started.unwrap_err(),
+            Failed::SkippedPayload(Some(ErrorCode::H3_FRAME_ERROR)),
+            "{frame_type:x?}"
+        );
     }
+
+    // Long unknown frame payload (> skip chunk) mixed with reserved frame before HEADERS.
+    let long = vec![0x55; 20_000];
+    let wire = [
+        &[0x21, 0x01, 0x00][..],
+        &[0x40, 0x41, 0x80, 0x00, 0x4e, 0x20][..],
+        &long[..],
+        &[0x01, 0x01, 0xee][..],
+    ]
+    .concat();
+    let (started, rest) = client(&wire, false);
+    assert_eq!(rest, 0);
+    let Started::Request { frames, end } = started.unwrap().unwrap() else {
+        panic!("not a request stream");
+    };
+    assert_eq!(end, None);
+    assert_eq!(frames, [frame(0x01, &[0xee])]);
+
+    // An illegal frame type after an unknown frame is still rejected.
+    let (started, rest) = client(&[0x33, 0x01, 0xaa, 0x04, 0x00, 0xbb], false);
+    assert_eq!(
+        started.unwrap_err(),
+        Failed::Rejected {
+            value: 0x04,
+            code: ErrorCode::H3_FRAME_UNEXPECTED,
+            reason: Reason::NotAllowedOnStream,
+        }
+    );
+    assert_eq!(rest, 2);
 }
 
 /// Writes every frame of the request stream in the first receiver to the
@@ -685,14 +798,16 @@ fn a_cut_start_is_an_error_with_the_code_of_the_cut() {
         };
         assert_eq!(code, Some(ErrorCode::H3_FRAME_ERROR), "{wire:?}");
     }
-    // The payload of a reserved frame cut.
+    // The payload of a reserved or unknown frame cut.
     for wire in [
         &[0x21, 0x02, 0xaa][..],
         &[0x21, 0x01],
         &[0x40, 0x40, 0x05, 1, 2],
+        &[0x33, 0x02, 0xaa],
+        &[0x33, 0x01],
     ] {
         let (started, _) = client(wire, false);
-        let Failed::ReservedPayload(code) = started.unwrap_err() else {
+        let Failed::SkippedPayload(code) = started.unwrap_err() else {
             panic!("{wire:?}: not a failure of the payload");
         };
         assert_eq!(code, Some(ErrorCode::H3_FRAME_ERROR), "{wire:?}");
@@ -792,7 +907,80 @@ fn an_extension_may_claim_a_stream_the_server_opens_or_reject_it() {
             reason: Reason::ServerBidirectionalStream
         }
     );
-    // On the client-initiated side it is a stream no part claims.
+    // On the client-initiated side an unclaimed frame is skipped; with a
+    // valid Length and EOF it ends before any recognized type, and with no
+    // Length it is a truncated head.
+    let (started, _) = client_probing(&[0x2c, 0x00]);
+    assert_eq!(started.unwrap(), None);
     let (started, _) = client_probing(&[0x2c]);
-    assert_eq!(started.unwrap().unwrap(), Started::Unknown { value: 0x2c });
+    assert_eq!(
+        started.unwrap_err(),
+        Failed::Head(Some(ErrorCode::H3_FRAME_ERROR))
+    );
+}
+
+#[test]
+fn a_list_without_http_skips_unclaimed_client_frames_and_keeps_unknown_server_streams() {
+    // Client-initiated with List![Probe]: unclaimed frame is skipped and
+    // sets `skipped = true` for the claimed probe value that follows.
+    let mut input = PacedSlice::new(&[0x2c, 0x01, b'x', 0x2a, 0x99]);
+    assert_eq!(
+        input.sync_read_client_probe_only_unpin(false),
+        Ok(Some(Started::Probe { skipped: true }))
+    );
+    assert_eq!(input.rest(), &[0x99]);
+
+    // Client-initiated with only unclaimed frames ends with EndedBeforeType
+    // (never UnknownStream), even with an empty part list.
+    let mut input = PacedSlice::new(&[0x2c, 0x01, b'x']);
+    assert_eq!(input.sync_read_client_probe_only_unpin(false), Ok(None));
+    assert_eq!(input.rest(), &[]);
+
+    let mut input = PacedSlice::new(&[0x2c, 0x00]);
+    assert_eq!(input.sync_read_client_empty_unpin(false), Ok(None));
+    assert_eq!(input.rest(), &[]);
+
+    // Server-initiated without HTTP/3's fallback rejection returns
+    // UnknownStream without reading a Length after the value.
+    let mut input = PacedSlice::new(&[0x2c, 0xaa, 0xbb]);
+    assert_eq!(
+        input.sync_read_server_probe_only_unpin(false),
+        Ok(Some(Started::Unknown { value: 0x2c }))
+    );
+    assert_eq!(input.rest(), &[0xaa, 0xbb]);
+
+    let mut input = PacedSlice::new(&[0x2c, 0xaa, 0xbb]);
+    assert_eq!(
+        input.sync_read_server_probe_only_unpin(true),
+        Ok(Some(Started::Unknown { value: 0x2c }))
+    );
+    assert_eq!(input.rest(), &[]);
+
+    // Server-initiated skips reserved frames before yielding UnknownStream.
+    let mut input = PacedSlice::new(&[0x21, 0x01, b'r', 0x2c, 0xaa]);
+    assert_eq!(
+        input.sync_read_server_empty_unpin(false),
+        Ok(Some(Started::Unknown { value: 0x2c }))
+    );
+    assert_eq!(input.rest(), &[0xaa]);
+}
+
+#[test]
+fn an_unknown_frame_declaring_maximum_varint_length_does_not_allocate_or_overflow() {
+    // Type 0x2a and Type 0x41 (without WebTransport) with Length = 2^62 - 1
+    // followed by one byte and EOF: streaming skip must report H3_FRAME_ERROR
+    // without allocating or overflowing.
+    let max_len = [0xff; 8];
+    for frame_type in [&[0x2a][..], &[0x40, 0x41][..]] {
+        let mut wire = Vec::from(frame_type);
+        wire.extend(max_len);
+        wire.push(b'a');
+        let (started, rest) = client(&wire, false);
+        assert_eq!(
+            started.unwrap_err(),
+            Failed::SkippedPayload(Some(ErrorCode::H3_FRAME_ERROR)),
+            "{frame_type:?}"
+        );
+        assert_eq!(rest, 0);
+    }
 }

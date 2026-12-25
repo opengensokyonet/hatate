@@ -251,9 +251,13 @@ fn a_server_stream_needs_a_signal_at_byte_zero() {
         ur!(Parts, SU, &unidirectional).unwrap().into_stream(),
         ReceivedStream::Unknown(_)
     ));
+    // 0x54 is a unidirectional stream type, not a frame type or bidirectional
+    // signal: on a client-initiated bidirectional stream it is skipped as an
+    // unknown frame (Length = 0 then EOF -> EndedBeforeType; followed by
+    // HEADERS -> HTTP request stream).
     assert!(matches!(
         br!(Reverse, CB, &[0x40, 0x54, 0]),
-        Ok(ReceivedStream::Unknown(_))
+        Err(hatate_wire::stream::codec::ReadBidirectionalStreamError::EndedBeforeType)
     ));
     assert!(matches!(
         ur!(Parts, CU, &unidirectional).unwrap().into_stream(),
@@ -265,7 +269,11 @@ fn a_server_stream_needs_a_signal_at_byte_zero() {
     ));
     assert!(matches!(
         br!(Parts, CB, &[0x40, 0x54, 0]),
-        Ok(ReceivedStream::Unknown(_))
+        Err(hatate_wire::stream::codec::ReadBidirectionalStreamError::EndedBeforeType)
+    ));
+    assert!(matches!(
+        br!(Parts, CB, &[0x40, 0x54, 0, 1, 0]),
+        Ok(ReceivedStream::Known(_))
     ));
 }
 
@@ -284,15 +292,28 @@ fn signal_only_at_beginning_and_only_when_selected() {
         br!(Reverse, SB, &at_start),
         Ok(ReceivedStream::Known(_))
     ));
+    // Without WebTransport selected, 0x41 on a client-initiated bidirectional
+    // stream is skipped as an unknown frame (RFC 9114 §4.1, §9).
+    let as_unknown_then_headers = [0x40, 0x41, 1, 0xaa, 1, 0];
     assert!(matches!(
-        br!(Plain, CB, &at_start),
-        Ok(ReceivedStream::Unknown(_))
+        br!(Plain, CB, &as_unknown_then_headers),
+        Ok(ReceivedStream::Known(_))
     ));
+    assert!(matches!(
+        br!(Plain, CB, &[0x40, 0x41, 1, 0xaa]),
+        Err(hatate_wire::stream::codec::ReadBidirectionalStreamError::EndedBeforeType)
+    ));
+    assert_eq!(
+        br!(Plain, CB, &[0x40, 0x41, 2, 0xaa])
+            .unwrap_err()
+            .error_code(),
+        Some(ErrorCode::H3_FRAME_ERROR)
+    );
     assert_eq!(
         br!(Plain, SB, &at_start).unwrap_err().error_code(),
         Some(ErrorCode::H3_STREAM_CREATION_ERROR)
     );
-    // The reserved payload must be skipped. The signal alone then
+    // A reserved or unknown payload must be skipped. The signal alone then
     // suffices to reject the stream, even without a Session ID.
     let after_reserved = [0x21, 1, 1, 0x40, 0x41];
     for error in [
@@ -300,6 +321,13 @@ fn signal_only_at_beginning_and_only_when_selected() {
         br!(Parts, SB, &after_reserved).unwrap_err().error_code(),
         br!(Reverse, CB, &after_reserved).unwrap_err().error_code(),
         br!(Reverse, SB, &after_reserved).unwrap_err().error_code(),
+    ] {
+        assert_eq!(error, Some(ErrorCode::H3_FRAME_UNEXPECTED))
+    }
+    let after_unknown = [0x2a, 1, 1, 0x40, 0x41];
+    for error in [
+        br!(Parts, CB, &after_unknown).unwrap_err().error_code(),
+        br!(Reverse, CB, &after_unknown).unwrap_err().error_code(),
     ] {
         assert_eq!(error, Some(ErrorCode::H3_FRAME_UNEXPECTED))
     }

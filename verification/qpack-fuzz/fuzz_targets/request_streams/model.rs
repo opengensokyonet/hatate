@@ -36,7 +36,7 @@ pub enum Item {
         whole: bool,
     },
     Unknown {
-        /// Whether the type of the frame came whole.
+        /// Whether the head of the frame came whole.
         head: bool,
         whole: bool,
     },
@@ -277,14 +277,9 @@ impl Stream {
                     Some(Outcome::Malformed)
                 }
                 Item::End => Some(Outcome::Ended),
-                Item::Reserved { whole } => {
+                Item::Reserved { whole } | Item::Unknown { whole, .. } => {
                     cut = !whole;
                     None
-                }
-                Item::Unknown { head, whole } => {
-                    cut = !whole;
-                    // No other part takes a stream that starts so.
-                    (!started && *head).then_some(Outcome::NoRequest)
                 }
                 Item::Unexpected { frame_type: 5 } if self.role == Role::Client => {
                     Some(Outcome::Breach(ErrorCode::H3_ID_ERROR))

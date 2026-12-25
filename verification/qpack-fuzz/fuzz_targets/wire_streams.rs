@@ -9,9 +9,9 @@
 //! whether a stream no part claims is discarded (bit 2), and the rest is the
 //! stream. What is read is checked against an independent decoding of the
 //! first integer, and of the frame head after it where the stream is read up
-//! to its first frame, with the reserved frames skipped before the first value
-//! of a bidirectional stream; each field is written back and must equal its
-//! bytes. In datagram mode the rest is the payload of a QUIC DATAGRAM frame,
+//! to its first frame, with reserved frames (and, on a client-initiated
+//! bidirectional stream, unclaimed unknown frames) skipped before the first
+//! recognized value; each field is written back and must equal its bytes. In datagram mode the rest is the payload of a QUIC DATAGRAM frame,
 //! read as a datagram, written back, and compared; a failure must be the one
 //! the first bytes call for, and carry H3_DATAGRAM_ERROR.
 #![no_main]
@@ -125,8 +125,6 @@ enum Started {
     /// A unidirectional stream no part claims, with the bytes of its Stream
     /// Type and its value.
     Unknown(Vec<u8>, u64),
-    /// A bidirectional stream no part claims, with its value.
-    UnknownFirst(u64),
     /// A request stream, at its first frame.
     Request(First),
 }
@@ -186,7 +184,7 @@ fn bidirectional_failed<
             unreachable!("a stream with no type is no failure")
         }
         ReadBidirectionalStreamError::Head { .. } => "head",
-        ReadBidirectionalStreamError::ReservedPayload { .. } => "reserved payload",
+        ReadBidirectionalStreamError::SkippedPayload { .. } => "skipped payload",
         ReadBidirectionalStreamError::Rejected { .. } => "rejected",
         ReadBidirectionalStreamError::Part { .. } => "part",
     };
@@ -267,7 +265,6 @@ macro_rules! bidirectional {
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
-            discard: bool,
         ) -> Outcome {
             let stream =
                 match ReceivedBidirectionalStream::<Parts, $class, _, ()>::decode_from(&mut *io)
@@ -277,19 +274,15 @@ macro_rules! bidirectional {
                     Err(ReadBidirectionalStreamError::EndedBeforeType) => return Ok(None),
                     Err(error) => return Err(bidirectional_failed(&error)),
                 };
-            Ok(Some(match stream {
-                ReceivedStream::Unknown(unknown) => {
-                    let value = unknown.value().get();
-                    if discard {
-                        unknown.discard().await.unwrap();
-                    }
-                    Started::UnknownFirst(value)
+            match stream {
+                ReceivedStream::Unknown(_) => {
+                    unreachable!("HTTP/3 skips unclaimed client frames and rejects server streams")
                 }
                 ReceivedStream::Known(known) => {
                     let $known = known.into_stream();
                     $request
                 }
-            }))
+            }
         }
     };
 }
@@ -300,7 +293,7 @@ bidirectional!(
     read_client_bidirectional,
     ClientInitiatedBidirectional,
     |known| match known {
-        Sum3::V0(mut request) => Started::Request(first_of(&request.frame())),
+        Sum3::V0(mut request) => Ok(Some(Started::Request(first_of(&request.frame())))),
         Sum3::V1(none) | Sum3::V2(none) | Sum3::Next(none) => match none {},
     }
 );
@@ -453,13 +446,9 @@ fn expected_unidirectional(
 
 /// What reading the start of a bidirectional stream that is opened by the
 /// server (or the client) must give.
-fn expected_bidirectional(
-    wire: &[u8],
-    server_opened: bool,
-    discard: bool,
-) -> (Outcome, Option<usize>) {
+fn expected_bidirectional(wire: &[u8], server_opened: bool) -> (Outcome, Option<usize>) {
     let mut at = 0;
-    let (value, value_length) = loop {
+    loop {
         let Some((type_length, value)) = integer_at(&wire[at..]) else {
             return if at == wire.len() {
                 (Ok(None), Some(at))
@@ -467,46 +456,45 @@ fn expected_bidirectional(
                 (failed("head", FRAME_ERROR), None)
             };
         };
+        let after_value = at + type_length;
         if !reserved(value) {
-            break (value, type_length);
+            if server_opened {
+                return (
+                    failed("rejected", Some(ErrorCode::H3_STREAM_CREATION_ERROR)),
+                    Some(after_value),
+                );
+            }
+            match value {
+                0 | 1 => {
+                    return match integer_at(&wire[after_value..]) {
+                        None => (failed("part", FRAME_ERROR), None),
+                        Some((length_length, length)) => (
+                            Ok(Some(Started::Request(First {
+                                frame_type: value,
+                                type_bytes: wire[at..after_value].to_vec(),
+                                length,
+                                length_bytes: wire[after_value..after_value + length_length]
+                                    .to_vec(),
+                            }))),
+                            Some(after_value + length_length),
+                        ),
+                    };
+                }
+                value if http2(value) || matches!(value, 0x03 | 0x04 | 0x05 | 0x07 | 0x0d) => {
+                    return (failed("rejected", UNEXPECTED), Some(after_value));
+                }
+                _ => {}
+            }
         }
-        let Some((length_length, length)) = integer_at(&wire[at + type_length..]) else {
+        let Some((length_length, length)) = integer_at(&wire[after_value..]) else {
             return (failed("head", FRAME_ERROR), None);
         };
-        let payload = at + type_length + length_length;
+        let payload = after_value + length_length;
         if (wire.len() - payload) as u64 >= length {
             at = payload + usize::try_from(length).unwrap();
         } else {
-            return (failed("reserved payload", FRAME_ERROR), None);
+            return (failed("skipped payload", FRAME_ERROR), None);
         }
-    };
-    let after_value = at + value_length;
-    if server_opened {
-        return (
-            failed("rejected", Some(ErrorCode::H3_STREAM_CREATION_ERROR)),
-            Some(after_value),
-        );
-    }
-    match value {
-        0 | 1 => match integer_at(&wire[after_value..]) {
-            None => (failed("part", FRAME_ERROR), None),
-            Some((length_length, length)) => (
-                Ok(Some(Started::Request(First {
-                    frame_type: value,
-                    type_bytes: wire[at..after_value].to_vec(),
-                    length,
-                    length_bytes: wire[after_value..after_value + length_length].to_vec(),
-                }))),
-                Some(after_value + length_length),
-            ),
-        },
-        value if http2(value) || matches!(value, 0x03 | 0x04 | 0x05 | 0x07 | 0x0d) => {
-            (failed("rejected", UNEXPECTED), Some(after_value))
-        }
-        value => (
-            Ok(Some(Started::UnknownFirst(value))),
-            Some(if discard { wire.len() } else { after_value }),
-        ),
     }
 }
 
@@ -524,14 +512,14 @@ fn stream(control: u8, setup: u8, wire: &[u8]) {
         let result = match setup & 3 {
             0 => complete(host.read_from_client_unpin(discard)),
             1 => complete(host.read_from_server_unpin(discard)),
-            2 => complete(host.read_client_bidirectional_unpin(discard)),
-            _ => complete(host.read_server_bidirectional_unpin(discard)),
+            2 => complete(host.read_client_bidirectional_unpin()),
+            _ => complete(host.read_server_bidirectional_unpin()),
         };
         let (expected, consumed) = match setup & 3 {
             0 => expected_unidirectional(wire, false, discard),
             1 => expected_unidirectional(wire, true, discard),
-            2 => expected_bidirectional(wire, false, discard),
-            _ => expected_bidirectional(wire, true, discard),
+            2 => expected_bidirectional(wire, false),
+            _ => expected_bidirectional(wire, true),
         };
         assert_eq!(
             wire.len() - host.rest().len(),

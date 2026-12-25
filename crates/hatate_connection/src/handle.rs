@@ -159,14 +159,15 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// frames from there, the HEADERS frame of the request first; the writer
     /// writes the response ([`RequestStreamReader`], [`RequestStreamWriter`]).
     ///
-    /// A request stream that starts with a frame of a type no part of the
-    /// connection has is turned away with H3_STREAM_CREATION_ERROR, and is
-    /// not given: [RFC 9114 §4.1] and [RFC 9114 §9] have an endpoint ignore
-    /// such frames, so this deviates from them.
+    /// Reserved frames ([RFC 9114 §7.2.8]) and frames of unknown types no part
+    /// of the connection claims ([RFC 9114 §4.1], [RFC 9114 §9]) before the
+    /// first recognized frame are skipped; if the stream ends at a frame
+    /// boundary before any recognized frame, the server resets its response
+    /// with H3_REQUEST_INCOMPLETE and the stream is not given.
     ///
-    /// A request stream that starts with a DATA frame fails the connection
-    /// with H3_FRAME_UNEXPECTED, and is not given: no request starts with
-    /// one ([RFC 9114 §4.1]).
+    /// A request stream that starts with a DATA frame (directly or after
+    /// skipped frames) fails the connection with H3_FRAME_UNEXPECTED, and is
+    /// not given: no request starts with one ([RFC 9114 §4.1]).
     ///
     /// # Errors
     ///
@@ -179,6 +180,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// call.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
+    /// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
     /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
     pub async fn accept_request(
         &self,

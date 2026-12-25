@@ -60,19 +60,23 @@ pub(super) enum Start<T: ConnectionComposition> {
     Server(Arrival<T, ServerInitiatedBidirectional>),
 }
 
-/// Classify a client-initiated stream. A request starts with the type and
-/// length of its first non-reserved frame ([RFC 9114 §4.1], [RFC 9114 §7.2.8]).
-/// An extension reads its own header, which need not contain a frame length.
+/// Classify a client-initiated stream. Reserved frames ([RFC 9114 §7.2.8])
+/// and unknown extension frames ([RFC 9114 §4.1], [RFC 9114 §9]) before the
+/// first recognized frame are skipped streamingly with constant memory. A
+/// request starts with the type and length of its first recognized frame; an
+/// extension reads its own header (which need not contain a frame length) and
+/// receives `skipped = true` if any frame preceded its signal.
 ///
 /// The stream ends up at that frame, whose payload is not read, with its
 /// receiving end stopping the peer with `on_drop` when it is dropped, by the
-/// reader the application takes over or before. A DATA frame is no frame to start
-/// a request with: the connection fails with H3_FRAME_UNEXPECTED, as for
-/// any invalid sequence of frames ([RFC 9114 §4.1]), and a HEADERS frame
-/// is left to the reader of the stream, which is the first to look at it.
+/// reader the application takes over or before. A DATA frame is no frame to
+/// start a request with: the connection fails with H3_FRAME_UNEXPECTED, as for
+/// any invalid sequence of frames ([RFC 9114 §4.1]), and a HEADERS frame is
+/// left to the reader of the stream, which is the first to look at it.
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
+/// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 pub(super) async fn read_stream_start<T: ConnectionComposition>(
     receive: <Layer<T> as QuicLayer>::ReceiveStream,
     on_drop: ErrorCode,
@@ -108,23 +112,11 @@ pub(super) async fn read_stream_start<T: ConnectionComposition>(
         Err(error) => return Err(Refusal::of_read_failure(error.error_code())),
     };
     match start {
-        // The first frame is one that no part has, which wire.md gives up as
-        // a request stream: the stream is refused with
-        // H3_STREAM_CREATION_ERROR. This is not what RFC 9114 asks: a frame of
-        // an unknown type MAY come on a request stream before, after or
-        // between the frames of the message, and an endpoint MUST ignore
-        // it ([RFC 9114 §4.1], [RFC 9114 §9]). A client that sends one
-        // before HEADERS is refused for it, and a retry brings the same
-        // frame; reading on to the first known frame needs what wire.md
-        // gives up ("this stream is no request stream") undone.
-        //
-        // [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-        // [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
-        ReceivedStream::Unknown(unknown) => {
-            drop(unknown.map_io(|mut stream| {
-                stream.stop_sending(ErrorCode::H3_STREAM_CREATION_ERROR);
-            }));
-            Err(Refusal::Stream(ErrorCode::H3_STREAM_CREATION_ERROR))
+        // invariant: `ReceivedBidirectionalStream` skips every unclaimed
+        // frame on client-initiated bidirectional streams, so decoding either
+        // returns a claimed stream or fails before reaching here.
+        ReceivedStream::Unknown(_) => {
+            unreachable!("client-initiated bidirectional streams skip unclaimed frames")
         }
         ReceivedStream::Known(known) => match <Wires<T> as SplitHttp<
             ClientInitiatedBidirectional,

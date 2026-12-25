@@ -102,11 +102,42 @@ fn a_request_reset_before_any_bytes_does_not_block_the_next_request() {
 fn a_stream_that_ends_before_its_first_frame_is_not_cancelled() {
     let mut played = played(Role::Server);
     let _peer = Peer::open(&played);
-    let raw = played.peer.open_bidirectional();
-    raw.send.end();
+    let empty = played.peer.open_bidirectional();
+    empty.send.end();
+    let unknown = played.peer.open_bidirectional();
+    unknown.send.write(&[0x2a, 0x01, b'a']);
+    unknown.send.end();
+    let wt_signal = played.peer.open_bidirectional();
+    wt_signal.send.write(&[0x40, 0x41, 0x01, b'a']);
+    wt_signal.send.end();
     played.settle();
+    for stream in [&empty, &unknown, &wt_signal] {
+        assert_eq!(
+            stream.receive.reset_code(),
+            Some(ErrorCode::H3_REQUEST_INCOMPLETE)
+        );
+    }
     let decoder = decoder_stream(&mut played);
     assert_eq!(decoder.read_available(), [0x03]);
+    assert_eq!(played.closed_with(), None);
+}
+
+#[test]
+fn a_stream_that_is_reset_after_an_unknown_frame_is_cancelled() {
+    let mut played = played(Role::Server);
+    let _peer = Peer::open(&played);
+    let mut raw = played.peer.open_bidirectional();
+    raw.send.write(&[0x2a, 0x01, b'a']);
+    played.settle();
+    raw.send.reset(ErrorCode::H3_INTERNAL_ERROR);
+    played.settle();
+    assert_eq!(
+        raw.receive.reset_code(),
+        Some(ErrorCode::H3_REQUEST_CANCELLED)
+    );
+    let decoder = decoder_stream(&mut played);
+    assert_eq!(decoder.read_available(), [0x03, 0x40]);
+    assert_eq!(played.closed_with(), None);
 }
 
 #[test]

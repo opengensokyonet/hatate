@@ -283,19 +283,21 @@ fn a_list_with_the_extensions_reads_request_streams_wherever_the_part_of_http3_i
         };
         assert_eq!(started, Started::Request(0x01), "list {list}");
     }
-    // The values the extensions do not claim are as unknown as without them.
+    // Values no part claims are skipped as unknown frames on client-initiated
+    // bidirectional streams: followed by HEADERS they yield the request, and
+    // followed by EOF they yield Empty.
     for value in [0x33u8, 0x0a, 0x0b] {
-        let wire = [value, 0x00];
-        let mut input = PacedSlice::new(&wire);
-        assert_eq!(
-            input.sync_request_all_unpin(),
-            Started::Unknown(u64::from(value))
-        );
-        let mut input = PacedSlice::new(&wire);
-        assert_eq!(
-            input.sync_request_reversed_unpin(),
-            Started::Unknown(u64::from(value))
-        );
+        let with_headers = [value, 0x01, 0xaa, 0x01, 0x00];
+        let mut input = PacedSlice::new(&with_headers);
+        assert_eq!(input.sync_request_all_unpin(), Started::Request(0x01));
+        let mut input = PacedSlice::new(&with_headers);
+        assert_eq!(input.sync_request_reversed_unpin(), Started::Request(0x01));
+
+        let only_unknown = [value, 0x00];
+        let mut input = PacedSlice::new(&only_unknown);
+        assert_eq!(input.sync_request_all_unpin(), Started::Empty);
+        let mut input = PacedSlice::new(&only_unknown);
+        assert_eq!(input.sync_request_reversed_unpin(), Started::Empty);
     }
     let mut input = PacedSlice::new(&[]);
     assert_eq!(input.sync_request_all_unpin(), Started::Empty);

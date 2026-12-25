@@ -4,15 +4,17 @@
 //! Each stream belongs to one of the four classes of QUIC stream
 //! ([`class`]). A stream the peer opened starts with a variable-length
 //! integer: the type of a unidirectional stream
-//! ([`codec::ReceivedUnidirectionalStream`]), or the type of the first frame of
-//! a bidirectional one after any reserved frames
-//! ([`codec::ReceivedBidirectionalStream`]). The parts of the connection give
+//! ([`codec::ReceivedUnidirectionalStream`]), or the type of the first
+//! recognized frame of a bidirectional one after any reserved frames (and, on
+//! a client-initiated bidirectional stream, any unclaimed unknown frames;
+//! [`codec::ReceivedBidirectionalStream`]). The parts of the connection give
 //! their verdicts on it ([`part`]), and the part that claims it reads the
 //! stream up to where the connection decides something about it: a request
 //! stream comes back as a [`FrameStream`] at its first frame, a unidirectional
 //! stream of HTTP/3 at the byte after its type ([`http3`]).
-//! A stream no part claims comes back as an [`UnknownStream`], to be
-//! discarded.
+//! A unidirectional stream (or server-initiated bidirectional stream without a
+//! fallback rejection) that no part claims comes back as an [`UnknownStream`],
+//! to be discarded.
 //!
 //! The kinds of stream that carry frames ([`kind`]) are derived within the
 //! classes by the parts that define them. A [`FrameStream`] holds the stream
@@ -135,7 +137,7 @@ impl<I> UnknownStream<I> {
 
     /// The value the stream started with: its type, on a unidirectional
     /// stream, or the type of its first frame that is not reserved, on a
-    /// bidirectional one.
+    /// server-initiated bidirectional one.
     pub const fn value(&self) -> VarInt {
         self.value
     }

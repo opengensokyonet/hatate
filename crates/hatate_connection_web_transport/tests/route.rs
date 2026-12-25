@@ -153,6 +153,49 @@ fn misplaced_signal_after_a_reserved_frame_is_rejected_without_reading_a_length(
 }
 
 #[test]
+fn misplaced_signal_after_an_unknown_frame_is_rejected_without_reading_a_length() {
+    let bytes = [0x2a, 1, b'a', 0x40, 0x41, 0];
+    for input in [&bytes[..5], &bytes[..]] {
+        let (c, s) = default_pair();
+        settle(&c, &s);
+        c.layer.open_bidirectional().send.write(input);
+        settle(&c, &s);
+        assert_eq!(
+            c.layer.closed(),
+            Some((false, ErrorCode::H3_FRAME_UNEXPECTED))
+        );
+    }
+}
+
+#[test]
+fn without_wt_a_client_stream_starting_with_0x41_skips_it_as_an_unknown_frame() {
+    let (cl, sl) = memory_layers();
+    let s = End::<NoWt>::new(
+        sl,
+        Role::Server,
+        list![(), Default::default(), Default::default()],
+    );
+    let raw = cl.open_bidirectional();
+    raw.send.write(&[0x40, 0x41, 2, b'w', b't']);
+    raw.send.write(&wire_connect());
+    let mut request = complete(&[&s], s.handle.accept_request()).unwrap();
+    assert_eq!(request.receive.id(), raw.send.stream_id());
+    assert!(matches!(
+        complete(&[&s], request.receive.next_frame::<RequestStreamFrame<_>>()),
+        Ok(Some(RequestStreamFrame::Headers(_)))
+    ));
+    let incomplete = cl.open_bidirectional();
+    incomplete.send.write(&[0x40, 0x41, 1, b'a']);
+    incomplete.send.end();
+    s.poll_driver();
+    assert_eq!(
+        incomplete.receive.reset_code(),
+        Some(ErrorCode::H3_REQUEST_INCOMPLETE)
+    );
+    assert_eq!(s.layer.closed(), None);
+}
+
+#[test]
 fn unknown_server_stream_remains_an_error() {
     let (c, s) = default_pair();
     settle(&c, &s);
