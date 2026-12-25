@@ -285,6 +285,14 @@ mod exclusive;
 mod handle;
 mod head;
 mod headers;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the connection makes no end with these components"
+    )
+)]
+mod http_ends;
 mod message;
 mod origins;
 #[allow(
@@ -335,6 +343,9 @@ pub use headers::{
     Headers, HeadersKind, Http, PlainHttp, PseudoHeaders, RequestHead, RequestHeadFromHeadersError,
     RequestPseudoHeaders, ResponseHead, ResponsePseudoHeaders, WrongPseudoHeadersError,
 };
+// What borrows of the HTTP components need, for their documentation tests.
+#[doc(hidden)]
+pub use http_ends::{HttpReceiveView, HttpSendView, LendHttpReceive, LendHttpSend};
 pub use origins::{
     DecodedField, DecoderOrigins, FieldCapture, FieldRead, Insertion, RangesOnly, ReferencedEntry,
     WithReadSegments,

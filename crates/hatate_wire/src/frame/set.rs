@@ -83,7 +83,7 @@ pub trait FramePart {
 pub trait FramePartOn<K: StreamKind>: FramePart {
     /// The frame types of this part that may appear on a stream of kind `K`,
     /// a subset of [`FRAME_TYPES`](FramePart::FRAME_TYPES).
-    type FrameType: ClaimedValue + FrameKind;
+    type FrameType: ClaimedValue + FrameKind + Send + Sync;
 }
 
 /// The frame type registry of a list of parts.
@@ -123,8 +123,10 @@ pub(crate) fn is_stream_signal<L: FrameSet>(value: VarInt) -> bool {
 /// The sum of the frame types on a stream of kind `K`, in the order of
 /// the parts in the list ([`FramePartOn::FrameType`]).
 pub trait FrameSetOn<K: StreamKind>: FrameSet {
-    /// A frame type a part of the list has on a stream of kind `K`.
-    type FrameType: ClaimedValue + FrameKind;
+    /// A frame type a part of the list has on a stream of kind `K`. It is a
+    /// plain value, so what holds one is `Send` in code that is generic over
+    /// the list.
+    type FrameType: ClaimedValue + FrameKind + Send + Sync;
 }
 
 impl<K: StreamKind> FrameSetOn<K> for List0 {

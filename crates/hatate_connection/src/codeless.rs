@@ -239,6 +239,13 @@ impl<S: ReceiveStream, P: Position> StoppedOnDrop<S, P> {
         }
     }
 
+    /// Does what dropping this does, once, and keeps the stream.
+    pub(crate) fn stop_as_dropped(&mut self) {
+        if let Some(on_drop) = self.on_drop {
+            self.stop_borrowed(on_drop);
+        }
+    }
+
     /// Gives the stream up without stopping the peer: it sent all it had, or
     /// the connection is closing.
     pub(crate) fn done(mut self) {
@@ -265,9 +272,7 @@ impl<S: ReceiveStream, P: Position> StoppedOnDrop<S, P> {
 
 impl<S: ReceiveStream, P: Position> Drop for StoppedOnDrop<S, P> {
     fn drop(&mut self) {
-        if let (Some(on_drop), Some(stream)) = (&self.on_drop, self.stream.as_mut()) {
-            stream.stop_sending(*on_drop);
-        }
+        self.stop_as_dropped();
     }
 }
 

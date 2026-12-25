@@ -9,7 +9,7 @@ use iku_semantics::{
 ///
 /// [`RequestStreamReader`]: crate::RequestStreamReader
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Content {
+pub(crate) enum Content {
     /// The content of a message: DATA frames, with the trailers after them.
     /// The octets of the DATA frames are counted against `announced`
     /// ([RFC 9114 §4.1.2]).
@@ -33,7 +33,7 @@ pub(super) enum Content {
 /// its head announces.
 ///
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
-pub(super) fn request_content(method: MethodClass, length: Option<ContentLength>) -> Content {
+pub(crate) fn request_content(method: MethodClass, length: Option<ContentLength>) -> Content {
     if method.starts_tunnel() {
         Content::Tunnel
     } else {
@@ -51,7 +51,7 @@ pub(super) fn request_content(method: MethodClass, length: Option<ContentLength>
 /// [RFC 9110 §6.4.1]: https://www.rfc-editor.org/rfc/rfc9110.html#section-6.4.1
 /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
-pub(super) fn response_content(
+pub(crate) fn response_content(
     method: MethodClass,
     status: StatusCode,
     length: Option<ContentLength>,

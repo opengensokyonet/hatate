@@ -28,7 +28,7 @@ use crate::{
 
 /// Where the writer is in the frames of the message it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Stage {
+pub(crate) enum Stage {
     /// Before the head of the message: the HEADERS frame of a request, or the
     /// informational responses and the final one.
     Head,
@@ -44,7 +44,7 @@ pub(super) enum Stage {
 }
 
 /// Whether a DATA frame may be written at `stage`.
-pub(super) fn data<W, L, E>(stage: Stage) -> Result<(), WriteRequestStreamError<W, L, E>> {
+pub(crate) fn data<W, L, E>(stage: Stage) -> Result<(), WriteRequestStreamError<W, L, E>> {
     match stage {
         Stage::Head => Err(WriteRequestStreamError::DataBeforeHead),
         Stage::Trailers => Err(WriteRequestStreamError::FrameAfterTrailers),
@@ -54,7 +54,7 @@ pub(super) fn data<W, L, E>(stage: Stage) -> Result<(), WriteRequestStreamError<
 
 /// Whether a HEADERS frame of `headers` may be written at `stage`, and
 /// the stage after it. Only a response depends on the request method.
-pub(super) fn headers<N: AsBuf, V: AsBuf, W, L, E>(
+pub(crate) fn headers<N: AsBuf, V: AsBuf, W, L, E>(
     stage: Stage,
     headers: &Headers<FieldSection<FieldLine<N, V>>, WireRequest>,
     message: &Head<'_>,

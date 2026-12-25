@@ -18,14 +18,14 @@ mod items;
 mod parts;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use capability::{LookupBy, MatchCapability, Removed, SplitHeadAnd, SplitHeadAndBy, TakeBy};
 pub use parts::{
     HasConnectionPart, StreamEndCapabilities, StreamEndPart, StreamEndParts, finish_part,
 };
 
-use items::StreamEndView;
+pub(crate) use items::{First, StreamEndView};
 use parts::finish_parts;
 
 use crate::{
@@ -136,7 +136,7 @@ macro_rules! stream_end {
         }
 
         impl<S: SharedConnection, R: RequestStreamRole, P: StreamEndParts<S>> $end<S, R, P> {
-            const fn from_parts(parts: P) -> Self {
+            pub(crate) const fn from_parts(parts: P) -> Self {
                 Self {
                     parts: Some(parts),
                     _shared: PhantomData,

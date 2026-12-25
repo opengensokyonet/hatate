@@ -57,6 +57,15 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         }
     }
 
+    /// Tells the protocol parts that the application took the raw stream
+    /// `stream` before the head of its request settled
+    /// ([`TrackRequestStreams::request_head_given_up`]).
+    pub(crate) fn request_head_given_up(&mut self, stream: StreamId) {
+        if Self::TRACKS {
+            <T::Protocol as TrackRequestStreams<T>>::request_head_given_up(self, stream);
+        }
+    }
+
     /// Tells the protocol parts that `side` of the request stream `stream`
     /// reached the final response ([`TrackRequestStreams::final_response`]),
     /// which the caller noted in `request` before. Gives the abort that is

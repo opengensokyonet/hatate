@@ -37,7 +37,7 @@
 //!
 //! A frame stream that lives in a larger value can also be read through views
 //! that value lends each poll ([`stream::LendFrameStream`],
-//! `next_known_frame_lent`), so a read of the next frame can be kept across
+//! `read_first_frame_lent`, `next_known_frame_lent`), so a read of a frame can be kept across
 //! polls while the value is used in between. Control, QPACK encoder and decoder
 //! streams are critical: their end is an error, and the first frame of a control
 //! stream is SETTINGS. SETTINGS are read one at a time into a

@@ -11,6 +11,7 @@ use core::{
 };
 
 use nitori_call::Receiver;
+use nitori_driver::nitori_hetero::position::In;
 use nitori_io::{ReceiveItem, SendItem, Value};
 
 use super::{
@@ -23,6 +24,9 @@ use crate::{
     protocol::positions::{ListSlot, Position},
 };
 
+/// The position of the first component.
+pub(crate) type First = In<0>;
+
 type IndexOf<Q, P> = <P as Position<Q>>::Index;
 type FoundFamily<Q, P> = <<P as ListSlot<IndexOf<Q, P>>>::Item as Receiver>::Family;
 
@@ -32,6 +36,14 @@ pub struct StreamEndView<'v, P>(&'v mut P);
 impl<'v, P> StreamEndView<'v, P> {
     pub(super) const fn new(parts: &'v mut P) -> Self {
         Self(parts)
+    }
+
+    /// The first component.
+    pub(crate) fn into_first(self) -> &'v mut <P as ListSlot<First>>::Item
+    where
+        P: ListSlot<First>,
+    {
+        self.0.slot_mut()
     }
 
     /// The component that `Q` finds.

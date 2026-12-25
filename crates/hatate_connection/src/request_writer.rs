@@ -22,14 +22,14 @@
 //! [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 //! [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
 //! [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
-mod checks;
+pub(crate) mod checks;
 mod data;
 mod data_frame_writer;
 mod error;
 pub mod frame;
-mod headers;
+pub(crate) mod headers;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use core::task::Context;
 
@@ -61,7 +61,7 @@ use crate::{
 };
 
 /// Why writing an integer failed, as a failure of writing to the sending end.
-fn var_int_failure<W>(error: WriteVarIntError<W>) -> SendFailure<W> {
+pub(crate) fn var_int_failure<W>(error: WriteVarIntError<W>) -> SendFailure<W> {
     match error {
         WriteVarIntError::Receiver { source, .. } => SendFailure::Stream(source),
         // The sending end accepted nothing from a nonempty remainder, which a

@@ -20,7 +20,7 @@ use crate::{
 /// A rule of HTTP/3 that the peer broke on a request stream, and that fails
 /// the connection: the one place that says which failure of the connection
 /// and which error of the reader each rule stands for.
-pub(super) enum Breach {
+pub(crate) enum Breach {
     /// A frame is cut short by the end of the stream ([RFC 9114 §7.1]).
     ///
     /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
@@ -48,7 +48,7 @@ pub(super) enum Breach {
 impl Breach {
     /// The failure of the connection: it carries the code, and not the
     /// failure of the stream.
-    pub(super) fn connection_error(&self) -> ConnectionError {
+    pub(crate) fn connection_error(&self) -> ConnectionError {
         match self {
             Self::Truncated => ConnectionError::RequestStream {
                 code: ErrorCode::H3_FRAME_ERROR,
@@ -71,7 +71,7 @@ impl Breach {
     }
 
     /// The error the reader gives for it.
-    pub(super) fn into_error<E>(self) -> ReadRequestStreamError<E> {
+    pub(crate) fn into_error<E>(self) -> ReadRequestStreamError<E> {
         match self {
             Self::Truncated => ReadRequestStreamError::Truncated,
             Self::UnexpectedFrameType(source) => {
@@ -90,7 +90,7 @@ impl Breach {
 /// layer's), which the application gets as the source.
 ///
 /// [`StreamReadError`]: crate::error::StreamReadError
-pub(super) enum Fault<H> {
+pub(crate) enum Fault<H> {
     /// The peer broke a rule that fails the connection.
     Breach(Breach),
     /// The stream failed.
@@ -103,7 +103,7 @@ pub(super) enum Fault<H> {
 }
 
 /// The fault of a read of a stream of the layer `Y`.
-pub(super) type StreamFault<Y> = Fault<StreamReadError<ReceiveError<Y>>>;
+pub(crate) type StreamFault<Y> = Fault<StreamReadError<ReceiveError<Y>>>;
 
 impl<H> From<Breach> for Fault<H> {
     fn from(breach: Breach) -> Self {

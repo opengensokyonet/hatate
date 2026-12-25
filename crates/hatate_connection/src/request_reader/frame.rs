@@ -182,7 +182,7 @@ pub struct FrameHeader<T, M = ()> {
 
 impl<T, M: Clone> FrameHeader<T, &M> {
     /// Keep the header beyond the borrow of the frame stream.
-    pub(super) fn cloned(self) -> FrameHeader<T, M> {
+    pub(crate) fn cloned(self) -> FrameHeader<T, M> {
         FrameHeader {
             r#type: Value {
                 value: self.r#type.value,

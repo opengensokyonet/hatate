@@ -40,7 +40,7 @@ use nitori_io::{Infinite, Min, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, VarIntWidthError};
 
 mod frames;
-pub use frames::lent::{LendFrameStream, next_known_frame_lent};
+pub use frames::lent::{LendFrameStream, next_known_frame_lent, read_first_frame_lent};
 pub use frames::{
     FrameStream, FrameStreamParts, FrameStreamState, NextFrame, NextFrameError, NextKnownFrame,
     ReadFirstFrameError, ReadFrameStream,

@@ -471,6 +471,12 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
         Some(token)
     }
 
+    /// The sections that refer to the dynamic table and are not acknowledged.
+    #[cfg(test)]
+    pub(crate) const fn outstanding_sections(&self) -> usize {
+        self.outstanding_sections
+    }
+
     /// Rolls back the unacknowledged section identified by `token` on `stream`,
     /// releasing its retained dynamic table entries if it has not already been
     /// removed by a `StreamCancellation` instruction.

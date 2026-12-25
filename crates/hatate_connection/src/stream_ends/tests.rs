@@ -19,14 +19,14 @@ mod items;
 mod let_go;
 mod positions;
 
-type Choices = LayerChoices<MemoryLayer>;
+pub(crate) type Choices = LayerChoices<MemoryLayer>;
 
 /// A wrapper that counts how often it is borrowed.
-struct Counted<T: ConnectionComposition = Choices> {
+pub(crate) struct Counted<T: ConnectionComposition = Choices> {
     driver: Rc<RefCell<ConnectionDriver<T>>>,
-    borrows: Rc<Cell<usize>>,
+    pub(crate) borrows: Rc<Cell<usize>>,
     /// Whether the wrapper panics instead of being borrowed.
-    refuses: Rc<Cell<bool>>,
+    pub(crate) refuses: Rc<Cell<bool>>,
 }
 
 impl<T: ConnectionComposition> Clone for Counted<T> {
@@ -53,13 +53,13 @@ impl<T: ConnectionComposition> SharedConnection for Counted<T> {
 }
 
 impl<T: ConnectionComposition> Counted<T> {
-    fn is_borrowed(&self) -> bool {
+    pub(crate) fn is_borrowed(&self) -> bool {
         self.driver.try_borrow_mut().is_err()
     }
 }
 
 /// A server connection, and the layer of its peer.
-fn connection<T>() -> (Counted<T>, MemoryLayer, MemoryLayer)
+pub(crate) fn connection<T>() -> (Counted<T>, MemoryLayer, MemoryLayer)
 where
     T: ConnectionComposition<Choices = Choices, Driver: DriverComposition<T>>,
 {
@@ -75,7 +75,9 @@ where
     (connection, own, peer)
 }
 
-fn handle<T: ConnectionComposition>(connection: &Counted<T>) -> ConnectionHandle<Counted<T>> {
+pub(crate) fn handle<T: ConnectionComposition>(
+    connection: &Counted<T>,
+) -> ConnectionHandle<Counted<T>> {
     ConnectionHandle::new(connection.clone())
 }
 
@@ -84,4 +86,4 @@ fn stream(id: u32) -> StreamId {
 }
 
 /// What was done, in order.
-type Log<E> = Rc<RefCell<Vec<E>>>;
+pub(crate) type Log<E> = Rc<RefCell<Vec<E>>>;

@@ -1,0 +1,542 @@
+//! The sending component of a request stream, and the capability of an end to
+//! lend it.
+use core::{
+    fmt,
+    future::poll_fn,
+    marker::PhantomData,
+    num::NonZeroU64,
+    pin::{Pin, pin},
+    task::{Context, Poll},
+};
+
+use hatate_wire::{Role, error_code::ErrorCode};
+use nitori_call::{
+    AccessPlan, AtHand, Direct, DirectAccess, Lent, ProvideAccess, Receiver, ReceiverAccess,
+    ReceiverFamily, ViewLoan, ViewProjection, project_access,
+};
+
+use super::Marker;
+use crate::{
+    ConnectionDriver, ConnectionHandle, FinishRequestStreamError, LayerOf, RequestStreamRole,
+    SharedConnection, WriteRequestStreamError,
+    error::{ConnectionEndedError, StreamWriteError},
+    message::{
+        CloseSideOnDrop, Interrupted, SendFailure, SendFamily, SendStreamOf, connection_ended,
+    },
+    protocol::{
+        RequestAbort, StreamSide,
+        request_ends::{ReleasedSend, hand_send},
+    },
+    quic::{FinishSending as _, ResetStream as _, SendError, StreamId, StreamIdentity as _},
+    request_record::RequestRecord,
+    request_writer::{
+        checks::Stage,
+        headers::{Noting, NotingView},
+    },
+    shared::Operate as _,
+    waiting::WaitingWrite,
+};
+
+/// The failure of the stream of a request on the connection `S`.
+pub(super) type SendErrorOf<S> = SendError<LayerOf<<S as SharedConnection>::Choices>>;
+/// The error of writing a request stream of the connection `S`.
+pub(super) type WriteErrorOf<S, L = !, E = !> = WriteRequestStreamError<SendErrorOf<S>, L, E>;
+/// The sending end of the stream, as a frame is written to it.
+pub(super) type FrameSink<S> = Noting<SendFamily<S>>;
+
+/// The sending HTTP component of a request stream of the connection `S`, for
+/// an endpoint in the role `R`.
+///
+/// It keeps where the message is, and whether the stream is inside a frame.
+/// A write that is dropped before the stream took an octet of its frame
+/// leaves it as it was; one dropped after that leaves it abandoned
+/// ([`WriteRequestStreamError::Interrupted`]). A frame of which the stream
+/// takes nothing though it has room for it is cut short, and leaves it
+/// abandoned too.
+pub struct HttpSend<S: SharedConnection, R: RequestStreamRole> {
+    pub(super) connection: ConnectionHandle<S>,
+    pub(super) id: StreamId,
+    pub(super) request: RequestRecord,
+    /// The stream, until it is handed out.
+    pub(super) stream: Option<SendStreamOf<S>>,
+    pub(super) step: Step,
+    pub(super) stage: Stage,
+    pub(super) message: R::Outgoing,
+    /// Tells the connection that this side closed when the stream is finished
+    /// or reset, and that the end is no longer held when it is dropped.
+    pub(super) side: CloseSideOnDrop<S>,
+}
+
+/// Where the stream is between the frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    /// At a frame boundary.
+    Ready,
+    /// Inside a frame that one operation writes.
+    InFrame,
+    /// Inside a DATA frame whose head was written: so many octets of its
+    /// payload are missing.
+    InPayload { remaining: NonZeroU64 },
+    /// Reset for an abort of the request, which every later write tells.
+    Aborted(RequestAbort),
+    /// Finished, reset by the application, or handed out.
+    Ended,
+}
+
+/// Nothing of it is pinned structurally.
+impl<S: SharedConnection, R: RequestStreamRole> Unpin for HttpSend<S, R> {}
+
+impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
+    /// The component of `stream`, to which nothing was written.
+    pub(crate) fn new(shared: S, stream: SendStreamOf<S>, request: RequestRecord) -> Self {
+        let id = stream.stream_id();
+        Self {
+            side: CloseSideOnDrop::new(&shared, id, StreamSide::Send),
+            connection: ConnectionHandle::new(shared),
+            id,
+            request,
+            stream: Some(stream),
+            step: Step::Ready,
+            stage: Stage::Head,
+            message: R::Outgoing::default(),
+        }
+    }
+
+    pub(super) const fn connection(&self) -> &ConnectionHandle<S> {
+        &self.connection
+    }
+
+    /// The abort of the request, carried out now if it is due.
+    pub(super) fn aborted(&mut self) -> Option<RequestAbort> {
+        match self.step {
+            Step::Aborted(reason) => return Some(reason),
+            Step::Ended => return None,
+            Step::Ready | Step::InFrame | Step::InPayload { .. } => {}
+        }
+        let reason = self
+            .request
+            .pending_abort(self.connection.shared(), StreamSide::Send)?;
+        self.abort(reason);
+        Some(reason)
+    }
+
+    pub(super) fn abort(&mut self, reason: RequestAbort) {
+        self.close(Step::Aborted(reason), reason.code());
+    }
+
+    /// Resets the stream with `code`, which leaves it at `step`.
+    fn close(&mut self, step: Step, code: ErrorCode) {
+        self.step = step;
+        if let Some(stream) = &mut self.stream {
+            stream.reset(code);
+        }
+        self.side.close();
+    }
+
+    /// Whether a frame may begin.
+    pub(super) fn ready<E: Interrupted>(&mut self) -> Result<(), E> {
+        if let Some(reason) = self.aborted() {
+            return Err(E::aborted(reason));
+        }
+        match self.step {
+            Step::Ready => Ok(()),
+            _ => Err(E::interrupted()),
+        }
+    }
+
+    /// The error of a write that failed with `failure`.
+    pub(super) fn failed<E>(&mut self, failure: SendFailure<SendErrorOf<S>>) -> E
+    where
+        E: From<ConnectionEndedError> + From<StreamWriteError<SendErrorOf<S>>> + Interrupted,
+    {
+        match failure {
+            SendFailure::Stream(source) => self.write_failed(StreamWriteError { source }.into()),
+            SendFailure::Abandoned => self.aborted().map_or_else(E::interrupted, E::aborted),
+        }
+    }
+
+    /// The error of a write whose stream or payload failed with `failure`:
+    /// that of an abort, or the end of the connection, if one of them came
+    /// since the write looked for it, for it fails both.
+    pub(super) fn write_failed<E>(&mut self, failure: E) -> E
+    where
+        E: From<ConnectionEndedError> + Interrupted,
+    {
+        if let Some(reason) = self.aborted() {
+            return E::aborted(reason);
+        }
+        match connection_ended(self.connection.shared()) {
+            Some(ended) => self.ended_in_write(ended),
+            None => failure,
+        }
+    }
+
+    /// The error of a write that finds the connection `ended`. A frame that
+    /// it was inside matters no more, so that later writes tell the end too.
+    fn ended_in_write<E: From<ConnectionEndedError>>(&mut self, ended: ConnectionEndedError) -> E {
+        if let Step::InFrame | Step::InPayload { .. } = self.step {
+            self.step = Step::Ready;
+        }
+        ended.into()
+    }
+
+    /// A write waits, maybe for the application and not for the stream: an
+    /// abort and the end of the connection wake its task. This is the error of
+    /// the write if one of them came before.
+    pub(super) fn payload_waits<E>(
+        &mut self,
+        waiting: &mut WaitingWrite<S>,
+        cx: &Context<'_>,
+    ) -> Option<E>
+    where
+        E: From<ConnectionEndedError> + Interrupted,
+    {
+        let ended = waiting.on(self.connection.shared(), self.id, cx);
+        if let Some(reason) = self.aborted() {
+            return Some(E::aborted(reason));
+        }
+        ended.map(|ended| self.ended_in_write(ended))
+    }
+
+    /// Polls the operation that writes one frame of a message at `stage`, on
+    /// one view of the stream. `taken` says whether the stream took an octet
+    /// of the frame. As long as it did not, the stream stays at the boundary,
+    /// where another write may come first: then the frame may not follow.
+    ///
+    /// Once the operation is over, the stream is inside the frame until the
+    /// caller, which knows how the operation ended, says otherwise.
+    pub(super) fn poll_frame<T, E: Interrupted>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stage: Stage,
+        taken: &mut bool,
+        poll: impl FnOnce(
+            Pin<&mut <FrameSink<S> as ReceiverFamily>::ReceiverView<'_>>,
+            &mut Context<'_>,
+        ) -> Poll<T>,
+    ) -> Poll<Result<T, E>> {
+        if let Some(reason) = self.aborted() {
+            return Poll::Ready(Err(E::aborted(reason)));
+        }
+        match self.poll_stream(cx, stage, taken, poll) {
+            Some(polled) => polled.map(Ok),
+            None => Poll::Ready(Err(E::interrupted())),
+        }
+    }
+
+    /// The same without looking for an abort, which takes the connection:
+    /// this touches the stream only. `None` if the frame may not follow what
+    /// was written.
+    pub(super) fn poll_stream<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stage: Stage,
+        taken: &mut bool,
+        poll: impl FnOnce(
+            Pin<&mut <FrameSink<S> as ReceiverFamily>::ReceiverView<'_>>,
+            &mut Context<'_>,
+        ) -> Poll<T>,
+    ) -> Option<Poll<T>> {
+        let expected = if *taken { Step::InFrame } else { Step::Ready };
+        if self.step != expected || self.stage != stage {
+            return None;
+        }
+        let stream = self.stream.as_mut()?;
+        // This is what stays if the stream unwinds.
+        self.step = Step::InFrame;
+        let polled = poll(
+            pin!(NotingView {
+                end: Pin::new(stream).view(),
+                taken: &mut *taken,
+            }),
+            cx,
+        );
+        if polled.is_pending() && !*taken {
+            self.step = Step::Ready;
+        }
+        Some(polled)
+    }
+
+    /// Ends the message: the peer reads the end of the stream after it.
+    fn finish(&mut self) -> Result<(), FinishRequestStreamError<SendErrorOf<S>>> {
+        self.ready::<FinishRequestStreamError<_>>()?;
+        if self.stage == Stage::Head {
+            return Err(FinishRequestStreamError::Incomplete);
+        }
+        if let Some(ended) = connection_ended(self.connection.shared()) {
+            return Err(ended.into());
+        }
+        let Some(stream) = &mut self.stream else {
+            return Err(FinishRequestStreamError::Interrupted);
+        };
+        match stream.finish() {
+            Ok(()) => {
+                self.step = Step::Ended;
+                self.side.close();
+                Ok(())
+            }
+            Err(source) => Err(self.failed(SendFailure::Stream(source))),
+        }
+    }
+
+    /// Resets the stream with `code`, unless it has ended.
+    fn reset(&mut self, code: ErrorCode) {
+        if self.aborted().is_none() && self.step != Step::Ended {
+            self.close(Step::Ended, code);
+        }
+    }
+
+    /// Hands the stream out as it is, once an abort of the request that is due
+    /// is carried out. `None` if it was handed out before.
+    pub(super) fn take_stream(&mut self) -> Option<ReleasedSend<S>> {
+        let _ = self.aborted();
+        let stream = self.stream.take()?;
+        let open = !matches!(self.step, Step::Aborted(_) | Step::Ended);
+        if open && R::ROLE == Role::Client && self.request.method().is_none() {
+            // The connection will not learn what the request is.
+            if ConnectionDriver::<S::Composition>::TRACKS {
+                let id = self.id;
+                self.connection
+                    .shared()
+                    .operate(|driver| driver.request_head_given_up(id));
+            }
+        }
+        if open {
+            self.step = Step::Ended;
+        }
+        Some(hand_send::<S>(stream, self.side.take()))
+    }
+}
+
+/// The family of [`HttpSend`].
+pub struct HttpSendSource<S, R>(Marker<(S, R)>);
+
+/// An `HttpSend` lent to one poll. What it holds is private: it is passed
+/// on to the frames of this crate, and gives no access to the stream.
+///
+/// Code that is generic over the end gets the view:
+///
+/// ```
+/// use core::pin::Pin;
+/// use hatate_connection::{HttpSendView, LendHttpSend};
+/// use nitori_call::Receiver;
+///
+/// fn lent<E: Receiver<Family: LendHttpSend> + Unpin>(
+///     end: &mut E,
+/// ) -> HttpSendView<
+///     '_,
+///     <E::Family as LendHttpSend>::Connection,
+///     <E::Family as LendHttpSend>::Role,
+/// > {
+///     <E::Family as LendHttpSend>::http_send(Pin::new(end).view())
+/// }
+/// ```
+///
+/// It cannot exchange the components of two ends under their frames:
+///
+/// ```compile_fail,E0616
+/// use core::pin::Pin;
+/// use hatate_connection::LendHttpSend;
+/// use nitori_call::Receiver;
+///
+/// fn exchange<E: Receiver<Family: LendHttpSend> + Unpin>(one: &mut E, other: &mut E) {
+///     let one = <E::Family as LendHttpSend>::http_send(Pin::new(one).view());
+///     let other = <E::Family as LendHttpSend>::http_send(Pin::new(other).view());
+///     core::mem::swap(one.http, other.http);
+/// }
+/// ```
+pub struct HttpSendView<'v, S: SharedConnection, R: RequestStreamRole> {
+    pub(super) http: &'v mut HttpSend<S, R>,
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> ReceiverFamily for HttpSendSource<S, R> {
+    type ReceiverView<'v>
+        = HttpSendView<'v, S, R>
+    where
+        Self: 'v;
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> Receiver for HttpSend<S, R> {
+    type Family = HttpSendSource<S, R>;
+
+    fn view<'v>(self: Pin<&'v mut Self>) -> HttpSendView<'v, S, R>
+    where
+        Self::Family: 'v,
+    {
+        HttpSendView {
+            http: self.get_mut(),
+        }
+    }
+}
+
+/// The family of a sending end that has an `HttpSend`, and lends it.
+pub trait LendHttpSend: ReceiverFamily {
+    /// The connection of the stream.
+    type Connection: SharedConnection;
+    /// The role of this endpoint.
+    type Role: RequestStreamRole;
+
+    /// The component, out of the view of the end.
+    fn http_send<'v>(
+        view: Self::ReceiverView<'v>,
+    ) -> HttpSendView<'v, Self::Connection, Self::Role>
+    where
+        Self: 'v;
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> LendHttpSend for HttpSendSource<S, R> {
+    type Connection = S;
+    type Role = R;
+
+    fn http_send<'v>(view: HttpSendView<'v, S, R>) -> HttpSendView<'v, S, R>
+    where
+        Self: 'v,
+    {
+        view
+    }
+}
+
+/// A sending end that lends its [`HttpSend`], or a borrow of one.
+pub trait HttpSendEnd: Receiver<Family: LendHttpSend> + Unpin {}
+impl<E: Receiver<Family: LendHttpSend> + Unpin> HttpSendEnd for E {}
+
+/// The connection of the end `E`.
+pub(super) type SendConnectionOf<E> = <<E as Receiver>::Family as LendHttpSend>::Connection;
+/// The role of the end `E`.
+pub(super) type SendRoleOf<E> = <<E as Receiver>::Family as LendHttpSend>::Role;
+
+/// Writes the frames of the message through the end `E`. It is an access to
+/// what the end lends, as `RequestStreamReader` is, and the frames are encoded
+/// into it.
+pub struct RequestStreamWriter<E> {
+    end: DirectAccess<E>,
+}
+
+impl<E> RequestStreamWriter<E> {
+    /// Writes through `end`.
+    pub const fn new(end: E) -> Self {
+        Self {
+            end: DirectAccess(end),
+        }
+    }
+
+    /// The end.
+    pub fn into_end(self) -> E {
+        self.end.0
+    }
+}
+
+impl<E: HttpSendEnd> RequestStreamWriter<E> {
+    pub(super) fn view(&mut self) -> HttpSendView<'_, SendConnectionOf<E>, SendRoleOf<E>> {
+        <E::Family as LendHttpSend>::http_send(Pin::new(&mut self.end.0).view())
+    }
+
+    /// Ends the message.
+    ///
+    /// # Errors
+    ///
+    /// The message is not complete, an earlier write was dropped inside a
+    /// frame, the request was aborted, or the stream failed.
+    pub fn finish(
+        mut self,
+    ) -> Result<(), FinishRequestStreamError<SendErrorOf<SendConnectionOf<E>>>> {
+        self.view().http.finish()
+    }
+
+    /// Resets the stream with `code`.
+    pub fn reset(mut self, code: ErrorCode) {
+        self.view().http.reset(code);
+    }
+}
+
+impl<E> fmt::Debug for RequestStreamWriter<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestStreamWriter")
+            .finish_non_exhaustive()
+    }
+}
+
+struct ToHttp<E>(PhantomData<fn() -> E>);
+
+impl<E: HttpSendEnd> ViewProjection<Lent<Direct<E>>> for ToHttp<E> {
+    type State = [(); 0];
+    type Family = HttpSendSource<SendConnectionOf<E>, SendRoleOf<E>>;
+
+    fn project<'v>(
+        view: ViewLoan<'v, Direct<E>>,
+        _: &'v mut [(); 0],
+    ) -> HttpSendView<'v, SendConnectionOf<E>, SendRoleOf<E>>
+    where
+        Lent<Direct<E>>: 'v,
+        Self::Family: 'v,
+    {
+        let end = view.project(|access| access.into_pin().get_pin_mut());
+        <E::Family as LendHttpSend>::http_send(end.view())
+    }
+}
+
+impl<E: HttpSendEnd> ProvideAccess for RequestStreamWriter<E> {
+    type AccessFamily = HttpSendSource<SendConnectionOf<E>, SendRoleOf<E>>;
+    type Lentness = AtHand;
+
+    fn access_plan<'a>(
+        &'a mut self,
+    ) -> impl AccessPlan<'a, Family = Self::AccessFamily, Lentness = AtHand> {
+        project_access::<_, ToHttp<E>>(&mut self.end, &mut [])
+    }
+}
+
+/// Polls `body` on the component that each view of `io` lends.
+pub(super) async fn poll_http<A, S, R, T>(
+    io: &mut A,
+    mut body: impl FnMut(&mut HttpSend<S, R>, &mut Context<'_>) -> Poll<T>,
+) -> T
+where
+    S: SharedConnection,
+    R: RequestStreamRole,
+    A: ReceiverAccess<Family = HttpSendSource<S, R>>,
+{
+    poll_fn(|cx| io.poll_access(cx, |access, cx| body(access.into_pin().get_mut().http, cx))).await
+}
+
+/// Polls `body` on the component of the stream `id`, which each view of `io`
+/// lends. One that lends the component of another stream interrupts it, and
+/// leaves that component as it is.
+pub(super) async fn poll_stream<A, S, R, T, E>(
+    io: &mut A,
+    id: StreamId,
+    mut body: impl FnMut(&mut HttpSend<S, R>, &mut Context<'_>) -> Poll<Result<T, E>>,
+) -> Result<T, E>
+where
+    S: SharedConnection,
+    R: RequestStreamRole,
+    A: ReceiverAccess<Family = HttpSendSource<S, R>>,
+    E: Interrupted,
+{
+    poll_http(io, |http, cx| {
+        if http.id == id {
+            body(http, cx)
+        } else {
+            Poll::Ready(Err(E::interrupted()))
+        }
+    })
+    .await
+}
+
+/// Runs `body` on the component that the next view of `io` lends.
+pub(super) async fn with_http<A, S, R, T>(
+    io: &mut A,
+    body: impl FnOnce(&mut HttpSend<S, R>) -> T,
+) -> T
+where
+    S: SharedConnection,
+    R: RequestStreamRole,
+    A: ReceiverAccess<Family = HttpSendSource<S, R>>,
+{
+    let mut body = Some(body);
+    // invariant: the poll that runs the body is ready.
+    poll_http(io, |http, _| {
+        Poll::Ready(body.take().expect("the body runs once")(http))
+    })
+    .await
+}

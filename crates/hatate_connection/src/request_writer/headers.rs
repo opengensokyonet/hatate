@@ -90,14 +90,14 @@ impl<S: SharedConnection> Drop for HeaderWrite<'_, S> {
 /// have taken an octet. The layer's writes report what they take one at a
 /// time, and the encoding of a frame that does not complete reports nothing of
 /// them, so they are watched here.
-struct Noting<F>(PhantomData<fn(F) -> F>);
+pub struct Noting<F>(PhantomData<fn(F) -> F>);
 
 pin_project_lite::pin_project! {
     /// The view of a sending end lent to one poll of a [`Noting`] write.
-    struct NotingView<'v, V> {
+    pub struct NotingView<'v, V> {
         #[pin]
-        end: V,
-        taken: &'v mut bool,
+        pub(crate) end: V,
+        pub(crate) taken: &'v mut bool,
     }
 }
 
@@ -137,7 +137,9 @@ impl<F: Write<()>> Write<()> for Noting<F> {
 /// Why encoding a HEADERS frame whose payload is a [`FieldSectionPayload`]
 /// failed, as a failure of writing to the sending end: the failure of the
 /// layer is kept.
-fn send_failure<W>(error: EncodeFrameError<W, EncodeFieldSectionError<W>>) -> SendFailure<W> {
+pub(crate) fn send_failure<W>(
+    error: EncodeFrameError<W, EncodeFieldSectionError<W>>,
+) -> SendFailure<W> {
     match error {
         EncodeFrameError::Type { source } | EncodeFrameError::Length { source } => {
             var_int_failure(source)

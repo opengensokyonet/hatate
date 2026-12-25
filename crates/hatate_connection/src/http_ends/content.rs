@@ -1,0 +1,255 @@
+//! Reading content: the payload of the DATA frame a component is at.
+use core::{
+    num::NonZeroUsize,
+    pin::{Pin, pin},
+    task::{Context, Poll},
+};
+
+use bytes::BufMut;
+use hatate_wire::frame::{
+    FrameType,
+    payload::{FramePayload, PayloadError, PayloadLimit, PayloadSource},
+};
+use nitori_call::{
+    AccessPlan, Lent, ProvideAccess, Receiver, ReceiverAccess, ReceiverFamily, ViewLoan,
+    ViewProjection, project_access,
+};
+use nitori_io::{AtEnd, ChunkResult, ExactLen, Min, Read, ReadChunk, ReadResult, Skip};
+
+use super::{
+    DataPayload, Marker,
+    lend::HasHttpReceive,
+    receive::{
+        At, HttpReceive, HttpReceiveSource, Input, MetaOf, ReadErrorOf, Stage, StreamErrorOf,
+    },
+    section::StreamFamily,
+};
+use crate::{
+    ReadRequestStreamError, RequestStreamRole, SharedConnection,
+    request_reader::input::{Head, known_head},
+    state::RequestIo,
+};
+
+/// The family of the content of a message: the payload of the DATA frame the
+/// component is at, which is the current segment of the data stream.
+pub struct ContentSource<S, R>(Marker<(S, R)>);
+
+/// The view of [`ContentSource`]: the component, which it does not show.
+pub struct ContentView<'v, S: SharedConnection, R: RequestStreamRole> {
+    pub(super) http: &'v mut HttpReceive<S, R>,
+    /// A read of the next frame that runs is finished for a read of frames,
+    /// which is to give the frame.
+    pub(super) for_frames: bool,
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> ReceiverFamily for ContentSource<S, R> {
+    type ReceiverView<'v>
+        = ContentView<'v, S, R>
+    where
+        Self: 'v;
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> HasHttpReceive for ContentSource<S, R> {
+    type Connection = S;
+    type Role = R;
+
+    fn http<'a, 'v>(view: Pin<&'a mut ContentView<'v, S, R>>) -> &'a mut HttpReceive<S, R>
+    where
+        Self: 'v,
+    {
+        view.get_mut().http
+    }
+}
+
+struct ToContent;
+
+impl<S: SharedConnection, R: RequestStreamRole> ViewProjection<Lent<HttpReceiveSource<S, R>>>
+    for ToContent
+{
+    type State = [(); 0];
+    type Family = ContentSource<S, R>;
+
+    fn project<'v>(
+        view: ViewLoan<'v, HttpReceiveSource<S, R>>,
+        _: &'v mut [(); 0],
+    ) -> ContentView<'v, S, R>
+    where
+        Lent<HttpReceiveSource<S, R>>: 'v,
+        Self::Family: 'v,
+    {
+        let http = view.project(|access| Pin::new(HttpReceiveSource::http(access.into_pin())));
+        ContentView {
+            http: http.get_mut(),
+            for_frames: false,
+        }
+    }
+}
+
+impl<S, R, A, M> ProvideAccess for DataPayload<A, M>
+where
+    S: SharedConnection,
+    R: RequestStreamRole,
+    A: ReceiverAccess<Family = HttpReceiveSource<S, R>>,
+{
+    type AccessFamily = ContentSource<S, R>;
+    type Lentness = A::Lentness;
+
+    fn access_plan<'a>(
+        &'a mut self,
+    ) -> impl AccessPlan<'a, Family = Self::AccessFamily, Lentness = Self::Lentness> {
+        project_access::<_, ToContent>(&mut self.io, &mut [])
+    }
+}
+
+/// The payload of the current frame, borrowed from the component.
+type Current<'a, S> =
+    FramePayload<&'a mut RequestIo<<S as SharedConnection>::Composition>, &'a mut PayloadLimit>;
+type Payload<S> = PayloadSource<StreamFamily<S>>;
+
+impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
+    /// The payload of the DATA frame that was given, or `None` where there is
+    /// no content to read: before it, after it, and at a frame that no read
+    /// gave.
+    fn content(&mut self) -> Result<Option<Current<'_, S>>, ReadErrorOf<S>> {
+        match (&self.input, self.stage) {
+            (Input::Aborted(_) | Input::Failed, _) => return Err(self.no_stream()),
+            (Input::Ended, _) | (_, Stage::Head | Stage::Trailers) => return Ok(None),
+            (_, Stage::Content(_)) => {}
+        }
+        if let Some(reason) = self.aborted() {
+            return Err(ReadRequestStreamError::aborted(reason));
+        }
+        if let Input::Frames {
+            at: At::InSection, ..
+        } = self.input
+        {
+            return Err(self.interrupted());
+        }
+        let Input::Frames {
+            frames,
+            at: At::Given,
+        } = &mut self.input
+        else {
+            return Ok(None);
+        };
+        let frame = frames.frame_ref();
+        Ok(matches!(known_head(&frame), Some(Head::Data { .. })).then(|| frame.into_payload()))
+    }
+
+    /// Whether the content goes on in a later frame: the current one is read
+    /// to its end, or is one that is being skipped.
+    pub(super) fn data_frame_due(&self) -> bool {
+        let Stage::Content(_) = self.stage else {
+            return false;
+        };
+        let Input::Frames {
+            frames,
+            at: At::Given,
+        } = &self.input
+        else {
+            return false;
+        };
+        frames.payload_remaining() == 0 || !matches!(frames.frame_type(), FrameType::Known(_))
+    }
+}
+
+/// Polls the payload of the current DATA frame, or gives `end` without one.
+fn poll_content<S, R, T>(
+    view: Pin<&mut ContentView<'_, S, R>>,
+    end: T,
+    poll: impl FnOnce(&mut Current<'_, S>) -> Poll<Result<T, PayloadError<StreamErrorOf<S>>>>,
+) -> Poll<Result<T, ReadErrorOf<S>>>
+where
+    S: SharedConnection,
+    R: RequestStreamRole,
+{
+    let http = &mut *view.get_mut().http;
+    let polled = match http.content()? {
+        Some(mut payload) => poll(&mut payload),
+        None => return Poll::Ready(Ok(end)),
+    };
+    polled.map_err(|source| http.read_failed(source.into()))
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> Read for ContentSource<S, R> {
+    type Error = ReadErrorOf<S>;
+    type Metadata = MetaOf<S>;
+
+    fn poll_read<'v, D: BufMut + ?Sized>(
+        view: Pin<&mut ContentView<'v, S, R>>,
+        cx: &mut Context<'_>,
+        destination: &mut D,
+    ) -> Poll<ReadResult<Self>>
+    where
+        Self: 'v,
+    {
+        poll_content(view, None, |payload| {
+            <Payload<S> as Read>::poll_read(pin!(Pin::new(payload).view()), cx, destination)
+        })
+    }
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> ReadChunk for ContentSource<S, R> {
+    type Chunk = <StreamFamily<S> as ReadChunk>::Chunk;
+
+    fn poll_read_chunk<'v>(
+        view: Pin<&mut ContentView<'v, S, R>>,
+        cx: &mut Context<'_>,
+        maximum: NonZeroUsize,
+    ) -> Poll<ChunkResult<Self>>
+    where
+        Self: 'v,
+    {
+        poll_content(view, None, |payload| {
+            <Payload<S> as ReadChunk>::poll_read_chunk(pin!(Pin::new(payload).view()), cx, maximum)
+        })
+    }
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> Skip for ContentSource<S, R> {
+    type Count = <Payload<S> as Skip>::Count;
+
+    fn poll_skip<'v, N>(
+        view: Pin<&mut ContentView<'v, S, R>>,
+        cx: &mut Context<'_>,
+        maximum: N,
+    ) -> Poll<Result<Option<Self::Count>, ReadErrorOf<S>>>
+    where
+        Self: 'v,
+        N: Min<Self::Count, Output = Self::Count> + Clone,
+    {
+        poll_content(view, None, |payload| {
+            <Payload<S> as Skip>::poll_skip(pin!(Pin::new(payload).view()), cx, maximum)
+        })
+    }
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> AtEnd for ContentSource<S, R> {
+    type RemainderError = ReadErrorOf<S>;
+
+    fn poll_at_end<'v>(
+        view: Pin<&mut ContentView<'v, S, R>>,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<bool, ReadErrorOf<S>>>
+    where
+        Self: 'v,
+    {
+        let payload = view.get_mut().http.content()?;
+        Poll::Ready(Ok(payload.is_none_or(|payload| payload.remaining() == 0)))
+    }
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> ExactLen for ContentSource<S, R> {
+    type Length = u64;
+
+    fn poll_remaining_len<'v>(
+        view: Pin<&mut ContentView<'v, S, R>>,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<u64, ReadErrorOf<S>>>
+    where
+        Self: 'v,
+    {
+        let payload = view.get_mut().http.content()?;
+        Poll::Ready(Ok(payload.map_or(0, |payload| payload.remaining())))
+    }
+}

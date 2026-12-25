@@ -75,6 +75,14 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             .unwrap_or(0)
     }
 
+    /// How many sections that were sent refer to the dynamic table and are
+    /// not acknowledged.
+    #[cfg(test)]
+    pub(crate) fn outstanding_sections(&mut self) -> usize {
+        self.try_enter(|core| core.tables.encoder.outstanding_sections())
+            .unwrap_or(0)
+    }
+
     /// Tells the peer's encoder that the application stopped reading the
     /// request stream `stream` before the end of it, or that the peer reset
     /// it ([RFC 9204 §2.2.2.2]). It does nothing when the connection is

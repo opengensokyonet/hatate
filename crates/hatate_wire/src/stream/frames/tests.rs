@@ -24,6 +24,8 @@ fn poll_once<F: Future>(future: &mut core::pin::Pin<&mut F>) -> Poll<F::Output> 
         .poll(&mut Context::from_waker(Waker::noop()))
 }
 
+mod lent;
+
 #[test]
 fn a_head_midway_on_the_poison_state_refuses_a_payload_read_over_it() {
     // A payload laid over the poisonable IO is refused by its poison state while a

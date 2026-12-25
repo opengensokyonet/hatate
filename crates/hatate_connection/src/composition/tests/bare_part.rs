@@ -11,14 +11,27 @@ pub(crate) use bare_part_entry;
 
 /// Implements what a composition takes of the protocol part `$part` besides
 /// what the part does with requests. The part claims the values of HTTP
-/// Datagrams, so a composition can have only one.
+/// Datagrams, so a composition can have only one. It leaves the ends of the
+/// requests to the QUIC layer unless it is given `ends`, and keeps nothing once
+/// the connection ended unless it is given `keeps`.
 macro_rules! bare_part {
     ($part:ident) => {
+        $crate::composition::tests::bare_part::bare_part!(
+            $part,
+            ends = $crate::protocol::request_ends::ExclusiveRequestEnds
+        );
+    };
+    ($part:ident, ends = $ends:ty) => {
+        $crate::composition::tests::bare_part::bare_part!($part, ends = $ends, keeps = ());
+    };
+    ($part:ident, ends = $ends:ty, keeps = $kept:ty) => {
         impl<C: $crate::ConnectionChoices, P> $crate::protocol::Part<C, P> for $part {
             type Output = P;
         }
 
-        impl<T: $crate::ConnectionComposition> $crate::protocol::PartKeeps<T> for $part {}
+        impl<T: $crate::ConnectionComposition> $crate::protocol::PartKeeps<T> for $part {
+            type Kept = $kept;
+        }
 
         impl<Y: $crate::quic::QuicLayer> $crate::protocol::streams::StreamExtension<Y> for $part {
             type Item = nitori_driver::nitori_hetero::sum::Sum0;
@@ -41,6 +54,7 @@ macro_rules! bare_part {
         impl $crate::protocol::PartStart for $part {
             type Wire = hatate_wire_datagram::Part;
             type Local = ();
+            type RequestEnds = $ends;
 
             fn local_slots(
                 (): (),

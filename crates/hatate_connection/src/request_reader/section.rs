@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Why a field section was not read.
-pub(super) enum SectionFault<H> {
+pub(crate) enum SectionFault<H> {
     /// The stream failed or ended inside the frame, or it carries a frame
     /// that is not valid; or the section calls for the failure of the
     /// connection.
@@ -60,7 +60,9 @@ impl<H> From<DecodeFailure> for SectionFault<H> {
 
 /// The prefix error without the failures of the source, which are the
 /// error's own: `Err` holds the failure of the source.
-fn without_source<E>(error: DecodeSectionPrefixError<E>) -> Result<DecodeSectionPrefixError<!>, E> {
+pub(crate) fn without_source<E>(
+    error: DecodeSectionPrefixError<E>,
+) -> Result<DecodeSectionPrefixError<!>, E> {
     fn octet<E>(error: ReadArrayError<E>) -> Result<ReadArrayError<!>, E> {
         match error {
             ReadArrayError::Incomplete { source } => Ok(ReadArrayError::Incomplete { source }),

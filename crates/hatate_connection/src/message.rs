@@ -2,14 +2,18 @@
 //! frames to the sending end, reading a field section out of a HEADERS frame,
 //! and what a head written to the peer may hold.
 use bytes::BytesMut;
-use core::{future::poll_fn, pin::pin, task::Poll};
+use core::{
+    future::poll_fn,
+    pin::pin,
+    task::{Context, Poll},
+};
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::{Receiver, ReceiverAccess};
 use nitori_codec::DecodeOn;
 use nitori_io::{Read, ReadExt as _};
 
 use crate::{
-    ConnectionDriver, DecoderOriginsOf, LayerOf, SharedConnection,
+    ConnectionComposition, ConnectionDriver, DecoderOriginsOf, LayerOf, SharedConnection,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, StreamWriteError},
     head::{DecodeHeadError, Decoded},
     origins::{EntryOf, Reads},
@@ -264,11 +268,50 @@ impl<S: SharedConnection> Drop for MessageSendEnd<S> {
 /// writer does when it is dropped, or when a method that consumes it is done
 /// with it, whatever the method did to the stream; and so does an end that a
 /// reader or a writer gave up. It holds the connection only when a part
-/// tracks.
+/// tracks. That the side closed is told once: when it is dropped, or before,
+/// by an end that is done with the stream and still held.
 pub struct CloseSideOnDrop<S: SharedConnection> {
     shared: Option<S>,
     stream: StreamId,
     side: StreamSide,
+    told: Told,
+}
+
+/// What the connection was told of a side of a request stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Told {
+    Nothing,
+    /// The side closed.
+    Closed,
+    /// It closed, and the application no longer holds the end.
+    Released,
+}
+
+/// What the connection is still to be told as the application lets go of one
+/// end of a request stream.
+#[must_use = "the connection is told by `tell`"]
+pub(crate) struct LeftToTell {
+    stream: StreamId,
+    side: StreamSide,
+    /// The peer's QPACK encoder is told that the stream is read no more.
+    cancels: bool,
+    closes: bool,
+    releases: bool,
+}
+
+impl LeftToTell {
+    pub(crate) fn tell<T: ConnectionComposition>(self, driver: &mut ConnectionDriver<T>) {
+        let Self { stream, side, .. } = self;
+        if self.cancels {
+            driver.cancel_stream(stream);
+        }
+        if self.closes {
+            driver.request_side_closed(stream, side);
+        }
+        if self.releases {
+            driver.request_released(stream, side);
+        }
+    }
 }
 
 impl<S: SharedConnection> CloseSideOnDrop<S> {
@@ -278,11 +321,12 @@ impl<S: SharedConnection> CloseSideOnDrop<S> {
             shared: ConnectionDriver::<S::Composition>::TRACKS.then(|| shared.clone()),
             stream,
             side,
+            told: Told::Nothing,
         }
     }
 
     /// Moves this out: what stays tells nothing.
-    fn take(&mut self) -> Self {
+    pub(crate) fn take(&mut self) -> Self {
         Self {
             shared: self.shared.take(),
             ..*self
@@ -290,20 +334,42 @@ impl<S: SharedConnection> CloseSideOnDrop<S> {
     }
 
     /// The side closed, though the end is still held.
-    pub(crate) fn close(&self) {
-        if let Some(shared) = &self.shared {
+    pub(crate) fn close(&mut self) {
+        if let Some(shared) = &self.shared
+            && self.told == Told::Nothing
+        {
+            self.told = Told::Closed;
             shared.operate(|driver| driver.request_side_closed(self.stream, self.side));
+        }
+    }
+
+    /// Whether dropping this tells the connection anything.
+    pub(crate) fn tells(&self) -> bool {
+        self.shared.is_some() && self.told != Told::Released
+    }
+
+    /// The application lets go of the end: what is to be told, for a caller
+    /// that borrows the connection. Dropping this tells nothing more.
+    pub(crate) fn let_go(&mut self) -> LeftToTell {
+        let releases = self.tells();
+        let told = core::mem::replace(&mut self.told, Told::Released);
+        LeftToTell {
+            stream: self.stream,
+            side: self.side,
+            cancels: false,
+            closes: releases && told == Told::Nothing,
+            releases,
         }
     }
 }
 
 impl<S: SharedConnection> Drop for CloseSideOnDrop<S> {
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.take() {
-            shared.operate(|driver| {
-                driver.request_side_closed(self.stream, self.side);
-                driver.request_released(self.stream, self.side);
-            });
+        let left = self.let_go();
+        if let Some(shared) = &self.shared
+            && left.releases
+        {
+            shared.operate(|driver| left.tell(driver));
         }
     }
 }
@@ -373,21 +439,33 @@ pub(crate) async fn decode_section<S: SharedConnection, T>(
     ) -> Result<Decoded<T>, DecodeHeadError>,
     mut complete: impl FnMut(&mut ConnectionDriver<S::Composition>, &T),
 ) -> Result<Result<T, DecodeFailure>, ConnectionEnd> {
-    poll_fn(|cx| {
-        shared.operate(|driver| {
-            let advertised = driver.connect_advertised();
-            let decoded = driver.poll_decode_section(cx, stream, |table, origins| {
-                decode(table, origins, advertised)
-            });
-            // Release the decoder's component loan before borrowing other
-            // parts, but keep the same shared connection until publication.
-            if let core::task::Poll::Ready(Ok(Ok(section))) = &decoded {
-                complete(driver, section);
-            }
-            decoded
-        })
+    poll_fn(|cx| poll_decode_section(shared, cx, stream, &mut decode, &mut complete)).await
+}
+
+/// One poll of [`decode_section`], in one borrow of the connection.
+pub(crate) fn poll_decode_section<S: SharedConnection, T>(
+    shared: &S,
+    cx: &Context<'_>,
+    stream: StreamId,
+    decode: impl FnOnce(
+        &DecoderTable<EntryOf<S::Choices>>,
+        &mut DecoderOriginsOf<S::Choices>,
+        bool,
+    ) -> Result<Decoded<T>, DecodeHeadError>,
+    complete: impl FnOnce(&mut ConnectionDriver<S::Composition>, &T),
+) -> Poll<Result<Result<T, DecodeFailure>, ConnectionEnd>> {
+    shared.operate(|driver| {
+        let advertised = driver.connect_advertised();
+        let decoded = driver.poll_decode_section(cx, stream, |table, origins| {
+            decode(table, origins, advertised)
+        });
+        // Release the decoder's component loan before borrowing other
+        // parts, but keep the same shared connection until publication.
+        if let Poll::Ready(Ok(Ok(section))) = &decoded {
+            complete(driver, section);
+        }
+        decoded
     })
-    .await
 }
 
 /// Tells the peer's QPACK encoder that this endpoint stopped reading a
@@ -479,11 +557,19 @@ impl<S: SharedConnection> CancelOnDrop<S> {
 
     /// The application takes the stream from the reader: tells the encoder,
     /// and gives what tells of the receiving side from then on. The side stays
-    /// open. Dropping this tells nothing more.
-    pub(crate) fn hand_over(&mut self) -> CloseSideOnDrop<S> {
+    /// open. If `before_head`, the stream has a request whose head this
+    /// connection does not read, which the protocol parts are told
+    /// ([`TrackRequestStreams::request_head_given_up`](crate::protocol::TrackRequestStreams::request_head_given_up)).
+    /// Dropping this tells nothing more.
+    pub(crate) fn hand_over(&mut self, before_head: bool) -> CloseSideOnDrop<S> {
         if core::mem::replace(&mut self.armed, false) {
             let stream = self.stream;
-            self.shared.operate(|driver| driver.cancel_stream(stream));
+            self.shared.operate(|driver| {
+                driver.cancel_stream(stream);
+                if before_head {
+                    driver.request_head_given_up(stream);
+                }
+            });
         }
         self.holds = false;
         CloseSideOnDrop::new(&self.shared, self.stream, StreamSide::Receive)
@@ -503,22 +589,31 @@ impl<S: SharedConnection> CancelOnDrop<S> {
             });
         }
     }
+
+    /// Whether dropping this tells the connection anything.
+    pub(crate) const fn tells(&self) -> bool {
+        self.armed || (self.holds && ConnectionDriver::<S::Composition>::TRACKS)
+    }
+
+    /// The application lets go of the reader: what is to be told, for a
+    /// caller that borrows the connection. Dropping this tells nothing more.
+    pub(crate) const fn let_go(&mut self) -> LeftToTell {
+        let cancels = core::mem::replace(&mut self.armed, false);
+        LeftToTell {
+            stream: self.stream,
+            side: StreamSide::Receive,
+            cancels,
+            closes: cancels,
+            releases: core::mem::replace(&mut self.holds, false),
+        }
+    }
 }
 
 impl<S: SharedConnection> Drop for CancelOnDrop<S> {
     fn drop(&mut self) {
-        let cancel = core::mem::replace(&mut self.armed, false);
-        if cancel || (self.holds && ConnectionDriver::<S::Composition>::TRACKS) {
-            let stream = self.stream;
-            self.shared.operate(|driver| {
-                if cancel {
-                    driver.cancel_stream(stream);
-                    driver.request_side_closed(stream, StreamSide::Receive);
-                }
-                if self.holds {
-                    driver.request_released(stream, StreamSide::Receive);
-                }
-            });
+        if self.tells() {
+            let left = self.let_go();
+            self.shared.operate(|driver| left.tell(driver));
         }
     }
 }

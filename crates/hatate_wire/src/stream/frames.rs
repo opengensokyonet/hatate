@@ -316,9 +316,8 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
         )
     }
 
-    /// The type of the current frame, without borrowing the stream. For
-    /// extensions; not stable.
-    #[doc(hidden)]
+    /// The type of the frame the stream is at, which borrows none of its
+    /// payload.
     pub fn frame_type(&self) -> FrameType<L::FrameType> {
         self.state.frame_type()
     }

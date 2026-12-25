@@ -1,6 +1,7 @@
 //! The writer of a request stream on in-memory streams of a real connection:
 //! the peer is played by the test.
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, vec, vec::Vec};
+use core::cell::Cell;
 
 use bytes::{Bytes, BytesMut};
 use hatate_wire::{Role, error_code::ErrorCode};
@@ -169,14 +170,54 @@ impl<V, L, E> Told<V, L, E> {
         Self {
             value,
             gate: nitori_call::DirectAccess(()),
-            outcome: Outcome(outcome),
+            outcome: Outcome {
+                told: core::task::Poll::Ready(outcome),
+                after: None,
+            },
+        }
+    }
+
+    /// A payload that tells its length once `after` is set, and wakes
+    /// nothing then.
+    pub(crate) const fn after(value: V, after: Rc<Cell<bool>>, outcome: Result<L, E>) -> Self {
+        Self {
+            value,
+            gate: nitori_call::DirectAccess(()),
+            outcome: Outcome {
+                told: core::task::Poll::Ready(outcome),
+                after: Some(after),
+            },
+        }
+    }
+
+    /// A payload that never tells its length.
+    pub(crate) const fn silent(value: V) -> Self {
+        Self {
+            value,
+            gate: nitori_call::DirectAccess(()),
+            outcome: Outcome {
+                told: core::task::Poll::Pending,
+                after: None,
+            },
         }
     }
 }
 
 /// The family of the access of [`Told`], which is its own state.
-pub(crate) struct Outcome<L, E>(Result<L, E>);
+pub(crate) struct Outcome<L, E> {
+    told: core::task::Poll<Result<L, E>>,
+    after: Option<Rc<Cell<bool>>>,
+}
 nitori_call::family_receiver!(impl [L, E] for Outcome<L, E>);
+
+impl<L: Clone, E: Clone> Outcome<L, E> {
+    fn poll(&self) -> core::task::Poll<Result<L, E>> {
+        match &self.after {
+            Some(after) if !after.get() => core::task::Poll::Pending,
+            _ => self.told.clone(),
+        }
+    }
+}
 
 impl<L: Clone, E: Clone> nitori_io::AtEnd for Outcome<L, E> {
     type RemainderError = E;
@@ -187,7 +228,7 @@ impl<L: Clone, E: Clone> nitori_io::AtEnd for Outcome<L, E> {
     where
         Self: 'v,
     {
-        core::task::Poll::Ready(host.get_pin_mut().0.clone().map(|_| false))
+        host.get_pin_mut().poll().map_ok(|_| false)
     }
 }
 
@@ -200,7 +241,7 @@ impl<L: Clone, E: Clone> nitori_io::ExactLen for Outcome<L, E> {
     where
         Self: 'v,
     {
-        core::task::Poll::Ready(host.get_pin_mut().0.clone())
+        host.get_pin_mut().poll()
     }
 }
 

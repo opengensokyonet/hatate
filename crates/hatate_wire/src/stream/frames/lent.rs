@@ -1,10 +1,10 @@
 //! Reading the frames of a [`FrameStream`] that a larger value lends to an
 //! operation each time the operation is polled ([`LendFrameStream`]).
-use super::{FrameStream, NextFrameError, read_head};
+use super::{FrameStream, FrameStreamState, NextFrameError, ReadFirstFrameError, read_head};
 use crate::{
     Role,
     frame::{FrameType, payload::PayloadSource, set::FrameSetOn},
-    poisonable::{PoisonableError, PoisonableSource},
+    poisonable::{Poisonable, PoisonableError, PoisonableSource},
     stream::kind::StreamKind,
 };
 use bytes::BufMut;
@@ -47,6 +47,20 @@ pub trait LendFrameStream: ReceiverFamily {
     ) -> Option<&'a mut LentFrames<Self>>
     where
         Self: 'v;
+
+    /// The stream the view lends before its first frame was read, for
+    /// [`read_first_frame_lent`], or `None` when the value is past that or
+    /// has given the stream up. A value whose stream always has its first
+    /// frame relies on the default, which lends none.
+    fn unread_stream<'a, 'v>(
+        view: Pin<&'a mut Self::ReceiverView<'v>>,
+    ) -> Option<&'a mut Poisonable<Self::Io>>
+    where
+        Self: 'v,
+    {
+        let _ = view;
+        None
+    }
 }
 
 /// The frame stream that the views of `F` lend.
@@ -57,11 +71,78 @@ type LentFrames<F> = FrameStream<
     <F as LendFrameStream>::Metadata,
 >;
 
+/// The state of the frame stream that the views of `F` lend, without its IO.
+type LentState<F> = FrameStreamState<
+    <F as LendFrameStream>::Parts,
+    <F as LendFrameStream>::Kind,
+    <F as LendFrameStream>::Metadata,
+>;
+
 /// The family of the receiver that a lent frame stream reads.
 type IoFamily<F> = <<F as LendFrameStream>::Io as Receiver>::Family;
 
 /// The failure of the receiver that a lent frame stream reads.
 type IoError<F> = <IoFamily<F> as Read>::Error;
+
+/// Reads the head of the first frame on the stream that the views of `io` lend
+/// ([`LendFrameStream::unread_stream`]): what [`FrameStream::read`] does on a
+/// stream it borrows for the whole read.
+///
+/// It is `Some(Ok(Some(state)))` when there is a frame, of any type. The state
+/// belongs with the stream that was read, and both make the frame stream
+/// ([`FrameStream::from_parts`]). It is `Some(Ok(None))` when the stream ended
+/// before its first byte. It is `None` when a view lent no such stream: the
+/// read stops there, and what it read of the head is lost with the stream.
+///
+/// The poison state is the one of the stream that is lent, so it outlives the
+/// read: dropped before the first byte, the read leaves the stream as it was;
+/// dropped after it, it leaves the stream refusing every read
+/// ([`ReadFirstFrameError::Refused`]).
+///
+/// # Errors
+///
+/// [`ReadFirstFrameError`], as [`FrameStream::read`] fails.
+pub async fn read_first_frame_lent<A, F, M>(
+    io: &mut A,
+    role: Role,
+) -> Option<Result<Option<LentState<F>>, ReadFirstFrameError<IoError<F>>>>
+where
+    A: ReceiverAccess<Family = F>,
+    F: LendFrameStream<Metadata = M>,
+    IoFamily<F>: Read<Metadata = M>,
+    M: Combine + Unpin,
+{
+    if !lends_unread(io).await {
+        return None;
+    }
+    let head = read_head::<F::Parts, F::Kind, _, IoError<F>, M>(
+        &mut LentHeads {
+            io: &mut *io,
+            heads: &mut Heads {
+                fallback: PoisonState::new(),
+                of_unread: true,
+            },
+        },
+        role,
+    )
+    .await;
+    // With no stream lent, the head was read from the fallback, which says
+    // nothing of the stream.
+    lends_unread(io)
+        .await
+        .then(|| head.map(|head| head.map(|head| FrameStreamState::at(role, head))))
+}
+
+/// Whether the next view of `io` lends a stream whose first frame was not
+/// read.
+async fn lends_unread<A: ReceiverAccess<Family: LendFrameStream>>(io: &mut A) -> bool {
+    poll_fn(|cx| {
+        io.poll_access(cx, |access, _| {
+            Poll::Ready(<A::Family as LendFrameStream>::unread_stream(access.into_pin()).is_some())
+        })
+    })
+    .await
+}
 
 /// Reads the head of the next frame of a type this endpoint knows on the
 /// frame stream that the views of `io` lend: what
@@ -98,7 +179,10 @@ where
     // The poison state of the heads while no frame stream is lent, so that
     // a head begun on the frame stream that was given up ends on a state
     // that lasts.
-    let mut fallback = PoisonState::new();
+    let mut heads = Heads {
+        fallback: PoisonState::new(),
+        of_unread: false,
+    };
     loop {
         let role = match poll_fn(|cx| {
             io.poll_access(cx, |access, cx| match F::frame_stream(access.into_pin()) {
@@ -116,7 +200,7 @@ where
             read_head::<F::Parts, F::Kind, _, IoError<F>, M>(
                 &mut LentHeads {
                     io: &mut *io,
-                    fallback: &mut fallback,
+                    heads: &mut heads,
                 },
                 role,
             )
@@ -193,12 +277,38 @@ where
     }
 }
 
-/// The access that reads the heads of a lent frame stream: the poisonable
-/// IO of the frame stream, reached through each view of `io`, or the end of
-/// the stream on `fallback` while no frame stream is lent.
+/// The access that reads the heads of a lent stream: its poisonable IO,
+/// reached through each view of `io`, or the end of the stream on the
+/// fallback of `heads` while none is lent.
 struct LentHeads<'a, A> {
     io: &'a mut A,
-    fallback: &'a mut PoisonState,
+    heads: &'a mut Heads,
+}
+
+/// Which heads are read of what a view lends.
+struct Heads {
+    /// The poison state while no stream is lent.
+    fallback: PoisonState,
+    /// The first head, of a stream that was not read, or the next one of a
+    /// frame stream.
+    of_unread: bool,
+}
+
+impl Heads {
+    /// Runs `run` on the poisonable IO that the heads are read from, if
+    /// `view` lends it, and on the fallback.
+    fn with_io<'v, F: LendFrameStream + 'v, R>(
+        &mut self,
+        view: Pin<&mut F::ReceiverView<'v>>,
+        run: impl FnOnce(Option<&mut Poisonable<F::Io>>, &mut PoisonState) -> R,
+    ) -> R {
+        if self.of_unread {
+            run(F::unread_stream(view), &mut self.fallback)
+        } else {
+            let io = F::frame_stream(view).map(|frames| &mut frames.io);
+            run(io, &mut self.fallback)
+        }
+    }
 }
 
 impl<A: ReceiverAccess<Family: LendFrameStream>> ProvideAccess for LentHeads<'_, A> {
@@ -208,18 +318,18 @@ impl<A: ReceiverAccess<Family: LendFrameStream>> ProvideAccess for LentHeads<'_,
     fn access_plan<'b>(
         &'b mut self,
     ) -> impl AccessPlan<'b, Family = Self::AccessFamily, Lentness = Self::Lentness> {
-        project_access::<_, LentHeadsProjection>(self.io, self.fallback)
+        project_access::<_, LentHeadsProjection>(self.io, self.heads)
     }
 }
 
 /// The receiver family of [`LentHeads`].
 struct LentHeadsSource<F>(PhantomData<fn(F) -> F>);
 
-/// The view of [`LentHeadsSource`]: a loan of the view that lends the frame
-/// stream, and the poison state for when it lends none.
+/// The view of [`LentHeadsSource`]: a loan of the view that lends the stream,
+/// and which heads are read of it.
 struct LentHeadsView<'v, F: ReceiverFamily + 'v> {
     loan: ViewLoan<'v, F>,
-    fallback: &'v mut PoisonState,
+    heads: &'v mut Heads,
 }
 
 impl<F: ReceiverFamily> ReceiverFamily for LentHeadsSource<F> {
@@ -232,23 +342,20 @@ impl<F: ReceiverFamily> ReceiverFamily for LentHeadsSource<F> {
 struct LentHeadsProjection;
 
 impl<F: LendFrameStream> ViewProjection<Lent<F>> for LentHeadsProjection {
-    type State = PoisonState;
+    type State = Heads;
     type Family = LentHeadsSource<F>;
 
-    fn project<'v>(view: ViewLoan<'v, F>, fallback: &'v mut PoisonState) -> LentHeadsView<'v, F>
+    fn project<'v>(view: ViewLoan<'v, F>, heads: &'v mut Heads) -> LentHeadsView<'v, F>
     where
         Lent<F>: 'v,
         Self::Family: 'v,
     {
-        LentHeadsView {
-            loan: view,
-            fallback,
-        }
+        LentHeadsView { loan: view, heads }
     }
 }
 
-/// The heads are read from the poisonable IO of the frame stream; with no
-/// frame stream lent, the stream is at its end.
+/// The heads are read from the poisonable IO of the stream; with none lent,
+/// the stream is at its end.
 impl<F: LendFrameStream> Read for LentHeadsSource<F>
 where
     IoFamily<F>: Read,
@@ -264,21 +371,22 @@ where
     where
         Self: 'v,
     {
-        view.get_mut()
-            .loan
-            .with(|access| match F::frame_stream(access.into_pin()) {
-                Some(frames) => <PoisonableSource<IoFamily<F>> as Read>::poll_read(
-                    pin!(Pin::new(&mut frames.io).view()),
+        let LentHeadsView { loan, heads } = view.get_mut();
+        loan.with(|access| {
+            heads.with_io::<F, _>(access.into_pin(), |io, _| match io {
+                Some(io) => <PoisonableSource<IoFamily<F>> as Read>::poll_read(
+                    pin!(Pin::new(io).view()),
                     cx,
                     destination,
                 ),
                 None => Poll::Ready(Ok(None)),
             })
+        })
     }
 }
 
-/// The poison state is that of the frame stream, or the fallback while no
-/// frame stream is lent.
+/// The poison state is that of the stream, or the fallback while none is
+/// lent.
 impl<F: LendFrameStream> Poison for LentHeadsSource<F> {
     fn visit_poison_state<'v, R>(
         view: Pin<&mut Self::ReceiverView<'v>>,
@@ -287,13 +395,15 @@ impl<F: LendFrameStream> Poison for LentHeadsSource<F> {
     where
         Self: 'v,
     {
-        let LentHeadsView { loan, fallback } = view.get_mut();
-        loan.with(|access| match F::frame_stream(access.into_pin()) {
-            Some(frames) => <PoisonableSource<IoFamily<F>> as Poison>::visit_poison_state(
-                pin!(Pin::new(&mut frames.io).view()),
-                visit,
-            ),
-            None => visit(fallback),
+        let LentHeadsView { loan, heads } = view.get_mut();
+        loan.with(|access| {
+            heads.with_io::<F, _>(access.into_pin(), |io, fallback| match io {
+                Some(io) => <PoisonableSource<IoFamily<F>> as Poison>::visit_poison_state(
+                    pin!(Pin::new(io).view()),
+                    visit,
+                ),
+                None => visit(fallback),
+            })
         })
     }
 }

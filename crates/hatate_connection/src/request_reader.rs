@@ -30,16 +30,16 @@
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 //! [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
 mod advance;
-mod content;
+pub(crate) mod content;
 mod data_input;
 mod data_stream;
 mod error;
-mod fault;
+pub(crate) mod fault;
 mod frame;
-mod input;
+pub(crate) mod input;
 mod received;
 mod released;
-mod section;
+pub(crate) mod section;
 mod stages;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -485,7 +485,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
             return None;
         }
         let io = reader.input.take_io()?;
-        let side = reader.cancellation.hand_over();
+        let side = reader.cancellation.hand_over(false);
         Some(hand_receive::<S>(io.into_stream(), side))
     }
 }
@@ -515,7 +515,7 @@ impl<S: SharedConnection> MessageReader<S> {
         }
         match core::mem::replace(&mut self.input, Input::Gone) {
             Input::Unread(io) if io.check().is_ok() => {
-                let side = self.cancellation.hand_over();
+                let side = self.cancellation.hand_over(false);
                 let stream = hand_receive::<S>(io.into_inner().into_stream(), side);
                 Some(ReleasedReceiveStream::Unread(stream))
             }
@@ -527,7 +527,7 @@ impl<S: SharedConnection> MessageReader<S> {
                     self.cancellation.cancel_now();
                     return None;
                 }
-                let side = self.cancellation.hand_over();
+                let side = self.cancellation.hand_over(false);
                 Some(ReleasedReceiveStream::Frames(FrameStream::from_parts(
                     FrameStreamParts {
                         io: io.map_io(|io| hand_receive::<S>(io.into_stream(), side)),

@@ -172,7 +172,19 @@ impl Rig {
     ) -> (Reader<R>, MemorySendStream) {
         let Opened { peer_send, receive } = opened;
         let id = receive.stream_id();
-        let on_drop = stop_on_drop(R::ROLE);
+        let frames = self.first_frame(R::ROLE, receive);
+        let reader = Reader::new(self.shared.clone(), id, role, frames, slot);
+        (reader, peer_send)
+    }
+
+    /// The frames of the stream `receive` for an endpoint in `role`, at the
+    /// first one.
+    pub(crate) fn first_frame(
+        &mut self,
+        role: Role,
+        receive: MemoryReceiveStream,
+    ) -> RequestFrames<LayerChoices<MemoryLayer>> {
+        let on_drop = stop_on_drop(role);
         let mut io = Poisonable::new(StoppedOnDrop::new(
             CodelessReceiveStream::new(receive),
             on_drop,
@@ -180,7 +192,7 @@ impl Rig {
         let mut start = Box::pin(RequestFrames::<LayerChoices<MemoryLayer>>::read::<
             OnReceiver,
             _,
-        >(&mut io, R::ROLE));
+        >(&mut io, role));
         let state = loop {
             self.settle();
             if let Poll::Ready(read) = poll(&mut start) {
@@ -188,10 +200,7 @@ impl Rig {
             }
         };
         drop(start);
-        let frames =
-            RequestFrames::<LayerChoices<MemoryLayer>>::from_parts(FrameStreamParts { io, state });
-        let reader = Reader::new(self.shared.clone(), id, role, frames, slot);
-        (reader, peer_send)
+        RequestFrames::<LayerChoices<MemoryLayer>>::from_parts(FrameStreamParts { io, state })
     }
 
     /// A reader of `role` on a stream with `bytes` written to it.

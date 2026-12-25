@@ -68,7 +68,7 @@ impl<T: ConnectionComposition> Input<T> {
 }
 
 /// What the next frame of a stream is, of the types this endpoint knows.
-pub(super) enum Head {
+pub(crate) enum Head {
     /// A DATA frame of that length.
     Data { length: u64 },
     /// A HEADERS frame.
@@ -104,7 +104,7 @@ pub(super) async fn next_head<S: SharedConnection>(
 
 /// The head of the frame the stream is at, if it is of a type this endpoint
 /// knows.
-pub(super) fn known_head<P, M, F: RequestType + Copy>(
+pub(crate) fn known_head<P, M, F: RequestType + Copy>(
     frame: &Frame<FrameType<F>, P, M>,
 ) -> Option<Head> {
     let (frame_type, length) = match frame.frame_type() {
