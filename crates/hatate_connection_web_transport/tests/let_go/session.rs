@@ -530,8 +530,16 @@ fn the_driver_of_an_ended_session_does_not_use_a_poisoned_connection() {
 fn after_an_unwind_the_connection_keeps_its_wakers_for_a_session_again() {
     for while_kept in [false, true] {
         let Case {
-            server, session, ..
+            client,
+            server,
+            peer,
+            session,
         } = &mut Case::new();
+        if while_kept {
+            // The driver uses the connection to end the session.
+            peer.writer.finish().unwrap();
+            settle(client, server);
+        }
         let streams = session.session.clone();
         let mut accepting = pin!(streams.accept_unidirectional());
         wait(ACCEPTING, accepting.as_mut());

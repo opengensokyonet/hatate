@@ -14,9 +14,13 @@ use hatate_connection::{
         Closing, Connection, ConnectionStart, Incoming, NotRequest, StreamReady, Wakes,
     },
     error::ConnectionError,
-    protocol::{FindPartKept, PartKeeps, StreamSide, TrackRequestStreams},
+    protocol::{
+        ContentField, FindPartKept, PartKeeps, RequestAbortHandle, StreamSide, TrackRequestStreams,
+        stream_ends::PartStreamEnds,
+    },
     quic::{StreamId, WtLayer},
 };
+use iku_semantics::status::StatusCode;
 use nitori_driver::{
     call::RootOf,
     component::{ArgsOf, Build, Component, Part, PartList},
@@ -118,16 +122,18 @@ where
     const TRACKS: bool = true;
     type Later = GivenUp<LayerOf<T::Choices>, StreamShareOf<T::Choices>>;
 
-    fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId) {
+    fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId, _: RequestAbortHandle) {
         driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.streams.delivered(stream));
     }
 
     fn final_response(
         driver: &mut ConnectionDriver<T>,
-        response: hatate_connection::protocol::FinalResponse<'_>,
-    ) -> Option<hatate_connection::protocol::RequestAbort> {
-        driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.unclaimed_response(response.stream));
-        None
+        stream: StreamId,
+        _: StreamSide,
+        _: StatusCode,
+        _: Option<ContentField>,
+    ) {
+        driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.unclaimed_response(stream));
     }
 
     fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
@@ -147,6 +153,9 @@ where
         driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.streams.live.give_up_to(later));
     }
 }
+
+/// WebTransport puts nothing in the ends of a request stream.
+impl<T: ConnectionComposition> PartStreamEnds<T> for crate::Part {}
 
 impl<T: LendsWebTransportSessions> PartKeeps<T> for crate::Part {
     type Kept = WebTransportSessionsRemains;

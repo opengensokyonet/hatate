@@ -6,7 +6,7 @@
     reason = "its call is public for the hidden driver declarations only, and the fields of a call have no documentation"
 )]
 
-use core::{marker::PhantomData, task::Waker};
+use core::marker::PhantomData;
 
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
@@ -14,7 +14,10 @@ use hatate_connection::{
         Closing, Connection, ConnectionStart, Incoming, NotRequest, Quic, Wakes,
     },
     error::ConnectionError,
-    protocol::{FindPartKept, PartKeeps, RequestAbort, StreamSide, TrackRequestStreams},
+    protocol::{
+        FindPartKept, PartKeeps, RequestAbort, RequestAbortHandle, StreamSide, TrackRequestStreams,
+        stream_ends::PartStreamEnds,
+    },
     quic::{DatagramLayer, StreamId},
 };
 use nitori_call::{LentAccess, call};
@@ -210,7 +213,7 @@ where
             .unwrap_or(false)
     }
 
-    fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId) {
+    fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId, _: RequestAbortHandle) {
         with_datagrams(driver, |datagrams| datagrams.delivered(stream));
     }
 
@@ -224,22 +227,6 @@ where
 
     fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
         with_datagrams(driver, |datagrams| datagrams.side_closed(stream, side));
-    }
-
-    fn waits(
-        driver: &mut ConnectionDriver<T>,
-        stream: StreamId,
-        side: StreamSide,
-        waker: &Waker,
-    ) -> bool {
-        with_datagrams(driver, |datagrams| datagrams.end_waits(stream, side, waker))
-            .unwrap_or(false)
-    }
-
-    fn waits_no_more(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
-        with_datagrams(driver, |datagrams| {
-            datagrams.end_waits_no_more(stream, side)
-        });
     }
 
     fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
@@ -262,6 +249,9 @@ where
         }
     }
 }
+
+/// HTTP Datagrams put nothing in the ends of a request stream.
+impl<T: ConnectionComposition> PartStreamEnds<T> for crate::Part {}
 
 impl<T: LendsStreamDatagrams> PartKeeps<T> for crate::Part {
     type Kept = StreamDatagramsRemains<LayerOf<T::Choices>>;

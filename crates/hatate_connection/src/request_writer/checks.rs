@@ -23,7 +23,7 @@ use crate::{
     WrongPseudoHeadersError,
     head::{check_content_length, check_request_headers},
     protocol::WireRequest,
-    request_record::MethodClass,
+    request_record::{ExtendedConnectFacts, ExtendedConnectMarks, MethodClass, RequestFacts},
 };
 
 /// Where the writer is in the frames of the message it writes.
@@ -71,7 +71,7 @@ pub(super) fn headers<N: AsBuf, V: AsBuf, W, L, E>(
         Stage::Head => match (message, &headers.pseudo) {
             (Head::Request, PseudoHeaders::Request(pseudo)) => request(pseudo, headers),
             (Head::Response(_), PseudoHeaders::Response(status)) => {
-                response(*status, headers, slot.get())
+                response(*status, headers, slot.method())
             }
             (Head::Request, _) => Err(misplaced(headers, HeadersKind::Request)),
             (Head::Response(_), _) => Err(misplaced(headers, HeadersKind::Response)),
@@ -124,29 +124,35 @@ fn response<N: AsBuf, V: AsBuf, W, L, E>(
     })
 }
 
-/// The class of the method of the request that `pseudo` are the pseudo-header
-/// fields of.
-pub(crate) fn method_class<L: Field>(
+/// What the request head of the pseudo-header fields `pseudo` and the fields
+/// `fields` says that the rest of the request depends on.
+pub(crate) fn request_facts<L: Field>(
     pseudo: &WireRequest,
     fields: &FieldSection<L>,
-) -> MethodClass {
+) -> RequestFacts {
     let pseudo = match pseudo {
         WireRequest::Http(pseudo) => pseudo,
         WireRequest::ExtendedConnect {
-            scheme, authority, ..
+            protocol,
+            scheme,
+            authority,
+            ..
         } => {
-            return MethodClass::ExtendedConnect {
-                https: scheme.value == iku_uri::Scheme::HTTPS,
-                authority: authority.is_some(),
-                content: crate::request_record::ContentField::in_section(fields),
-            };
+            return RequestFacts::ExtendedConnect(ExtendedConnectFacts {
+                protocol: protocol.value.clone(),
+                marks: ExtendedConnectMarks {
+                    https: scheme.value == iku_uri::Scheme::HTTPS,
+                    authority: authority.is_some(),
+                    content: crate::request_record::ContentField::in_section(fields),
+                },
+            });
         }
     };
-    match pseudo {
+    RequestFacts::Plain(match pseudo {
         RequestPseudoHeaders::Standard { method, .. } => MethodClass::of(&method.value),
         RequestPseudoHeaders::Connect { .. } => MethodClass::Connect,
         RequestPseudoHeaders::Asterisk { .. } => MethodClass::Other,
-    }
+    })
 }
 
 fn misplaced<F, W, L, E>(

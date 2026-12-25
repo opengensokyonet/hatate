@@ -20,7 +20,9 @@ nitori_driver.workspace = true
 [dev-dependencies]
 hatate_connection = { workspace = true, features = ["test-support"] }
 hatate_qpack.workspace = true
+hatate_wire_datagram.workspace = true
 iku_uri.workspace = true
 nitori_call.workspace = true
 nitori_codec.workspace = true
 nitori_io.workspace = true
+sakuya_var_int.workspace = true

@@ -168,8 +168,6 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
                     Delivery::Immediate
                 };
                 tracked.semantics = Semantics::Declared { delivery };
-                // Nothing aborts a request with semantics.
-                tracked.ends.let_both_go(&mut self.wakes);
                 self.unclaimed
                     .transfer(stream, &mut tracked.queue, self.bounds.stream_queue);
                 if delivery == Delivery::Immediate && !tracked.queue.is_empty() {

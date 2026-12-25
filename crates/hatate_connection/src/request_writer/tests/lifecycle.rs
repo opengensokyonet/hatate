@@ -689,5 +689,5 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
         matches!(err, WriteRequestStreamError::ConnectionEnded { .. }),
         "{err:?}"
     );
-    assert_eq!(slot.get(), None);
+    assert_eq!(slot.method(), None);
 }

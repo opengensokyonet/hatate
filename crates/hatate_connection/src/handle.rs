@@ -191,20 +191,23 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         if self.shared.operate(|driver| driver.role()) != Role::Server {
             return Err(AcceptRequestError::NotServer);
         }
-        let AcceptedRequest { id, frames, send } =
-            poll_fn(|cx| self.shared.operate(|driver| driver.poll_request(cx)))
-                .await
-                .map_err(|end| ConnectionEndedError { end })?;
-        let slot = RequestRecord::new();
+        let AcceptedRequest {
+            id,
+            frames,
+            send,
+            request,
+        } = poll_fn(|cx| self.shared.operate(|driver| driver.poll_request(cx)))
+            .await
+            .map_err(|end| ConnectionEndedError { end })?;
         Ok(BidirectionalStream {
             receive: RequestStreamReader::new(
                 self.shared.clone(),
                 id,
                 Server,
                 frames,
-                slot.clone(),
+                request.clone(),
             ),
-            send: RequestStreamWriter::new(self.shared.clone(), send, Server, slot),
+            send: RequestStreamWriter::new(self.shared.clone(), send, Server, request),
         })
     }
 
@@ -289,10 +292,11 @@ impl<S: SharedConnection> ConnectionHandle<S> {
                 return Err((error, receive, send));
             }
             let (receive, send, ends) = KeptRequestEnds::share(receive, send);
-            driver.request_delivered(id, ends);
-            Ok((receive, send))
+            let request = RequestRecord::new();
+            driver.request_delivered(id, ends, &request);
+            Ok((receive, send, request))
         });
-        let (receive, send) = match taken {
+        let (receive, send, request) = match taken {
             Ok(taken) => taken,
             Err((error, mut receive, mut send)) => {
                 receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
@@ -300,16 +304,15 @@ impl<S: SharedConnection> ConnectionHandle<S> {
                 return Err(to_error(error));
             }
         };
-        let slot = RequestRecord::new();
         Ok(BidirectionalStream {
             receive: RequestStreamReader::unread(
                 self.shared.clone(),
                 id,
                 Client,
                 receive,
-                slot.clone(),
+                request.clone(),
             ),
-            send: RequestStreamWriter::new(self.shared.clone(), send, Client, slot),
+            send: RequestStreamWriter::new(self.shared.clone(), send, Client, request),
         })
     }
 

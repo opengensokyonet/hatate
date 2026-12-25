@@ -94,6 +94,13 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]
     DatagramWithoutSemantics,
+    /// A protocol part aborted the stream because the peer did not keep to
+    /// the flow control of a WebTransport session. The connection then resets
+    /// the sending direction with
+    /// [`WT_FLOW_CONTROL_ERROR`](hatate_wire_web_transport::WT_FLOW_CONTROL_ERROR)
+    /// at once if it is open, whoever holds it.
+    #[snafu(display("the stream was aborted for a WebTransport flow control error"))]
+    WtFlowControl,
     /// The server sent a GOAWAY frame whose identifier is not above this
     /// stream, before the head of the request was written: the server would
     /// turn the request away, which may be sent again on another connection
@@ -236,6 +243,7 @@ impl<W, L, E> Interrupted for WriteRequestStreamError<W, L, E> {
             crate::protocol::RequestAbort::DatagramWithoutSemantics => {
                 Self::DatagramWithoutSemantics
             }
+            crate::protocol::RequestAbort::WtFlowControl => Self::WtFlowControl,
         }
     }
 }
@@ -282,6 +290,11 @@ pub enum FinishRequestStreamError<W> {
     /// not finished.
     #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]
     DatagramWithoutSemantics,
+    /// The stream was aborted for a WebTransport flow control error, as for
+    /// [`WriteRequestStreamError::WtFlowControl`]: the message is not
+    /// finished.
+    #[snafu(display("the stream was aborted for a WebTransport flow control error"))]
+    WtFlowControl,
 }
 
 impl<W> Interrupted for FinishRequestStreamError<W> {
@@ -294,6 +307,7 @@ impl<W> Interrupted for FinishRequestStreamError<W> {
             crate::protocol::RequestAbort::DatagramWithoutSemantics => {
                 Self::DatagramWithoutSemantics
             }
+            crate::protocol::RequestAbort::WtFlowControl => Self::WtFlowControl,
         }
     }
 }

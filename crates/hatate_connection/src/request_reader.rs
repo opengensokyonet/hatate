@@ -254,10 +254,8 @@ struct MessageReader<S: SharedConnection> {
     cancellation: CancelOnDrop<S>,
 }
 
-/// A reader dropped with an abort for an HTTP datagram to carry out stops the
-/// peer with H3_DATAGRAM_ERROR ([RFC 9297 §2]).
-///
-/// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+/// A reader dropped with an abort of a protocol part to carry out stops the
+/// peer with the code of its reason.
 impl<S: SharedConnection> Drop for MessageReader<S> {
     fn drop(&mut self) {
         let _ = self.aborted();

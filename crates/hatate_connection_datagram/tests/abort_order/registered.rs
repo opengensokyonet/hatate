@@ -1,5 +1,6 @@
-//! When the connection has the waker of a read or a write: from before the
-//! operation looks for an abort a last time, until it does not wait any more.
+//! When the connection has the waker of a write that waits for its payload:
+//! from before the write looks for an abort a last time, until it does not wait
+//! any more. The other operations wait on the stream alone.
 use std::cell::Cell;
 
 use super::*;
@@ -38,6 +39,14 @@ impl SharedConnection for Interrupted {
 }
 
 impl Interrupted {
+    fn on(case: &Case) -> Self {
+        Self {
+            shared: case.shared.clone(),
+            peer: Rc::new(case.peer.clone()),
+            left: Rc::default(),
+        }
+    }
+
     /// What one poll of `operation` gives when the datagram comes before its
     /// borrow number `borrow`; `None` when it waits after fewer borrows.
     fn poll<F: Future>(&self, borrow: usize, operation: F) -> Option<F::Output> {
@@ -61,91 +70,62 @@ fn at_each_borrow(role: Role, run: impl Fn(&mut Case, Interrupted, usize) -> boo
     let mut borrow = 0;
     loop {
         let mut case = Case::new(role);
-        let shared = Interrupted {
-            shared: case.shared.clone(),
-            peer: Rc::new(case.peer.clone()),
-            left: Rc::default(),
-        };
+        let shared = Interrupted::on(&case);
         if !run(&mut case, shared, borrow) {
             break;
         }
         borrow += 1;
     }
-    assert_ne!(borrow, 0, "the operation leaves its waker");
+    assert_ne!(borrow, 0, "the operation borrows the connection");
 }
 
+/// What a read waits for is the stream, which an abort fails: the connection
+/// is not told of it.
 #[test]
-fn an_abort_just_before_a_read_leaves_its_waker_is_found() {
-    for (bytes, heads) in [(&[][..], 0), (&OK[..4], 0), (OK, 1)] {
-        at_each_borrow(Role::Client, |case, shared, borrow| {
-            let (mut stream, peer) = requesting_on(case, shared.clone(), bytes);
-            for _ in 0..heads {
-                read_head(case, &mut stream);
-            }
-            let read = shared.poll(borrow, stream.receive.next_frame::<RequestStreamFrame<_>>());
-            read.is_some_and(|read| {
-                assert!(matches!(
-                    read,
-                    Err(ReadRequestStreamError::DatagramWithoutSemantics)
-                ));
-                assert_both_aborted(&peer);
-                true
-            })
-        });
+fn a_read_that_waits_does_not_borrow_the_connection() {
+    for (bytes, heads) in [(&[][..], 0), (&OK[..1], 0), (OK, 1)] {
+        let mut case = Case::new(Role::Client);
+        let shared = Interrupted::on(&case);
+        let (mut stream, _peer) = requesting_on(&mut case, shared.clone(), bytes);
+        for _ in 0..heads {
+            read_head(&mut case, &mut stream);
+        }
+        let read = shared.poll(0, stream.receive.next_frame::<RequestStreamFrame<_>>());
+        assert!(read.is_none());
+    }
+
+    // In the payload of a frame, and at the head of the next one.
+    for bytes in [
+        &[1, 3, 0, 0, 0xd9, 0, 1, b'a'][..],
+        &[1, 3, 0, 0, 0xd9, 0, 2, b'a'],
+    ] {
+        let mut case = Case::new(Role::Client);
+        let shared = Interrupted::on(&case);
+        let (mut stream, _peer) = requesting_on(&mut case, shared.clone(), bytes);
+        read_head(&mut case, &mut stream);
+        let mut reader = pin!(stream.receive.into_data_stream_reader());
+        let mut data = pin!(reader.as_mut().data_stream());
+        let Poll::Ready(Ok(Some(_))) = poll(data.as_mut().read_chunk(MOST)) else {
+            panic!("expected an octet");
+        };
+        assert!(shared.poll(0, data.as_mut().read_chunk(MOST)).is_none());
     }
 }
 
 #[test]
-fn an_abort_just_before_a_payload_read_leaves_its_waker_is_found() {
+fn an_abort_amid_a_read_of_a_field_section_is_found() {
     at_each_borrow(Role::Client, |case, shared, borrow| {
-        let bytes = &[1, 3, 0, 0, 0xd9, 0, 5];
-        let (mut stream, peer) = requesting_on(case, shared.clone(), bytes);
-        read_head(case, &mut stream);
-        let frame = complete(
-            &mut case.driver,
-            stream.receive.next_frame::<RequestStreamFrame<_>>(),
-        );
-        let Ok(Some(RequestStreamFrame::Data(Data(mut payload)))) = frame else {
-            panic!("expected DATA");
-        };
-        let read = shared.poll(borrow, payload.read_chunk_unpin(MOST));
+        let (mut stream, peer) = requesting_on(case, shared.clone(), &OK[..4]);
+        let read = shared.poll(borrow, stream.receive.next_frame::<RequestStreamFrame<_>>());
         read.is_some_and(|read| {
             assert!(matches!(
                 read,
-                Err(PayloadError::Host {
-                    source: ReadRequestStreamError::DatagramWithoutSemantics
-                })
+                Err(ReadRequestStreamError::DatagramWithoutSemantics)
             ));
             assert_both_aborted(&peer);
             true
         })
     });
-}
-
-#[test]
-fn an_abort_just_before_a_data_stream_read_leaves_its_waker_is_found() {
-    // At the head of the next frame, and in the payload.
-    for more in [&[][..], &[0, 5]] {
-        at_each_borrow(Role::Client, |case, shared, borrow| {
-            let bytes = [&[1, 3, 0, 0, 0xd9, 0, 1, b'a'][..], more].concat();
-            let (mut stream, peer) = requesting_on(case, shared.clone(), &bytes);
-            read_head(case, &mut stream);
-            let mut reader = pin!(stream.receive.into_data_stream_reader());
-            let mut data = pin!(reader.as_mut().data_stream());
-            let Poll::Ready(Ok(Some(_))) = poll(data.as_mut().read_chunk(MOST)) else {
-                panic!("expected an octet");
-            };
-            let read = shared.poll(borrow, data.as_mut().read_chunk(MOST));
-            read.is_some_and(|read| {
-                assert!(matches!(
-                    read,
-                    Err(ReadRequestStreamError::DatagramWithoutSemantics)
-                ));
-                assert_both_aborted(&peer);
-                true
-            })
-        });
-    }
 }
 
 /// Which write of a response waits.
@@ -211,39 +191,25 @@ fn is_aborted<W, R, E>(written: Result<(), WriteRequestStreamError<W, R, E>>) ->
     )
 }
 
-/// The frame was read before the abort: it is given, and the next read
-/// reports the abort.
+/// The abort comes as the connection is told of the final response, which it
+/// takes the place of.
 #[test]
-fn an_abort_as_a_head_is_decoded_leaves_the_head() {
-    let mut given = 0;
-    for borrow in 0.. {
-        let mut case = Case::new(Role::Client);
-        let shared = Interrupted {
-            shared: case.shared.clone(),
-            peer: Rc::new(case.peer.clone()),
-            left: Rc::default(),
-        };
-        let (mut stream, peer) = requesting_on(&mut case, shared.clone(), OK);
+fn an_abort_as_a_response_is_decoded_is_reported_at_once() {
+    at_each_borrow(Role::Client, |case, shared, borrow| {
+        let (mut stream, peer) = requesting_on(case, shared.clone(), OK);
         shared.left.set(Some(borrow));
         let read = poll(stream.receive.next_frame::<RequestStreamFrame<_>>());
         if shared.left.take().is_some() {
             assert!(matches!(read, Poll::Ready(Ok(Some(_)))));
-            break;
+            return false;
         }
         assert_both_aborted(&peer);
-        let error = match read {
-            Poll::Ready(Ok(Some(_))) => {
-                given += 1;
-                poll(stream.receive.next_frame::<RequestStreamFrame<_>>()).map(Result::err)
-            }
-            other => other.map(Result::err),
-        };
         assert!(matches!(
-            error,
-            Poll::Ready(Some(ReadRequestStreamError::DatagramWithoutSemantics))
+            read,
+            Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
         ));
-    }
-    assert_ne!(given, 0, "decoding the head borrows the connection");
+        true
+    });
 }
 
 #[test]
@@ -251,11 +217,7 @@ fn an_abort_amid_a_finish_is_found() {
     let mut found = 0;
     loop {
         let mut case = Case::new(Role::Server);
-        let shared = Interrupted {
-            shared: case.shared.clone(),
-            peer: Rc::new(case.peer.clone()),
-            left: Rc::default(),
-        };
+        let shared = Interrupted::on(&case);
         let (mut stream, peer) = responding_on(&mut case, shared.clone(), 64);
         complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
         shared.left.set(Some(found));
@@ -392,32 +354,6 @@ fn the_waker_of_a_write_that_is_over_is_dropped() {
 }
 
 #[test]
-fn the_wakers_are_dropped_once_the_request_has_semantics() {
-    for declaration in [DatagramDeclaration::Use, DatagramDeclaration::Defer] {
-        let mut case = Case::new(Role::Server);
-        let shared = case.shared.clone();
-        let (mut stream, peer) = accept(&mut case, shared);
-        peer.receive.limit_new_response(0);
-        let receiver = stream.receive.datagram_receiver().unwrap();
-        let (reading, writing) = (Arc::new(Wakes::default()), Arc::new(Wakes::default()));
-        let mut read = pin!(stream.receive.next_frame::<RequestStreamFrame<_>>());
-        let mut write = pin!(stream.send.write_headers(ok()));
-        let polled = read
-            .as_mut()
-            .poll(&mut Context::from_waker(&Waker::from(reading.clone())));
-        assert!(polled.is_pending());
-        let polled = write
-            .as_mut()
-            .poll(&mut Context::from_waker(&Waker::from(writing.clone())));
-        assert!(polled.is_pending());
-        let holders = || (Arc::strong_count(&reading), Arc::strong_count(&writing));
-        let (reader, writer) = holders();
-        receiver.declare(declaration).unwrap();
-        assert_eq!(holders(), (reader - 1, writer - 1));
-    }
-}
-
-#[test]
 fn a_declaration_of_no_semantics_wakes_both_ends_after_a_datagram() {
     let mut case = Case::new(Role::Server);
     let shared = case.shared.clone();
@@ -439,9 +375,9 @@ fn a_declaration_of_no_semantics_wakes_both_ends_after_a_datagram() {
     receiver
         .declare(DatagramDeclaration::WithoutSemantics)
         .unwrap();
-    // By the connection, and by the stream that it aborted.
+    // By the stream that the connection aborted.
     for wakes in [&reading, &writing] {
-        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     }
     assert!(matches!(
         poll(read),
@@ -450,4 +386,26 @@ fn a_declaration_of_no_semantics_wakes_both_ends_after_a_datagram() {
     assert!(poll(write).map(is_aborted) == Poll::Ready(true));
     assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+}
+
+/// The connection keeps one waker for a write, however often it is polled,
+/// and drops it with the sending end when the write was never dropped.
+#[test]
+fn the_connection_keeps_one_waker_until_the_sending_side_closes() {
+    let (mut case, mut stream, peer) = responding(64);
+    complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    let mut write = Box::pin(stream.send.write_data(silent(None)));
+    let alone = Arc::strong_count(&wakes);
+    for _ in 0..2 {
+        let polled = write.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        assert_eq!(Arc::strong_count(&wakes), alone + 1);
+    }
+    std::mem::forget(write);
+    drop(stream.send);
+    assert_eq!(Arc::strong_count(&wakes), alone);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    assert!(peer.receive.reset_code().is_some());
 }

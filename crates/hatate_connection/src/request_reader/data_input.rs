@@ -91,35 +91,27 @@ impl<S: SharedConnection> DataInput<'_, S> {
     /// frame are left, so an end of the stream cuts the frame short, which
     /// fails the connection now ([RFC 9114 §7.1]): the application may keep
     /// the payload, and read no more. The payload reports it as truncated.
-    /// An abort wakes a read that waits, which fails with it.
+    /// An abort fails the stream, which wakes a read that waits.
     ///
     /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
     fn read<T>(
         &mut self,
-        cx: &Context<'_>,
         polled: Poll<StreamResult<S, T>>,
     ) -> Poll<Result<Option<T>, ReaderError<S>>> {
-        match polled {
+        match &polled {
             Poll::Ready(Ok(None)) => {
                 *self.stage = Stage::Failed;
                 self.stream.done_borrowed();
-                self.cancellation.payload_read();
                 self.cancellation
                     .fail_connection(Breach::Truncated.connection_error());
             }
-            Poll::Ready(Ok(_)) => self.cancellation.payload_read(),
             Poll::Ready(Err(_)) => {
-                self.cancellation.payload_read();
                 // An abort that came since the read looked for one fails it.
                 if let Some(reason) = self.cancellation.pending_abort(self.request) {
                     return Poll::Ready(Err(self.abort(reason)));
                 }
             }
-            Poll::Pending => {
-                if let Some(reason) = self.cancellation.payload_waits(self.request, cx) {
-                    return Poll::Ready(Err(self.abort(reason)));
-                }
-            }
+            Poll::Ready(Ok(Some(_))) | Poll::Pending => {}
         }
         polled.map_err(Into::into)
     }
@@ -145,7 +137,7 @@ impl<S: SharedConnection> Read for DataSource<S> {
         let room = destination.remaining_mut() > 0;
         let polled = <Source<S> as Read>::poll_read(pin!(this.source()?), cx, destination);
         if room || matches!(polled, Poll::Ready(Err(_))) {
-            this.read(cx, polled)
+            this.read(polled)
         } else {
             polled.map_err(Into::into)
         }
@@ -165,7 +157,7 @@ impl<S: SharedConnection> ReadChunk for DataSource<S> {
     {
         let this = view.get_mut();
         let polled = <Source<S> as ReadChunk>::poll_read_chunk(pin!(this.source()?), cx, maximum);
-        this.read(cx, polled)
+        this.read(polled)
     }
 }
 
@@ -183,6 +175,6 @@ impl<S: SharedConnection> Skip for DataSource<S> {
     {
         let this = view.get_mut();
         let polled = <Source<S> as Skip>::poll_skip(pin!(this.source()?), cx, maximum);
-        this.read(cx, polled)
+        this.read(polled)
     }
 }

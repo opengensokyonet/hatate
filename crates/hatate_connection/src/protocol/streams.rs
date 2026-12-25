@@ -10,7 +10,10 @@
 //! The HTTP message reader currently interprets just the HTTP request
 //! frames. An extension can register a frame restricted to a different
 //! stream kind without supplying a new HTTP message operation.
-use super::{ConnectionComposition, PartStart, kept::sealed::PartPosition};
+use super::{
+    ConnectionComposition, PartStart,
+    positions::{ByNumber, Position},
+};
 use crate::{
     error::StreamReadError,
     quic::{Metadata, QuicLayer, ReceiveError},
@@ -376,7 +379,7 @@ pub trait Select<Y: QuicLayer, P: StreamExtension<Y>>: Layout<Y> {
 
 impl<Y: QuicLayer, P: StreamExtension<Y>, L> Select<Y, P> for L
 where
-    L: Layout<Y> + PartPosition<P>,
+    L: Layout<Y> + Position<ByNumber<P>>,
     L::Item: Alternative<P::Item, L::Index>,
 {
     fn select(item: Self::Item) -> Result<P::Item, Self::Item> {

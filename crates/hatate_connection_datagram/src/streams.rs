@@ -130,37 +130,6 @@ struct TrackedStream<D> {
     queue: Queue<D>,
     /// The tasks of the application waiting for a datagram of the stream.
     waiting: Vec<Waker>,
-    /// The tasks whose reads and writes of the stream wait, while its sides
-    /// are open: an abort wakes them.
-    ends: Ends,
-}
-
-/// The last task that waited with each end of a request stream.
-#[derive(Default)]
-struct Ends {
-    reader: Option<Waker>,
-    writer: Option<Waker>,
-}
-
-impl Ends {
-    const fn end_mut(&mut self, side: StreamSide) -> &mut Option<Waker> {
-        match side {
-            StreamSide::Receive => &mut self.reader,
-            StreamSide::Send => &mut self.writer,
-        }
-    }
-
-    /// The task that waits with `side` is not woken by an abort any more.
-    fn let_go(&mut self, side: StreamSide, wakes: &mut Wakes) {
-        if let Some(waker) = self.end_mut(side).take() {
-            wakes.discard(waker);
-        }
-    }
-
-    fn let_both_go(&mut self, wakes: &mut Wakes) {
-        self.let_go(StreamSide::Receive, wakes);
-        self.let_go(StreamSide::Send, wakes);
-    }
 }
 
 /// What became of one side of a request stream.
@@ -301,7 +270,6 @@ impl<D> TrackedStream<D> {
             send: Side::Open,
             queue: Queue::new(),
             waiting: Vec::new(),
-            ends: Ends::default(),
         }
     }
 
@@ -314,7 +282,6 @@ impl<D> TrackedStream<D> {
 
     fn close(&mut self, side: StreamSide, wakes: &mut Wakes) {
         *self.side_mut(side) = Side::Closed;
-        self.ends.let_go(side, wakes);
         if side == StreamSide::Receive {
             // An application negotiation can still be resolved by a
             // datagram handle after the HTTP reader goes away. Closing
@@ -349,9 +316,6 @@ impl<D> TrackedStream<D> {
                 signal.abort(side, RequestAbort::DatagramWithoutSemantics);
                 aborts.push((stream, side));
                 wakes.note_later();
-                if let Some(waker) = self.ends.end_mut(side).take() {
-                    wakes.wake(waker);
-                }
             }
         }
         self.wake_receivers(wakes);
@@ -536,7 +500,6 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         let first = !tracked.semantics.has_semantics();
         tracked.semantics.declare()?;
         if first {
-            tracked.ends.let_both_go(&mut self.wakes);
             self.unclaimed
                 .transfer(stream, &mut tracked.queue, self.bounds.stream_queue);
             if !tracked.queue.is_empty() {
@@ -580,32 +543,6 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             tracked.waiting.push(waker.clone());
         }
         Poll::Pending
-    }
-
-    /// A read or a write of the application waits on the `side` of the
-    /// request stream `stream`: `waker` is woken when the side is aborted.
-    /// Returns whether it is kept, which it is not when nothing can abort the
-    /// side any more.
-    pub(crate) fn end_waits(&mut self, stream: StreamId, side: StreamSide, waker: &Waker) -> bool {
-        let Some(tracked) = self.streams.get_mut(&stream) else {
-            return false;
-        };
-        // A request with datagram semantics is not aborted.
-        if *tracked.side_mut(side) != Side::Open || tracked.semantics.has_semantics() {
-            return false;
-        }
-        match tracked.ends.end_mut(side) {
-            Some(kept) => self.wakes.replace(kept, waker),
-            kept => *kept = Some(waker.clone()),
-        }
-        true
-    }
-
-    /// The read or write that waited on the `side` of `stream` is over.
-    pub(crate) fn end_waits_no_more(&mut self, stream: StreamId, side: StreamSide) {
-        if let Some(tracked) = self.streams.get_mut(&stream) {
-            tracked.ends.let_go(side, &mut self.wakes);
-        }
     }
 
     /// Whether the sending side of the request stream `stream` is open: the
@@ -691,9 +628,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             }
         }
         if record.attached.released() {
-            let mut record = entry.remove();
-            record.ends.let_both_go(&mut self.wakes);
-            for waker in record.waiting {
+            for waker in entry.remove().waiting {
                 self.wakes.discard(waker);
             }
         }

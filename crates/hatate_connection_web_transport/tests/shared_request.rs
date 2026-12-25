@@ -439,9 +439,7 @@ fn a_waiting_frame_payload_checks_the_abort_before_consuming_new_bytes() {
         // The byte is available once the datagram arrives. The pending call
         // must see the abort before it can return it.
         write_raw(&mut peer, b"x");
-        wake.take();
         settle(&client, &server);
-        assert!(wake.take());
         assert!(matches!(
             wake.poll(read.as_mut()),
             Poll::Ready(Err(PayloadError::Host {

@@ -467,3 +467,45 @@ fn the_connection_drops_the_waker_of_a_write_that_is_over() {
         }
     }
 }
+
+#[test]
+fn the_connection_keeps_the_waker_of_each_stream_apart() {
+    for waits in WAITS {
+        let (played, _reader, mut writer) = requesting();
+        let handle = played.driver.handle();
+        let Poll::Ready(Ok(BidirectionalStream { mut send, .. })) =
+            poll_once(&mut pin!(handle.open_request()))
+        else {
+            panic!("the stream opens at once");
+        };
+        let head = request_headers(Method::POST, "/", &[]);
+        let written = poll_once(&mut pin!(send.write_headers(&head)));
+        assert!(matches!(written, Poll::Ready(Ok(()))));
+
+        let mut dropped = Box::pin(writer.write_data(Held::new(waits)));
+        let mut stays = pin!(send.write_data(Held::new(waits)));
+        let (gone, kept) = (wait(dropped.as_mut()), wait(stays.as_mut()));
+        drop(dropped);
+        assert_eq!(Arc::strong_count(&gone), 1, "{waits:?}");
+        assert_eq!(Arc::strong_count(&kept), 2, "{waits:?}");
+        drop(played);
+        assert_eq!((woken(&gone), woken(&kept)), (0, 1), "{waits:?}");
+    }
+}
+
+/// No protocol part of this connection tracks the request stream, whose end
+/// then drops nothing.
+#[test]
+fn the_waker_of_a_forgotten_write_stays_until_the_connection_ends() {
+    for waits in WAITS {
+        let (played, reader, mut writer) = requesting();
+        let mut write = Box::pin(writer.write_data(Held::new(waits)));
+        let counter = wait(write.as_mut());
+        std::mem::forget(write);
+        drop((reader, writer));
+        assert_eq!(Arc::strong_count(&counter), 2, "{waits:?}");
+        drop(played);
+        assert_eq!(woken(&counter), 1, "{waits:?}");
+        assert_eq!(Arc::strong_count(&counter), 1, "{waits:?}");
+    }
+}

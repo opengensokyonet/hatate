@@ -9,12 +9,11 @@
 #[doc(hidden)]
 pub mod request_ends;
 #[doc(hidden)]
+pub mod stream_ends;
+#[doc(hidden)]
 pub mod streams;
-use crate::{
-    ConnectionChoices, ConnectionDriver, Http, quic::StreamId, shared::Operate as _, wakes::Wakes,
-};
+use crate::{ConnectionChoices, Http};
 use alloc::vec::Vec;
-use core::task::Waker;
 use hatate_wire::{
     Role,
     error_code::{ErrorCodePart, ErrorCodeSet},
@@ -23,7 +22,6 @@ use hatate_wire::{
         set::{SettingList as WireSettings, Settings, SettingsOf, SettingsPart},
     },
 };
-use iku_semantics::status::StatusCode;
 use nitori_driver::nitori_hetero::list::{FullList, List, NonEmpty, for_list_shapes};
 use nitori_io::Value;
 
@@ -52,6 +50,7 @@ pub trait ConnectionComposition: Sized + 'static {
             >,
         > + TrackRequestStreams<Self>
         + PartListKeeps<Self>
+        + stream_ends::PartListStreamEnds<Self>
         + 'static;
     /// The composition of the driver: the driver parts of HTTP/3 and those
     /// the protocol parts bring, which [`composition!`](crate::composition!)
@@ -375,254 +374,14 @@ pub enum StreamSide {
 #[doc(hidden)]
 pub use crate::request_record::{ContentField, RequestAbortHandle};
 
-/// A server took the final response for encoding, or a client decoded it.
-#[doc(hidden)]
-#[derive(Clone, Copy)]
-pub struct FinalResponse<'a> {
-    /// The request whose response has reached this point.
-    pub stream: StreamId,
-    /// The side handling this response.
-    pub side: StreamSide,
-    /// The final status code.
-    pub status: StatusCode,
-    pub(crate) request: &'a crate::request_record::RequestRecord,
-}
+mod track;
+pub(crate) use track::request_end_is_exclusive;
+pub use track::{RequestAbort, SettledRequestHead, TrackRequestStreams};
 
-impl FinalResponse<'_> {
-    /// Used only by a part whose later input can still abort the request.
-    pub fn abort_handle(self) -> RequestAbortHandle {
-        self.request.abort_handle()
-    }
-}
-
-/// Why an extension stopped a request stream.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestAbort {
-    /// A datagram arrived for a request without datagram semantics.
-    DatagramWithoutSemantics,
-}
-
-impl RequestAbort {
-    pub(crate) const fn code(self) -> hatate_wire::error_code::ErrorCode {
-        match self {
-            Self::DatagramWithoutSemantics => hatate_wire_datagram::H3_DATAGRAM_ERROR,
-        }
-    }
-}
-
-/// What a protocol part is told of the request streams of the application:
-/// for a part that keeps something of each stream, such as the HTTP
-/// datagrams that come for it. Every part implements it; a part that keeps
-/// nothing implements it empty, which is the default of every method. The
-/// list of the parts of a composition tells each part in turn. Not stable.
-///
-/// The connection tells the parts from its handles and from the readers
-/// and writers of the streams, while they borrow it
-/// ([`SharedConnection::with`](crate::SharedConnection::with)): a method
-/// reaches what its part keeps through
-/// [`ConnectionDriver::lend`](crate::ConnectionDriver::lend), and does not
-/// borrow the shared connection again.
-#[doc(hidden)]
-pub trait TrackRequestStreams<T: ConnectionComposition> {
-    /// Whether the part tracks requests, including any rights it shares.
-    /// When no part tracks requests, the connection skips notifications
-    /// and exclusivity queries without borrowing the driver.
-    const TRACKS: bool = false;
-
-    /// What the part leaves to do when nothing borrows the connection,
-    /// besides wakers: dropping it does that. Such as resetting a stream, for
-    /// the QUIC layer may wake the tasks that wait on the stream there and
-    /// then.
-    type Later: Default = ();
-
-    /// Whether this part leaves the complete end of `stream` as the only
-    /// holder of the right to operate `side`. A part that can give out
-    /// independent handles sets [`TRACKS`](Self::TRACKS) and accounts for
-    /// them here, including after connection end. This query must not
-    /// acquire a handle or change the request's state.
-    fn is_exclusive(
-        _driver: &mut ConnectionDriver<T>,
-        _stream: StreamId,
-        _side: StreamSide,
-    ) -> bool {
-        true
-    }
-
-    /// The application took over the request stream `stream`: a server
-    /// accepted it, or a client opened it.
-    fn delivered(_driver: &mut ConnectionDriver<T>, _stream: StreamId) {}
-
-    /// The reader now lends DATA segments and can no longer issue new
-    /// handles for an extension. Previously issued handles remain valid.
-    /// The HTTP receiving direction may still be open.
-    fn reader_converted(_driver: &mut ConnectionDriver<T>, _stream: StreamId) {}
-
-    /// The `side` of the request stream `stream` closed, as far as the
-    /// application is concerned: its reader read it to its end, stopped it,
-    /// gave it up or was dropped, or the peer reset it; its writer finished
-    /// it, reset it, gave it up or was dropped.
-    fn side_closed(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
-
-    /// The application no longer holds the reader or the writer of the
-    /// request stream `stream`, as `side` names it: it was dropped, or a
-    /// method that consumes it is done with it, whatever the method did to
-    /// the stream. Told after the side closed
-    /// ([`side_closed`](Self::side_closed)); a side may close well before,
-    /// while the application still holds its reader or writer.
-    fn released(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
-
-    /// An operation of the reader or the writer of the request stream
-    /// `stream`, as `side` names it, waits, and its task is woken with
-    /// `waker`. A part that aborts that side later
-    /// ([`RequestAbortHandle::abort`]) wakes the last one it was given, so
-    /// that the operation does not wait on for the peer. Returns whether the
-    /// part keeps the waker: it is then told once the operation is over
-    /// ([`waits_no_more`](Self::waits_no_more)).
-    fn waits(
-        _driver: &mut ConnectionDriver<T>,
-        _stream: StreamId,
-        _side: StreamSide,
-        _waker: &Waker,
-    ) -> bool {
-        false
-    }
-
-    /// The operation whose waker a part kept in [`waits`](Self::waits)
-    /// completed or was dropped: the part drops the waker.
-    fn waits_no_more(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
-
-    /// Each part sees the final response. Return the reason for an
-    /// immediate abort of the side handling it. A part that may later
-    /// stop an end keeps a [`RequestAbortHandle`] for that purpose.
-    fn final_response(
-        _driver: &mut ConnectionDriver<T>,
-        _response: FinalResponse<'_>,
-    ) -> Option<RequestAbort> {
-        None
-    }
-
-    /// The connection ended: the tasks of the application that wait on the
-    /// part are woken to find it.
-    fn connection_ended(_driver: &mut ConnectionDriver<T>) {}
-
-    /// The operation that borrowed the connection is over: the part moves the
-    /// wakers it is done with into `wakes`, to be woken and dropped when
-    /// nothing borrows the connection. A part never does either itself, as
-    /// both may run code of the application that borrows the connection. It
-    /// keeps them until then in the
-    /// [`Wakes`](crate::driver_declarations::Wakes) that
-    /// [`ConnectionStart::wakes`](crate::driver_declarations::ConnectionStart::wakes)
-    /// gives. Called only when [`TRACKS`](Self::TRACKS) is set.
-    fn collect_wakes(_driver: &mut ConnectionDriver<T>, _wakes: &mut Wakes) {}
-
-    /// The same for what the part left for [`Later`](Self::Later), which it
-    /// told with
-    /// [`Wakes::note_later`](crate::driver_declarations::Wakes::note_later).
-    /// `later` may already have some of an earlier operation.
-    fn collect_later(_driver: &mut ConnectionDriver<T>, _later: &mut Self::Later) {}
-}
-
-/// HTTP/3 itself keeps nothing of the request streams beyond the core.
-impl<T: ConnectionComposition> TrackRequestStreams<T> for Http {}
-
-// HTTP/3 checked the original QUIC ends before taking them over. Only
-// the parts can share additional rights while the application holds a
-// complete end.
-pub(crate) fn request_end_is_exclusive<S: crate::SharedConnection>(
-    shared: &S,
-    stream: StreamId,
-    side: StreamSide,
-) -> bool {
-    !ConnectionDriver::<S::Composition>::TRACKS
-        || shared.operate(|driver| {
-            <S::Composition as ConnectionComposition>::Protocol::is_exclusive(driver, stream, side)
-        })
-}
+pub(crate) mod positions;
 
 mod kept;
 pub use kept::{FindPartKept, PartKeeps, PartListKeeps};
-
-macro_rules! track_request_streams {
-    (empty $empty:path) => {
-        impl<T: ConnectionComposition> TrackRequestStreams<T> for $empty {}
-    };
-    (segment $krate:ident::list::$shape:ident; $r:ident $tail:ident;
-     ($head:ident $first:ident) $(($ty:ident $value:ident))*) => {
-        impl<
-            T: ConnectionComposition,
-            $head: TrackRequestStreams<T>,
-            $($ty: TrackRequestStreams<T>,)*
-            $r: FullList + TrackRequestStreams<T>,
-        > TrackRequestStreams<T> for $krate::list::$shape<$head, $($ty,)* $r>
-        {
-            const TRACKS: bool = $head::TRACKS $(|| $ty::TRACKS)* || $r::TRACKS;
-            type Later = ($head::Later, $($ty::Later,)* $r::Later);
-            fn is_exclusive(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
-                $head::is_exclusive(driver, stream, side)
-                    $(&& $ty::is_exclusive(driver, stream, side))*
-                    && $r::is_exclusive(driver, stream, side)
-            }
-            fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId) {
-                $head::delivered(driver, stream);
-                $($ty::delivered(driver, stream);)*
-                $r::delivered(driver, stream);
-            }
-            fn reader_converted(driver: &mut ConnectionDriver<T>, stream: StreamId) {
-                $head::reader_converted(driver, stream);
-                $($ty::reader_converted(driver, stream);)*
-                $r::reader_converted(driver, stream);
-            }
-            fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
-                $head::side_closed(driver, stream, side);
-                $($ty::side_closed(driver, stream, side);)*
-                $r::side_closed(driver, stream, side);
-            }
-            fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
-                $head::released(driver, stream, side);
-                $($ty::released(driver, stream, side);)*
-                $r::released(driver, stream, side);
-            }
-            fn waits(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide, waker: &Waker) -> bool {
-                // Every part gets the waker, whichever of them keep it.
-                $head::waits(driver, stream, side, waker)
-                    $(| $ty::waits(driver, stream, side, waker))*
-                    | $r::waits(driver, stream, side, waker)
-            }
-            fn waits_no_more(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
-                $head::waits_no_more(driver, stream, side);
-                $($ty::waits_no_more(driver, stream, side);)*
-                $r::waits_no_more(driver, stream, side);
-            }
-            fn final_response(
-                driver: &mut ConnectionDriver<T>,
-                response: FinalResponse<'_>,
-            ) -> Option<RequestAbort> {
-                // Tell every part. Only the first reason is reported.
-                $head::final_response(driver, response)
-                    $(.or($ty::final_response(driver, response)))*
-                    .or($r::final_response(driver, response))
-            }
-            fn connection_ended(driver: &mut ConnectionDriver<T>) {
-                $head::connection_ended(driver);
-                $($ty::connection_ended(driver);)*
-                $r::connection_ended(driver);
-            }
-            fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
-                $head::collect_wakes(driver, wakes);
-                $($ty::collect_wakes(driver, wakes);)*
-                $r::collect_wakes(driver, wakes);
-            }
-            fn collect_later(driver: &mut ConnectionDriver<T>, later: &mut Self::Later) {
-                let ($first, $($value,)* rest) = later;
-                $head::collect_later(driver, $first);
-                $($ty::collect_later(driver, $value);)*
-                $r::collect_later(driver, rest);
-            }
-        }
-    };
-}
-for_list_shapes!(track_request_streams);
 
 /// A completed selection of protocol parts: the request forms they add to
 /// HTTP/3, and how the settings of the two endpoints gate them.

@@ -18,7 +18,7 @@ use crate::{
     qpack_table::DecoderTable,
     quic::StreamId,
     request_reader::{ReceivedLineOf, StartOf},
-    request_record::{ContentField, MethodClass},
+    request_record::{ContentField, ExtendedConnectFacts, ExtendedConnectMarks, RequestFacts},
 };
 use iku_pseudo_headers::{PseudoHeaderCollector, PseudoHeaderKind, ReadPseudoHeaderError};
 use iku_semantics::{
@@ -55,7 +55,7 @@ use snafu::ResultExt;
 /// Only these facts about the message are needed after the builder returns.
 /// The stream reader must advance even when the local result is an error.
 pub(crate) enum Message {
-    Request(MethodClass),
+    Request(RequestFacts),
     Response {
         status: StatusCode,
         content: Option<ContentField>,
@@ -116,14 +116,14 @@ where
             HeadersKind::Request => {
                 let request = P::request(fields)?;
                 let info = P::inspect(&request);
-                if info.extended && !advertised {
+                if matches!(info.facts, RequestFacts::ExtendedConnect(_)) && !advertised {
                     return Err(MalformedMessageError::ProtocolNotEnabled);
                 }
                 if info.options_without_path {
                     return Err(MalformedMessageError::EmptyPath);
                 }
                 (
-                    Message::Request(info.class),
+                    Message::Request(info.facts),
                     PseudoHeaders::Request(request),
                     info.explicit,
                     info.need,
@@ -271,7 +271,10 @@ where
         }
         // Check the wire names even if the builder ignores this line or
         // already returned a local error. Keep only the field kind.
-        if let Message::Request(MethodClass::ExtendedConnect { content, .. })
+        if let Message::Request(RequestFacts::ExtendedConnect(ExtendedConnectFacts {
+            marks: ExtendedConnectMarks { content, .. },
+            ..
+        }))
         | Message::Response { content, .. } = &mut ordinary.message
         {
             if name == FieldName::CONTENT_LENGTH {

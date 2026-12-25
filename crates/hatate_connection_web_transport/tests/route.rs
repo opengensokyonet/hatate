@@ -425,6 +425,7 @@ mod silent {
         ConnectionChoices, ConnectionComposition,
         protocol::{
             Part, PartKeeps, PartStart, TrackRequestStreams,
+            stream_ends::PartStreamEnds,
             streams::{Class, Receive, StreamExtension},
         },
         quic::QuicLayer,
@@ -506,6 +507,7 @@ mod silent {
 
     impl<T: ConnectionComposition, F> TrackRequestStreams<T> for Marker<F> {}
     impl<T: ConnectionComposition, F> PartKeeps<T> for Marker<F> {}
+    impl<T: ConnectionComposition, F> PartStreamEnds<T> for Marker<F> {}
 
     impl<F> PartStart for Marker<F> {
         type Wire = Self;

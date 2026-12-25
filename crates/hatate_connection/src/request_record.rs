@@ -11,7 +11,7 @@
 //! [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
 use crate::{
     ConnectionDriver, SharedConnection,
-    protocol::{RequestAbort, StreamSide},
+    protocol::{RequestAbort, SettledRequestHead, StreamSide},
     shared::Operate as _,
 };
 use alloc::sync::Arc;
@@ -20,6 +20,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use iku_semantics::{
     field::{Field, FieldName, FieldSection},
     method::Method,
+    protocol::Protocol,
 };
 
 /// A content field an extension can exclude from a CONNECT message.
@@ -48,23 +49,9 @@ impl ContentField {
 /// What a response depends on of the method of its request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MethodClass {
-    /// CONNECT: a successful response starts a tunnel.
+    /// CONNECT, extended CONNECT included: a successful response starts a
+    /// tunnel.
     Connect,
-    /// CONNECT with the `:protocol` pseudo-header field, extended CONNECT
-    /// ([RFC 9220 §3]): a successful response starts a tunnel, as for
-    /// CONNECT.
-    ///
-    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
-    ExtendedConnect {
-        /// Whether `:scheme` is `https`, for an extension that takes no
-        /// other.
-        https: bool,
-        /// Whether the request has an `:authority`, for an extension that
-        /// takes no Host field instead of it.
-        authority: bool,
-        /// The content field of the request, if any.
-        content: Option<ContentField>,
-    },
     /// HEAD: the response has no content.
     Head,
     /// Any other method.
@@ -88,45 +75,105 @@ impl MethodClass {
     ///
     /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
     pub(crate) const fn starts_tunnel(self) -> bool {
-        matches!(self, Self::Connect | Self::ExtendedConnect { .. })
+        matches!(self, Self::Connect)
     }
 
+    /// The value of the method bits of a record, which are 0 while the
+    /// request head has not been seen.
     const fn code(self) -> u8 {
         match self {
-            Self::Connect => 1,
+            Self::Other => 1,
             Self::Head => 2,
-            Self::Other => 3,
-            Self::ExtendedConnect {
-                https,
-                authority,
-                content,
-            } => {
-                let content = match content {
-                    None => 1,
-                    Some(ContentField::Length) => 2,
-                    Some(ContentField::Type) => 3,
-                };
-                content << 4 | (authority as u8) << 1 | https as u8
-            }
+            Self::Connect => 3,
         }
     }
 
     const fn from_code(code: u8) -> Option<Self> {
-        let content = match code >> 4 {
-            0 => {
-                return match code {
-                    1 => Some(Self::Connect),
-                    2 => Some(Self::Head),
-                    3 => Some(Self::Other),
-                    _ => None,
-                };
+        match code {
+            1 => Some(Self::Other),
+            2 => Some(Self::Head),
+            3 => Some(Self::Connect),
+            _ => None,
+        }
+    }
+}
+
+/// What a request head says that the rest of the request depends on.
+pub(crate) enum RequestFacts {
+    /// Any request but extended CONNECT.
+    Plain(MethodClass),
+    /// CONNECT with the `:protocol` pseudo-header field, extended CONNECT
+    /// ([RFC 9220 §3]).
+    ///
+    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+    ExtendedConnect(ExtendedConnectFacts),
+}
+
+impl RequestFacts {
+    /// The class of the method of the request.
+    pub(crate) const fn method(&self) -> MethodClass {
+        match self {
+            Self::Plain(method) => *method,
+            Self::ExtendedConnect(_) => MethodClass::Connect,
+        }
+    }
+
+    /// What the protocol parts are told of the request.
+    pub(crate) const fn settled(&self) -> SettledRequestHead<'_> {
+        match self {
+            Self::Plain(MethodClass::Connect) => SettledRequestHead::Connect,
+            Self::Plain(MethodClass::Head | MethodClass::Other) => SettledRequestHead::Ordinary,
+            Self::ExtendedConnect(ExtendedConnectFacts { protocol, marks }) => {
+                SettledRequestHead::ExtendedConnect {
+                    protocol,
+                    https: marks.https,
+                    authority: marks.authority,
+                    content_field: marks.content,
+                }
             }
+        }
+    }
+}
+
+/// What the head of an extended CONNECT request says.
+pub(crate) struct ExtendedConnectFacts {
+    /// The value of `:protocol`.
+    pub(crate) protocol: Protocol,
+    /// The rest, which the record of the request keeps.
+    pub(crate) marks: ExtendedConnectMarks,
+}
+
+/// What the record of a request keeps of an extended CONNECT request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExtendedConnectMarks {
+    /// Whether `:scheme` is `https`, for an extension that takes no other.
+    pub(crate) https: bool,
+    /// Whether the request has an `:authority`, for an extension that takes
+    /// no Host field instead of it.
+    pub(crate) authority: bool,
+    /// The content field of the request, if any.
+    pub(crate) content: Option<ContentField>,
+}
+
+impl ExtendedConnectMarks {
+    /// Never 0, which stands for a request that is not extended CONNECT.
+    const fn code(self) -> u8 {
+        let content = match self.content {
+            None => 1,
+            Some(ContentField::Length) => 2,
+            Some(ContentField::Type) => 3,
+        };
+        content << 4 | (self.authority as u8) << 1 | self.https as u8
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        let content = match code >> 4 {
             1 => None,
             2 => Some(ContentField::Length),
             3 => Some(ContentField::Type),
             _ => return None,
         };
-        Some(Self::ExtendedConnect {
+        Some(Self {
             https: code & 1 != 0,
             authority: code & 2 != 0,
             content,
@@ -134,10 +181,51 @@ impl MethodClass {
     }
 }
 
+/// Bits 0 and 1 of [`Shared::state`]: the class of the method of the request
+/// ([`MethodClass::code`]).
+const METHOD: u8 = 0b11;
+/// The final response was decoded, or taken for encoding.
+const FINAL_RESPONSE: u8 = 1 << 2;
+/// The head of the request was written to its last octet.
+const HEAD_WRITTEN: u8 = 1 << 3;
+
+/// Where the reason to abort `side` is in [`Shared::state`]: two bits, 0
+/// while there is none ([`abort_code`]). Bits 4 and 5 for receiving, 6 and 7
+/// for sending.
+const fn abort_shift(side: StreamSide) -> u32 {
+    match side {
+        StreamSide::Receive => 4,
+        StreamSide::Send => 6,
+    }
+}
+
+const fn abort_mask(side: StreamSide) -> u8 {
+    0b11 << abort_shift(side)
+}
+
+const fn abort_code(reason: RequestAbort) -> u8 {
+    match reason {
+        RequestAbort::DatagramWithoutSemantics => 1,
+        RequestAbort::WtFlowControl => 2,
+    }
+}
+
+const fn abort_reason(code: u8) -> Option<RequestAbort> {
+    match code {
+        1 => Some(RequestAbort::DatagramWithoutSemantics),
+        2 => Some(RequestAbort::WtFlowControl),
+        _ => None,
+    }
+}
+
 #[derive(Default, Debug)]
 struct Shared {
-    method: AtomicU8,
-    pending: AtomicU8,
+    /// The method class, how far the request got, and the reasons to abort
+    /// either direction, each in bits of its own.
+    state: AtomicU8,
+    /// The marks of an extended CONNECT request
+    /// ([`ExtendedConnectMarks::code`]), or 0.
+    extended: AtomicU8,
 }
 
 /// Identity and state shared only within this request.
@@ -146,24 +234,32 @@ pub(crate) struct RequestRecord(Arc<Shared>);
 
 /// A protocol part can notify either end of this request that it was
 /// aborted, which the next operation of the reader or the writer reports. This
-/// grants no access to the stream: the part has the connection abort it
-/// ([`ConnectionDriver::abort_request_end`]). Nor does it wake an operation
-/// that waits: the part does, with the waker that
-/// [`TrackRequestStreams::waits`](crate::protocol::TrackRequestStreams::waits)
-/// gave it.
-/// Dropping a handle cannot withdraw an abort left by another part.
-#[derive(Debug)]
+/// grants no access to the stream and wakes nothing: the part then has the
+/// connection abort the stream ([`ConnectionDriver::abort_request_end`]),
+/// which wakes an operation that waits.
+/// Dropping a handle cannot withdraw an abort left through any of them.
+#[derive(Clone, Debug)]
 pub struct RequestAbortHandle(Arc<Shared>);
 
 impl RequestAbortHandle {
-    /// Leave a reason for the indicated end. Repeated notifications for
-    /// that direction before the end acts on them have the same effect.
+    /// Leave a reason for the indicated end. The first reason left for a
+    /// direction stays until the end of that direction acts on it: what is
+    /// left for it before then has no effect.
     pub fn abort(&self, side: StreamSide, reason: RequestAbort) {
-        match reason {
-            RequestAbort::DatagramWithoutSemantics => {
-                self.0.pending.fetch_or(mask(side), Ordering::Release);
-            }
-        }
+        let code = abort_code(reason) << abort_shift(side);
+        // An error says an earlier reason is still there, which wins.
+        _ = self
+            .0
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & abort_mask(side) == 0).then_some(state | code)
+            });
+    }
+
+    /// The record that the reader and the writer of the request share.
+    #[cfg(test)]
+    pub(crate) fn record(&self) -> RequestRecord {
+        RequestRecord(self.0.clone())
     }
 
     /// Independent request for a protocol component's tests.
@@ -179,21 +275,17 @@ impl RequestAbortHandle {
     }
 }
 
-const fn mask(side: StreamSide) -> u8 {
-    match side {
-        StreamSide::Receive => 1,
-        StreamSide::Send => 2,
-    }
-}
-
 impl Shared {
+    /// Takes the reason to abort `side` and clears its bits.
     fn take(&self, side: StreamSide) -> Option<RequestAbort> {
-        let bit = mask(side);
-        if self.pending.load(Ordering::Acquire) & bit == 0 {
-            return None;
-        }
-        (self.pending.fetch_and(!bit, Ordering::AcqRel) & bit != 0)
-            .then_some(RequestAbort::DatagramWithoutSemantics)
+        let mask = abort_mask(side);
+        let previous = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & mask != 0).then_some(state & !mask)
+            })
+            .ok()?;
+        abort_reason((previous & mask) >> abort_shift(side))
     }
 }
 
@@ -216,9 +308,17 @@ impl RequestRecord {
         shared.operate(|driver| driver.end_mut().is_none().then_some(reason))
     }
 
+    /// Takes the reason to abort `side`, for an operation that borrows the
+    /// connection. It does not look at whether the connection ended, which
+    /// [`pending_abort`](Self::pending_abort) does.
+    pub(crate) fn take_abort(&self, side: StreamSide) -> Option<RequestAbort> {
+        self.0.take(side)
+    }
+
     /// Whether an abort of `side` is left for its end to act on.
+    #[cfg(test)]
     pub(crate) fn abort_is_due(&self, side: StreamSide) -> bool {
-        self.0.pending.load(Ordering::Acquire) & mask(side) != 0
+        self.0.state.load(Ordering::Acquire) & abort_mask(side) != 0
     }
 
     /// A new request.
@@ -234,18 +334,63 @@ impl RequestRecord {
     /// Notes the method of the request.
     #[cfg(test)]
     pub(crate) fn set(&self, method: &Method) {
-        self.set_class(MethodClass::of(method));
+        self.note_request(&RequestFacts::Plain(MethodClass::of(method)));
     }
 
-    /// Notes the class of the method of the request.
-    pub(crate) fn set_class(&self, class: MethodClass) {
-        self.0.method.store(class.code(), Ordering::Release);
+    /// Notes what the head of the request says, in place of what an earlier
+    /// head said: a client may write another head after one of which nothing
+    /// was sent.
+    pub(crate) fn note_request(&self, facts: &RequestFacts) {
+        let marks = match facts {
+            RequestFacts::Plain(_) => 0,
+            RequestFacts::ExtendedConnect(extended) => extended.marks.code(),
+        };
+        // Before the method: who sees the method sees the marks of its head.
+        self.0.extended.store(marks, Ordering::Release);
+        let method = facts.method().code();
+        self.0
+            .state
+            .update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                state & !METHOD | method
+            });
     }
 
     /// The class of the method of the request, or `None` while the request
     /// head has not been seen.
-    pub(crate) fn get(&self) -> Option<MethodClass> {
-        MethodClass::from_code(self.0.method.load(Ordering::Acquire))
+    pub(crate) fn method(&self) -> Option<MethodClass> {
+        MethodClass::from_code(self.0.state.load(Ordering::Acquire) & METHOD)
+    }
+
+    /// The marks of the request if its head, as far as it has been seen, is
+    /// that of an extended CONNECT request.
+    pub(crate) fn extended_connect(&self) -> Option<ExtendedConnectMarks> {
+        ExtendedConnectMarks::from_code(self.0.extended.load(Ordering::Acquire))
+    }
+
+    /// Notes that the final response was decoded, or taken for encoding.
+    pub(crate) fn note_final_response(&self) {
+        self.0.state.fetch_or(FINAL_RESPONSE, Ordering::AcqRel);
+    }
+
+    /// Whether the final response was decoded, or taken for encoding.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the reader and the writer keep this themselves")
+    )]
+    pub(crate) fn final_response_reached(&self) -> bool {
+        self.0.state.load(Ordering::Acquire) & FINAL_RESPONSE != 0
+    }
+
+    /// Notes that the head of the request was written to its last octet.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the writer keeps this itself"))]
+    pub(crate) fn note_head_written(&self) {
+        self.0.state.fetch_or(HEAD_WRITTEN, Ordering::AcqRel);
+    }
+
+    /// Whether the head of the request was written to its last octet.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the writer keeps this itself"))]
+    pub(crate) fn head_written(&self) -> bool {
+        self.0.state.load(Ordering::Acquire) & HEAD_WRITTEN != 0
     }
 }
 
@@ -253,26 +398,49 @@ impl RequestRecord {
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_class_is_read_back_from_its_code() {
-        let extended = [(true, true), (true, false), (false, true), (false, false)]
+    const METHODS: [MethodClass; 3] = [MethodClass::Connect, MethodClass::Head, MethodClass::Other];
+    const SIDES: [StreamSide; 2] = [StreamSide::Receive, StreamSide::Send];
+
+    fn every_marks() -> impl Iterator<Item = ExtendedConnectMarks> {
+        [(true, true), (true, false), (false, true), (false, false)]
             .into_iter()
             .flat_map(|(https, authority)| {
                 [None, Some(ContentField::Length), Some(ContentField::Type)].map(|content| {
-                    MethodClass::ExtendedConnect {
+                    ExtendedConnectMarks {
                         https,
                         authority,
                         content,
                     }
                 })
-            });
-        let classes = [MethodClass::Connect, MethodClass::Head, MethodClass::Other]
-            .into_iter()
-            .chain(extended);
-        for class in classes {
-            assert_eq!(MethodClass::from_code(class.code()), Some(class));
+            })
+    }
+
+    fn extended(marks: ExtendedConnectMarks) -> RequestFacts {
+        RequestFacts::ExtendedConnect(ExtendedConnectFacts {
+            protocol: Protocol::new(bytes::Bytes::from_static(b"websocket")).unwrap(),
+            marks,
+        })
+    }
+
+    #[test]
+    fn every_method_and_every_marks_are_read_back() {
+        let record = RequestRecord::new();
+        assert_eq!(record.method(), None);
+        assert_eq!(record.extended_connect(), None);
+        for method in METHODS {
+            record.note_request(&RequestFacts::Plain(method));
+            assert_eq!(record.method(), Some(method));
+            assert_eq!(record.extended_connect(), None);
         }
-        assert_eq!(MethodClass::from_code(0), None);
+        for marks in every_marks() {
+            record.note_request(&extended(marks));
+            assert_eq!(record.method(), Some(MethodClass::Connect));
+            assert_eq!(record.extended_connect(), Some(marks));
+        }
+        // A later head replaces an earlier one altogether.
+        record.note_request(&RequestFacts::Plain(MethodClass::Head));
+        assert_eq!(record.method(), Some(MethodClass::Head));
+        assert_eq!(record.extended_connect(), None);
     }
 
     #[test]
@@ -298,5 +466,59 @@ mod tests {
         assert_eq!(reader.0.take(StreamSide::Receive), Some(reason));
         assert_eq!(reader.0.take(StreamSide::Receive), None);
         assert_eq!(writer.0.take(StreamSide::Send), Some(reason));
+    }
+
+    #[test]
+    fn the_first_reason_of_a_direction_wins_until_it_is_taken() {
+        let datagram = RequestAbort::DatagramWithoutSemantics;
+        let flow = RequestAbort::WtFlowControl;
+        for side in SIDES {
+            for (first, later) in [(datagram, flow), (flow, datagram)] {
+                let record = RequestRecord::new();
+                let handle = record.abort_handle();
+                handle.abort(side, first);
+                handle.abort(side, later);
+                assert_eq!(record.0.take(side), Some(first));
+                assert_eq!(record.0.take(side), None);
+                handle.abort(side, later);
+                assert_eq!(record.0.take(side), Some(later));
+            }
+        }
+        // The two directions keep reasons of their own.
+        let record = RequestRecord::new();
+        let handle = record.abort_handle();
+        handle.abort(StreamSide::Receive, flow);
+        handle.abort(StreamSide::Send, datagram);
+        assert_eq!(record.0.take(StreamSide::Receive), Some(flow));
+        assert_eq!(record.0.take(StreamSide::Send), Some(datagram));
+    }
+
+    #[test]
+    fn the_parts_of_the_state_leave_each_other_alone() {
+        let record = RequestRecord::new();
+        let handle = record.abort_handle();
+        let reason = RequestAbort::WtFlowControl;
+        for side in SIDES {
+            handle.abort(side, reason);
+        }
+        assert!(!record.final_response_reached());
+        assert!(!record.head_written());
+        for method in METHODS {
+            record.note_request(&RequestFacts::Plain(method));
+            assert_eq!(record.method(), Some(method));
+        }
+        record.note_final_response();
+        assert!(record.final_response_reached());
+        assert!(!record.head_written());
+        record.note_head_written();
+        assert!(record.head_written());
+
+        assert_eq!(record.0.take(StreamSide::Receive), Some(reason));
+        assert!(!record.abort_is_due(StreamSide::Receive));
+        assert!(record.abort_is_due(StreamSide::Send));
+        assert_eq!(record.0.take(StreamSide::Send), Some(reason));
+        assert_eq!(record.method(), Some(MethodClass::Other));
+        assert!(record.final_response_reached());
+        assert!(record.head_written());
     }
 }

@@ -85,6 +85,7 @@ use hatate_connection::{
     ConnectionComposition, ConnectionHandle, Http, SharedConnection,
     protocol::{
         Fold, PartKeeps, PartStart, Selection,
+        stream_ends::PartStreamEnds,
         streams::{Class, Receive, StreamExtension},
     },
     quic::QuicLayer,
@@ -108,6 +109,9 @@ impl<T: hatate_connection::ConnectionComposition>
 
 /// Extended CONNECT keeps no record outside the connection tree once ended.
 impl<T: ConnectionComposition> PartKeeps<T> for Part {}
+
+/// Extended CONNECT puts nothing in the ends of a request stream.
+impl<T: ConnectionComposition> PartStreamEnds<T> for Part {}
 
 impl<Y: QuicLayer> StreamExtension<Y> for Part {
     type Item = Sum0;

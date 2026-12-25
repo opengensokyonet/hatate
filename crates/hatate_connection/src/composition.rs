@@ -35,8 +35,8 @@ use crate::{
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     protocol::{
-        FinalResponse, PartDriverArgs, PartListStart, PartLocals, RequestAbort, SettingList,
-        StartedParts, StreamSide, TrackRequestStreams, start_parts,
+        PartDriverArgs, PartListStart, PartLocals, SettingList, StartedParts, TrackRequestStreams,
+        start_parts,
         streams::{NotRequest, StreamReady},
     },
     qpack_table::{QpackTables, QpackTablesOf},
@@ -66,7 +66,7 @@ mod teardown;
 mod waiting_writes;
 pub(crate) use teardown::Released;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub(crate) use qpack::EncodeHeadersError;
 pub(crate) use teardown::EndedOutside;
 use teardown::{Kept, Tree};
@@ -468,37 +468,6 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// the connection to tell the parts only then.
     pub(crate) const TRACKS: bool = <T::Protocol as TrackRequestStreams<T>>::TRACKS;
 
-    /// Tells the protocol parts that the application no longer holds the
-    /// reader or the writer of the request stream `stream`, as `side` names
-    /// it ([`TrackRequestStreams::released`]).
-    pub(crate) fn request_released(&mut self, stream: StreamId, side: StreamSide) {
-        if Self::TRACKS {
-            <T::Protocol as TrackRequestStreams<T>>::released(self, stream, side);
-        }
-    }
-
-    /// Tells the protocol parts that `side` of the request stream `stream`
-    /// reached the final response, with the status code `status`: whether
-    /// one of them aborts the stream
-    /// ([`TrackRequestStreams::final_response`]).
-    pub(crate) fn final_response(
-        &mut self,
-        stream: StreamId,
-        side: StreamSide,
-        status: iku_semantics::status::StatusCode,
-        request: &crate::request_record::RequestRecord,
-    ) -> Option<RequestAbort> {
-        <T::Protocol as TrackRequestStreams<T>>::final_response(
-            self,
-            FinalResponse {
-                stream,
-                side,
-                status,
-                request,
-            },
-        )
-    }
-
     /// The role of this endpoint.
     pub(crate) const fn role(&self) -> Role {
         self.role
@@ -634,7 +603,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
                 Poll::Ready(request) => {
                     // The application takes it over now.
                     let (request, ends) = request.accept();
-                    self.request_delivered(request.id, ends);
+                    self.request_delivered(request.id, ends, &request.request);
                     Poll::Ready(Ok(request))
                 }
                 Poll::Pending => Poll::Pending,

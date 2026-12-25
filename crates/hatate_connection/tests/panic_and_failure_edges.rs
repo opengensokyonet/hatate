@@ -29,7 +29,10 @@ use hatate_connection::{
     WriteRequestStreamError,
     driver_declarations::{Connection, ConnectionStart, LocalSide},
     error::{ConnectionEnd, ConnectionEndedError},
-    protocol::{DivideLocal, DividedLocal, Part, PartKeeps, PartStart, TrackRequestStreams},
+    protocol::{
+        DivideLocal, DividedLocal, Part, PartKeeps, PartStart, TrackRequestStreams,
+        stream_ends::PartStreamEnds,
+    },
     quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
 };
@@ -109,6 +112,7 @@ mod tracker {
     }
 
     impl<T: ConnectionComposition> TrackRequestStreams<T> for TrackPart {}
+    impl<T: ConnectionComposition> PartStreamEnds<T> for TrackPart {}
 
     impl PartStart for TrackPart {
         type Wire = crate::empty_part::Wire;

@@ -8,7 +8,7 @@ use crate::{
     Data, LayerOf, SharedConnection,
     message::{Interrupted as _, SendFailure, SendFamily},
     quic::SendError,
-    waiting::Waiting,
+    waiting::WaitingWrite,
 };
 use core::{
     future::poll_fn,
@@ -98,7 +98,7 @@ where
         }
         checks::data(writer.stage)
     })?;
-    let mut waiting = Waiting::new();
+    let mut waiting = WaitingWrite::new();
     let frame = {
         // The payload may wait for its own length.
         let mut frame = pin!(Frame::new_async(Http3FrameType::Data, payload));

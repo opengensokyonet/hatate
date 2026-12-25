@@ -1,7 +1,9 @@
 //! Typed boundary between the selected request forms and the HTTP/3 stream.
 use crate::{
-    Http, RequestPseudoHeaders, ResponsePseudoHeaders, error::MalformedMessageError,
-    head::AuthorityNeed, request_record::MethodClass,
+    Http, RequestPseudoHeaders, ResponsePseudoHeaders,
+    error::MalformedMessageError,
+    head::AuthorityNeed,
+    request_record::{ExtendedConnectFacts, ExtendedConnectMarks, MethodClass, RequestFacts},
 };
 use bytes::{Buf, Bytes};
 use iku_pseudo_headers::{
@@ -37,12 +39,11 @@ pub type AuthorityData<S> = <S as StorageFor<AuthorityField>>::Data;
 
 /// Information HTTP/3 keeps when the request is handed to the builder.
 pub struct RequestInfo<S: Storage> {
-    pub(crate) class: MethodClass,
+    pub(crate) facts: RequestFacts,
     pub(crate) explicit: Option<Authority<AuthorityData<S>>>,
     pub(crate) need: AuthorityNeed,
     /// An OPTIONS request with an empty `:path`, which should have been `*`.
     pub(crate) options_without_path: bool,
-    pub(crate) extended: bool,
 }
 impl<S: Storage> RequestInfo<S> {
     /// Inspect a base request before moving it to the builder.
@@ -71,30 +72,33 @@ impl<S: Storage> RequestInfo<S> {
             }
         };
         Self {
-            class,
+            facts: RequestFacts::Plain(class),
             explicit: explicit.map(|a| a.value.clone()),
             need,
             options_without_path: crate::head::is_options_without_path(request),
-            extended: false,
         }
     }
 
     /// Inspect an extended CONNECT target before moving it to the builder.
     pub fn extended_connect(
+        protocol: &Protocol<impl AsBuf>,
         scheme: &Scheme<<S as StorageFor<SchemeField>>::Data>,
         authority: Option<&Authority<AuthorityData<S>>>,
         path: &PathAndQuery<<S as StorageFor<PathField>>::Data>,
     ) -> Self {
         Self {
-            class: MethodClass::ExtendedConnect {
-                https: scheme == &Scheme::HTTPS,
-                authority: authority.is_some(),
-                content: None,
-            },
+            facts: RequestFacts::ExtendedConnect(ExtendedConnectFacts {
+                // The same octets, which were checked already.
+                protocol: Protocol::new(retain(protocol)).expect("reusing the same checked octets"),
+                marks: ExtendedConnectMarks {
+                    https: scheme == &Scheme::HTTPS,
+                    authority: authority.is_some(),
+                    content: None,
+                },
+            }),
             explicit: authority.cloned(),
             need: AuthorityNeed::of_target(scheme, path),
             options_without_path: false,
-            extended: true,
         }
     }
 }

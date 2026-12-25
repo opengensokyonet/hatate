@@ -49,6 +49,7 @@ where
         match request {
             Sum2::V0(request) => RequestInfo::http(request),
             Sum2::V1(request) => RequestInfo::extended_connect(
+                &request.protocol.value,
                 &request.scheme.value,
                 request.authority.as_ref().map(|authority| &authority.value),
                 &request.path.value,

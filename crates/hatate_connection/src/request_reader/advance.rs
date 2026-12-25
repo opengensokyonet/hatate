@@ -1,11 +1,7 @@
 //! Reading up to the head of the next frame the connection knows: through a
 //! reader borrowed for the whole read, or through the views a data stream
 //! lends anew on each poll. Both run the same operation.
-use core::{
-    future::{Future, poll_fn},
-    marker::PhantomData,
-    pin::{Pin, pin},
-};
+use core::{future::Future, marker::PhantomData, pin::Pin};
 
 use hatate_wire::stream::{
     LendFrameStream, NextFrameError, kind::RequestStreamKind, next_known_frame_lent,
@@ -15,15 +11,13 @@ use nitori_call::{
     ViewLoan, ViewProjection, project_access,
 };
 
-use super::{Input, MessageReader, data_stream::DataFramesSource};
+use super::{Input, data_stream::DataFramesSource};
 use crate::{
-    ConnectionDriver, LayerOf, SharedConnection,
+    LayerOf, SharedConnection,
     error::StreamReadError,
-    protocol::{RequestAbort, StreamSide, streams::Wires},
-    quic::{Metadata, ReceiveError, StreamId},
-    request_record::RequestRecord,
+    protocol::{RequestAbort, streams::Wires},
+    quic::{Metadata, ReceiveError},
     state::RequestFrames,
-    waiting::Waiting,
 };
 
 /// The failure of a read of the next frame through the view of a reader of
@@ -31,52 +25,23 @@ use crate::{
 pub(super) type NextError<S> =
     NextFrameError<StreamReadError<ReceiveError<LayerOf<<S as SharedConnection>::Choices>>>>;
 
-/// Where a read that holds the reader through views only finds an abort, and
-/// leaves its task to be woken by one. `None` when no protocol part aborts
-/// requests.
-pub(super) struct Aborts<S>(Option<(RequestRecord, S, StreamId)>);
-
-impl<S: SharedConnection> Aborts<S> {
-    pub(super) fn of(reader: &MessageReader<S>) -> Self {
-        Self(ConnectionDriver::<S::Composition>::TRACKS.then(|| {
-            let shared = reader.connection.shared().clone();
-            (reader.request.clone(), shared, reader.id)
-        }))
-    }
-}
-
 /// Reads the next frame through the views of `io`, unless a protocol part
-/// aborts the request, which the reader has then carried out.
+/// aborts the request, which the reader has then carried out. The abort gives
+/// up reading the stream, which wakes a read that waits.
 pub(super) async fn advance_lent<S, A>(
     io: &mut A,
-    Aborts(aborts): Aborts<S>,
 ) -> Result<Option<Result<bool, NextError<S>>>, RequestAbort>
 where
     S: SharedConnection,
     A: ReceiverAccess<Family = DataFramesSource<S>>,
 {
     let mut abort = None;
-    let mut waiting = Waiting::new();
-    let advanced = {
-        let mut advance = pin!(Advance::<S>(PhantomData).run_on(ReaderFramesAccess {
+    let advanced = Advance::<S>(PhantomData)
+        .run_on(ReaderFramesAccess {
             io,
             abort: &mut abort,
-        }));
-        poll_fn(|cx| {
-            let polled = advance.as_mut().poll(cx);
-            if polled.is_pending()
-                && let Some((request, shared, id)) = &aborts
-            {
-                waiting.on(shared, *id, StreamSide::Receive, cx);
-                if request.abort_is_due(StreamSide::Receive) {
-                    // The next view carries it out.
-                    return advance.as_mut().poll(cx);
-                }
-            }
-            polled
         })
-        .await
-    };
+        .await;
     abort.map_or(Ok(advanced), Err)
 }
 

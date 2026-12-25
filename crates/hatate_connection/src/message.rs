@@ -2,11 +2,7 @@
 //! frames to the sending end, reading a field section out of a HEADERS frame,
 //! and what a head written to the peer may hold.
 use bytes::BytesMut;
-use core::{
-    future::poll_fn,
-    pin::pin,
-    task::{Context, Poll},
-};
+use core::{future::poll_fn, pin::pin, task::Poll};
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::{Receiver, ReceiverAccess};
 use nitori_codec::DecodeOn;
@@ -22,7 +18,6 @@ use crate::{
     quic::{FinishSending, ResetStream, SendError, StreamId, StreamIdentity},
     shared::Operate as _,
     state::RequestSendEnd,
-    waiting::Waiting,
 };
 
 /// Why writing to a sending end failed: `W` is the failure of the layer's
@@ -43,15 +38,13 @@ pub(crate) enum SendFailure<W> {
 /// A write that is dropped before it completes may have written part of a
 /// frame, so the end is abandoned: later writes fail with
 /// [`SendFailure::Abandoned`]. An end dropped neither finished nor reset is
-/// reset with H3_REQUEST_CANCELLED ([RFC 9114 §4.1.1]), or with
-/// H3_DATAGRAM_ERROR when a protocol part aborted the stream for an HTTP
-/// datagram and the writer did not see it yet ([RFC 9297 §2]). Dropped,
-/// it tells the protocol parts that the sending side closed, whatever became
-/// of the stream ([`CloseSideOnDrop`]).
+/// reset with H3_REQUEST_CANCELLED ([RFC 9114 §4.1.1]), or with the code of
+/// the reason when a protocol part aborted the stream and the writer did not
+/// see it yet. Dropped, it tells the protocol parts that the sending side
+/// closed, whatever became of the stream ([`CloseSideOnDrop`]).
 ///
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
-/// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-pub(crate) struct SendEnd<S: SharedConnection> {
+pub(crate) struct MessageSendEnd<S: SharedConnection> {
     pub(crate) request: crate::request_record::RequestRecord,
     stream: Option<SendStreamOf<S>>,
     state: SendEndState,
@@ -59,14 +52,14 @@ pub(crate) struct SendEnd<S: SharedConnection> {
     side: CloseSideOnDrop<S>,
 }
 
-/// Where the writes of a [`SendEnd`] are.
+/// Where the writes of a [`MessageSendEnd`] are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SendEndState {
     /// No write is under way.
     Ready,
     /// A write was begun and has not completed.
     Busy,
-    /// The stream was reset for a protocol part ([`SendEnd::abort`]): it is
+    /// The stream was reset for a protocol part ([`MessageSendEnd::abort`]): it is
     /// written no more, and not reset again.
     Aborted(crate::protocol::RequestAbort),
 }
@@ -119,7 +112,7 @@ pub(crate) type SendFamily<S> = <SendStreamOf<S> as Receiver>::Family;
 /// `S`.
 type SendErrorOf<S> = SendError<LayerOf<<S as SharedConnection>::Choices>>;
 
-impl<S: SharedConnection> SendEnd<S> {
+impl<S: SharedConnection> MessageSendEnd<S> {
     /// The end of `stream`, a request stream of the connection `shared`.
     pub(crate) fn new(
         stream: SendStreamOf<S>,
@@ -239,15 +232,13 @@ impl<S: SharedConnection> SendEnd<S> {
     }
 }
 
-impl<S: SharedConnection> Drop for SendEnd<S> {
+impl<S: SharedConnection> Drop for MessageSendEnd<S> {
     fn drop(&mut self) {
         if let Some(stream) = self.stream.as_mut()
             && !matches!(self.state, SendEndState::Aborted(_))
         {
-            // An abort for an HTTP datagram that was not carried out is
-            // carried out with its own code ([RFC 9297 §2]).
-            //
-            // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+            // An abort that was not carried out is carried out with the code
+            // of its reason.
             let code = self
                 .side
                 .shared
@@ -428,10 +419,6 @@ pub(crate) struct CancelOnDrop<S: SharedConnection> {
     /// Whether the reader has its stream, and did not give it up to the
     /// application ([`hand_over`](Self::hand_over)).
     holds: bool,
-    /// The last read of a DATA payload that waited. The payload is polled
-    /// through views, which do not tell when a read is dropped: its waker is
-    /// taken back when the next read is over or begins, or with this.
-    payload: Waiting<S>,
 }
 
 impl<S: SharedConnection> CancelOnDrop<S> {
@@ -442,7 +429,6 @@ impl<S: SharedConnection> CancelOnDrop<S> {
             stream,
             armed: true,
             holds: true,
-            payload: Waiting::new(),
         }
     }
 
@@ -454,45 +440,18 @@ impl<S: SharedConnection> CancelOnDrop<S> {
         request.pending_abort(&self.shared, StreamSide::Receive)
     }
 
-    /// A read of the DATA payload waits: an abort wakes its task. This is
-    /// the abort, if one came before.
-    pub(crate) fn payload_waits(
-        &mut self,
-        request: &crate::request_record::RequestRecord,
-        cx: &Context<'_>,
-    ) -> Option<crate::protocol::RequestAbort> {
-        self.payload
-            .on(&self.shared, self.stream, StreamSide::Receive, cx);
-        self.pending_abort(request)
-    }
-
-    /// The last read of the DATA payload does not wait any more.
-    pub(crate) fn payload_read(&mut self) {
-        self.payload.over();
-    }
-
     /// Runs `read`, which reads the stream for this reader, until an abort
-    /// interrupts it: the abort, which the reader carries out.
+    /// interrupts it: the abort, which the reader carries out. The abort gives
+    /// up reading the stream, which wakes a read that waits.
     pub(crate) async fn unless_aborted<F: Future>(
-        &mut self,
+        &self,
         request: &crate::request_record::RequestRecord,
         read: F,
     ) -> Result<F::Output, crate::protocol::RequestAbort> {
-        self.payload_read();
-        let mut waiting = Waiting::new();
         let mut read = pin!(read);
-        poll_fn(|cx| {
-            if let Some(reason) = self.pending_abort(request) {
-                return Poll::Ready(Err(reason));
-            }
-            if let Poll::Ready(output) = read.as_mut().poll(cx) {
-                return Poll::Ready(Ok(output));
-            }
-            waiting.on(&self.shared, self.stream, StreamSide::Receive, cx);
-            match self.pending_abort(request) {
-                Some(reason) => Poll::Ready(Err(reason)),
-                None => Poll::Pending,
-            }
+        poll_fn(|cx| match self.pending_abort(request) {
+            Some(reason) => Poll::Ready(Err(reason)),
+            None => read.as_mut().poll(cx).map(Ok),
         })
         .await
     }

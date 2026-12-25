@@ -1,5 +1,7 @@
 #[path = "extended_connect/advertisement.rs"]
 mod advertisement;
+#[path = "extended_connect/hooks.rs"]
+mod hooks;
 #[path = "extended_connect/tunnel.rs"]
 mod tunnel;
 #[path = "extended_connect/waiting.rs"]

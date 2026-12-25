@@ -17,20 +17,18 @@ use nitori_io::{Write, WriteResult};
 
 use super::{
     Headers, MessageWriter, PseudoHeaders, RequestStreamWriter, Stage, WriteAllError,
-    WriteRequestStreamError, frame, method_class, var_int_failure,
+    WriteRequestStreamError, frame, request_facts, var_int_failure,
 };
 use crate::{
     ConnectionDriver, LayerOf, RequestStreamRole, Server, SharedConnection,
     composition::EncodeHeadersError,
     error::ConnectionEndedError,
     message::{Interrupted as _, SendFailure, SendFamily},
-    protocol::WireRequest,
-    protocol::{Selected, SendRequest, StreamSide},
+    protocol::{ContentField, Selected, SendRequest, StreamSide, WireRequest},
     qpack_table::{HeadersFrame, SectionToken},
     quic::SendError,
     request_role::{Head, Message as _},
     shared::Operate as _,
-    waiting::Waiting,
 };
 
 /// What a HEADERS frame being written leaves behind when the write ends,
@@ -192,9 +190,8 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         Selected<S::Composition>: SendRequest<H::Request>,
     {
         let checked = self.prepare_headers(headers)?.accept()?;
-        let mut waiting = Waiting::new();
         let mut write = pin!(checked.encode()?);
-        poll_fn(|cx| write.as_mut().poll_unless_aborted(&mut waiting, cx))
+        poll_fn(|cx| write.as_mut().poll_unless_aborted(cx))
             .await
             .into_result()
     }
@@ -328,12 +325,14 @@ impl<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders>
             // if this section is never submitted to the transport.
             let id = writer.stream.id;
             state.final_response.get_or_insert(response.value);
+            writer.stream.send.request.note_final_response();
             if ConnectionDriver::<S::Composition>::TRACKS
                 && let Some(reason) = writer.stream.connection.shared().operate(|driver| {
                     driver.final_response(
                         id,
                         StreamSide::Send,
                         response.value,
+                        ContentField::in_section(&self.headers.fields),
                         &writer.stream.send.request,
                     )
                 })
@@ -354,15 +353,27 @@ impl<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders>
             next,
             ..
         } = self;
-        let class = match &headers.pseudo {
-            PseudoHeaders::Request(pseudo) => Some(method_class(pseudo, &headers.fields)),
+        let facts = match (endpoint.message.head(), &headers.pseudo) {
+            (Head::Request, PseudoHeaders::Request(pseudo)) => {
+                Some(request_facts(pseudo, &headers.fields))
+            }
             _ => None,
         };
-        let (frame, token) = endpoint
-            .stream
+        let stream = &endpoint.stream;
+        let (frame, token) = stream
             .connection
             .shared()
-            .operate(|driver| driver.encode_headers(endpoint.stream.id, headers))
+            .operate(|driver| {
+                let encoded = driver.encode_headers(stream.id, headers)?;
+                if let Some(facts) = &facts {
+                    // The reader of the response needs it as soon as the
+                    // response comes, which may be before this write
+                    // completes.
+                    stream.send.request.note_request(facts);
+                    driver.request_head_settled(stream.id, facts);
+                }
+                Ok(encoded)
+            })
             .map_err(|error| match error {
                 EncodeHeadersError::SettingsPending => WriteRequestStreamError::SettingsPending,
                 EncodeHeadersError::ExtendedConnectNotEnabled => {
@@ -382,11 +393,6 @@ impl<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders>
         writer.send.begin().map_err(|failure| {
             failure.into_error::<_, WriteRequestStreamError<_>>(writer.connection.shared())
         })?;
-        if let (Head::Request, Some(class)) = (endpoint.message.head(), class) {
-            // The reader of the response needs it as soon as the response
-            // comes, which may be before this write completes.
-            writer.send.request.set_class(class);
-        }
         Ok(EncodedHeaders {
             write: Some(write),
             call: Call::new(EncodeOperation::new(frame)),
@@ -411,20 +417,14 @@ pin_project_lite::pin_project! {
 
 impl<'a, S: SharedConnection> EncodedHeaders<'a, S> {
     /// Writes on as [`poll`](Future::poll) does, unless a protocol part
-    /// aborts the request, which wakes a write that waits. It borrows the
-    /// connection, which the caller must not hold.
+    /// aborts the request. The abort resets the stream, which wakes a write
+    /// that waits. It borrows the connection, which the caller must not hold.
     fn poll_unless_aborted(
         mut self: Pin<&mut Self>,
-        waiting: &mut Waiting<S>,
         cx: &mut Context<'_>,
     ) -> Poll<HeadersWritten<'a, S>> {
         if self.as_mut().writer().aborted().is_none() {
-            if let Poll::Ready(written) = self.as_mut().poll(cx) {
-                return Poll::Ready(written);
-            }
-            if self.as_mut().writer().waits(waiting, cx).is_none() {
-                return Poll::Pending;
-            }
+            return self.poll(cx);
         }
         Poll::Ready(HeadersWritten {
             write: self

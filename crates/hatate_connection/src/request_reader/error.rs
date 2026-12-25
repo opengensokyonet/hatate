@@ -159,6 +159,13 @@ pub enum ReadRequestStreamError<E> {
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]
     DatagramWithoutSemantics,
+    /// A protocol part aborted the stream because the peer did not keep to
+    /// the flow control of a WebTransport session. The connection then
+    /// requests that the peer stop sending with
+    /// [`WT_FLOW_CONTROL_ERROR`](hatate_wire_web_transport::WT_FLOW_CONTROL_ERROR)
+    /// at once if the receiving direction is open, whoever holds it.
+    #[snafu(display("the stream was aborted for a WebTransport flow control error"))]
+    WtFlowControl,
 }
 
 /// The code of the failure of the connection or of the stream that the error
@@ -172,6 +179,7 @@ impl<E> ReadRequestStreamError<E> {
             crate::protocol::RequestAbort::DatagramWithoutSemantics => {
                 Self::DatagramWithoutSemantics
             }
+            crate::protocol::RequestAbort::WtFlowControl => Self::WtFlowControl,
         }
     }
 }
@@ -185,6 +193,7 @@ impl<E> ErrorCodeOf<ErrorCode> for ReadRequestStreamError<E> {
             Self::PushNotAllowed => Some(ErrorCode::H3_ID_ERROR),
             Self::Incomplete => Some(ErrorCode::H3_REQUEST_INCOMPLETE),
             Self::DatagramWithoutSemantics => Some(hatate_wire_datagram::H3_DATAGRAM_ERROR),
+            Self::WtFlowControl => Some(hatate_wire_web_transport::WT_FLOW_CONTROL_ERROR),
             Self::Malformed { .. } => Some(ErrorCode::H3_MESSAGE_ERROR),
             Self::Decompression { .. } | Self::TooManyBlockedStreams => {
                 Some(QpackErrorCode::DecompressionFailed.into())

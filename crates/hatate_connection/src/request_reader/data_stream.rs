@@ -35,7 +35,7 @@ use nitori_io::{
 use super::{
     BuildHeaders, DataPayload, Head, Input, MessageReader, ReaderError, ReceiveFrame,
     ReceivedLineOf, RequestStreamReader, Stage, StartOf,
-    advance::{Aborts, NextError, advance_lent},
+    advance::{NextError, advance_lent},
     fault::Fault,
     frame::Payload,
     input::known_head,
@@ -373,13 +373,12 @@ where
     A: ReceiverAccess<Family = DataFramesSource<S>>,
 {
     let started = with_view(io, |view| {
-        let within = view.reader.content_frames().map(|frames| frames.is_some());
-        within.map(|within| within.then(|| Aborts::of(view.reader)))
+        view.reader.content_frames().map(|frames| frames.is_some())
     });
-    let Some(aborts) = started.await? else {
+    if !started.await? {
         return Ok(());
-    };
-    let advanced = advance_lent(io, aborts)
+    }
+    let advanced = advance_lent(io)
         .await
         .map_err(ReadRequestStreamError::aborted)?;
     with_view(io, |view| {
@@ -510,8 +509,8 @@ impl<S: SharedConnection> MessageReader<S> {
 
     /// Runs `poll` on the payload of the DATA frame the data stream is in,
     /// or answers `end` where it reads as an end. A failure is the reader's,
-    /// as one found by [`RequestStreamReader::next_frame`]. An abort wakes a
-    /// read that waits.
+    /// as one found by [`RequestStreamReader::next_frame`]. An abort fails the
+    /// stream, which wakes a read that waits.
     fn poll_data_payload<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -524,17 +523,10 @@ impl<S: SharedConnection> MessageReader<S> {
         >,
     ) -> Poll<Result<T, ReaderError<S>>> {
         let result = match self.data_payload() {
-            Ok(Some(mut payload)) => poll(&mut payload, cx),
+            Ok(Some(mut payload)) => ready!(poll(&mut payload, cx)),
             Ok(None) => return Poll::Ready(Ok(end)),
             Err(error) => return Poll::Ready(Err(error)),
         };
-        let Poll::Ready(result) = result else {
-            return match self.cancellation.payload_waits(&self.request, cx) {
-                Some(reason) => Poll::Ready(Err(self.abort(reason))),
-                None => Poll::Pending,
-            };
-        };
-        self.cancellation.payload_read();
         Poll::Ready(result.map_err(|error| self.read_failed(Fault::from(error))))
     }
 }

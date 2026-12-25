@@ -217,6 +217,7 @@ dependencies = [
  "hatate_wire",
  "hatate_wire_datagram",
  "hatate_wire_qpack",
+ "hatate_wire_web_transport",
  "iku_pseudo_headers",
  "iku_semantics",
  "iku_uri",
@@ -262,6 +263,7 @@ dependencies = [
  "hatate_connection",
  "hatate_qpack",
  "hatate_wire",
+ "hatate_wire_datagram",
  "hatate_wire_extended_connect",
  "iku_pseudo_headers",
  "iku_pseudo_headers_extended_connect",
@@ -272,6 +274,7 @@ dependencies = [
  "nitori_codec",
  "nitori_driver",
  "nitori_io",
+ "sakuya_var_int",
 ]
 
 [[package]]

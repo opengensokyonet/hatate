@@ -174,6 +174,21 @@ fn a_read_that_waits_for_a_frame_is_woken() {
 }
 
 #[test]
+fn a_read_that_waits_for_the_dynamic_table_is_woken() {
+    // A field section that refers to an entry the encoder has not sent.
+    let (mut case, mut stream, peer) = requesting(&[1, 3, 2, 0, 0x80]);
+    let read = aborted(
+        &mut case,
+        stream.receive.next_frame::<RequestStreamFrame<_>>(),
+    );
+    assert!(matches!(
+        read,
+        Err(ReadRequestStreamError::DatagramWithoutSemantics)
+    ));
+    assert_both_aborted(&peer);
+}
+
+#[test]
 fn a_read_or_a_skip_that_waits_in_a_payload_is_woken() {
     for operation in 0..3 {
         let (mut case, mut stream, peer) = requesting(&[1, 3, 0, 0, 0xd9, 0, 5, b'h']);

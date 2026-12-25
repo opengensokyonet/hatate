@@ -27,6 +27,7 @@ use crate::{
     origins::CounterOf,
     protocol::{SettingList, StreamSide, request_ends::RequestEnds as _, streams::Wires},
     quic::{Metadata, QuicLayer, ResetStream as _, StreamId},
+    request_record::RequestRecord,
     wakes::Wakes,
 };
 
@@ -584,6 +585,8 @@ pub(crate) struct AcceptedRequest<T: ConnectionComposition> {
     pub(crate) frames: RequestFrames<T>,
     /// The sending end of the stream.
     pub(crate) send: RequestSendEnd<T>,
+    /// What the reader and the writer of the request share.
+    pub(crate) request: RequestRecord,
 }
 
 /// A request stream the connection dispatched: what the application takes
@@ -613,11 +616,14 @@ impl<T: ConnectionComposition> DispatchedRequest<T> {
                 receive
             })
         });
-        let kept = KeptRequestEnds {
-            receive: kept_receive,
-            send: kept_send,
+        let kept = KeptRequestEnds::new(kept_receive, kept_send);
+        let request = AcceptedRequest {
+            id,
+            frames,
+            send,
+            request: RequestRecord::new(),
         };
-        (AcceptedRequest { id, frames, send }, kept)
+        (request, kept)
     }
 
     /// Turns the request away as one that was not processed, so that the

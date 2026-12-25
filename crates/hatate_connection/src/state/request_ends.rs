@@ -27,11 +27,15 @@ type KeptSend<T> = <EndsOf<T> as RequestEnds<Layer<T>, ShareOf<T>>>::KeptSend;
 /// What the connection keeps of the ends of a request that the application
 /// holds, while their sides are open.
 pub(crate) struct KeptRequestEnds<T: ConnectionComposition> {
-    pub(crate) receive: Option<KeptReceive<T>>,
-    pub(crate) send: Option<KeptSend<T>>,
+    receive: Option<KeptReceive<T>>,
+    send: Option<KeptSend<T>>,
 }
 
 impl<T: ConnectionComposition> KeptRequestEnds<T> {
+    pub(super) const fn new(receive: Option<KeptReceive<T>>, send: Option<KeptSend<T>>) -> Self {
+        Self { receive, send }
+    }
+
     /// Takes the ends of a request for the application, which gets the
     /// first two.
     pub(crate) fn share(
@@ -40,11 +44,7 @@ impl<T: ConnectionComposition> KeptRequestEnds<T> {
     ) -> (RequestReceiveEnd<T>, RequestSendEnd<T>, Self) {
         let (receive, kept_receive) = EndsOf::<T>::receive(receive);
         let (send, kept_send) = EndsOf::<T>::send(send);
-        let kept = Self {
-            receive: kept_receive,
-            send: kept_send,
-        };
-        (receive, send, kept)
+        (receive, send, Self::new(kept_receive, kept_send))
     }
 
     pub(super) fn reading_ended(&self) -> bool {

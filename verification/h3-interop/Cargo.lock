@@ -267,6 +267,7 @@ dependencies = [
  "hatate_wire",
  "hatate_wire_datagram",
  "hatate_wire_qpack",
+ "hatate_wire_web_transport",
  "iku_pseudo_headers",
  "iku_semantics",
  "iku_uri",

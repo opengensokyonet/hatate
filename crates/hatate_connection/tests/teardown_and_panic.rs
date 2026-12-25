@@ -25,7 +25,10 @@ use hatate_connection::{
     RequestPseudoHeaders, SharedConnectionDriver, WriteRequestStreamError,
     driver_declarations::{Connection, ConnectionStart, PeerSide},
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError},
-    protocol::{DivideLocal, DividedLocal, Part, PartKeeps, PartStart, TrackRequestStreams},
+    protocol::{
+        DivideLocal, DividedLocal, Part, PartKeeps, PartStart, TrackRequestStreams,
+        stream_ends::PartStreamEnds,
+    },
     quic::{BidirectionalStream, QuicLayer as _},
     test_support::{MemoryLayer, closed_by_peer, closed_here, memory_layers},
 };
@@ -77,6 +80,7 @@ mod tracker {
     }
 
     impl<T: ConnectionComposition> TrackRequestStreams<T> for TrackPart {}
+    impl<T: ConnectionComposition> PartStreamEnds<T> for TrackPart {}
 
     impl PartStart for TrackPart {
         type Wire = crate::empty_part::Wire;

@@ -1,4 +1,6 @@
+pub(crate) mod bare_part;
 mod held_wakes;
+mod parts_told;
 
 use alloc::vec::Vec;
 use core::{

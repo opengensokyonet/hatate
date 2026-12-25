@@ -43,21 +43,21 @@ use nitori_io::{AtEnd, ExactLen, calls::WriteAllError};
 use sakuya_var_int::stream::WriteVarIntError;
 
 use checks::Stage;
-pub(crate) use checks::method_class;
+pub(crate) use checks::request_facts;
 pub use data_frame_writer::{DataFrameWriter, DataFramesSink, WriteDataFrame};
 pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequestStreamError};
 
 use crate::{
     ConnectionHandle, Headers, LayerOf, PseudoHeaders, RequestStreamRole, Server, SharedConnection,
     error::{ConnectionEndedError, StreamWriteError},
-    message::{Interrupted, SendEnd, SendFailure, SendFamily, SendStreamOf},
+    message::{Interrupted, MessageSendEnd, SendFailure, SendFamily, SendStreamOf},
     protocol::{
         StreamSide,
         request_ends::{ReleasedSend, hand_send},
     },
     quic::{SendError, StreamId, StreamIdentity},
-    request_record::{MethodClass, RequestRecord},
-    waiting::Waiting,
+    request_record::RequestRecord,
+    waiting::WaitingWrite,
 };
 
 /// Why writing an integer failed, as a failure of writing to the sending end.
@@ -211,7 +211,7 @@ struct MessageWriter<S: SharedConnection> {
     connection: ConnectionHandle<S>,
     id: StreamId,
     /// The sending end of the stream, until the stream is given up.
-    send: SendEnd<S>,
+    send: MessageSendEnd<S>,
     stage: Stage,
 }
 
@@ -240,7 +240,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         Self {
             message: R::Outgoing::default(),
             stream: MessageWriter {
-                send: SendEnd::new(send, &shared, request),
+                send: MessageSendEnd::new(send, &shared, request),
                 connection: ConnectionHandle::new(shared),
                 id,
                 stage: Stage::Head,
@@ -317,20 +317,18 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         // reader can handle an early response. An interrupted HEADERS write
         // leaves it published, but cannot start an extended CONNECT session.
         (R::ROLE == hatate_wire::Role::Server || self.past_head())
-            && matches!(
-                self.stream.send.request.get(),
-                Some(MethodClass::ExtendedConnect { .. })
-            )
+            && self.stream.send.request.extended_connect().is_some()
     }
 
     /// Whether the `:scheme` of the extended CONNECT request is `https`.
     /// Only consult this after checking the request form and completion.
     #[doc(hidden)]
     pub fn request_scheme_is_https(&self) -> bool {
-        matches!(
-            self.stream.send.request.get(),
-            Some(MethodClass::ExtendedConnect { https: true, .. })
-        )
+        self.stream
+            .send
+            .request
+            .extended_connect()
+            .is_some_and(|marks| marks.https)
     }
 
     /// Whether the extended CONNECT request has an `:authority`: a Host field
@@ -338,23 +336,18 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
     /// completion.
     #[doc(hidden)]
     pub fn request_has_authority(&self) -> bool {
-        matches!(
-            self.stream.send.request.get(),
-            Some(MethodClass::ExtendedConnect {
-                authority: true,
-                ..
-            })
-        )
+        self.stream
+            .send
+            .request
+            .extended_connect()
+            .is_some_and(|marks| marks.authority)
     }
 
     /// A content field of the extended CONNECT request, if present.
     /// Only consult this after checking the request form and completion.
     #[doc(hidden)]
     pub fn request_content_field(&self) -> Option<crate::protocol::ContentField> {
-        match self.stream.send.request.get() {
-            Some(MethodClass::ExtendedConnect { content, .. }) => content,
-            _ => None,
-        }
+        self.stream.send.request.extended_connect()?.content
     }
 
     /// Writes one [`frame::Headers`] or [`frame::Data`] on this stream.
@@ -560,25 +553,14 @@ impl<S: SharedConnection> MessageWriter<S> {
         }
     }
 
-    /// A write waits for the stream: an abort wakes its task. This is the
-    /// abort, carried out, if one came before.
-    fn waits(
-        &mut self,
-        waiting: &mut Waiting<S>,
-        cx: &Context<'_>,
-    ) -> Option<crate::protocol::RequestAbort> {
-        waiting.on(self.connection.shared(), self.id, StreamSide::Send, cx);
-        self.aborted()
-    }
-
     /// A write waits, maybe for the application and not for the stream: an
     /// abort and the end of the connection wake its task. This is the error
     /// of the write if one of them came before, the abort carried out.
-    fn payload_waits<E>(&mut self, waiting: &mut Waiting<S>, cx: &Context<'_>) -> Option<E>
+    fn payload_waits<E>(&mut self, waiting: &mut WaitingWrite<S>, cx: &Context<'_>) -> Option<E>
     where
         E: From<ConnectionEndedError> + Interrupted,
     {
-        let ended = waiting.write_on(self.connection.shared(), self.id, cx);
+        let ended = waiting.on(self.connection.shared(), self.id, cx);
         if let Some(reason) = self.aborted() {
             return Some(E::aborted(reason));
         }

@@ -47,7 +47,9 @@ pub trait AbortReading {
     /// It asks the peer to stop sending with `code` if the peer may still
     /// send, discards the bytes that were not read, and wakes the reads that
     /// wait on any handle. Those reads and all later ones fail, with an error
-    /// that says this endpoint gave the direction up.
+    /// that says this endpoint gave the direction up. It also wakes what waits
+    /// for a reset on any handle ([`ResetReceived::poll_reset_received`]),
+    /// which ends with that failure.
     ///
     /// It does not wait and reports nothing, since a direction that is over
     /// needs nothing more: an end or a failure that a read already reported
@@ -77,7 +79,9 @@ pub trait ResetReceived {
     type Error;
 
     /// Waits until the peer has reset the stream, or its reads fail for another
-    /// reason, and gives the failure. It reads nothing.
+    /// reason, and gives the failure. It reads nothing. Another handle that
+    /// gives up reading ([`AbortReading::abort_reading`]) is such a reason: it
+    /// wakes this wait, which ends with the failure of the reads.
     ///
     /// While bytes are left that a reset keeps ([`ResetStreamAt`]), it goes
     /// on waiting, as the reads give those bytes first. The end of the stream
@@ -186,6 +190,9 @@ pub trait ResetStream {
     /// keeps a reliable prefix ([`ResetStreamAt`]) and has the code `code`, it is
     /// up to the implementation whether the prefix stays reliable, so a caller
     /// that needs the prefix does not reset the stream again with this.
+    ///
+    /// When other handles share the sending end, this wakes the writes that
+    /// wait on any of them, which then fail.
     ///
     /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
     fn reset(&mut self, code: ErrorCode);

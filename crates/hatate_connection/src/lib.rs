@@ -313,6 +313,7 @@ mod reserved_values;
 mod session;
 mod shared;
 mod state;
+mod stream_ends;
 mod structure;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -361,6 +362,10 @@ pub use request_writer::{
 pub use reserved_values::{OneReservedSetting, ReservedValuePolicy};
 pub use shared::{SharedConnection, SharedConnectionDriver};
 pub use state::{PeerControl, ReceivedControlId, ReceivedSettings};
+pub use stream_ends::{
+    LookupBy, ReceiveEnd, ReceiveEndFamily, Removed, SendEnd, SendEndFamily, SplitHeadAnd,
+    SplitHeadAndBy, TakeBy,
+};
 
 /// The declarations of the driver of a connection, for what
 /// [`composition!`] writes and for the driver parts of extensions: the node

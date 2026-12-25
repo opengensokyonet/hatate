@@ -1,7 +1,7 @@
 //! What remains available to receivers and held request ends when
 //! the driver has returned or lost ownership of the connection.
 use super::{
-    Attached, DatagramAuthority, DatagramLayer, Ends, ExternalAuthority, KeptStream,
+    Attached, DatagramAuthority, DatagramLayer, ExternalAuthority, KeptStream,
     NoDatagramSemanticsError, Queue, QueueBounds, StreamDatagrams, StreamDatagramsRemains,
     StreamId, StreamSide,
 };
@@ -128,19 +128,11 @@ impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
 impl<Y: DatagramLayer> StreamDatagrams<Y> {
     /// Extracts streams with active receivers, held stream ends, or judged
     /// semantics into [`StreamDatagramsRemains`] just before the connection
-    /// tree is taken away, and wakes the tasks that wait for a datagram or
-    /// read a stream.
+    /// tree is taken away, and wakes the tasks that wait for a datagram.
     pub(crate) fn take_remains(&mut self) -> StreamDatagramsRemains<Y> {
         let mut streams = BTreeMap::new();
         for (stream, mut tracked) in core::mem::take(&mut self.streams) {
             tracked.wake_receivers(&mut self.wakes);
-            let Ends { reader, writer } = core::mem::take(&mut tracked.ends);
-            self.wakes.wake_all(reader);
-            // The connection wakes a write that waits for its payload, and
-            // the layer one that waits for the stream.
-            if let Some(writer) = writer {
-                self.wakes.discard(writer);
-            }
             let keep_queue = !tracked.semantics.waiting()
                 && tracked.attached.can_receive()
                 && !tracked.queue.is_empty();

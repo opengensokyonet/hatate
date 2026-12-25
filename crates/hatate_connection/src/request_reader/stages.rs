@@ -143,18 +143,27 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
                     id,
                     frames,
                     kind,
-                    |driver, section| {
-                        if let head::Message::Response { status, content } = section.message
-                            && status.class() != StatusClass::Informational
+                    |driver, section| match &section.message {
+                        head::Message::Request(facts) => {
+                            request.note_request(facts);
+                            driver.request_head_settled(id, facts);
+                        }
+                        &head::Message::Response { status, content }
+                            if status.class() != StatusClass::Informational =>
                         {
-                            if ConnectionDriver::<S::Composition>::TRACKS {
-                                abort =
-                                    driver.final_response(id, StreamSide::Receive, status, request);
-                            }
+                            request.note_final_response();
+                            abort = driver.final_response(
+                                id,
+                                StreamSide::Receive,
+                                status,
+                                content,
+                                request,
+                            );
                             if abort.is_none() {
                                 settled(driver, status, content);
                             }
                         }
+                        head::Message::Response { .. } | head::Message::Trailers => {}
                     },
                 ),
             )
@@ -166,9 +175,8 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
         };
         let section = read.map_err(|fault| self.stream.section_failed(fault))?;
         match (self.message.head(), section.message) {
-            (MessageHead::Request, head::Message::Request(method)) => {
-                self.stream.request.set_class(method);
-                self.stream.content = request_content(method, section.length);
+            (MessageHead::Request, head::Message::Request(facts)) => {
+                self.stream.content = request_content(facts.method(), section.length);
                 self.stream.stage = Stage::Content;
             }
             (MessageHead::Response(_), head::Message::Response { status, .. })
@@ -177,13 +185,12 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
                 // An informational response leaves the reader waiting for a final one.
             }
             (MessageHead::Response(response), head::Message::Response { status, .. }) => {
-                let method = self.stream.request.get().unwrap_or(MethodClass::Other);
+                let method = self.stream.request.method().unwrap_or(MethodClass::Other);
                 self.stream.content = response_content(method, status, section.length);
                 self.stream.stage = Stage::Content;
                 response.final_response = Some(status);
                 if let Some(reason) = abort {
-                    self.stream.stop(reason.code());
-                    return Err(ReadRequestStreamError::aborted(reason));
+                    return Err(self.stream.abort(reason));
                 }
             }
             (_, head::Message::Trailers) => self.stream.stage = Stage::Trailers,

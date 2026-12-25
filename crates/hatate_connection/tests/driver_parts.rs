@@ -76,6 +76,11 @@ mod probe {
 
     impl<T: ConnectionComposition> hatate_connection::protocol::PartKeeps<T> for Probe {}
 
+    impl<T: ConnectionComposition> hatate_connection::protocol::stream_ends::PartStreamEnds<T>
+        for Probe
+    {
+    }
+
     /// What the host gives the probe: a value for its driver part, and
     /// nothing for its settings.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
