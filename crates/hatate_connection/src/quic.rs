@@ -8,10 +8,10 @@
 //! sink, not through this interface.
 //!
 //! The capabilities here are the ones the control and QPACK streams and the
-//! request streams need. Urgency, 0-RTT marks and the application protocol
-//! come with the parts of the connection that use them, and so do datagrams:
-//! a layer that sends and receives them implements [`DatagramLayer`] besides
-//! [`QuicLayer`], and only the parts that use datagrams ask for it.
+//! request streams need. Urgency and the application protocol come with the
+//! parts of the connection that use them, and so do datagrams: a layer that
+//! sends and receives them implements [`DatagramLayer`] besides [`QuicLayer`],
+//! and only the parts that use datagrams ask for it.
 //!
 //! [RFC 9114 §3.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3.2
 //! [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2

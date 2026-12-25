@@ -207,6 +207,31 @@
 //! `with_config` uses the default of each part. A part with a driver part builds
 //! it from its share of its parameters.
 //!
+//! # 0-RTT
+//!
+//! A connection can use the layer on which a client sends 0-RTT data. If the
+//! server rejects that data, the connection ends with
+//! [`ConnectionEnd::LayerEnded`](error::ConnectionEnd::LayerEnded) and
+//! [`LayerEnd::ZeroRttRejected`](quic::LayerEnd::ZeroRttRejected). The
+//! application starts another connection on the layer that follows, and sends
+//! its requests again.
+//!
+//! An attacker can replay requests sent in 0-RTT ([RFC 9114 §10.9]). The
+//! connection sends every request it is given and does not look at the method.
+//! The application decides which requests can be repeated. Without other
+//! information only those with a safe method can ([RFC 8470 §4]), and the
+//! others wait until the handshake has completed.
+//!
+//! A client does not remember the settings that the server sent on an earlier
+//! connection. Until the server's SETTINGS frame arrives, the defaults apply
+//! ([RFC 9114 §7.2.4.2]). So the dynamic table of QPACK, extended CONNECT and
+//! HTTP Datagrams are not used in 0-RTT.
+//!
+//! Other clients do remember them, and a server must reject 0-RTT unless its
+//! settings still allow all that the remembered ones did. QUIC decides about
+//! 0-RTT before the connection exists, so this is up to the application of the
+//! server. The documentation of `hatate_quic_sakuya` shows how.
+//!
 //! # Shared stream ends
 //!
 //! The ends a `QuicLayer` hands to HTTP/3 implement [`nitori_sync::IsExclusive`]. An
@@ -228,7 +253,10 @@
 //! request or a WebTransport session, and a waiting application keeps waiting
 //! for a stream of its own.
 //!
+//! [RFC 8470 §4]: https://www.rfc-editor.org/rfc/rfc8470.html#section-4
 //! [RFC 9114]: https://www.rfc-editor.org/rfc/rfc9114.html
+//! [RFC 9114 §7.2.4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4.2
+//! [RFC 9114 §10.9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-10.9
 //! [nitori]: https://github.com/opengensokyonet/nitori
 #![feature(associated_type_defaults)]
 #![feature(impl_trait_in_assoc_type)]
