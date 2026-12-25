@@ -113,7 +113,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             let end = self.take_request_end(stream, side);
             self.released.let_go(end);
             if side == StreamSide::Send {
-                self.write_waits_no_more(stream);
+                self.discard_waiting_writes(stream);
             }
         }
     }
@@ -140,7 +140,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if let Some(end) = self.take_request_end(stream, side) {
             self.released.abort(end, reason);
             if side == StreamSide::Send {
-                self.wake_aborted_write(stream);
+                self.wake_aborted_writes(stream);
             }
         }
     }

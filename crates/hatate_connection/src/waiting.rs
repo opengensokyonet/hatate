@@ -2,9 +2,12 @@
 //! connection.
 use core::task::Context;
 
-use crate::{SharedConnection, error::ConnectionEndedError, quic::StreamId, shared::Operate as _};
+use crate::{
+    SharedConnection, composition::WaitingWriteKey, error::ConnectionEndedError, quic::StreamId,
+    shared::Operate as _,
+};
 
-/// Whether the connection keeps the waker of one write, and for which stream.
+/// Whether the connection keeps the waker of one write, and as which one.
 ///
 /// An abort of a request and the end of the connection end the stream, which
 /// wakes the reads and writes that wait on it. A write that waits for its
@@ -14,7 +17,7 @@ use crate::{SharedConnection, error::ConnectionEndedError, quic::StreamId, share
 /// completed or dropped, so that the connection does not keep the memory of a
 /// task that does not wait. The connection is borrowed for this only when the
 /// write waits, and then once more when it is over.
-pub(crate) struct WaitingWrite<S: SharedConnection>(Option<(S, StreamId)>);
+pub(crate) struct WaitingWrite<S: SharedConnection>(Option<(S, WaitingWriteKey)>);
 
 impl<S: SharedConnection> WaitingWrite<S> {
     /// Nothing is kept of the write yet.
@@ -34,22 +37,28 @@ impl<S: SharedConnection> WaitingWrite<S> {
         stream: StreamId,
         cx: &Context<'_>,
     ) -> Option<ConnectionEndedError> {
-        let ended = shared.operate(|driver| driver.write_waits(stream, cx.waker()));
-        if ended.is_some() {
-            // The end took the waker.
-            self.0 = None;
-        } else if self.0.is_none() {
-            self.0 = Some((shared.clone(), stream));
+        let kept = self.0.as_ref().map(|(_, key)| *key);
+        match shared.operate(|driver| driver.write_waits(stream, kept, cx.waker())) {
+            Ok(key) => {
+                if self.0.is_none() {
+                    self.0 = Some((shared.clone(), key));
+                }
+                None
+            }
+            Err(end) => {
+                // The end took the waker.
+                self.0 = None;
+                Some(ConnectionEndedError { end })
+            }
         }
-        ended.map(|end| ConnectionEndedError { end })
     }
 }
 
 /// The write is over: its waker is dropped, if one is kept.
 impl<S: SharedConnection> Drop for WaitingWrite<S> {
     fn drop(&mut self) {
-        if let Some((shared, stream)) = self.0.take() {
-            shared.operate(|driver| driver.write_waits_no_more(stream));
+        if let Some((shared, key)) = self.0.take() {
+            shared.operate(|driver| driver.write_waits_no_more(key));
         }
     }
 }

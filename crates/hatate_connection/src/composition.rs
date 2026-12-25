@@ -70,6 +70,7 @@ pub(crate) mod tests;
 pub(crate) use qpack::EncodeHeadersError;
 pub(crate) use teardown::EndedOutside;
 use teardown::{Kept, Tree};
+pub(crate) use waiting_writes::WaitingWriteKey;
 use waiting_writes::WaitingWrites;
 
 #[derive(Numbered)]
