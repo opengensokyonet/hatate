@@ -7,6 +7,7 @@
 use std::{
     future::{Future, pending},
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU64,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -23,6 +24,7 @@ use sakuya_connection::{
     shared::SharedConnection,
     v1::{
         self,
+        aead_usage::KeyUpdateThreshold,
         application_handles::{
             connection::ConnectionHandle, established_layer::EstablishedLayerHandle,
         },
@@ -59,6 +61,7 @@ use sakuya_endpoint_v1::{
     },
 };
 use sakuya_recovery_v1::loss::LossThresholds;
+use sakuya_stream_v1::connection::CloseReason;
 use sakuya_sync_std::endpoint::LockingEndpointSynchronization;
 use sakuya_test_support::{
     driving::{self, DirectFunction, SharedFunction, SharedStart, TestHandshake},
@@ -78,15 +81,16 @@ use sakuya_wire_v1::{
     transport_parameters::{
         TransportParameters,
         integer::{
-            InitialMaxData, InitialMaxStreamDataBidiLocal, InitialMaxStreamDataBidiRemote,
-            InitialMaxStreamDataUni, InitialMaxStreamsBidi, InitialMaxStreamsUni, MaxIdleTimeout,
+            ActiveConnectionIdLimit, InitialMaxData, InitialMaxStreamDataBidiLocal,
+            InitialMaxStreamDataBidiRemote, InitialMaxStreamDataUni, InitialMaxStreamsBidi,
+            InitialMaxStreamsUni, MaxIdleTimeout,
         },
     },
 };
 use snafu::Snafu;
 use tokio::{
     sync::{mpsc, oneshot},
-    task::spawn_local,
+    task::{JoinHandle, JoinSet, spawn_local},
 };
 
 /// The endpoints of the tests.
@@ -244,9 +248,43 @@ impl Sessions {
     }
 }
 
+/// What one side of a connection lets its peer send, and when it updates its
+/// keys.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// The bytes on all streams together before the first MAX_DATA.
+    pub data: u32,
+    /// The bytes on each stream before its first MAX_STREAM_DATA.
+    pub stream_data: u32,
+    /// The bidirectional streams open at once.
+    pub bidirectional: u32,
+    /// The unidirectional streams open at once.
+    pub unidirectional: u32,
+    /// The connection IDs of the peer that the side keeps.
+    pub connection_ids: u32,
+    /// After how many packets with one generation of 1-RTT keys the side
+    /// updates them; `None` leaves it to the limit of the cipher.
+    pub key_update_after: Option<NonZeroU64>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            data: 1 << 20,
+            stream_data: 1 << 18,
+            bidirectional: 8,
+            unidirectional: 16,
+            connection_ids: 2,
+            key_update_after: None,
+        }
+    }
+}
+
 /// What a server offers on a connection.
 #[derive(Clone, Copy)]
 pub struct Service {
+    /// What it lets the client send.
+    pub limits: Limits,
     /// What it announces as `max_datagram_frame_size`.
     pub max_datagram_frame_size: VarInt,
     /// What its TLS handshake selects for `example.com`: a session resumes
@@ -257,6 +295,7 @@ pub struct Service {
 impl Default for Service {
     fn default() -> Self {
         Self {
+            limits: Limits::default(),
             max_datagram_frame_size: VarInt::from(datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE),
             target: "web",
         }

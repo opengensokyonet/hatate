@@ -346,6 +346,7 @@ dependencies = [
  "sakuya_connection_reset_stream_at",
  "sakuya_datagram_routing_v1",
  "sakuya_endpoint_v1",
+ "sakuya_link",
  "sakuya_recovery_v1",
  "sakuya_stream_v1",
  "sakuya_sync_std",

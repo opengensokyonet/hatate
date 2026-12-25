@@ -53,6 +53,7 @@ sakuya_connection_handshake = { version = "0.0.0", git = "https://github.com/ope
 sakuya_connection_reset_stream_at = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "24b26526b8ac85aaaa4b4aa870de10c4f17def1d" }
 sakuya_datagram_routing_v1 = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "24b26526b8ac85aaaa4b4aa870de10c4f17def1d" }
 sakuya_endpoint_v1 = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "24b26526b8ac85aaaa4b4aa870de10c4f17def1d" }
+sakuya_link = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "24b26526b8ac85aaaa4b4aa870de10c4f17def1d" }
 sakuya_recovery_v1 = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "24b26526b8ac85aaaa4b4aa870de10c4f17def1d" }
 sakuya_stream_v1 = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "24b26526b8ac85aaaa4b4aa870de10c4f17def1d" }
 sakuya_sync_std = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "24b26526b8ac85aaaa4b4aa870de10c4f17def1d" }

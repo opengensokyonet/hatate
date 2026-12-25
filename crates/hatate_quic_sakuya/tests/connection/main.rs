@@ -3,6 +3,7 @@
 //! request stream, a WebTransport session, and requests in 0-RTT.
 #![recursion_limit = "512"]
 
+mod bad_network;
 mod close_reasons;
 mod endpoints;
 mod ends;
@@ -19,13 +20,13 @@ use std::{
 
 use bytes::{Buf as _, Bytes};
 use endpoints::{
-    Service, Sessions,
+    Limits, Service, Sessions,
     owned::{ClientComposition, Connected, Established, ServerComposition, in_memory, start},
     within,
 };
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, Http, LayerChoices, PseudoHeaders,
-    RequestPseudoHeaders, SharedConnectionDriver, quic::BidirectionalStream,
+    RequestPseudoHeaders, SharedConnectionDriver, error::ConnectionEnd, quic::BidirectionalStream,
 };
 use hatate_connection_datagram::{
     DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _,
@@ -57,7 +58,7 @@ use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
 use sakuya_udp_tokio::{UdpBinding, UdpBindingConfig, UdpBindingRequest, UdpLinkDriver};
 use sakuya_var_int::VarInt;
 use tokio::{
-    task::{LocalSet, spawn_local},
+    task::{JoinHandle, LocalSet, spawn_local},
     time::timeout,
 };
 
@@ -68,6 +69,9 @@ type Layer<C> = LayerAdapter<Established<C>, DatagramHandles<Established<C>>>;
 fn quic_layer<L: Datagrams + Clone>(handle: &L) -> LayerAdapter<L, DatagramHandles<L>> {
     LayerAdapter::with_datagrams(handle.clone())
 }
+
+/// The configuration of HTTP/3 on that layer.
+type Http3Config<C> = ConnectionConfig<LayerChoices<Layer<C>>>;
 
 type Http3Handle<C> = ConnectionHandle<Arc<Mutex<ConnectionDriver<C>>>>;
 
@@ -89,21 +93,33 @@ macro_rules! http3 {
 
         impl $http3 {
             /// Starts HTTP/3 on `layer`, driven by a task of its own.
+            #[allow(dead_code, reason = "some of the compositions are always configured")]
             fn start(layer: Layer<$sakuya>) -> Http3Handle<Self> {
                 Self::start_with(layer, hatate_connection_datagram::Config::default())
             }
 
             /// Starts HTTP/3 with `datagrams` for HTTP datagrams.
+            #[allow(dead_code, reason = "some of the compositions are always configured")]
             fn start_with(
                 layer: Layer<$sakuya>,
                 datagrams: hatate_connection_datagram::Config,
             ) -> Http3Handle<Self> {
+                Self::start_configured(layer, ConnectionConfig::default(), datagrams).0
+            }
+
+            /// Starts HTTP/3 with `config`, and gives the task that drives it
+            /// as well.
+            fn start_configured(
+                layer: Layer<$sakuya>,
+                config: Http3Config<$sakuya>,
+                datagrams: hatate_connection_datagram::Config,
+            ) -> (Http3Handle<Self>, JoinHandle<ConnectionEnd>) {
                 fn assert_send(_: &impl Send) {}
 
                 let shared = Arc::new(Mutex::new(ConnectionDriver::<Self>::with_settings(
                     layer,
                     $role,
-                    ConnectionConfig::default(),
+                    config,
                     list![
                         (),
                         hatate_connection_extended_connect::Settings::default(),
@@ -113,12 +129,14 @@ macro_rules! http3 {
                 )));
                 let driver = SharedConnectionDriver::new(shared.clone());
                 assert_send(&driver);
-                spawn_local(driver);
-                ConnectionHandle::new(shared)
+                let driving = spawn_local(driver);
+                (ConnectionHandle::new(shared), driving)
             }
         }
     };
 }
+
+use http3;
 
 http3!(
     /// The client's HTTP/3.
@@ -495,6 +513,7 @@ async fn over_udp() -> Connected {
     start(
         &Sessions::new(),
         Service::default(),
+        Limits::default(),
         |server| {
             let binding = loopback();
             let address = binding.local_address();
