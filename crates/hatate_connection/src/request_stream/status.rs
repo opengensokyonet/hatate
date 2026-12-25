@@ -55,6 +55,12 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     /// handed out. For a protocol part that waits for the head. Not stable.
     #[doc(hidden)]
     pub fn is_abandoned(&mut self) -> bool {
+        matches!(self.input, Input::Ended | Input::Aborted(_) | Input::Failed) || self.is_cut()
+    }
+
+    /// Whether a read is inside a frame head or a field section, or was dropped
+    /// there: no other read can go on.
+    pub(super) fn is_cut(&mut self) -> bool {
         match core::mem::replace(&mut self.input, Input::Failed) {
             Input::Unread(io) => {
                 let begun = io.check().is_err();
@@ -71,7 +77,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
             }
             over @ (Input::Ended | Input::Aborted(_) | Input::Failed) => {
                 self.input = over;
-                true
+                false
             }
         }
     }

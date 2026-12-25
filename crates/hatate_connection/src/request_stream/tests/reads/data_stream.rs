@@ -56,6 +56,59 @@ fn before_the_head_the_data_stream_is_at_its_end() {
     assert_eq!(rig.run(next(reader.as_mut())).unwrap(), Seen::End);
 }
 
+/// A read of the head that was dropped inside the head of its frame, or inside
+/// its section, loses the message.
+#[test]
+fn the_data_stream_is_interrupted_with_the_read_of_the_head() {
+    let head = get();
+    let rest = data_frame(b"ab");
+    for cut in 0..head.len() {
+        // Of a stream that was not read, and of one whose first frame head the
+        // connection read.
+        for first_frame_read in [false, true] {
+            if first_frame_read && cut < 2 {
+                // That head has two octets.
+                continue;
+            }
+            let mut rig = Rig::new();
+            let (reader, raw) = if first_frame_read {
+                rig.http_reader_on(Server, &head[..cut])
+            } else {
+                rig.http_unread_reader_on(Server, &head[..cut])
+            };
+            let mut reader = pin!(DataStreamReader::new(reader));
+            {
+                let mut read = Box::pin(next(reader.as_mut()));
+                assert!(rig.waits(&mut read), "{cut}");
+            }
+            raw.write(&head[cut..]);
+            raw.write(&rest);
+            raw.end();
+            let bytes = rig.run(read_stream(reader.as_mut()));
+            if cut == 0 {
+                assert_eq!(bytes.unwrap(), b"");
+                expect_request(rig.run(next(reader.as_mut())).unwrap());
+                assert_eq!(rig.run(read_stream(reader.as_mut())).unwrap(), b"ab");
+                continue;
+            }
+            assert!(
+                matches!(bytes, Err(ReadRequestStreamError::Interrupted)),
+                "{cut}: {bytes:?}"
+            );
+            let bytes = rig.run(read_stream(reader.as_mut()));
+            assert!(
+                matches!(bytes, Err(ReadRequestStreamError::Failed)),
+                "{cut}: {bytes:?}"
+            );
+            let frame = rig.run(next(reader.as_mut()));
+            assert!(
+                matches!(frame, Err(ReadRequestStreamError::Failed)),
+                "{cut}: {frame:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_data_frame_over_the_content_length_stops_the_stream() {
     let mut rig = Rig::new();
