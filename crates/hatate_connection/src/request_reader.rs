@@ -460,7 +460,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     ///
     /// It is `None` when the reader has no stream any more: it was stopped,
     /// or it failed, or the stream ended. It is `None` as well when a read of
-    /// the first frame was dropped in the middle of its head: the stream is
+    /// a frame was dropped in the middle of its head: the stream is
     /// inside a frame head, and is given up as when the reader is dropped,
     /// which stops the peer.
     ///
@@ -503,8 +503,14 @@ impl<S: SharedConnection> MessageReader<S> {
                 Some(ReleasedReceiveStream::Unread(stream))
             }
             Input::First(frames) | Input::Frames(frames) => {
-                let side = self.cancellation.hand_over();
                 let FrameStreamParts { io, state } = frames.into_parts();
+                // A read was dropped in the middle of a head.
+                if io.check().is_err() {
+                    drop(io);
+                    self.cancellation.cancel_now();
+                    return None;
+                }
+                let side = self.cancellation.hand_over();
                 Some(ReleasedReceiveStream::Frames(FrameStream::from_parts(
                     FrameStreamParts {
                         io: io.map_io(|io| hand_receive::<S>(io.into_stream(), side)),

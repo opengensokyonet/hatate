@@ -345,18 +345,11 @@ fn next_frame_gives_the_failure_of_the_read_it_takes_over() {
 }
 
 #[test]
-fn the_receiving_end_taken_in_the_middle_of_a_head_refuses_reads() {
+fn the_receiving_end_is_not_taken_in_the_middle_of_a_head() {
     let mut rig = Rig::new();
     let (mut reader, raw) = waiting_in_a_head(&mut rig, 0x00);
-    raw.write(&[0x02, b'c', b'd']);
-    raw.end();
-    let Some(ReleasedReceiveStream::Frames(mut frames)) = reader.as_mut().take_stream() else {
-        panic!("the frames");
-    };
-    assert!(matches!(
-        rig.run(frames.next_frame::<OnReceiver, _>()),
-        Err(hatate_wire::stream::NextFrameError::Refused { .. })
-    ));
+    assert!(reader.as_mut().take_stream().is_none());
+    assert_eq!(raw.stopped(), Some(ErrorCode::H3_NO_ERROR));
     assert!(matches!(
         rig.run(read_stream(reader.as_mut())),
         Err(ReadRequestStreamError::Failed)

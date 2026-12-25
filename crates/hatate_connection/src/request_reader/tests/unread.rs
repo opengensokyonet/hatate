@@ -220,6 +220,19 @@ fn an_unread_reader_whose_first_read_was_dropped_inside_the_head_gives_none() {
 }
 
 #[test]
+fn a_reader_whose_later_read_was_dropped_inside_a_head_gives_none() {
+    let mut rig = Rig::new();
+    let (mut reader, raw) = rig.reader_on(Server, &[get(), vec![0x00]].concat());
+    rig.run(read_frame(&mut reader)).unwrap();
+    {
+        let mut next = Box::pin(read_frame(&mut reader));
+        assert!(rig.waits(&mut next));
+    }
+    assert!(reader.into_stream().is_none());
+    assert_eq!(raw.stopped(), Some(ErrorCode::H3_NO_ERROR));
+}
+
+#[test]
 fn a_reader_that_has_nothing_to_give_up_gives_none() {
     let mut rig = Rig::new();
     let (mut reader, _raw) = rig.unread_reader_on(Client, &[]);

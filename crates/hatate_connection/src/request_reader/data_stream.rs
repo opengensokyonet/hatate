@@ -253,10 +253,9 @@ impl<S: SharedConnection, R: RequestStreamRole> DataStreamReader<S, R> {
 
     /// Gives the receiving end of the stream up, as
     /// [`RequestStreamReader::into_stream`] does, after dropping a read of
-    /// the data stream in progress; one dropped in the middle of a frame
-    /// head leaves the stream refusing reads, as a dropped
-    /// [`next_frame`](Self::next_frame) does. The reader has no stream after
-    /// it, and its reads fail with [`ReadRequestStreamError::Failed`].
+    /// the data stream in progress. It is `None` if that read was in the
+    /// middle of a frame head. The reader has no stream after it, and its
+    /// reads fail with [`ReadRequestStreamError::Failed`].
     pub fn take_stream(self: Pin<&mut Self>) -> Option<crate::protocol::request_ends::Released<S>> {
         let mut this = self.project();
         this.slot.set(CallSlot::new());
