@@ -12,7 +12,7 @@ use nitori_io::adapters::{Joined, SegmentJoin};
 use super::{
     CollectHeaders, FrameOf, RequestStreamReader,
     content::{ContentSource, ContentView},
-    lend::Frames,
+    lend::{Frames, with_stream},
     receive::{ConnectionOf, HttpReceive, HttpReceiveEnd, ReadErrorOf, RoleOf},
 };
 use crate::{
@@ -31,8 +31,10 @@ pin_project_lite::pin_project! {
     ///
     /// [`frames`](Self::frames) and [`next_frame`](Self::next_frame) first
     /// finish such a read. The frame it finds was not given yet, DATA
-    /// included, and is the next one they give. A DATA frame that the stream
-    /// of bytes is inside was given to it, and what is left of it is skipped.
+    /// included, and is the next one they give. If no frame is read then, a
+    /// read of bytes goes on with that DATA frame. A DATA frame that the
+    /// stream of bytes is inside was given to it, and what is left of it is
+    /// skipped by a read of frames.
     pub struct DataStreamReader<E: HttpReceiveEnd> {
         reader: RequestStreamReader<E>,
         #[pin]
@@ -127,8 +129,8 @@ impl<E: HttpReceiveEnd> Receiver for DataStreamReader<E> {
     }
 }
 
-/// Moves the content of the stream `id` into its next DATA frame. Its progress
-/// is in the slot that runs it.
+/// Moves the content of the stream `id` into its next DATA frame, which is the
+/// one it is at if no read gave that. Its progress is in the slot that runs it.
 #[derive(Debug)]
 pub struct NextDataFrame {
     id: StreamId,
@@ -161,6 +163,9 @@ impl<'s, S: SharedConnection, R: RequestStreamRole> Start<'s, ReceiverSlot<'s, C
     fn start(self, mut io: ReceiverSlot<'s, ContentSource<S, R>>, _: Emitter<'s, !>) -> Self::Fut {
         async move {
             let id = self.id;
+            if with_stream(&mut io, id, HttpReceive::give_data).await? {
+                return Ok(());
+            }
             let advanced = next_known_frame_lent(&mut Frames { io: &mut io, id }).await;
             let mut advanced = Some(advanced);
             poll_fn(|cx| {

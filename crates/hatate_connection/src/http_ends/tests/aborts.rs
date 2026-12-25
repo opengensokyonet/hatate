@@ -3,15 +3,18 @@
 use alloc::{boxed::Box, sync::Arc};
 use core::{
     future::pending,
+    pin::pin,
     task::{Context, Poll, Waker},
 };
 
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf as _};
+use iku_semantics::status::StatusCode;
 use nitori_call::ReceiverAccess;
 use nitori_codec::{EncodeInto as _, EncodeOn};
 use nitori_io::{
-    Combine, Write,
-    calls::{WriteAllError, WriteAllExt as _},
+    Combine, FlushHostExt as _, Write,
+    adapters::UnitWriteBuffer,
+    calls::{WriteAllError, WriteAllExt as _, WriteAllHostExt as _},
 };
 
 use super::{
@@ -33,7 +36,7 @@ fn blocked() -> alloc::vec::Vec<u8> {
 }
 
 /// Polls `operation` until it waits, has the part abort `side`, and checks
-/// that this wakes the operation.
+/// that this wakes the operation, which then ends in one poll.
 fn abort_wakes<F: Future>(
     driver: &mut crate::SharedConnectionDriver<Connection>,
     shared: &Connection,
@@ -42,6 +45,36 @@ fn abort_wakes<F: Future>(
     side: StreamSide,
     operation: F,
 ) -> F::Output {
+    let (woken, output) = wakes_of_abort(driver, shared, record, id, side, operation);
+    assert!(woken > 0, "the abort wakes the operation");
+    output
+}
+
+/// The same for an operation that waits for the stream only, which is woken
+/// once.
+fn abort_wakes_once<F: Future>(
+    driver: &mut crate::SharedConnectionDriver<Connection>,
+    shared: &Connection,
+    record: &RequestRecord,
+    id: crate::quic::StreamId,
+    side: StreamSide,
+    operation: F,
+) -> F::Output {
+    let (woken, output) = wakes_of_abort(driver, shared, record, id, side, operation);
+    assert_eq!(woken, 1, "the abort wakes the operation once");
+    output
+}
+
+/// How often the abort of `side` wakes `operation`, which waits, and what the
+/// operation gives in the poll after it.
+fn wakes_of_abort<F: Future>(
+    driver: &mut crate::SharedConnectionDriver<Connection>,
+    shared: &Connection,
+    record: &RequestRecord,
+    id: crate::quic::StreamId,
+    side: StreamSide,
+    operation: F,
+) -> (usize, F::Output) {
     let mut operation = Box::pin(operation);
     assert!(attempt(driver, &mut operation).is_pending());
     let counter = Arc::new(Counter::default());
@@ -51,11 +84,11 @@ fn abort_wakes<F: Future>(
     record.abort_handle().abort(side, REASON);
     assert_eq!(counter.count(), 0);
     abort_end(shared, id, side);
-    assert!(counter.count() > 0, "the abort wakes the operation");
+    let woken = counter.count();
     let Poll::Ready(output) = operation.as_mut().poll(&mut cx) else {
         panic!("the operation ends when it is polled again");
     };
-    output
+    (woken, output)
 }
 
 #[test]
@@ -134,6 +167,11 @@ where
     }
 }
 
+/// What the part is told of a final response that a server writes.
+fn answered(status: u16) -> Event {
+    Event::FinalResponse(StreamSide::Send, StatusCode::new(status).unwrap())
+}
+
 /// The octets of the head `response(200, &[])`.
 const HEAD: usize = 5;
 
@@ -174,6 +212,105 @@ fn an_abort_wakes_a_write_that_waits() {
                 "{written:?}"
             );
         }
+        assert_eq!(request.peer.receive.reset_code(), Some(REASON.code()));
+    }
+}
+
+#[test]
+fn an_abort_wakes_the_write_of_a_frame_head_that_waits() {
+    for room in [HEAD, HEAD + 1] {
+        let mut request = request(Server, &[], Some(room));
+        let Request {
+            driver,
+            shared,
+            record,
+            id,
+            writer,
+            ..
+        } = &mut request;
+        run(
+            driver,
+            HeadersFrame(response(200, &[])).encode_into(&mut *writer),
+        )
+        .unwrap();
+        let write = DataFrameHead { len: 3 }.encode_into(&mut *writer);
+        let written = abort_wakes_once(driver, shared, record, *id, StreamSide::Send, write);
+        assert!(
+            matches!(
+                written,
+                Err(WriteRequestStreamError::DatagramWithoutSemantics)
+            ),
+            "{written:?}"
+        );
+        assert_eq!(request.peer.receive.reset_code(), Some(REASON.code()));
+    }
+}
+
+#[test]
+fn an_abort_wakes_the_write_of_a_payload_that_waits() {
+    // After the head of the frame, and after an octet of the payload.
+    for room in [HEAD + 2, HEAD + 3] {
+        let mut request = request(Server, &[], Some(room));
+        let Request {
+            driver,
+            shared,
+            record,
+            id,
+            writer,
+            ..
+        } = &mut request;
+        run(
+            driver,
+            HeadersFrame(response(200, &[])).encode_into(&mut *writer),
+        )
+        .unwrap();
+        let mut sink = run(driver, DataFrameHead { len: 3 }.encode_into(&mut *writer)).unwrap();
+        let write = sink.write_all(&b"abc"[..], ());
+        let written = abort_wakes_once(driver, shared, record, *id, StreamSide::Send, write);
+        assert!(
+            matches!(
+                written,
+                Err(WriteAllError::Receiver {
+                    source: WriteDataPayloadError::Writer {
+                        source: WriteRequestStreamError::DatagramWithoutSemantics
+                    },
+                    ..
+                })
+            ),
+            "{written:?}"
+        );
+        assert_eq!(request.peer.receive.reset_code(), Some(REASON.code()));
+    }
+}
+
+#[test]
+fn an_abort_wakes_a_buffered_frame_that_waits() {
+    for room in [HEAD, HEAD + 3] {
+        let mut request = request(Server, &[], Some(room));
+        let Request {
+            driver,
+            shared,
+            record,
+            id,
+            writer,
+            ..
+        } = &mut request;
+        run(
+            driver,
+            HeadersFrame(response(200, &[])).encode_into(&mut *writer),
+        )
+        .unwrap();
+        let mut buffer = pin!(UnitWriteBuffer::new(writer.data_frame_writer(), [0; 4]).unwrap());
+        run(driver, buffer.as_mut().write_all(&b"abc"[..], ())).unwrap();
+        let flush = buffer.as_mut().flush();
+        let written = abort_wakes_once(driver, shared, record, *id, StreamSide::Send, flush);
+        assert!(
+            matches!(
+                written,
+                Err(WriteRequestStreamError::DatagramWithoutSemantics)
+            ),
+            "{written:?}"
+        );
         assert_eq!(request.peer.receive.reset_code(), Some(REASON.code()));
     }
 }
@@ -254,6 +391,7 @@ fn an_abort_resets_the_sending_end_and_every_write_tells_it() {
     assert_eq!(
         events(),
         [
+            answered(200),
             Event::SideClosed(StreamSide::Send),
             Event::Released(StreamSide::Send)
         ]
@@ -292,7 +430,7 @@ fn an_end_tells_once_that_its_side_closed_and_is_released_when_it_is_dropped() {
             HeadersFrame(response(200, &[])).encode_into(&mut writer),
         )
         .unwrap();
-        assert_eq!(events(), []);
+        assert_eq!(events(), [answered(200)]);
         if finish {
             writer.finish().unwrap();
         } else {

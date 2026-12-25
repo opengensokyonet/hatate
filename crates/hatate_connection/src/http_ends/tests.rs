@@ -29,6 +29,7 @@ mod released;
 mod responses;
 mod scripted;
 mod status;
+mod told;
 mod tracked;
 mod waiting_writes;
 mod writes;

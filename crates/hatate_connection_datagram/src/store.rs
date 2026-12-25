@@ -419,11 +419,11 @@ impl<M> DatagramStore<M> {
     }
 
     /// The head of the request on `stream` will not be known: the application
-    /// took the stream that carries it.
+    /// took the stream that carries it. A head that was told before was not
+    /// written, and what the connection decided on it does not count. A request
+    /// that a datagram aborted stays aborted.
     pub(crate) fn head_given_up(&mut self, stream: StreamId) {
-        if let Some(stored) = self.streams.get_mut(&stream)
-            && let State::Automatic(Automatic { head: None, .. }) = stored.state
-        {
+        if let Some(stored) = self.streams.get_mut(&stream) {
             stored.leave_fallback();
         }
     }

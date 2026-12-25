@@ -222,6 +222,51 @@ fn a_payload_that_comes_after_the_end_of_the_connection_fails_with_it() {
     }
 }
 
+/// The payload fails to tell its length once the connection ended, and before
+/// the write is polled again.
+#[test]
+fn a_length_that_fails_after_the_end_of_the_connection_fails_with_it() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Unknown;
+
+    let unknown = |come: &Rc<Cell<bool>>| {
+        let payload = Late {
+            come: come.clone(),
+            octets: b"",
+        };
+        Told::after(payload, come.clone(), Err::<usize, _>(Unknown))
+    };
+    for end in ENDS {
+        let case = format!("{end:?}");
+        let (rig, mut writer, _written) = responding();
+        let come = Rc::default();
+        let ended = {
+            let mut write = pin!(Data(unknown(&come)).encode_into(&mut writer));
+            wait(write.as_mut());
+            let ended = end.of(rig);
+            come.set(true);
+            assert_ended(ready(write), &ended, &case);
+            ended
+        };
+        assert_later_ended(writer, &ended, &case);
+    }
+
+    // While the connection is there, nothing was written.
+    let (mut rig, mut writer, written) = responding();
+    let come = Rc::new(Cell::new(true));
+    let failed = ready(Data(unknown(&come)).encode_into(&mut writer));
+    assert!(
+        matches!(
+            failed,
+            Err(WriteRequestStreamError::PayloadLengthUnknown { source: Unknown })
+        ),
+        "{failed:?}"
+    );
+    rig.run(Data(data(b"late")).encode_into(&mut writer))
+        .unwrap();
+    assert_eq!(written.take(), b"\x00\x04late");
+}
+
 /// While the connection is there, such a payload cuts the frame short.
 #[test]
 fn a_payload_that_comes_short_is_reported_while_the_connection_is_there() {

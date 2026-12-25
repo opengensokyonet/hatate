@@ -292,7 +292,10 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         let _ = self.aborted();
         let stream = self.stream.take()?;
         let open = !matches!(self.step, Step::Aborted(_) | Step::Ended);
-        if open && R::ROLE == Role::Client && self.request.method().is_none() {
+        // A head of which nothing was written may have settled, and does not
+        // count.
+        let unwritten = self.stage == Stage::Head && self.step == Step::Ready;
+        if R::ROLE == Role::Client && unwritten {
             // The connection will not learn what the request is.
             if ConnectionDriver::<S::Composition>::TRACKS {
                 let id = self.id;

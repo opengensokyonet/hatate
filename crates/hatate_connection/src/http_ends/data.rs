@@ -55,11 +55,13 @@ pub struct DataFrameHead {
 }
 
 /// A DATA frame with the payload `P`, encoded into a
-/// [`RequestStreamWriter`](super::RequestStreamWriter). The payload tells its
-/// length before anything is written.
+/// [`RequestStreamWriter`](super::RequestStreamWriter). The payload becomes an
+/// access ([`IntoReceiverAccess`]) before the order of the frames is checked,
+/// and tells its length before anything is written.
 ///
 /// A write that waits for the payload, or for its length, fails when the
-/// connection ends. Once it has ended, a payload that fails is reported as
+/// connection ends. Once it has ended, a payload that fails, or that fails to
+/// tell its length, is reported as
 /// [`ConnectionEnded`](WriteRequestStreamError::ConnectionEnded), as later
 /// writes are.
 #[derive(Clone, Copy, Debug)]
@@ -389,10 +391,12 @@ where
 
     fn encode_on(self, io: &'x mut A) -> Self::EncodingOn {
         async move {
+            // The payload may do something as it becomes an access, which comes
+            // before the checks.
+            let payload = self.0.into_receiver_access();
             let Begun { stream, stage } = with_http(io, |http| http.begin_data()).await?;
             let mut waiting = WaitingWrite::new();
-            let frame = {
-                let payload = self.0.into_receiver_access();
+            let told = {
                 let mut frame = pin!(Frame::new_async(Http3FrameType::Data, payload));
                 poll_fn(|cx| match frame.as_mut().poll(cx) {
                     Poll::Ready(frame) => Poll::Ready(Ok(frame)),
@@ -406,16 +410,25 @@ where
                     }),
                 })
                 .await?
-                .map_err(|error| match error {
-                    NewFrameError::Length { source } => {
-                        WriteRequestStreamError::PayloadLengthUnknown { source }
-                    }
-                    NewFrameError::TooLong { length } => {
-                        WriteRequestStreamError::PayloadTooLong { length }
-                    }
-                    // invariant: DATA is a frame type of HTTP/3.
-                    NewFrameError::Http2Type { .. } => unreachable!("DATA is a type of HTTP/3"),
-                })?
+            };
+            let frame = match told {
+                Ok(frame) => frame,
+                // An abort or the end of the connection may be why.
+                Err(NewFrameError::Length { source }) => {
+                    let mut failure =
+                        Some(WriteRequestStreamError::PayloadLengthUnknown { source });
+                    return poll_stream(io, stream, |http, _| {
+                        // invariant: the poll that takes it is ready.
+                        let failure = failure.take().expect("the failure is told once");
+                        Poll::Ready(Err(http.write_failed(failure)))
+                    })
+                    .await;
+                }
+                Err(NewFrameError::TooLong { length }) => {
+                    return Err(WriteRequestStreamError::PayloadTooLong { length });
+                }
+                // invariant: DATA is a frame type of HTTP/3.
+                Err(NewFrameError::Http2Type { .. }) => unreachable!("DATA is a type of HTTP/3"),
             };
             let mut operation = Some(EncodeOperation::new(frame));
             let mut call = pin!(CallSlot::<FrameSink<S>, _>::new());

@@ -7,7 +7,7 @@ use core::{
 
 use bytes::BufMut;
 use hatate_wire::frame::{
-    FrameType,
+    FrameType, RequestFrameType,
     payload::{FramePayload, PayloadError, PayloadLimit, PayloadSource},
 };
 use nitori_call::{
@@ -26,6 +26,7 @@ use super::{
 };
 use crate::{
     ReadRequestStreamError, RequestStreamRole, SharedConnection,
+    protocol::streams::RequestType as _,
     request_reader::input::{Head, known_head},
     state::RequestIo,
 };
@@ -109,7 +110,7 @@ type Payload<S> = PayloadSource<StreamFamily<S>>;
 impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     /// The payload of the DATA frame that was given, or `None` where there is
     /// no content to read: before it, after it, and at a frame that no read
-    /// gave.
+    /// gave. A DATA frame that no read gave is the next segment.
     fn content(&mut self) -> Result<Option<Current<'_, S>>, ReadErrorOf<S>> {
         match (&self.input, self.stage) {
             (Input::Aborted(_) | Input::Failed, _) => return Err(self.no_stream()),
@@ -136,20 +137,38 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
         Ok(matches!(known_head(&frame), Some(Head::Data { .. })).then(|| frame.into_payload()))
     }
 
-    /// Whether the content goes on in a later frame: the current one is read
-    /// to its end, or is one that is being skipped.
+    /// Whether the content goes on: in a later frame, if the current one is
+    /// read to its end or is one that is being skipped, or in the current one,
+    /// if it is a DATA frame that no read gave.
     pub(super) fn data_frame_due(&self) -> bool {
         let Stage::Content(_) = self.stage else {
             return false;
         };
-        let Input::Frames {
-            frames,
-            at: At::Given,
-        } = &self.input
-        else {
+        let Input::Frames { frames, at } = &self.input else {
             return false;
         };
-        frames.payload_remaining() == 0 || !matches!(frames.frame_type(), FrameType::Known(_))
+        match (at, frames.frame_type()) {
+            (At::Given, FrameType::Known(_)) => frames.payload_remaining() == 0,
+            (At::Given, FrameType::Reserved(_) | FrameType::Unknown(_)) => true,
+            (At::NotGiven, FrameType::Known(known)) => known.into_http() == RequestFrameType::Data,
+            (At::NotGiven, _) | (At::InSection, _) => false,
+        }
+    }
+
+    /// Gives the DATA frame the stream is at, if no read gave it: whether it
+    /// did.
+    pub(super) fn give_data(&mut self) -> Result<bool, ReadErrorOf<S>> {
+        let Input::Frames {
+            frames,
+            at: At::NotGiven,
+        } = &mut self.input
+        else {
+            return Ok(false);
+        };
+        match known_head(&frames.frame_ref()) {
+            Some(Head::Data { length }) => self.data(length).map(|()| true),
+            _ => Ok(false),
+        }
     }
 }
 

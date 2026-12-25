@@ -129,15 +129,34 @@ fn a_read_of_frames_finishes_the_head_and_gives_the_frame_once() {
     let (mut stream, peer) = inside_a_head(&mut rig, 0x00);
     peer.write(b"\x02cd");
     peer.end();
-    // Found for a read of frames that takes no frame, it is not lost: the
-    // bytes leave it to the next read of frames.
+    // Found for a read of frames that takes no frame, it is not lost: a read
+    // of bytes goes on with it, and it counts once.
+    rig.run(async { stream.as_mut().frames().await.map(drop) })
+        .unwrap();
+    assert_eq!(rig.run(bytes_of(&mut stream)).unwrap(), b"cd");
+    assert_eq!(rig.run(frame_of(&mut stream)).unwrap(), Seen::End);
+}
+
+#[test]
+fn bytes_go_on_after_an_empty_frame_that_no_read_of_frames_took() {
+    let mut rig = Rig::new();
+    let (mut stream, peer) = inside_a_head(&mut rig, 0x00);
+    peer.write(b"\x00");
+    peer.write(&data_frame(b"cd"));
+    peer.write(&trailers(&[("x-t", "v")]));
+    peer.end();
+    rig.run(async { stream.as_mut().frames().await.map(drop) })
+        .unwrap();
+    assert_eq!(rig.run(bytes_of(&mut stream)).unwrap(), b"cd");
+    // Trailers found for a read of frames are left to one.
     rig.run(async { stream.as_mut().frames().await.map(drop) })
         .unwrap();
     assert_eq!(rig.run(bytes_of(&mut stream)).unwrap(), b"");
-    assert_eq!(
+    assert!(matches!(
         rig.run(frame_of(&mut stream)).unwrap(),
-        Seen::Data(b"cd".to_vec())
-    );
+        Seen::Headers(_)
+    ));
+    assert_eq!(rig.run(frame_of(&mut stream)).unwrap(), Seen::End);
 }
 
 #[test]

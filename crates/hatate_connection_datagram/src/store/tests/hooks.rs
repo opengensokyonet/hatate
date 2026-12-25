@@ -278,12 +278,41 @@ fn a_head_that_is_given_up_leaves_the_datagrams_to_the_application() {
         assert_eq!(stage_of(&store, stream(1)), Some(expected), "{stage:?}");
         assert!(effects.aborts.is_empty());
     }
-    // A known head is not given up.
+}
+
+#[test]
+fn a_head_that_was_told_and_is_given_up_does_not_count() {
+    for head in [PLAIN, LISTED, UNLISTED] {
+        for queue in [false, true] {
+            let case = (head, queue);
+            let mut effects = effects();
+            let mut store = delivered(queue);
+            store.head_settled(stream(1), head, &mut effects);
+            store.head_given_up(stream(1));
+            let expected = if queue { ManagedQueue } else { Managed };
+            assert_eq!(stage_of(&store, stream(1)), Some(expected), "{case:?}");
+            // A datagram is kept, whatever is told later.
+            receive(&mut store, stream(1), item(b"x", 1), &mut effects);
+            store.final_response(stream(1), status(403), &mut effects);
+            assert_eq!(waiting(&store, stream(1)), [1], "{case:?}");
+            assert!(effects.aborts.is_empty(), "{case:?}");
+        }
+    }
+}
+
+#[test]
+fn a_head_that_is_given_up_after_a_datagram_aborted_the_request_changes_nothing() {
     let mut effects = effects();
     let mut store = in_stage(Initial, &mut effects);
-    store.head_settled(stream(1), UNLISTED, &mut effects);
+    store.head_settled(stream(1), PLAIN, &mut effects);
+    assert!(both_aborted(&effects));
     store.head_given_up(stream(1));
-    assert_eq!(stage_of(&store, stream(1)), Some(Initial));
+    assert_eq!(stage_of(&store, stream(1)), Some(Forbidden));
+    assert_eq!(
+        store.forbid(stream(1), &mut effects),
+        ForbidOutcome::Forbidden
+    );
+    assert!(both_aborted(&effects));
 }
 
 #[test]

@@ -19,8 +19,8 @@ use crate::{
     SharedConnectionDriver,
     composition::tests::bare_part::{bare_part, bare_part_entry as Tracking},
     protocol::{
-        ContentField, RequestAbort, RequestAbortHandle, StreamSide, TrackRequestStreams,
-        request_ends::AbortableRequestEnds, stream_ends::PartStreamEnds,
+        ContentField, RequestAbort, RequestAbortHandle, SettledRequestHead, StreamSide,
+        TrackRequestStreams, request_ends::AbortableRequestEnds, stream_ends::PartStreamEnds,
     },
     quic::StreamId,
     shared::Operate as _,
@@ -49,8 +49,18 @@ impl RemainsOfPart for Kept {
 
 impl<T: ConnectionComposition> PartStreamEnds<T> for Tracking {}
 
+/// The method of a request, as far as the part is told of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Form {
+    Ordinary,
+    Connect,
+    ExtendedConnect,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Event {
+    HeadSettled(Form),
+    FinalResponse(StreamSide, StatusCode),
     SideClosed(StreamSide),
     Released(StreamSide),
     HeadGivenUp,
@@ -89,6 +99,17 @@ fn note(event: Event) {
 impl<T: ConnectionComposition> TrackRequestStreams<T> for Tracking {
     const TRACKS: bool = true;
 
+    fn request_head_settled(
+        _: &mut ConnectionDriver<T>,
+        _: StreamId,
+        head: SettledRequestHead<'_>,
+    ) {
+        note(Event::HeadSettled(match head {
+            SettledRequestHead::Ordinary => Form::Ordinary,
+            SettledRequestHead::Connect => Form::Connect,
+            SettledRequestHead::ExtendedConnect { .. } => Form::ExtendedConnect,
+        }));
+    }
     fn request_head_given_up(_: &mut ConnectionDriver<T>, _: StreamId) {
         note(Event::HeadGivenUp);
     }
@@ -96,9 +117,10 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Tracking {
         _: &mut ConnectionDriver<T>,
         _: StreamId,
         side: StreamSide,
-        _: StatusCode,
+        status: StatusCode,
         _: Option<ContentField>,
     ) {
+        note(Event::FinalResponse(side, status));
         if let Some(abort) = ABORTED_BY_ITS_RESPONSE.take() {
             abort.abort(side, REASON);
         }

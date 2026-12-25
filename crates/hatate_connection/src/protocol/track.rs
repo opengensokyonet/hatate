@@ -113,9 +113,11 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
 
     /// The head of the request on `stream` is known: a server decoded it, or
     /// a client encoded it for writing. The reader and the writer know the
-    /// method by then. After a write of the head that failed, a client may
-    /// write another one, so this can come more than once for a stream: the
-    /// last one counts.
+    /// method by then. A client may write another head after one of which
+    /// nothing was written, so this can come more than once for a stream: the
+    /// last one counts, unless [`request_head_given_up`] comes after it.
+    ///
+    /// [`request_head_given_up`]: Self::request_head_given_up
     fn request_head_settled(
         _driver: &mut ConnectionDriver<T>,
         _stream: StreamId,
@@ -124,7 +126,11 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     }
 
     /// The application took the raw stream `stream` before the head of the
-    /// request settled: the connection does not learn what the request is.
+    /// request was read, or before any of it was written: the connection does
+    /// not learn what the request is. It comes also after
+    /// [`request_head_settled`](Self::request_head_settled), when a client
+    /// dropped the write of that head before the stream took an octet: what was
+    /// told then does not count.
     fn request_head_given_up(_driver: &mut ConnectionDriver<T>, _stream: StreamId) {}
 
     /// The reader now lends DATA segments and can no longer issue new

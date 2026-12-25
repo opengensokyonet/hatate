@@ -1,5 +1,6 @@
 //! Encoding the frames of a message.
 use alloc::{boxed::Box, vec};
+use core::cell::Cell;
 
 use bytes::{Bytes, BytesMut};
 use hatate_wire::error_code::ErrorCode;
@@ -9,6 +10,7 @@ use iku_semantics::{
     method::Method,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_call::{DirectAccess, IntoReceiverAccess};
 use nitori_codec::{EncodeInto as _, staged::MapIo as _};
 use nitori_io::calls::WriteAllExt as _;
 
@@ -136,6 +138,33 @@ fn what_breaks_the_order_of_a_message_is_not_written() {
     rig.run(HeadersFrame(response(204, &[])).encode_into(&mut writer))
         .unwrap();
     writer.finish().unwrap();
+}
+
+#[test]
+fn a_payload_becomes_an_access_before_the_order_is_checked() {
+    /// Notes that it became an access.
+    struct Noted<'a>(&'a Cell<bool>);
+
+    impl IntoReceiverAccess for Noted<'_> {
+        type Access = DirectAccess<&'static [u8]>;
+
+        fn into_receiver_access(self) -> Self::Access {
+            self.0.set(true);
+            DirectAccess(b"abc")
+        }
+    }
+
+    let mut rig = Rig::new();
+    let (http, peer) = rig.http_send(Server, &RequestRecord::new());
+    let mut writer = RequestStreamWriter::new(http);
+    let converted = Cell::new(false);
+    let written = rig.run(Data(Noted(&converted)).encode_into(&mut writer));
+    assert!(
+        matches!(written, Err(WriteRequestStreamError::DataBeforeHead)),
+        "{written:?}"
+    );
+    assert!(converted.get());
+    assert_eq!(peer.take(), []);
 }
 
 #[test]

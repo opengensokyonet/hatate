@@ -11,7 +11,7 @@ use nitori_io::ReadChunkHostExt as _;
 use nitori_sync::IsExclusive;
 
 use super::{
-    tracked::{Event, REASON, abort_end, events, request, run},
+    tracked::{Event, Form, REASON, abort_end, events, request, run},
     *,
 };
 use crate::{
@@ -191,7 +191,7 @@ fn the_parts_are_told_of_a_request_whose_head_the_connection_does_not_learn() {
     run(&mut read.driver, next(&mut read.reader)).unwrap();
     let stream = read.reader.into_stream();
     assert!(matches!(stream, Some(ReleasedReceiveStream::Frames(_))));
-    assert_eq!(events(), []);
+    assert_eq!(events(), [Event::HeadSettled(Form::Ordinary)]);
 
     let taken = request(Client, &[], None);
     let stream = taken.writer.into_send_stream();
@@ -210,7 +210,7 @@ fn the_parts_are_told_of_a_request_whose_head_the_connection_does_not_learn() {
     run(&mut sent.driver, head).unwrap();
     let stream = sent.writer.into_send_stream();
     assert!(stream.is_some());
-    assert_eq!(events(), []);
+    assert_eq!(events(), [Event::HeadSettled(Form::Ordinary)]);
 
     // The other side never sees it.
     let (server, client) = (request(Server, &[], None), request(Client, &[], None));
