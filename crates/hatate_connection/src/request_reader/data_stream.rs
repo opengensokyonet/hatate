@@ -140,6 +140,10 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// The reader that reads the DATA frames as one stream as well, which
     /// this reader becomes for good ([`DataStreamReader`]).
     ///
+    /// If a call of `next_frame`, of this reader or of that one, was dropped
+    /// while it skipped what was left of a DATA frame, the data stream reads
+    /// on after what was skipped, without a sign of the gap.
+    ///
     /// Take any HTTP datagram receiver before this conversion. Already
     /// issued receivers keep working. This reader cannot issue new ones.
     pub fn into_data_stream_reader(self) -> DataStreamReader<S, R> {

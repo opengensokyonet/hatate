@@ -378,7 +378,9 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// is delivered with the HEADERS frame. The reader has consumed that
     /// frame and can read the next one. A DATA frame is given with its
     /// payload, which borrows the reader and is read from it. What is left of
-    /// a payload that was not read to its end is skipped by the next call.
+    /// a payload that was not read to its end is skipped by the next call,
+    /// which gives it up: dropping that call gives back none of what it
+    /// skipped.
     ///
     /// # Errors
     ///
