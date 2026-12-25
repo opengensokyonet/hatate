@@ -33,9 +33,8 @@ use crate::{AnyError, http3::allow};
 /// The `:protocol` of a session (draft-ietf-webtrans-http3-17 §3.2).
 const PROTOCOL: &str = "webtransport-h3";
 
-/// How long the end of a session has to reach the server until the client closes
-/// the connection, which drops what the server has not read yet. Nothing tells the
-/// client that the server has it.
+/// How long the end of a session that failed has to reach the server until the
+/// client closes the connection, which drops what the server has not read yet.
 pub(super) const ENDING: Duration = Duration::from_millis(100);
 
 /// A session of the client.

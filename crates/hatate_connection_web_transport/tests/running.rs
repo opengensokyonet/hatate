@@ -53,6 +53,7 @@ fn a_failed_start_returns_the_session_to_continue_the_handshake() {
     assert_eq!(common::read_response(&client, &server, &mut local), 200);
     let mut running = local.start::<Local>().unwrap();
     running.writer.finish().unwrap();
+    pin!(remote).finish().unwrap();
     assert_eq!(
         poll(pin!(running.driver)),
         Poll::Ready(SessionEnd::LocallyClosed)

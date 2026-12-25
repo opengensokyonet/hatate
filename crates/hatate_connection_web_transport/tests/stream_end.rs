@@ -195,6 +195,9 @@ fn exercise(end: End) {
             } else {
                 SessionEnd::WriteCancelled
             };
+            if end == End::LocalClose {
+                connect.send.end();
+            }
             assert_eq!(complete(&ends, driver.as_mut().unwrap()), expected);
             assert_eq!(connect.receive.finished(), end == End::LocalClose);
             assert_eq!(

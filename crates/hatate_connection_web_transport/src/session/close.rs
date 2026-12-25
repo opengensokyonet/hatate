@@ -409,9 +409,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     ///
     /// When this returns, the peer may not have received the capsule yet. If the
     /// connection is closed right after, the peer can see the connection end
-    /// without the close of the session, its code and its message. The draft
-    /// (draft-ietf-webtrans-http3-17 §6) says to wait first until the peer closed
-    /// the CONNECT stream too; the session does not tell when it did.
+    /// without the close of the session, its code and its message. Wait first until
+    /// [`SessionDriver`](super::SessionDriver) returns, which it does once the peer
+    /// closed the CONNECT stream too (draft-ietf-webtrans-http3-17 §6). Give that
+    /// wait a timeout: a peer may never close its side.
     ///
     /// # Cancellation
     ///
@@ -445,7 +446,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
 
     /// Ends the session with FIN and no close capsule. As with
     /// [`close`](Self::close), the peer may not have received it yet when this
-    /// returns.
+    /// returns, and [`SessionDriver`](super::SessionDriver) returns once the peer
+    /// ended the stream too.
     ///
     /// # Errors
     ///

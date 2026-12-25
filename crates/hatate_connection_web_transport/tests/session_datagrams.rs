@@ -247,6 +247,7 @@ fn an_established_session_drains_only_the_datagrams_queued_before_termination() 
                     common::drive(&mut running.driver, running.writer.close(&close)),
                 )
                 .unwrap();
+                pin!(local).finish().unwrap();
                 assert_eq!(
                     poll(pin!(running.driver)),
                     Poll::Ready(hatate_connection_web_transport::SessionEnd::LocallyClosed)

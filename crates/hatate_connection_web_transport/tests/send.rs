@@ -104,6 +104,9 @@ fn the_driver_reader_writer_and_their_capsule_operations_are_send() {
         [(0, drain_capsule()), (0, capsule(5, &[42]))]
     );
     running.writer.finish().unwrap();
+    // The driver waits for the peer now, and can still change threads.
+    assert!(poll(Pin::new(&mut running.driver)).is_pending());
+    stream.send.end();
     assert_eq!(
         poll(Pin::new(&mut running.driver)),
         Poll::Ready(SessionEnd::LocallyClosed)

@@ -1,7 +1,7 @@
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, pin::Pin, sync::Arc, task::Poll};
 
 use hatate_connection::{
-    quic::{ResetStream as _, StopSending as _},
+    quic::{QuicLayer as _, ResetStream as _, StopSending as _},
     test_support::{MemoryBidirectionalStream, MemoryLayer, MemoryReadError, memory_layers},
 };
 use hatate_connection_web_transport::FinishCapsule as _;
@@ -11,11 +11,11 @@ use nitori_io::prelude::*;
 use super::{
     CloseSessionError, End, ErrorCode, InactiveSessionError, Live, NextEventError, ReceivedClose,
     RequestDrainError, RequestStreamFrame, Role, Session, SessionEnd, SessionEvent,
-    TerminatedSessionError, Wt, bytes, close_session, complete, drive, expect_closed, response,
-    sends_no_datagrams, terminated, write_response,
+    TerminatedSessionError, Wt, bytes, close_session, complete, drive, expect_closed, poll,
+    response, sends_no_datagrams, terminated, write_response,
 };
 use crate::common::{
-    self, CLIENT_CONTROL, Locals, capsule, close_capsule, data_after_head, data_frame,
+    self, CLIENT_CONTROL, Locals, Signal, capsule, close_capsule, data_after_head, data_frame,
     drain_capsule, wire_connect,
 };
 
@@ -25,7 +25,7 @@ use crate::common::{
 struct BareClient {
     server: End<Wt>,
     /// The client's layer.
-    _peer: MemoryLayer,
+    peer: MemoryLayer,
     /// The CONNECT stream at the client.
     stream: MemoryBidirectionalStream,
     session: Live<hatate_connection::Server>,
@@ -64,7 +64,7 @@ impl BareClient {
         write_response(&[&server], &mut session, response(200));
         Self {
             server,
-            _peer: peer,
+            peer,
             stream,
             session: Live::new(session),
         }
@@ -111,6 +111,13 @@ impl BareClient {
         );
         terminated(&[&self.server], &mut self.session, SessionEnd::ReadFailed);
     }
+
+    /// The driver of the closed session stops the client from sending, and waits
+    /// for it to end the stream.
+    fn assert_waits(&mut self) {
+        assert!(poll(Pin::new(&mut self.session.driver)).is_pending());
+        assert_eq!(self.stream.send.stopped(), Some(WT_SESSION_GONE));
+    }
 }
 
 #[test]
@@ -129,7 +136,88 @@ fn a_close_is_one_data_frame_then_the_end_of_the_stream_and_stop_sending() {
     let data = data_after_head(&bare.stream.receive.read_available());
     assert_eq!(data, [(0x00, close_capsule(0x0102_0304, b"done"))]);
     assert!(bare.stream.receive.finished());
-    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
+    bare.assert_waits();
+}
+
+#[test]
+fn the_driver_of_a_closed_session_returns_once_the_client_ended_the_stream() {
+    #[derive(Clone, Copy, Debug)]
+    enum Ends {
+        Fin,
+        Reset,
+        Connection,
+    }
+    for ends in [Ends::Fin, Ends::Reset, Ends::Connection] {
+        // Nothing of a frame came, or a part of its head, or its head and more.
+        for part in [0, 1, 3] {
+            let mut bare = BareClient::new();
+            let late = data_frame(&capsule(5, b"late"));
+            let (first, rest) = late.split_at(part);
+            bare.stream.send.write(first);
+            bare.session.cancel_wait();
+            bare.session.writer.finish().unwrap();
+            let signal = Arc::new(Signal::default());
+            assert!(signal.poll(Pin::new(&mut bare.session.driver)).is_pending());
+            // The session has ended for the others already.
+            terminated(
+                &[&bare.server],
+                &mut bare.session,
+                SessionEnd::LocallyClosed,
+            );
+            // What still comes is dropped.
+            bare.stream.send.write(rest);
+            bare.stream.send.write(&[0xff; 100]);
+            bare.assert_waits();
+            assert!(signal.poll(Pin::new(&mut bare.session.driver)).is_pending());
+            let _ = signal.take();
+            match ends {
+                Ends::Fin => bare.stream.send.end(),
+                Ends::Reset => bare.stream.send.reset(ErrorCode::H3_NO_ERROR),
+                Ends::Connection => bare.peer.close(ErrorCode::H3_NO_ERROR),
+            }
+            assert!(signal.take(), "{ends:?}: the driver is woken");
+            assert_eq!(
+                poll(Pin::new(&mut bare.session.driver)),
+                Poll::Ready(SessionEnd::LocallyClosed),
+                "{ends:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_close_after_the_client_ended_the_stream_does_not_wait() {
+    let mut bare = BareClient::new();
+    bare.session.cancel_wait();
+    bare.stream.send.end();
+    // The driver has not read the end yet.
+    bare.session.writer.finish().unwrap();
+    assert_eq!(
+        poll(Pin::new(&mut bare.session.driver)),
+        Poll::Ready(SessionEnd::LocallyClosed)
+    );
+}
+
+#[test]
+fn a_driver_dropped_after_a_close_stops_the_client() {
+    for polled in [false, true] {
+        let mut bare = BareClient::new();
+        bare.session.writer.finish().unwrap();
+        if polled {
+            bare.assert_waits();
+        }
+        let BareClient {
+            server: _server,
+            peer: _peer,
+            stream,
+            session,
+        } = bare;
+        let Live { driver, writer, .. } = session;
+        drop(driver);
+        assert_eq!(stream.send.stopped(), Some(WT_SESSION_GONE));
+        assert!(stream.receive.finished());
+        drop(writer);
+    }
 }
 
 #[test]
@@ -628,6 +716,40 @@ fn a_capsule_skip_bound_can_abort_the_same_session() {
 }
 
 #[test]
+fn a_driver_dropped_while_a_capsule_is_read_after_a_close_stops_the_client() {
+    use std::{cell::Cell, pin::pin};
+
+    let bare = BareClient::new();
+    bare.send(&capsule(0x1234, b"ab"));
+    let ends = [&bare.server];
+    let Live {
+        mut driver,
+        mut reader,
+        mut writer,
+        ..
+    } = bare.session;
+    let Ok(SessionEvent::UninterpretedCapsuleReceived(mut value)) =
+        complete(&ends, drive(&mut driver, reader.next_event()))
+    else {
+        panic!("expected an application capsule")
+    };
+    // The poll of the value holds the reader of the stream meanwhile.
+    let other = Cell::new(Some((&mut writer, driver)));
+    let close = || {
+        if let Some((writer, driver)) = other.take() {
+            writer.finish().unwrap();
+            drop(driver);
+        }
+    };
+    let result = poll(pin!(value.payload.skip_unpin(Bound(close))));
+    assert!(other.take().is_none(), "the bound must run");
+    assert!(matches!(result, Poll::Ready(Ok(Some(1)))));
+    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
+    assert!(bare.stream.receive.finished());
+    value.finish();
+}
+
+#[test]
 fn unwinding_an_application_bound_does_not_strand_the_capsule_reader() {
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
@@ -793,7 +915,7 @@ fn a_local_close_can_end_a_cancelled_read_before_the_peer_finishes_the_capsule()
             [(0x00, close_capsule(5, b""))]
         );
         assert!(bare.stream.receive.finished());
-        assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
+        bare.assert_waits();
         terminated(
             &[&bare.server],
             &mut bare.session,
@@ -874,7 +996,7 @@ fn an_established_session_is_finished_without_a_capsule() {
     assert_eq!(data_after_head(&bare.stream.receive.read_available()), []);
     assert!(bare.stream.receive.finished());
     assert_eq!(bare.stream.receive.reset_code(), None);
-    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
+    bare.assert_waits();
     terminated(
         &[&bare.server],
         &mut bare.session,

@@ -137,7 +137,9 @@
 //! [`RunningSession`] gives the application a cloneable session for streams
 //! and datagrams, and a driver, a reader and a writer for CONNECT.
 //! Poll [`SessionDriver`] to completion alongside the HTTP/3 connection
-//! driver, even between application calls. It returns a [`SessionEnd`].
+//! driver, even between application calls. It returns a [`SessionEnd`]. After
+//! [`SessionWriter::close`] or [`SessionWriter::finish`] it first waits until the peer
+//! ended the CONNECT stream too. Close the connection after that, or after a timeout.
 //!
 //! In the read loop, await [`SessionReader::next_event`] for each drain
 //! request, application capsule or peer close. Import [`FinishCapsule`]

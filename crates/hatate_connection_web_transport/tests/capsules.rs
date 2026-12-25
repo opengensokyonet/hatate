@@ -20,7 +20,7 @@ use bytes::Bytes;
 use common::{
     End, EstablishedPair, Shared, Sync, Wt, WtSession, bytes, complete, connect, default_pair,
     drive, establish, poll, read_response, read_response_head, request_streams,
-    request_streams_with_head, response, write_response,
+    request_streams_with_head, response, stays_pending, write_response,
 };
 use hatate_connection::RequestStreamRole;
 use hatate_connection_datagram::{DatagramSender, SendHttpDatagramError};
@@ -389,11 +389,13 @@ fn closes(
         ),
     )
     .unwrap();
+    // The other side has not read the close yet, let alone answered it.
+    stays_pending(ends, Pin::new(&mut closing.driver));
+    assert_eq!(complete(ends, &mut closed.driver), SessionEnd::PeerClosed);
     assert_eq!(
         complete(ends, &mut closing.driver),
         SessionEnd::LocallyClosed
     );
-    assert_eq!(complete(ends, &mut closed.driver), SessionEnd::PeerClosed);
     // The peer close remains available once, even after the driver returned.
     let Ok(SessionEvent::Closed(ReceivedClose::Capsule { value, .. })) =
         complete(ends, closed.reader.next_event())

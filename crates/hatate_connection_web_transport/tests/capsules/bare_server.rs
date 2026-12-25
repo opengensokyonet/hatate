@@ -1,10 +1,12 @@
+use std::pin::Pin;
+
 use hatate_connection::test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers};
 use hatate_connection_web_transport::FinishCapsule as _;
 use hatate_wire_web_transport::{WT_ALPN_ERROR, WT_SESSION_GONE};
 
 use super::{
     End, Live, Role, Session, SessionEnd, SessionEvent, SessionState, Wt, close_session, complete,
-    connect, drive, expect_closed, read_response_head, sends_no_datagrams, terminated,
+    connect, drive, expect_closed, poll, read_response_head, sends_no_datagrams, terminated,
 };
 use crate::common::{
     Locals, SERVER_CONTROL, capsule, close_capsule, data_frame, drain_capsule, frames, wire_headers,
@@ -133,5 +135,6 @@ fn a_client_close_is_one_data_frame_then_the_end_of_the_stream_and_stop_sending(
     let request = frames(&bare.stream.receive.read_available());
     assert_eq!(request[1..], [(0x00, close_capsule(3, b"x"))]);
     assert!(bare.stream.receive.finished());
+    assert!(poll(Pin::new(&mut bare.session.driver)).is_pending());
     assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
 }

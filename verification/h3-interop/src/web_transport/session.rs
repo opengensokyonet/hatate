@@ -1,17 +1,17 @@
 //! What the endpoints do on an established session, which is the same on both
 //! sides.
 
-use core::{fmt, time::Duration};
+use core::{fmt, pin::pin, time::Duration};
 use std::{fs, io, path::Path, rc::Rc};
 
-use futures_util::future::join3;
+use futures_util::future::{Either, join, join3, select};
 use hatate_connection::{
     ConnectionChoices, ReadRequestStreamError, RequestStreamRole, error::ConnectionEndedError,
     quic::QuicLayer,
 };
 use hatate_connection_web_transport::{
-    FinishCapsule as _, NextEventError, ReceivedClose, RunningSession, Session, SessionEvent,
-    SessionReader, SessionWriter, WebTransportConnection,
+    FinishCapsule as _, NextEventError, ReceivedClose, RunningSession, Session, SessionDriver,
+    SessionEvent, SessionReader, SessionWriter, WebTransportConnection,
 };
 use iku_structured_fields::String as SfString;
 use iku_web_transport::{ApplicationErrorMessage, CloseSession};
@@ -21,6 +21,7 @@ use snafu::{IntoError as _, OptionExt as _, ResultExt as _, Snafu, ensure};
 use super::{
     environment::Carrier,
     names::FileName,
+    request::ENDING,
     transfer::{self, TransferError, Wanted},
 };
 use crate::{AnyError, dial::STEP};
@@ -155,19 +156,41 @@ pub(super) async fn run<S: Connection, R: RequestStreamRole + 'static>(
                 let closed = close(&mut writer, outcome.is_err()).await;
                 outcome.and(closed)
             };
-            // this side closes the session, so its reader has nothing to tell
-            let all = join3(driver, peer_close(&mut reader), work);
-            let ended = tokio::time::timeout(TRANSFER + 2 * STEP, all).await;
-            let (_, _, outcome) = ended.ok().context(EndTimedOutSnafu)?;
-            outcome
+            until_closed(driver, &mut reader, work, TRANSFER + 2 * STEP).await
         }
         Job::Close => {
-            let all = join3(driver, peer_close(&mut reader), close(&mut writer, false));
-            let ended = tokio::time::timeout(2 * STEP, all).await;
-            let (_, _, outcome) = ended.ok().context(EndTimedOutSnafu)?;
-            outcome
+            let work = close(&mut writer, false);
+            until_closed(driver, &mut reader, work, 2 * STEP).await
         }
     }
+}
+
+/// Does `work`, which closes the session, within `limit`. Then waits until the peer
+/// closed its side too: a connection that is closed before drops what the peer has
+/// not read yet, such as the close of the session.
+async fn until_closed<S: Connection, R: RequestStreamRole + 'static>(
+    driver: SessionDriver<S, R, RefCellSynchronization>,
+    reader: &mut SessionReader<S, R, RefCellSynchronization>,
+    work: impl Future<Output = Result<(), SessionError>>,
+    limit: Duration,
+) -> Result<(), SessionError> {
+    // this side closes the session, so its reader has nothing to tell
+    let work = pin!(tokio::time::timeout(limit, join(peer_close(reader), work)));
+    let driver = pin!(driver);
+    let (outcome, driver) = match select(driver, work).await {
+        Either::Left((_, work)) => (work.await, None),
+        Either::Right((outcome, driver)) => (outcome, Some(driver)),
+    };
+    let (_, outcome) = outcome.ok().context(EndTimedOutSnafu)?;
+    // why a session failed is told before the runner stops the test case
+    let limit = if outcome.is_ok() { STEP } else { ENDING };
+    if let Some(driver) = driver
+        && tokio::time::timeout(limit, driver).await.is_err()
+    {
+        // the files are there all the same
+        eprintln!("the peer did not close its side of the session within {limit:?}");
+    }
+    outcome
 }
 
 /// Closes the session of `writer`, with an error if its work `failed`.

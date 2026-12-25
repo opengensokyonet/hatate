@@ -4,10 +4,11 @@ use super::{
     ReceivedClose, Session, SessionEnd, TerminatedSessionError, WebTransportConnection,
     event::Progress, forget,
 };
+use alloc::boxed::Box;
 use core::{
     fmt,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 use hatate_connection::{
     ConnectionHandle, DataFrames, ReadRequestStreamError, RequestStreamReader, RequestStreamRole,
@@ -21,11 +22,13 @@ use iku_capsule::CapsuleHeader;
 use nitori_sync::{SharedState as _, Synchronization};
 use snafu::Snafu;
 
+mod closing;
 mod given_up;
 mod tree;
 mod waits;
-use given_up::GivenUpConnect;
+use closing::Closing;
 pub(super) use given_up::WriterEnd;
+use given_up::{GivenUpConnect, StoppedReader};
 use tree::Resident;
 pub(super) use waits::{Task, Waits};
 
@@ -47,12 +50,29 @@ pub struct RunningSession<
 }
 
 /// The single resident driver of an established session.
+///
+/// It returns when the session has ended. If this endpoint closed or finished the
+/// session, that is once the peer ended its side of the CONNECT stream too, or the
+/// connection ended: a client that closes the connection after that does not take
+/// the close of the session from the peer ([draft §6]). The other handles tell the
+/// end of the session right away. A peer that leaves its side open keeps the
+/// driver waiting, so give the wait a timeout. Dropping the driver ends it.
+///
+/// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
 #[must_use = "the CONNECT stream needs its session driver to be polled"]
 pub struct SessionDriver<
     S: WebTransportConnection + 'static,
     R: RequestStreamRole,
     Y: Synchronization,
->(Shared<S, R, Y>);
+> {
+    session: Shared<S, R, Y>,
+    /// This endpoint closed the session, and the peer did not yet.
+    closing: Option<Closing<S>>,
+}
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Unpin
+    for SessionDriver<S, R, Y>
+{
+}
 /// The application reader of an established session.
 pub struct SessionReader<
     S: WebTransportConnection + 'static,
@@ -122,6 +142,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
             read: ReadTurn::Driver,
             unread: 0,
             waits: Waits::new(),
+            driven: true,
         };
         let shared = Shared {
             state: Y::share(State::Running(Resident::new(work))),
@@ -129,7 +150,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
         };
         Ok(RunningSession {
             session,
-            driver: SessionDriver(shared.clone()),
+            driver: SessionDriver {
+                session: shared.clone(),
+                closing: None,
+            },
             reader: SessionReader(shared.clone()),
             writer: SessionWriter(shared),
         })
@@ -147,6 +171,8 @@ pub(super) struct Work<S: WebTransportConnection, R: RequestStreamRole> {
     pub(super) read: ReadTurn<MetadataOf<S>>,
     pub(super) unread: u64,
     pub(super) waits: Waits,
+    /// The driver is there, to wait for the peer after a close.
+    driven: bool,
 }
 
 // A poll of the capsule payload may call application code. While the
@@ -299,7 +325,12 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
 
 enum State<S: WebTransportConnection + 'static, R: RequestStreamRole> {
     Running(Resident<S, R>),
-    Ended(Outcome<S>),
+    Ended {
+        outcome: Outcome<S>,
+        /// After a close of this endpoint, for the driver, which stops the peer and
+        /// waits for it.
+        reader: Option<Box<StoppedReader<S, R>>>,
+    },
 }
 pub(super) struct Shared<
     S: WebTransportConnection + 'static,
@@ -428,7 +459,14 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> State<S, R> {
                 let finished = if !work.polling()
                     && let Life::Done(out) = &mut work.life
                 {
-                    Some(out.take())
+                    let out = out.take();
+                    let reader = match out.end() {
+                        SessionEnd::LocallyClosed if work.driven => {
+                            StoppedReader::take_from(work).map(Box::new)
+                        }
+                        _ => None,
+                    };
+                    Some((out, reader))
                 } else {
                     None
                 };
@@ -437,23 +475,28 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> State<S, R> {
                 (value, finished)
             });
             if let Some((value, done)) = result {
-                if let Some(out) = done {
-                    self.end(out, later);
+                if let Some((outcome, reader)) = done {
+                    self.end(outcome, reader, later);
                 }
                 return Ok(value);
             }
             // The root has no removal requests. Its only other exit is
             // the driver's recovery after unwinding through an operation.
-            self.end(Outcome::End(SessionEnd::DriverDropped), later);
+            self.end(Outcome::End(SessionEnd::DriverDropped), None, later);
         }
-        let Self::Ended(out) = self else {
+        let Self::Ended { outcome, .. } = self else {
             unreachable!("the only running arm returned above")
         };
-        Err(out)
+        Err(outcome)
     }
 
-    fn end(&mut self, out: Outcome<S>, later: &mut Later<'_, S, R>) {
-        if let Self::Running(tree) = core::mem::replace(self, Self::Ended(out)) {
+    fn end(
+        &mut self,
+        outcome: Outcome<S>,
+        reader: Option<Box<StoppedReader<S, R>>>,
+        later: &mut Later<'_, S, R>,
+    ) {
+        if let Self::Running(tree) = core::mem::replace(self, Self::Ended { outcome, reader }) {
             later.tree = Some(tree);
         }
     }
@@ -464,7 +507,13 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
 {
     type Output = SessionEnd;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.with_connection(|state, later| {
+        let this = self.get_mut();
+        if let Some(closing) = &mut this.closing {
+            ready!(closing.poll_ended(cx));
+            this.closing = None;
+            return Poll::Ready(SessionEnd::LocallyClosed);
+        }
+        let ended = this.session.with_connection(|state, later| {
             if let State::Running(driver) = state {
                 driver.advance(cx, &mut later.wakes);
                 let _ = state.visit(later, |work| {
@@ -481,19 +530,28 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             }
             match state {
                 State::Running(_) => Poll::Pending,
-                State::Ended(out) => Poll::Ready(out.end()),
+                State::Ended { outcome, reader } => Poll::Ready((outcome.end(), reader.take())),
             }
-        })
+        });
+        let (end, reader) = ready!(ended);
+        // Stopping the peer may wake a task that uses the session.
+        this.closing = reader.and_then(|reader| reader.closing());
+        if let Some(closing) = &mut this.closing {
+            ready!(closing.poll_ended(cx));
+            this.closing = None;
+        }
+        Poll::Ready(end)
     }
 }
 impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
     for SessionDriver<S, R, Y>
 {
     fn drop(&mut self) {
-        self.0.with_connection(|state, later| {
+        self.session.with_connection(|state, later| {
             let _ = state.visit(later, |work| {
                 // The task that drives the session drops this.
                 work.waits.forget(Task::Resident);
+                work.driven = false;
                 // A completed operation may still be waiting for an application
                 // poll to return. Preserve its result and termination code.
                 let cause = match work.life {
@@ -507,7 +565,12 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             });
             let outer = match state {
                 State::Running(driver) => driver.take_outer(),
-                State::Ended(_) => later.tree.as_mut().and_then(Resident::take_outer),
+                State::Ended { reader, .. } => {
+                    if let Some(reader) = reader.take() {
+                        later.connect.stop(*reader);
+                    }
+                    later.tree.as_mut().and_then(Resident::take_outer)
+                }
             };
             if let Some(waker) = outer {
                 later.wakes.discard(waker);

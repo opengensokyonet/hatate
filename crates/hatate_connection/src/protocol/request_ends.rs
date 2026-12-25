@@ -98,7 +98,9 @@ impl<Y: QuicLayer, R, E, S> ConnectionOf<Y, R, E> for S where
 
 type EndsOf<S> = <<<S as SharedConnection>::Composition as ConnectionComposition>::Protocol as PartListRequestEnds>::Ends;
 
-type HandedReceiveOf<S> = <EndsOf<S> as RequestEnds<
+/// The receiving end of a request stream that a reader of the connection `S`
+/// gives up, without its frames.
+pub type HandedReceiveOf<S> = <EndsOf<S> as RequestEnds<
     LayerOf<<S as SharedConnection>::Choices>,
     StreamShareOf<<S as SharedConnection>::Choices>,
 >>::HandedReceive<S>;

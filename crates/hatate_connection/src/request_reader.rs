@@ -70,7 +70,7 @@ use crate::{
     message::{CancelOnDrop, connection_ended},
     protocol::{
         ReadRequest, Selected, StreamSide,
-        request_ends::{Released, hand_receive},
+        request_ends::{HandedReceiveOf, Released, hand_receive},
     },
     quic::{ReceiveError, StreamId},
     request_record::RequestRecord,
@@ -472,6 +472,23 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     pub fn into_stream(mut self) -> Option<Released<S>> {
         self.stream.take_stream()
+    }
+
+    /// Gives the receiving end up as [`into_stream`](Self::into_stream) does, but
+    /// wherever the reader is in it, even in the middle of a frame head.
+    ///
+    /// Only for WebTransport: a session that this endpoint closed drops all that
+    /// still comes and waits for the end of the stream, so where a frame begins
+    /// makes no difference to it. Not stable.
+    #[doc(hidden)]
+    pub fn into_unframed_stream(mut self) -> Option<HandedReceiveOf<S>> {
+        let reader = &mut self.stream;
+        if reader.stage == Stage::Failed || reader.aborted().is_some() {
+            return None;
+        }
+        let io = reader.input.take_io()?;
+        let side = reader.cancellation.hand_over();
+        Some(hand_receive::<S>(io.into_stream(), side))
     }
 }
 

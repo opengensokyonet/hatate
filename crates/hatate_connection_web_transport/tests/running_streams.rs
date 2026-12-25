@@ -168,11 +168,11 @@ fn finishing_wakes_waiters_releases_queued_streams_and_retires_the_handles() {
         panic!("the live stream was reset before the client processed the FIN")
     };
     assert_eq!(error.peer_code(), Some(WT_SESSION_GONE));
+    assert_eq!(complete(&ends, &mut client.driver), SessionEnd::PeerClosed);
     assert_eq!(
         complete(&ends, &mut server.driver),
         SessionEnd::LocallyClosed
     );
-    assert_eq!(complete(&ends, &mut client.driver), SessionEnd::PeerClosed);
     assert!(matches!(
         complete(&ends, client.reader.next_event()),
         Ok(SessionEvent::Closed(ReceivedClose::Fin))

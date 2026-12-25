@@ -5,7 +5,7 @@ use hatate_connection::{
 };
 use hatate_wire::error_code::ErrorCode;
 
-use super::{BodyReader, Work};
+use super::{BodyReader, Work, closing::Closing};
 use crate::{WebTransportConnection, session::ConnectWriter};
 
 /// How the sending end is given up.
@@ -35,14 +35,41 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Drop for GivenUpConnect<S,
 }
 
 /// Stops the peer when it is dropped.
-struct StoppedReader<S: WebTransportConnection, R: RequestStreamRole> {
-    reader: RequestStreamReader<S, R>,
+pub(super) struct StoppedReader<S: WebTransportConnection, R: RequestStreamRole> {
+    /// Waiting for the peer takes it.
+    reader: Option<RequestStreamReader<S, R>>,
     code: ErrorCode,
+}
+
+impl<S: WebTransportConnection, R: RequestStreamRole> StoppedReader<S, R> {
+    /// The receiving end that `work` is done with, once.
+    pub(super) fn take_from(work: &mut Work<S, R>) -> Option<Self> {
+        let BodyReader::Stopping { .. } = work.reader else {
+            return None;
+        };
+        let stopped = BodyReader::Stopped {
+            id: work.reader.id(),
+        };
+        match core::mem::replace(&mut work.reader, stopped) {
+            BodyReader::Stopping { reader, code } => Some(Self {
+                reader: Some(reader),
+                code,
+            }),
+            _ => unreachable!("the reader was matched above"),
+        }
+    }
+
+    /// Stops the peer now, to wait until it ends the stream.
+    pub(super) fn closing(mut self) -> Option<Closing<S>> {
+        Closing::new(self.reader.take()?, self.code)
+    }
 }
 
 impl<S: WebTransportConnection, R: RequestStreamRole> Drop for StoppedReader<S, R> {
     fn drop(&mut self) {
-        self.reader.stop_sending(self.code);
+        if let Some(reader) = &mut self.reader {
+            reader.stop_sending(self.code);
+        }
     }
 }
 
@@ -74,17 +101,14 @@ impl<S: WebTransportConnection, R: RequestStreamRole> GivenUpConnect<S, R> {
         }
     }
 
+    pub(super) fn stop(&mut self, reader: StoppedReader<S, R>) {
+        self.reader = Some(reader);
+    }
+
     /// Takes the ends that `work` is done with. It gives up each once.
     pub(super) fn take_from(&mut self, work: &mut Work<S, R>) {
-        if let BodyReader::Stopping { .. } = work.reader {
-            let stopped = BodyReader::Stopped {
-                id: work.reader.id(),
-            };
-            if let BodyReader::Stopping { reader, code } =
-                core::mem::replace(&mut work.reader, stopped)
-            {
-                self.reader = Some(StoppedReader { reader, code });
-            }
+        if let Some(reader) = StoppedReader::take_from(work) {
+            self.stop(reader);
         }
         if let ConnectWriter::Ending(_, end) = &work.writer {
             let ended = match end {

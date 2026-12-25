@@ -210,6 +210,11 @@ fn closing_disables_old_senders_before_the_first_byte_and_throughout_the_write()
                 SessionEnd::WriteCancelled
             }
         };
+        if matches!(outcome, Outcome::Complete) {
+            assert!(poll(driver.as_mut()).is_pending());
+            assert_stopped();
+            rig.request.end();
+        }
         assert_eq!(poll(driver.as_mut()), Poll::Ready(expected_end));
         assert_stopped();
         assert_eq!(rig.request.stopped(), Some(WT_SESSION_GONE));
