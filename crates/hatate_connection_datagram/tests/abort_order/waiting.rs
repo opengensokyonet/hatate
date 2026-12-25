@@ -295,7 +295,7 @@ fn a_write_that_waits_for_its_payload_is_woken() {
 }
 
 /// A payload whose octets never come, nor its length without `length`.
-fn silent(length: Option<usize>) -> Chunks<Silent> {
+pub(super) fn silent(length: Option<usize>) -> Chunks<Silent> {
     Chunks {
         source: Silent {
             gate: DirectAccess(()),
@@ -306,7 +306,7 @@ fn silent(length: Option<usize>) -> Chunks<Silent> {
 }
 
 /// A source whose octets never come, nor its length unless it has one.
-struct Source {
+pub(super) struct Source {
     length: Option<usize>,
 }
 
@@ -374,7 +374,7 @@ impl ReadChunk for Source {
 }
 
 /// The access of a [`Source`], which nothing else holds.
-struct Silent {
+pub(super) struct Silent {
     gate: DirectAccess<()>,
     source: Source,
 }

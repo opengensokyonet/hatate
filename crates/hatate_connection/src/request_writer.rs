@@ -398,6 +398,10 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
     /// [`write_headers`](Self::write_headers). If the length query fails,
     /// the writer has written no bytes and can be used again. A failure
     /// while writing the payload cuts the frame short and abandons the writer.
+    /// A write that waits for the payload, or for its length, fails when the
+    /// connection ends. Once it has ended, a failure while writing the payload
+    /// is reported as
+    /// [`ConnectionEnded`](WriteRequestStreamError::ConnectionEnded).
     ///
     /// [RFC 9110 §9.3.2]: https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.2
     /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
@@ -556,8 +560,8 @@ impl<S: SharedConnection> MessageWriter<S> {
         }
     }
 
-    /// A write waits: an abort wakes its task. This is the abort, carried
-    /// out, if one came before.
+    /// A write waits for the stream: an abort wakes its task. This is the
+    /// abort, carried out, if one came before.
     fn waits(
         &mut self,
         waiting: &mut Waiting<S>,
@@ -565,6 +569,43 @@ impl<S: SharedConnection> MessageWriter<S> {
     ) -> Option<crate::protocol::RequestAbort> {
         waiting.on(self.connection.shared(), self.id, StreamSide::Send, cx);
         self.aborted()
+    }
+
+    /// A write waits, maybe for the application and not for the stream: an
+    /// abort and the end of the connection wake its task. This is the error
+    /// of the write if one of them came before, the abort carried out.
+    fn payload_waits<E>(&mut self, waiting: &mut Waiting<S>, cx: &Context<'_>) -> Option<E>
+    where
+        E: From<ConnectionEndedError> + Interrupted,
+    {
+        let ended = waiting.write_on(self.connection.shared(), self.id, cx);
+        if let Some(reason) = self.aborted() {
+            return Some(E::aborted(reason));
+        }
+        let ended = ended?;
+        // The stream cannot be written any more, and later writes tell the
+        // end as well.
+        self.send.complete();
+        Some(ended.into())
+    }
+
+    /// The error of a write whose payload failed with `failure`: that of an
+    /// abort, or the end of the connection, that came since the write looked
+    /// for one, which fails the payload as well.
+    fn payload_failed<E>(&mut self, failure: E) -> E
+    where
+        E: From<ConnectionEndedError> + Interrupted,
+    {
+        if let Some(reason) = self.aborted() {
+            return E::aborted(reason);
+        }
+        let Some(ended) = crate::message::connection_ended(self.connection.shared()) else {
+            return failure;
+        };
+        // The stream cannot be written any more, and later writes tell the
+        // end as well.
+        self.send.complete();
+        ended.into()
     }
 
     async fn send_data<P, O, E>(

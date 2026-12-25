@@ -21,4 +21,6 @@ nitori_driver.workspace = true
 hatate_connection = { workspace = true, features = ["test-support"] }
 hatate_qpack.workspace = true
 iku_uri.workspace = true
+nitori_call.workspace = true
 nitori_codec.workspace = true
+nitori_io.workspace = true

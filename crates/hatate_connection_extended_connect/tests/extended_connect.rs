@@ -2,6 +2,8 @@
 mod advertisement;
 #[path = "extended_connect/tunnel.rs"]
 mod tunnel;
+#[path = "extended_connect/waiting.rs"]
+mod waiting;
 
 use std::{
     cell::RefCell,

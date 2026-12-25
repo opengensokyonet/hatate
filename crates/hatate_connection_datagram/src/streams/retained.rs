@@ -128,13 +128,19 @@ impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
 impl<Y: DatagramLayer> StreamDatagrams<Y> {
     /// Extracts streams with active receivers, held stream ends, or judged
     /// semantics into [`StreamDatagramsRemains`] just before the connection
-    /// tree is taken away, and wakes the tasks that wait.
+    /// tree is taken away, and wakes the tasks that wait for a datagram or
+    /// read a stream.
     pub(crate) fn take_remains(&mut self) -> StreamDatagramsRemains<Y> {
         let mut streams = BTreeMap::new();
         for (stream, mut tracked) in core::mem::take(&mut self.streams) {
             tracked.wake_receivers(&mut self.wakes);
             let Ends { reader, writer } = core::mem::take(&mut tracked.ends);
-            self.wakes.wake_all(reader.into_iter().chain(writer));
+            self.wakes.wake_all(reader);
+            // The connection wakes a write that waits for its payload, and
+            // the layer one that waits for the stream.
+            if let Some(writer) = writer {
+                self.wakes.discard(writer);
+            }
             let keep_queue = !tracked.semantics.waiting()
                 && tracked.attached.can_receive()
                 && !tracked.queue.is_empty();

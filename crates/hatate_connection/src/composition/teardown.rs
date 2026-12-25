@@ -436,6 +436,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             self.released.wakes.discard(outer);
         }
         self.released.wakes.wake_all(self.opening.drain(..));
+        self.released.wakes.wake_all(self.writes.take());
         if let Tree::Running(tree) = mem::replace(&mut self.tree, Tree::Ended(outside)) {
             self.released.tree = Some(tree);
         }

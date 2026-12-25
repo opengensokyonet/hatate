@@ -268,8 +268,10 @@ dependencies = [
  "iku_semantics",
  "iku_semantics_extended_connect",
  "iku_uri",
+ "nitori_call",
  "nitori_codec",
  "nitori_driver",
+ "nitori_io",
 ]
 
 [[package]]

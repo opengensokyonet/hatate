@@ -9,6 +9,8 @@ mod bare_client;
 #[path = "capsules/bare_server.rs"]
 mod bare_server;
 mod common;
+#[path = "capsules/waiting.rs"]
+mod waiting;
 #[path = "capsules/write.rs"]
 mod write;
 

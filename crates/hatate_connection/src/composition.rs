@@ -63,12 +63,14 @@ mod peer;
 mod qpack;
 mod request_ends;
 mod teardown;
+mod waiting_writes;
 pub(crate) use teardown::Released;
 #[cfg(test)]
 mod tests;
 pub(crate) use qpack::EncodeHeadersError;
 pub(crate) use teardown::EndedOutside;
 use teardown::{Kept, Tree};
+use waiting_writes::WaitingWrites;
 
 #[derive(Numbered)]
 pub struct CoreTag;
@@ -332,6 +334,9 @@ pub struct ConnectionDriver<T: ConnectionComposition> {
     /// The wakers of the tasks of the application waiting for the connection
     /// to end, after the layer ended while they opened a request stream.
     opening: Vec<Waker>,
+    /// The tasks of the application whose writes wait, maybe for their
+    /// payloads and not for their streams.
+    writes: WaitingWrites,
     /// What the operation that runs leaves for when it is over.
     released: Kept<T>,
     /// Whether a part may have something to do later ([`TrackRequestStreams::Later`]).
@@ -354,6 +359,7 @@ impl<T: ConnectionComposition> Drop for ConnectionDriver<T> {
     fn drop(&mut self) {
         // Woken and dropped as `released` is dropped, after the tree.
         self.released.wakes.wake_all(self.opening.drain(..));
+        self.released.wakes.wake_all(self.writes.take());
         if let Some(outer) = self.outer.take() {
             self.released.wakes.discard(outer);
         }
@@ -439,6 +445,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             role,
             outer: None,
             opening: Vec::new(),
+            writes: WaitingWrites::default(),
             released: Kept::new(wakes),
             parts_later: false,
             entered: false,

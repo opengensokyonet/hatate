@@ -263,6 +263,8 @@ fn a_release_after_an_abort_leaves_its_code() {
 
 #[path = "abort_order/amid.rs"]
 mod amid;
+#[path = "abort_order/ended.rs"]
+mod ended;
 #[path = "abort_order/handles.rs"]
 mod handles;
 #[path = "abort_order/let_go.rs"]

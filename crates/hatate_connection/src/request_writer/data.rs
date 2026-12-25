@@ -104,10 +104,12 @@ where
         let mut frame = pin!(Frame::new_async(Http3FrameType::Data, payload));
         poll_fn(|cx| match frame.as_mut().poll(cx) {
             Poll::Ready(frame) => Poll::Ready(Ok(frame)),
-            Poll::Pending => match target.with_writer(|writer| writer.waits(&mut waiting, cx)) {
-                Some(reason) => Poll::Ready(Err(WriteRequestStreamError::aborted(reason))),
-                None => Poll::Pending,
-            },
+            Poll::Pending => {
+                match target.with_writer(|writer| writer.payload_waits(&mut waiting, cx)) {
+                    Some(error) => Poll::Ready(Err::<_, WriteRequestStreamError<_, _, E>>(error)),
+                    None => Poll::Pending,
+                }
+            }
         })
         .await?
     }
@@ -144,8 +146,9 @@ where
                 .as_mut()
                 .poll_with(pin!(Pin::new(stream).view()), cx, |_| op.take());
             let Poll::Ready(outcome) = polled else {
-                return match writer.waits(&mut waiting, cx) {
-                    Some(reason) => Poll::Ready(Err(WriteRequestStreamError::aborted(reason))),
+                // The payload or the stream: the encoding does not say which.
+                return match writer.payload_waits(&mut waiting, cx) {
+                    Some(error) => Poll::Ready(Err(error)),
                     None => Poll::Pending,
                 };
             };
@@ -169,16 +172,13 @@ where
                         }
                         Err(writer.failed::<WriteRequestStreamError<_, _, E>>(failure))
                     }
-                    // An abort that came since the write looked for one
-                    // fails the payload as well.
-                    Err(EncodeFrameError::ShortPayload { source }) => Err(writer.aborted().map_or(
-                        WriteRequestStreamError::PayloadLength { source },
-                        WriteRequestStreamError::aborted,
-                    )),
-                    Err(EncodeFrameError::Payload { source }) => Err(writer.aborted().map_or(
-                        WriteRequestStreamError::Payload { source },
-                        WriteRequestStreamError::aborted,
-                    )),
+                    Err(EncodeFrameError::ShortPayload { source }) => {
+                        Err(writer
+                            .payload_failed(WriteRequestStreamError::PayloadLength { source }))
+                    }
+                    Err(EncodeFrameError::Payload { source }) => {
+                        Err(writer.payload_failed(WriteRequestStreamError::Payload { source }))
+                    }
                 },
             )
         })
