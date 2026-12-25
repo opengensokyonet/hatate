@@ -211,6 +211,14 @@ mod ownership;
 mod receiver;
 mod sender;
 mod split;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the connection keeps the datagrams of its streams in `streams`"
+    )
+)]
+mod store;
 mod streams;
 
 use core::num::NonZeroUsize;

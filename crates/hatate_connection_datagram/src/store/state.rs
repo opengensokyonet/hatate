@@ -1,0 +1,267 @@
+//! What is kept of the datagrams of one request stream, and how it changes.
+use bytes::Bytes;
+use hatate_connection::{
+    protocol::{RequestAbort, RequestAbortHandle, StreamSide},
+    quic::StreamId,
+};
+use nitori_io::Value;
+
+use super::{
+    Effects,
+    queue::{Queue, Unclaimed},
+    waiters::Waiters,
+};
+use crate::{NoDatagramSemanticsError, QueueBounds};
+
+/// The datagrams of one request stream that was handed to the application.
+pub(super) struct StoredStream<M> {
+    pub(super) state: State<M>,
+    pub(super) receive: Side,
+    pub(super) send: Side,
+    /// Whether anything can still take the datagrams that come.
+    pub(super) holds_receive: bool,
+    /// Whether anything can still send datagrams.
+    pub(super) holds_send: bool,
+    /// How many datagrams were dropped before the application had the stream.
+    /// Does not change.
+    pub(super) lost_before_accept: u64,
+}
+
+/// Who answers for the datagrams of a request, and where they wait.
+pub(super) enum State<M> {
+    /// The connection does: once it knows the request to have no datagram
+    /// semantics, it aborts the request for a datagram ([RFC 9297 §2]).
+    ///
+    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+    Fallback {
+        place: Place<M>,
+        /// Whether a datagram came, also one that was dropped since.
+        received: bool,
+        head: Head,
+        abort: RequestAbortHandle,
+    },
+    /// The application does, and has not sent, received or stopped yet.
+    SelfManaged { place: Place<M> },
+    /// The application, or a protocol on the request, uses datagrams.
+    Open {
+        queue: Queue<Value<Bytes, M>>,
+        waiting: Waiters,
+    },
+    /// The request has no datagram semantics: a datagram aborts it.
+    Forbidden { abort: RequestAbortHandle },
+}
+
+/// Where the datagrams wait until the first use.
+pub(super) enum Place<M> {
+    /// In what all requests of the connection share, where newer datagrams of
+    /// any request push out the oldest.
+    Connection,
+    /// In a queue of the stream alone.
+    Stream(Queue<Value<Bytes, M>>),
+}
+
+/// What is known of the head of a request that the connection answers for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Head {
+    /// Nothing. A server can respond before it read the head.
+    Pending {
+        /// Whether the final response is not a successful one.
+        non_2xx_final_response: bool,
+    },
+    /// It is an extended CONNECT whose protocol is not listed as one that uses
+    /// datagrams.
+    Unlisted,
+}
+
+/// How far one direction of a stream got, for datagrams. It only goes forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Side {
+    /// Datagrams go in this direction.
+    Open,
+    /// No more do, and the direction of the stream itself is still open.
+    Stopped,
+    /// The direction of the stream is closed.
+    Closed,
+}
+
+impl Side {
+    /// Ends datagrams in this direction.
+    pub(super) fn stop(&mut self) {
+        *self = (*self).max(Self::Stopped);
+    }
+}
+
+/// A stream in [`State::Open`].
+pub(super) struct Opened<'a, M> {
+    pub(super) queue: &'a mut Queue<Value<Bytes, M>>,
+    pub(super) waiting: &'a mut Waiters,
+    pub(super) receive: &'a mut Side,
+}
+
+impl<M> StoredStream<M> {
+    /// Both directions are open, and nothing is known of the request.
+    pub(super) const fn new(
+        received: bool,
+        lost_before_accept: u64,
+        abort: RequestAbortHandle,
+    ) -> Self {
+        Self {
+            state: State::Fallback {
+                place: Place::Connection,
+                received,
+                head: Head::Pending {
+                    non_2xx_final_response: false,
+                },
+                abort,
+            },
+            receive: Side::Open,
+            send: Side::Open,
+            holds_receive: true,
+            holds_send: true,
+            lost_before_accept,
+        }
+    }
+
+    pub(super) const fn check_semantics(&self) -> Result<(), NoDatagramSemanticsError> {
+        match self.state {
+            State::Forbidden { .. } => Err(NoDatagramSemanticsError),
+            State::Fallback { .. } | State::SelfManaged { .. } | State::Open { .. } => Ok(()),
+        }
+    }
+
+    /// Notes the first use: the datagrams that wait are in a queue of the
+    /// stream from then on.
+    pub(super) fn open(
+        &mut self,
+        stream: StreamId,
+        unclaimed: &mut Queue<Unclaimed<M>>,
+        bounds: QueueBounds,
+    ) -> Result<Opened<'_, M>, NoDatagramSemanticsError> {
+        if let State::Fallback { place, .. } | State::SelfManaged { place } = &mut self.state {
+            let queue = match core::mem::replace(place, Place::Connection) {
+                Place::Connection => unclaimed.claim(stream, bounds),
+                Place::Stream(queue) => queue,
+            };
+            self.state = State::Open {
+                queue,
+                waiting: Waiters::new(),
+            };
+        }
+        match &mut self.state {
+            State::Open { queue, waiting } => Ok(Opened {
+                queue,
+                waiting,
+                receive: &mut self.receive,
+            }),
+            // The first two became the third.
+            State::Fallback { .. } | State::SelfManaged { .. } | State::Forbidden { .. } => {
+                Err(NoDatagramSemanticsError)
+            }
+        }
+    }
+
+    /// The connection no longer answers for the datagrams. They stay where
+    /// they wait.
+    pub(super) fn leave_fallback(&mut self) {
+        if let State::Fallback { place, .. } = &mut self.state {
+            let place = core::mem::replace(place, Place::Connection);
+            self.state = State::SelfManaged { place };
+        }
+    }
+
+    /// The request has no datagram semantics, if the connection still answers
+    /// for it: the datagrams that came are dropped, and abort it.
+    pub(super) fn forbid(
+        &mut self,
+        stream: StreamId,
+        unclaimed: &mut Queue<Unclaimed<M>>,
+        effects: &mut Effects,
+    ) {
+        // Any state serves while the handle moves from one to the other.
+        let between = State::SelfManaged {
+            place: Place::Connection,
+        };
+        match core::mem::replace(&mut self.state, between) {
+            State::Fallback {
+                received, abort, ..
+            } => {
+                self.state = State::Forbidden { abort };
+                unclaimed.discard(stream);
+                if received {
+                    self.abort(stream, effects);
+                }
+            }
+            other => self.state = other,
+        }
+    }
+
+    /// Aborts the directions that are not closed, for a datagram without
+    /// semantics.
+    pub(super) fn abort(&mut self, stream: StreamId, effects: &mut Effects) {
+        let State::Forbidden { abort } = &self.state else {
+            return;
+        };
+        for (side, state) in [
+            (StreamSide::Receive, &mut self.receive),
+            (StreamSide::Send, &mut self.send),
+        ] {
+            if *state != Side::Closed {
+                *state = Side::Closed;
+                abort.abort(side, RequestAbort::DatagramWithoutSemantics);
+                effects.aborts.push((stream, side));
+                effects.wakes.note_later();
+            }
+        }
+    }
+
+    /// The direction of the stream closed.
+    pub(super) fn close(&mut self, side: StreamSide, effects: &mut Effects) {
+        match side {
+            StreamSide::Receive => {
+                self.receive = Side::Closed;
+                self.wake_receivers(effects);
+            }
+            StreamSide::Send => self.send = Side::Closed,
+        }
+    }
+
+    pub(super) fn wake_receivers(&mut self, effects: &mut Effects) {
+        if let State::Open { waiting, .. } = &mut self.state {
+            waiting.wake_all(&mut effects.wakes);
+        }
+    }
+
+    /// Nothing takes datagrams any more: drops those that wait. That one came
+    /// stays known.
+    pub(super) fn drop_datagrams(&mut self, stream: StreamId, unclaimed: &mut Queue<Unclaimed<M>>) {
+        match &mut self.state {
+            State::Fallback { place, .. } | State::SelfManaged { place } => match place {
+                Place::Connection => unclaimed.discard(stream),
+                Place::Stream(queue) => queue.clear(),
+            },
+            State::Open { queue, .. } => queue.clear(),
+            State::Forbidden { .. } => {}
+        }
+    }
+
+    /// Whether its datagrams wait in what the connection shares.
+    pub(super) const fn waits_unclaimed(&self) -> bool {
+        matches!(
+            self.state,
+            State::Fallback {
+                place: Place::Connection,
+                ..
+            } | State::SelfManaged {
+                place: Place::Connection
+            }
+        )
+    }
+
+    /// Whether nothing uses the stream, and nothing about it can matter.
+    pub(super) fn is_done(&self) -> bool {
+        self.receive == Side::Closed
+            && self.send == Side::Closed
+            && !self.holds_receive
+            && !self.holds_send
+    }
+}
