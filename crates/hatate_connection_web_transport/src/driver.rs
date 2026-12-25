@@ -15,8 +15,8 @@ use hatate_connection::{
     },
     error::ConnectionError,
     protocol::{
-        ContentField, FindPartKept, PartKeeps, RequestAbortHandle, StreamSide, TrackRequestStreams,
-        stream_ends::PartStreamEnds,
+        ContentField, FindPartKept, PartKeeps, RequestAbort, RequestAbortHandle, StreamSide,
+        TrackRequestStreams, stream_ends::PartStreamEnds,
     },
     quic::{StreamId, WtLayer},
 };
@@ -189,9 +189,10 @@ where
 
     /// A session that is not established by then never is: nobody can receive
     /// what came for it early. The application still ends it.
-    fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, _: StreamSide) {
+    fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
         driver.lend::<ProtocolNeeds<T, SessionsOf<T>>, _>(
             |list_pat![sessions, datagrams, _peer, _local]| {
+                sessions.side_closed(stream, side);
                 if sessions.state(stream) == SessionState::Declared {
                     datagrams.request(stream).close_datagrams_for_protocol(true);
                 }
@@ -225,7 +226,13 @@ where
     }
 
     fn collect_later(driver: &mut ConnectionDriver<T>, later: &mut Self::Later) {
-        driver.lend::<SessionNeeds<T>, _>(|sessions| sessions.streams.live.give_up_to(later));
+        let aborts = driver.lend::<SessionNeeds<T>, _>(|sessions| {
+            sessions.streams.live.give_up_to(later);
+            sessions.take_flow_control_aborts()
+        });
+        for (stream, side) in aborts.unwrap_or_default() {
+            driver.abort_request_end(stream, side, RequestAbort::WtFlowControl);
+        }
     }
 }
 

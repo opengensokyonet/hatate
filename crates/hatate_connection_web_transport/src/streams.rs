@@ -217,6 +217,11 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
         }
     }
 
+    /// Notes that there is something to do once nothing borrows the connection.
+    pub(crate) fn note_later(&self) {
+        self.wakes.note_later();
+    }
+
     pub(crate) fn give_wakes(&mut self, wakes: &mut Wakes) {
         wakes.collect(&mut self.wakes);
         wakes.collect(self.until_end.wakes_mut());

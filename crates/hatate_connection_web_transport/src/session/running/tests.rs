@@ -36,6 +36,8 @@ use nitori_sync::{LocalShare, SharedState};
 use super::*;
 use crate::{WebTransportAuthority, WebTransportSessionsRemains};
 
+mod flow_control;
+
 struct Host;
 hatate_connection::composition!(
     impl for Host: LayerChoices<MemoryLayer>,
@@ -53,12 +55,13 @@ const DRIVING: usize = 0;
 const READING: usize = 1;
 /// A task at the peer that waits to write on the CONNECT stream.
 const PEER: usize = 2;
+const WRITING: usize = 3;
 
 thread_local! {
     /// Whether the state of the session is borrowed.
     static BORROWED: Cell<bool> = const { Cell::new(false) };
     /// How often each task was woken.
-    static WOKEN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    static WOKEN: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
 }
 
 /// Notes while the state of a session is borrowed.
@@ -135,7 +138,10 @@ struct Case {
     peer: MemorySendStream,
     session: RunningSession<Connection, Server, Noting>,
     abort: RequestAbortHandle,
-    _streams: (MemorySendStream, MemoryReceiveStream),
+    handle: ConnectionHandle<Connection>,
+    /// What the peer reads on the CONNECT stream.
+    received: MemoryReceiveStream,
+    _control: MemorySendStream,
 }
 
 impl Case {
@@ -191,7 +197,9 @@ impl Case {
             peer: send,
             session: session.start().unwrap(),
             abort,
-            _streams: (control, receive),
+            handle,
+            received: receive,
+            _control: control,
         }
     }
 }
@@ -235,7 +243,9 @@ fn assert_wakes_outside_the_state(meets: Meets) {
         mut peer,
         session,
         abort,
-        _streams,
+        received: _received,
+        _control,
+        ..
     } = Case::new();
     let RunningSession {
         session: _shared,
@@ -276,7 +286,7 @@ fn assert_wakes_outside_the_state(meets: Meets) {
         // WT_MAX_STREAM_DATA with an empty value, in a DATA frame.
         Meets::Capsule => peer.write(&[0x00, 0x05, 0x99, 0x0b, 0x4d, 0x3e, 0x00]),
     }
-    WOKEN.set([0; 3]);
+    WOKEN.set([0; 4]);
     let ended = Pin::new(&mut driver).poll(&mut Context::from_waker(&driving));
     let end = match meets {
         Meets::Fin => SessionEnd::PeerClosed,
@@ -290,7 +300,7 @@ fn assert_wakes_outside_the_state(meets: Meets) {
         Meets::Reset | Meets::Fin | Meets::Frame => None,
     };
     assert_eq!(peer.stopped(), stopped, "{meets:?}");
-    let [driving, reading_woken, writing] = WOKEN.get();
+    let [driving, reading_woken, writing, _] = WOKEN.get();
     assert_eq!((driving, reading_woken), (0, 1), "{meets:?}");
     assert_eq!(writing, usize::from(stopped.is_some()), "{meets:?}");
     let event = reading
@@ -341,7 +351,9 @@ fn assert_leaves_outside_the_state(leaves: Leaves) {
         mut peer,
         session,
         abort,
-        _streams,
+        received: _received,
+        _control,
+        ..
     } = Case::new();
     let RunningSession {
         session: _shared,
@@ -359,9 +371,9 @@ fn assert_leaves_outside_the_state(leaves: Leaves) {
         &(),
     );
     assert!(written.is_pending());
-    WOKEN.set([0; 3]);
+    WOKEN.set([0; 4]);
     writer.finish().unwrap();
-    assert_eq!(WOKEN.get(), [1, 0, 0], "{leaves:?}");
+    assert_eq!(WOKEN.get(), [1, 0, 0, 0], "{leaves:?}");
     assert_eq!(peer.stopped(), None, "{leaves:?}");
 
     match leaves {
@@ -386,7 +398,7 @@ fn assert_leaves_outside_the_state(leaves: Leaves) {
         Leaves::Ended => None,
     };
     assert_eq!(peer.stopped(), stopped, "{leaves:?}");
-    let [_, _, writing] = WOKEN.get();
+    let [_, _, writing, _] = WOKEN.get();
     if stopped.is_some() {
         assert_eq!(writing, 1, "{leaves:?}");
     }

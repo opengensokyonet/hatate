@@ -1,15 +1,20 @@
 //! The session of a connection, as the driver part of WebTransport keeps it
 //! on the connection node ([`WebTransportSessions`]) and outside the tree
 //! once ended ([`WebTransportSessionsRemains`]).
+use alloc::vec::Vec;
+
 use hatate_connection::{
-    RemainsOfPart, driver_declarations::Wakes, protocol::StreamSide, quic::StreamId,
+    RemainsOfPart,
+    driver_declarations::Wakes,
+    protocol::{RequestAbort, RequestAbortHandle, StreamSide},
+    quic::StreamId,
 };
 use iku_semantics::status::{StatusClass, StatusCode};
 use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 
 use crate::{
     SessionState,
-    arrivals::{Arrived, SessionStreams},
+    arrivals::{Arrived, OpenSides, SessionStreams},
 };
 use hatate_connection::quic::WtLayer;
 
@@ -45,6 +50,9 @@ pub struct WebTransportSessions<Y: WtLayer<R>, R> {
     pub(crate) layer: Y,
     /// The session of the connection, if there is one.
     session: Option<KeptSession>,
+    /// The sides of CONNECT streams to abort once nothing borrows the
+    /// connection. Their ends find the reason already.
+    flow_control_aborts: Vec<(StreamId, StreamSide)>,
 }
 
 impl<Y: WtLayer<R>, R> ExternalAuthority for WebTransportSessions<Y, R> {
@@ -78,6 +86,10 @@ struct KeptSession {
     reader_held: bool,
     /// Whether the application holds the writer of the CONNECT stream.
     writer_held: bool,
+    /// The sides of the CONNECT stream that can still be aborted.
+    open: OpenSides,
+    /// Leaves the reason of an abort for the ends of the CONNECT stream.
+    abort: RequestAbortHandle,
 }
 
 /// Where a kept session is.
@@ -150,6 +162,7 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
     pub(crate) fn new(layer: Y, early: crate::EarlyStreams, wakes: impl Fn() -> Wakes) -> Self {
         Self {
             session: None,
+            flow_control_aborts: Vec::new(),
             layer,
             streams: SessionStreams::new(early, wakes),
         }
@@ -172,23 +185,75 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
     }
 
     /// Keeps the session that the application declares on the request
-    /// stream `stream`, before its final response.
+    /// stream `stream`, before its final response. `abort` is that of the
+    /// request.
     ///
     /// # Errors
     ///
     /// [`AnotherSession`]: a session is kept already.
-    pub(crate) fn declare(&mut self, stream: StreamId) -> Result<(), AnotherSession> {
+    pub(crate) fn declare(
+        &mut self,
+        stream: StreamId,
+        abort: RequestAbortHandle,
+    ) -> Result<(), AnotherSession> {
         if self.session.is_some() {
             return Err(AnotherSession);
         }
+        let open = self.streams.open_sides(stream);
         self.streams.claim(stream);
         self.session = Some(KeptSession {
             stream,
             phase: Phase::Declared,
             reader_held: true,
             writer_held: true,
+            open,
+            abort,
         });
         Ok(())
+    }
+
+    /// `side` of the request stream `stream` closed.
+    pub(crate) fn side_closed(&mut self, stream: StreamId, side: StreamSide) {
+        self.streams.side_closed(stream, side);
+        if let Some(session) = self.of(stream) {
+            session.open.close(side);
+        }
+    }
+
+    /// Aborts the sides of the CONNECT stream `stream` that are open, because
+    /// the peer broke the flow control of the session: the ends find the reason
+    /// from now on, and the QUIC stream is reset and stopped once nothing
+    /// borrows the connection
+    /// ([`take_flow_control_aborts`](Self::take_flow_control_aborts)). The
+    /// session stays until it is terminated or released.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "flow control of sessions is off: no peer breaks it"
+        )
+    )]
+    pub(crate) fn abort_for_flow_control(&mut self, stream: StreamId) {
+        let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|session| session.stream == stream)
+        else {
+            return;
+        };
+        for side in [StreamSide::Receive, StreamSide::Send] {
+            if session.open.close(side) {
+                session.abort.abort(side, RequestAbort::WtFlowControl);
+                self.flow_control_aborts.push((stream, side));
+                self.streams.live.note_later();
+            }
+        }
+    }
+
+    /// The sides that are to be aborted with
+    /// [`RequestAbort::WtFlowControl`] now.
+    pub(crate) fn take_flow_control_aborts(&mut self) -> Vec<(StreamId, StreamSide)> {
+        core::mem::take(&mut self.flow_control_aborts)
     }
 
     /// The session on `stream` was terminated ([draft §6]): it no longer

@@ -1,4 +1,7 @@
-use hatate_connection::{protocol::StreamSide, quic::StreamId};
+use hatate_connection::{
+    protocol::{RequestAbortHandle, StreamSide},
+    quic::StreamId,
+};
 use iku_semantics::status::StatusCode;
 use sakuya_var_int::VarInt;
 
@@ -20,12 +23,17 @@ fn a_session_is_established_by_a_2xx_final_response() {
         crate::EarlyStreams::default(),
         Default::default,
     );
-    sessions.declare(stream(0)).unwrap();
+    sessions
+        .declare(stream(0), RequestAbortHandle::for_test())
+        .unwrap();
     assert_eq!(sessions.state(stream(0)), SessionState::Declared);
     assert!(!sessions.final_response(stream(0), status(200)));
     assert_eq!(sessions.state(stream(0)), SessionState::Established);
     // It is kept: another is refused.
-    assert_eq!(sessions.declare(stream(4)), Err(AnotherSession));
+    assert_eq!(
+        sessions.declare(stream(4), RequestAbortHandle::for_test()),
+        Err(AnotherSession)
+    );
 }
 
 #[test]
@@ -35,10 +43,14 @@ fn a_session_is_rejected_by_another_final_response_and_forgotten() {
         crate::EarlyStreams::default(),
         Default::default,
     );
-    sessions.declare(stream(0)).unwrap();
+    sessions
+        .declare(stream(0), RequestAbortHandle::for_test())
+        .unwrap();
     assert!(sessions.final_response(stream(0), status(404)));
     assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
-    sessions.declare(stream(4)).unwrap();
+    sessions
+        .declare(stream(4), RequestAbortHandle::for_test())
+        .unwrap();
 }
 
 #[test]
@@ -49,7 +61,9 @@ fn a_session_is_rejected_by_204_205_and_206() {
             crate::EarlyStreams::default(),
             Default::default,
         );
-        sessions.declare(stream(0)).unwrap();
+        sessions
+            .declare(stream(0), RequestAbortHandle::for_test())
+            .unwrap();
         assert!(sessions.final_response(stream(0), status(code)));
         assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
     }
@@ -62,7 +76,9 @@ fn the_final_response_of_another_request_leaves_the_session() {
         crate::EarlyStreams::default(),
         Default::default,
     );
-    sessions.declare(stream(0)).unwrap();
+    sessions
+        .declare(stream(0), RequestAbortHandle::for_test())
+        .unwrap();
     assert!(!sessions.final_response(stream(4), status(500)));
     assert_eq!(sessions.state(stream(0)), SessionState::Declared);
 }
@@ -74,14 +90,24 @@ fn a_session_is_forgotten_once_neither_end_of_its_stream_is_held() {
         crate::EarlyStreams::default(),
         Default::default,
     );
-    sessions.declare(stream(0)).unwrap();
+    sessions
+        .declare(stream(0), RequestAbortHandle::for_test())
+        .unwrap();
     sessions.final_response(stream(0), status(200));
     sessions.released(stream(0), StreamSide::Send);
-    assert_eq!(sessions.declare(stream(4)), Err(AnotherSession));
+    assert_eq!(
+        sessions.declare(stream(4), RequestAbortHandle::for_test()),
+        Err(AnotherSession)
+    );
     sessions.released(stream(4), StreamSide::Receive);
-    assert_eq!(sessions.declare(stream(4)), Err(AnotherSession));
+    assert_eq!(
+        sessions.declare(stream(4), RequestAbortHandle::for_test()),
+        Err(AnotherSession)
+    );
     sessions.released(stream(0), StreamSide::Receive);
-    sessions.declare(stream(4)).unwrap();
+    sessions
+        .declare(stream(4), RequestAbortHandle::for_test())
+        .unwrap();
 }
 
 #[test]
@@ -91,14 +117,68 @@ fn a_terminated_session_is_forgotten() {
         crate::EarlyStreams::default(),
         Default::default,
     );
-    sessions.declare(stream(0)).unwrap();
+    sessions
+        .declare(stream(0), RequestAbortHandle::for_test())
+        .unwrap();
     sessions.final_response(stream(0), status(200));
     sessions.terminated(stream(4));
-    assert_eq!(sessions.declare(stream(4)), Err(AnotherSession));
+    assert_eq!(
+        sessions.declare(stream(4), RequestAbortHandle::for_test()),
+        Err(AnotherSession)
+    );
     sessions.terminated(stream(0));
-    sessions.declare(stream(4)).unwrap();
+    sessions
+        .declare(stream(4), RequestAbortHandle::for_test())
+        .unwrap();
     // The ends of the terminated session's stream are released later.
     sessions.released(stream(0), StreamSide::Send);
     sessions.released(stream(0), StreamSide::Receive);
     assert_eq!(sessions.state(stream(4)), SessionState::Declared);
+}
+
+#[test]
+fn only_the_open_sides_of_the_session_are_aborted_for_flow_control() {
+    let new = || {
+        let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
+            hatate_connection::test_support::memory_layers().0,
+            crate::EarlyStreams::default(),
+            Default::default,
+        );
+        sessions.streams.delivered(stream(0));
+        sessions
+    };
+    let (receive, send) = (StreamSide::Receive, StreamSide::Send);
+
+    let mut sessions = new();
+    sessions
+        .declare(stream(0), RequestAbortHandle::for_test())
+        .unwrap();
+    // Another request is no session.
+    sessions.abort_for_flow_control(stream(4));
+    assert_eq!(sessions.take_flow_control_aborts(), []);
+    sessions.abort_for_flow_control(stream(0));
+    sessions.abort_for_flow_control(stream(0));
+    assert_eq!(
+        sessions.take_flow_control_aborts(),
+        [(stream(0), receive), (stream(0), send)]
+    );
+    assert_eq!(sessions.take_flow_control_aborts(), []);
+
+    // A side that closed before the declaration, or after it.
+    for (closed, open) in [(receive, send), (send, receive)] {
+        for before in [true, false] {
+            let mut sessions = new();
+            if before {
+                sessions.side_closed(stream(0), closed);
+            }
+            sessions
+                .declare(stream(0), RequestAbortHandle::for_test())
+                .unwrap();
+            if !before {
+                sessions.side_closed(stream(0), closed);
+            }
+            sessions.abort_for_flow_control(stream(0));
+            assert_eq!(sessions.take_flow_control_aborts(), [(stream(0), open)]);
+        }
+    }
 }

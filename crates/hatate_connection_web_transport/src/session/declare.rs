@@ -171,6 +171,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R> {
             return Err(Refusal::MismatchedRequest);
         }
         let stream = send.id();
+        let abort = send
+            .request_abort_handle::<WebTransportSessionsRemains>(WebTransportAuthority::grant());
         // Once nobody else holds the ends, neither can be shared again unless
         // we issue another handle ourselves. So this is found before the
         // connection is borrowed, and has its place in the order of the checks.
@@ -231,7 +233,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R> {
                     }
                     .check(R::ROLE)?;
                     sessions
-                        .declare(stream)
+                        .declare(stream, abort)
                         .map_err(|AnotherSession| Refusal::AnotherSession(R::ROLE))?;
                     datagrams.take_over();
                     Ok(())

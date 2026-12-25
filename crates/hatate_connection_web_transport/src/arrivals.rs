@@ -1,11 +1,14 @@
 //! The connection separates streams awaiting a declaration from streams
 //! already identified with its single active WebTransport session.
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use core::task::{Poll, Waker};
 
 use hatate_connection::{
     driver_declarations::Wakes,
-    protocol::streams::{Receive, StreamExtension},
+    protocol::{
+        StreamSide,
+        streams::{Receive, StreamExtension},
+    },
     quic::{
         BidirectionalStream, Metadata, QuicLayer, ResetStreamAt, ResetStreamAtLayer, StopSending,
         StreamId, StreamIdentity, WtLayer,
@@ -150,9 +153,33 @@ impl<Q> IncomingQueue<Q> {
 pub(crate) type Uni<Y> = StreamParts<<Y as QuicLayer>::ReceiveStream, Metadata<Y>>;
 pub(crate) type Bi<Y> = BidirectionalStream<Uni<Y>, <Y as QuicLayer>::SendStream>;
 
+/// Which sides of a request stream did not close yet.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OpenSides {
+    receive: bool,
+    send: bool,
+}
+
+impl OpenSides {
+    const BOTH: Self = Self {
+        receive: true,
+        send: true,
+    };
+
+    /// `side` closes. Whether it was open.
+    pub(crate) const fn close(&mut self, side: StreamSide) -> bool {
+        let open = match side {
+            StreamSide::Receive => &mut self.receive,
+            StreamSide::Send => &mut self.send,
+        };
+        core::mem::replace(open, false)
+    }
+}
+
 pub(crate) struct SessionStreams<Y: WtLayer<R>, R> {
-    // Requests held by the application that have yet to reach a final response.
-    delivered: BTreeSet<StreamId>,
+    // Requests held by the application that have yet to reach a final response,
+    // with the sides of them that did not close.
+    delivered: BTreeMap<StreamId, OpenSides>,
     early: VecDeque<Arrived<Y>>,
     pub(crate) live: crate::streams::ActiveStreams<Y, R>,
     limit: usize,
@@ -289,7 +316,20 @@ impl<Y: WtLayer<R>, R> Drop for SessionStreams<Y, R> {
 
 impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
     pub(crate) fn delivered(&mut self, id: StreamId) {
-        self.delivered.insert(id);
+        self.delivered.insert(id, OpenSides::BOTH);
+    }
+
+    /// `side` of the request stream `id` closed.
+    pub(crate) fn side_closed(&mut self, id: StreamId, side: StreamSide) {
+        if let Some(open) = self.delivered.get_mut(&id) {
+            open.close(side);
+        }
+    }
+
+    /// The sides of the request stream `id` that are open, before its final
+    /// response.
+    pub(crate) fn open_sides(&self, id: StreamId) -> OpenSides {
+        self.delivered.get(&id).copied().unwrap_or(OpenSides::BOTH)
     }
 
     pub(crate) fn inactive(&mut self, id: StreamId) {
@@ -298,6 +338,6 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
     }
 
     pub(crate) fn may_declare(&self, id: StreamId) -> bool {
-        self.delivered.contains(&id)
+        self.delivered.contains_key(&id)
     }
 }
