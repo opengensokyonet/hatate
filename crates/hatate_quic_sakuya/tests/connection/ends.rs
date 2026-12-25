@@ -1,12 +1,19 @@
 //! What each end of a stream does, and what the layer answers.
-use std::{future::poll_fn, num::NonZeroUsize, pin::Pin, task::Poll, time::Duration};
+use std::{
+    future::poll_fn,
+    num::NonZeroUsize,
+    pin::{Pin, pin},
+    task::Poll,
+    time::Duration,
+};
 
 use bytes::{Buf as _, Bytes};
 use hatate_connection::quic::{
     AbortReading as _, CloseReason, Committed, CommittedEnd, ConnectionClose, FinishSending as _,
-    LayerEnd, PeerResetCode as _, PeerStopCode, QuicLayer, ReceiveError, RequirePrefix as _,
-    ResetReceived as _, ResetStream as _, ResetStreamAt as _, SendError, StopSending as _,
-    StreamIdentity as _, WtLayer,
+    LargestReceivedOffset, LayerEnd, LocalFinalSize, PeerFinalSize, PeerResetCode as _,
+    PeerStopCode, PeerTermination, QuicLayer, ReceiveError, RequirePrefix as _, ResetReceived as _,
+    ResetStream as _, ResetStreamAt as _, SendError, StopSending as _, StreamIdentity as _,
+    WtLayer,
 };
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf as _};
 use nitori_io::{
@@ -72,6 +79,99 @@ pub async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 
 async fn committed(stream: &mut impl Committed) -> CommittedEnd {
     poll_fn(|cx| stream.poll_committed(cx)).await.unwrap()
+}
+
+async fn local_size<T: LocalFinalSize>(stream: &mut T) -> Result<VarInt, T::Error> {
+    poll_fn(|cx| stream.poll_final_size(cx)).await
+}
+
+async fn peer_end<T: PeerFinalSize>(
+    stream: &mut T,
+    known: Option<PeerTermination>,
+) -> Result<PeerTermination, T::Error> {
+    poll_fn(|cx| stream.poll_final_size(cx, known)).await
+}
+
+async fn received_beyond<T: LargestReceivedOffset>(
+    stream: &mut T,
+    offset: u32,
+) -> Result<VarInt, T::Error> {
+    poll_fn(|cx| stream.poll_received_beyond(cx, VarInt::from_u32(offset))).await
+}
+
+/// The final size of a stream and how far its data reaches, told without a read.
+async fn check_sizes<C, S>(client: &C, server: &S)
+where
+    C: WtLayer<SyncShare>,
+    S: WtLayer<SyncShare>,
+{
+    let size = VarInt::from_u32;
+
+    // the end of a stream of which nothing is read
+    let (sending, receiving) = open(client, server, None, b"header").await;
+    let (mut sending, mut receiving) = (sending.into_shared(), receiving.into_shared());
+    assert_eq!(received_beyond(&mut receiving, 5).await.unwrap(), size(6));
+    let mut other = receiving.clone();
+    let more = tokio::task::spawn_local(async move { received_beyond(&mut other, 6).await });
+    let mut other = receiving.clone();
+    let end = tokio::task::spawn_local(async move { peer_end(&mut other, None).await });
+    let mut other = sending.clone();
+    let local = tokio::task::spawn_local(async move { local_size(&mut other).await });
+    tokio::task::yield_now().await;
+    assert!(!more.is_finished() && !end.is_finished() && !local.is_finished());
+    sending
+        .write_all_unpin(&b"body"[..], ())
+        .await
+        .unwrap_or_else(|_| panic!("the stream goes on"));
+    assert_eq!(more.await.unwrap().unwrap(), size(10));
+    assert!(!end.is_finished() && !local.is_finished());
+    sending.finish().unwrap();
+    assert_eq!(local.await.unwrap().unwrap(), size(10));
+    let fin = PeerTermination::Fin {
+        final_size: size(10),
+    };
+    assert_eq!(end.await.unwrap().unwrap(), fin);
+    assert_eq!(receiving.largest_received_offset().unwrap(), size(10));
+    let waits = poll_once(pin!(peer_end(&mut receiving, Some(fin))))
+        .await
+        .is_pending();
+    assert!(waits, "the end is known");
+    assert!(!receiving.reading_ended());
+    let (bytes, end) = read_to_end(receiving).await;
+    assert_eq!(bytes, b"headerbody");
+    assert!(end.is_ok());
+
+    // a reliable reset, and one that keeps nothing
+    for kept in [Some(8), None] {
+        let (sending, receiving) = open(client, server, None, b"reliable, rest").await;
+        let (mut sending, mut receiving) = (sending.into_shared(), receiving.into_shared());
+        match kept {
+            Some(kept) => sending.reset_stream_at(CODE, size(kept)).unwrap(),
+            None => sending.reset(CODE),
+        }
+        assert_eq!(local_size(&mut sending).await.unwrap(), size(14));
+        let reset = PeerTermination::Reset {
+            final_size: size(14),
+            reliable_size: size(kept.unwrap_or(0)),
+        };
+        assert_eq!(peer_end(&mut receiving, None).await.unwrap(), reset);
+        let waits = poll_once(pin!(peer_end(&mut receiving, Some(reset))))
+            .await
+            .is_pending();
+        assert!(waits, "the end is known");
+    }
+
+    // the transport's answer to a reader that gave up
+    let (sending, receiving) = open(client, server, Some(4), b"head, rest").await;
+    let (mut sending, mut receiving) = (sending.into_shared(), receiving.into_shared());
+    receiving.abort_reading(CODE);
+    assert_eq!(local_size(&mut sending).await.unwrap(), size(10));
+    let reset = PeerTermination::Reset {
+        final_size: size(10),
+        reliable_size: size(4),
+    };
+    assert_eq!(peer_end(&mut receiving, None).await.unwrap(), reset);
+    assert_eq!(receiving.largest_received_offset().unwrap(), size(10));
 }
 
 async fn check<C, S>(client: C, server: S)
@@ -221,7 +321,18 @@ where
     drop(dropped);
     assert_eq!(&*other_task.await.unwrap(), b"three");
 
+    check_sizes(&client, &server).await;
+
     // what the peer takes, and the end of the layer
+    let (sized, sized_end) = open(&client, &server, None, b"sized").await;
+    let mut sized = sized.into_shared();
+    let mut sized_end = sized_end.into_shared();
+    let mut other_end = sized_end.clone();
+    let local = tokio::task::spawn_local(async move { local_size(&mut sized).await.is_err() });
+    let peer =
+        tokio::task::spawn_local(async move { peer_end(&mut sized_end, None).await.is_err() });
+    let beyond =
+        tokio::task::spawn_local(async move { received_beyond(&mut other_end, 5).await.is_err() });
     let (_unread_end, mut unread) = open(&client, &server, None, b"unread").await;
     assert!(!unread.reading_ended());
     let limits = client.datagram_frame_limits().unwrap().unwrap();
@@ -244,6 +355,8 @@ where
             reason: CloseReason::Local(close)
         }
     );
+    // no end of the stream came before that of the layer
+    assert!(local.await.unwrap() && peer.await.unwrap() && beyond.await.unwrap());
     // what one handle was told stays, for the others too
     assert_eq!(committed(&mut sending).await, CommittedEnd::Fin);
     assert_eq!(committed(&mut other).await, kept);

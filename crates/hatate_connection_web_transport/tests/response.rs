@@ -493,3 +493,12 @@ impl hatate_connection::quic::Committed for LimitedSend {
         self.inner.poll_committed(cx)
     }
 }
+impl hatate_connection::quic::LocalFinalSize for LimitedSend {
+    type Error = MemoryWriteError;
+    fn poll_final_size(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<sakuya_var_int::VarInt, Self::Error>> {
+        self.inner.poll_final_size(cx)
+    }
+}

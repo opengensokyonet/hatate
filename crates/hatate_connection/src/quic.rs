@@ -28,6 +28,8 @@ use nitori_sync::IsExclusive;
 
 mod close;
 pub use close::{CloseReason, ConnectionClose};
+mod final_size;
+pub use final_size::{LargestReceivedOffset, LocalFinalSize, PeerFinalSize, PeerTermination};
 mod shared;
 pub(crate) use shared::SendReport;
 pub use shared::{

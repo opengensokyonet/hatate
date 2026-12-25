@@ -204,8 +204,9 @@ impl<K> AbortReading for Marked<K> {
 struct MarkedLayer(MemoryLayer);
 
 use hatate_connection::quic::{
-    AbortReading, Committed, CommittedEnd, FinishSending, PeerResetCode, PeerStopCode,
-    ResetReceived, ResetStream, ResetStreamAt,
+    AbortReading, Committed, CommittedEnd, FinishSending, LargestReceivedOffset, LocalFinalSize,
+    PeerFinalSize, PeerResetCode, PeerStopCode, PeerTermination, ResetReceived, ResetStream,
+    ResetStreamAt,
 };
 use hatate_connection::test_support::{MemoryResetError, MemoryWriteError};
 use nitori_io::{Write, WriteResult, WriteSegment};
@@ -301,6 +302,35 @@ impl Committed for Tracked<SharedEnd> {
     type Error = MemoryWriteError;
     fn poll_committed(&mut self, cx: &mut Context<'_>) -> Poll<Result<CommittedEnd, Self::Error>> {
         self.0.poll_committed(cx)
+    }
+}
+impl LocalFinalSize for Tracked<SharedEnd> {
+    type Error = MemoryWriteError;
+    fn poll_final_size(&mut self, cx: &mut Context<'_>) -> Poll<Result<VarInt, Self::Error>> {
+        self.0.poll_final_size(cx)
+    }
+}
+impl PeerFinalSize for Marked<SharedEnd> {
+    type Error = MemoryReadError;
+    fn poll_final_size(
+        &mut self,
+        cx: &mut Context<'_>,
+        known: Option<PeerTermination>,
+    ) -> Poll<Result<PeerTermination, Self::Error>> {
+        self.0.poll_final_size(cx, known)
+    }
+}
+impl LargestReceivedOffset for Marked<SharedEnd> {
+    type Error = MemoryReadError;
+    fn largest_received_offset(&self) -> Result<VarInt, Self::Error> {
+        self.0.largest_received_offset()
+    }
+    fn poll_received_beyond(
+        &mut self,
+        cx: &mut Context<'_>,
+        offset: VarInt,
+    ) -> Poll<Result<VarInt, Self::Error>> {
+        self.0.poll_received_beyond(cx, offset)
     }
 }
 type Bidi = BidirectionalStream<Marked, Tracked>;

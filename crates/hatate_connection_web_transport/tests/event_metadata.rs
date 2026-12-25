@@ -698,3 +698,27 @@ impl hatate_connection::quic::AbortReading for Marked {
         self.stream.reading_ended()
     }
 }
+
+impl hatate_connection::quic::PeerFinalSize for Marked {
+    type Error = MemoryReadError;
+    fn poll_final_size(
+        &mut self,
+        cx: &mut Context<'_>,
+        known: Option<hatate_connection::quic::PeerTermination>,
+    ) -> Poll<Result<hatate_connection::quic::PeerTermination, Self::Error>> {
+        self.stream.poll_final_size(cx, known)
+    }
+}
+impl hatate_connection::quic::LargestReceivedOffset for Marked {
+    type Error = MemoryReadError;
+    fn largest_received_offset(&self) -> Result<sakuya_var_int::VarInt, Self::Error> {
+        self.stream.largest_received_offset()
+    }
+    fn poll_received_beyond(
+        &mut self,
+        cx: &mut Context<'_>,
+        offset: sakuya_var_int::VarInt,
+    ) -> Poll<Result<sakuya_var_int::VarInt, Self::Error>> {
+        self.stream.poll_received_beyond(cx, offset)
+    }
+}

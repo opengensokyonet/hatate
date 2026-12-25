@@ -8,8 +8,8 @@ use sakuya_var_int::VarInt;
 #[cfg(doc)]
 use super::ResetStream;
 use super::{
-    DatagramLayer, Metadata, PeerStopCode, QuicLayer, ReceiveError, ReceiveStream,
-    ResetStreamAtLayer, SendError, SendStream,
+    DatagramLayer, LargestReceivedOffset, LocalFinalSize, Metadata, PeerFinalSize, PeerStopCode,
+    QuicLayer, ReceiveError, ReceiveStream, ResetStreamAtLayer, SendError, SendStream,
 };
 
 /// The receiving direction of the layer `Y` once shared as `R` requires.
@@ -171,7 +171,8 @@ pub trait WtLayer<R>:
             R,
             Shared: ReceiveStream<
                 Family: Read<Error = ReceiveError<Self>, Metadata = Metadata<Self>>,
-            >,
+            > + PeerFinalSize
+                        + LargestReceivedOffset,
         >,
         SendStream: RequirePrefix
                         + IntoShared<
@@ -181,6 +182,7 @@ pub trait WtLayer<R>:
                             + Write<PrefixOptions<Self>>,
             > + PeerStopCode<SendError<Self>>
                         + Committed
+                        + LocalFinalSize
                         + ResetStreamAt<ResetError = ResetError<Self>>,
         >,
     >
@@ -194,7 +196,8 @@ impl<Y, R> WtLayer<R> for Y where
                 R,
                 Shared: ReceiveStream<
                     Family: Read<Error = ReceiveError<Y>, Metadata = Metadata<Y>>,
-                >,
+                > + PeerFinalSize
+                            + LargestReceivedOffset,
             >,
             SendStream: RequirePrefix
                             + IntoShared<
@@ -204,6 +207,7 @@ impl<Y, R> WtLayer<R> for Y where
                                 + Write<PrefixOptions<Y>>,
                 > + PeerStopCode<SendError<Y>>
                             + Committed
+                            + LocalFinalSize
                             + ResetStreamAt<ResetError = ResetError<Y>>,
             >,
         >

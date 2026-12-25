@@ -1,8 +1,10 @@
 //! The pipes of the in-memory streams: what one end writes and the other
 //! reads, and the two ends of a stream.
 mod committed;
+mod final_size;
 mod prefix;
 mod waiting;
+use final_size::SizeWaiters;
 pub use prefix::MemoryPrefixError;
 use prefix::Prefix;
 use waiting::{Copied, Waiting, register, wake_all};
@@ -89,6 +91,8 @@ pub(super) struct Pipe {
     /// The copies that wait for the peer to reset the stream. A copy can wait
     /// for a read as well, with another waker.
     reset_waiters: Waiting,
+    /// The copies of either end that wait for a size.
+    sizes: SizeWaiters,
     /// The code with which the reading end gave up, unless a read had already
     /// reported the end of the stream.
     abandoned: Option<ErrorCode>,
@@ -220,6 +224,7 @@ impl Pipe {
 
     pub(super) fn wake_writers(&mut self) {
         self.woken.extend(self.observer.take());
+        self.wake_local_end();
         if let Some(budget) = &mut self.budget {
             let waiting = budget.waiting.drain(..);
             self.woken.extend(waiting.map(|(_, waker)| waker));
@@ -332,6 +337,7 @@ impl Pipe {
     pub(super) fn wake_reader(&mut self) {
         let readers = self.readers.drain(..);
         self.woken.extend(readers.map(|(_, waker)| waker));
+        self.wake_received();
         // Neither bytes nor the end of the stream end the wait for a reset.
         if self.failure().is_some() {
             self.wake_reset_waiters();
@@ -651,10 +657,13 @@ impl MemoryReceiveStream {
         if pipe.delivery_limit.is_some_and(|old| old >= limit) {
             return;
         }
-        assert!(limit.get() >= pipe.consumed);
+        // Giving up reading takes bytes beyond a limit that was set before.
+        assert!(pipe.delivery_limit.is_some() || limit.get() >= pipe.consumed);
         pipe.delivery_limit = Some(limit);
         if pipe.deliverable() != 0 || pipe.visible_end() != End::Open {
             pipe.wake_reader();
+        } else {
+            pipe.wake_received();
         }
     }
 

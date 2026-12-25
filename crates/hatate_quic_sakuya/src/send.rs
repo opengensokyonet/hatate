@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Buf;
 use hatate_connection::quic::{
-    Committed, CommittedEnd, FinishSending, PeerStopCode, RequirePrefix, ResetStream,
-    ResetStreamAt, StreamId, StreamIdentity,
+    Committed, CommittedEnd, FinishSending, LocalFinalSize, PeerStopCode, RequirePrefix,
+    ResetStream, ResetStreamAt, StreamId, StreamIdentity,
 };
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::{Receiver, family_receiver};
@@ -301,6 +301,18 @@ where
             // Another handle may have been told the end in the meantime.
             Err(ended) => known.get().copied().ok_or(ended),
         })
+    }
+}
+
+impl<E, C> LocalFinalSize for SendAdapter<E>
+where
+    E: StreamWrite<CloseCause = C> + sakuya::LocalFinalSize,
+    LayerEndedError<C>: core::error::Error + 'static,
+{
+    type Error = LayerEndedError<C>;
+
+    fn poll_final_size(&mut self, cx: &mut Context<'_>) -> Poll<Result<VarInt, Self::Error>> {
+        sakuya::LocalFinalSize::poll_final_size(&mut self.writer, cx)
     }
 }
 

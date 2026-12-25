@@ -477,6 +477,7 @@ fn the_peer_advertises_reset_stream_at_unless_a_test_says_it_does_not() {
 }
 
 mod abort;
+mod final_size;
 mod prefix;
 mod reliable;
 mod short_write;

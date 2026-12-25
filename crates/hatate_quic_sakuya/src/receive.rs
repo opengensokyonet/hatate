@@ -7,14 +7,19 @@ use core::{
 
 use bytes::{Buf as _, BufMut};
 use hatate_connection::quic::{
-    AbortReading, PeerResetCode, ResetReceived, StopSending, StreamId, StreamIdentity,
+    AbortReading, LargestReceivedOffset, PeerFinalSize, PeerResetCode, PeerTermination,
+    ResetReceived, StopSending, StreamId, StreamIdentity,
 };
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use nitori_call::{Receiver, family_receiver};
 use nitori_io::{ChunkSegment, Min, Read, ReadChunk, ReadSegment, Skip};
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
-use sakuya_connection::prelude as sakuya;
-use sakuya_stream_v1::receive::{read::ReadError, remote_reset::RemoteResetFacts};
+use sakuya_connection::prelude::{self as sakuya, RemoteTermination};
+use sakuya_stream_v1::{
+    connection::LayerEndedError,
+    receive::{read::ReadError, remote_reset::RemoteResetFacts},
+};
+use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
 use crate::codes::{application_code, http3_code, stream_id};
@@ -168,6 +173,70 @@ where
         self.reader
             .poll_reset_received(cx)
             .map(|source| ReceiveStreamError { source })
+    }
+}
+
+const fn peer_termination(end: RemoteTermination) -> PeerTermination {
+    match end {
+        RemoteTermination::Fin { final_size } => PeerTermination::Fin { final_size },
+        RemoteTermination::Reset {
+            final_size,
+            owed_end,
+        } => PeerTermination::Reset {
+            final_size,
+            reliable_size: owed_end,
+        },
+    }
+}
+
+const fn remote_termination(end: PeerTermination) -> RemoteTermination {
+    match end {
+        PeerTermination::Fin { final_size } => RemoteTermination::Fin { final_size },
+        PeerTermination::Reset {
+            final_size,
+            reliable_size,
+        } => RemoteTermination::Reset {
+            final_size,
+            owed_end: reliable_size,
+        },
+    }
+}
+
+impl<E, C> PeerFinalSize for ReceiveAdapter<E>
+where
+    E: sakuya::RemoteFinalSize<CloseCause = C>,
+    LayerEndedError<C>: core::error::Error + 'static,
+{
+    type Error = LayerEndedError<C>;
+
+    fn poll_final_size(
+        &mut self,
+        cx: &mut Context<'_>,
+        known: Option<PeerTermination>,
+    ) -> Poll<Result<PeerTermination, Self::Error>> {
+        self.reader
+            .poll_final_size(cx, known.map(remote_termination))
+            .map_ok(peer_termination)
+    }
+}
+
+impl<E, C> LargestReceivedOffset for ReceiveAdapter<E>
+where
+    E: sakuya::AccountedEnd<CloseCause = C>,
+    LayerEndedError<C>: core::error::Error + 'static,
+{
+    type Error = LayerEndedError<C>;
+
+    fn largest_received_offset(&self) -> Result<VarInt, Self::Error> {
+        self.reader.accounted_end()
+    }
+
+    fn poll_received_beyond(
+        &mut self,
+        cx: &mut Context<'_>,
+        offset: VarInt,
+    ) -> Poll<Result<VarInt, Self::Error>> {
+        self.reader.poll_accounted_beyond(cx, offset)
     }
 }
 

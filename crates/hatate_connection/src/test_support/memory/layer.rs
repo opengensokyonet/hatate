@@ -416,6 +416,10 @@ impl MemoryLayer {
     }
 
     /// Models a local responder policy selected before stream creation.
+    ///
+    /// Without it, a stop from the peer does not end a direction that requires no
+    /// prefix, so neither end learns a final size until the direction is finished
+    /// or reset.
     pub fn enable_reliable_replies(&self) {
         lock(&self.world).reliable_replies[self.end] = true;
     }
