@@ -55,8 +55,13 @@ pub struct RunningSession<
 /// session, that is once the peer ended its side of the CONNECT stream too, or the
 /// connection ended: a client that closes the connection after that does not take
 /// the close of the session from the peer ([draft §6]). The other handles tell the
-/// end of the session right away. A peer that leaves its side open keeps the
-/// driver waiting, so give the wait a timeout. Dropping the driver ends it.
+/// end of the session right away.
+///
+/// While it waits it drops what the peer still sends, and does not ask it to stop:
+/// a transport can answer that with a reset before the application there has read
+/// the close. A peer that leaves its side open keeps the driver waiting, so give
+/// the wait a timeout. Dropping the driver ends the wait and stops the peer with
+/// WT_SESSION_GONE.
 ///
 /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
 #[must_use = "the CONNECT stream needs its session driver to be polled"]
@@ -185,12 +190,13 @@ pub(super) enum BodyReader<S: WebTransportConnection, R: RequestStreamRole> {
         stop: Option<ErrorCode>,
     },
     /// The session ended. The operation that borrows it stops the peer when
-    /// it no longer does.
+    /// it no longer does, or leaves that to the driver after a close of this
+    /// endpoint.
     Stopping {
         reader: RequestStreamReader<S, R>,
         code: ErrorCode,
     },
-    /// The peer was stopped.
+    /// The reader was taken, to stop the peer or to wait for its end.
     Stopped {
         id: StreamId,
     },
@@ -234,8 +240,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> BodyReader<S, R> {
         };
     }
 
-    /// Has the operation stop the peer with `code` when it no longer borrows
-    /// the session. The session ends, and reads no more.
+    /// Has the operation stop the peer with `code`, or leave that to the driver,
+    /// when it no longer borrows the session. The session ends, and reads no
+    /// more.
     pub(super) fn stop_later(&mut self, code: ErrorCode) {
         let stopped = Self::Stopped { id: self.id() };
         *self = match core::mem::replace(self, stopped) {
@@ -327,8 +334,7 @@ enum State<S: WebTransportConnection + 'static, R: RequestStreamRole> {
     Running(Resident<S, R>),
     Ended {
         outcome: Outcome<S>,
-        /// After a close of this endpoint, for the driver, which stops the peer and
-        /// waits for it.
+        /// After a close of this endpoint, for the driver, which waits for the peer.
         reader: Option<Box<StoppedReader<S, R>>>,
     },
 }
@@ -534,7 +540,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             }
         });
         let (end, reader) = ready!(ended);
-        // Stopping the peer may wake a task that uses the session.
+        // Taking the stream from its reader uses the connection.
         this.closing = reader.and_then(|reader| reader.closing());
         if let Some(closing) = &mut this.closing {
             ready!(closing.poll_ended(cx));

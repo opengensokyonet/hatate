@@ -112,16 +112,16 @@ impl BareClient {
         terminated(&[&self.server], &mut self.session, SessionEnd::ReadFailed);
     }
 
-    /// The driver of the closed session stops the client from sending, and waits
-    /// for it to end the stream.
+    /// The driver of the closed session waits for the client to end the stream, and
+    /// does not ask it to stop, which its transport could answer alone.
     fn assert_waits(&mut self) {
         assert!(poll(Pin::new(&mut self.session.driver)).is_pending());
-        assert_eq!(self.stream.send.stopped(), Some(WT_SESSION_GONE));
+        assert_eq!(self.stream.send.stopped(), None);
     }
 }
 
 #[test]
-fn a_close_is_one_data_frame_then_the_end_of_the_stream_and_stop_sending() {
+fn a_close_is_one_data_frame_then_the_end_of_the_stream() {
     let mut bare = BareClient::new();
     complete(
         &[&bare.server],

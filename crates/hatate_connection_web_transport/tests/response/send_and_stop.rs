@@ -217,7 +217,9 @@ fn closing_disables_old_senders_before_the_first_byte_and_throughout_the_write()
         }
         assert_eq!(poll(driver.as_mut()), Poll::Ready(expected_end));
         assert_stopped();
-        assert_eq!(rig.request.stopped(), Some(WT_SESSION_GONE));
+        // After a close, the driver waits for the peer instead.
+        let stopped = !matches!(outcome, Outcome::Complete);
+        assert_eq!(rig.request.stopped(), stopped.then_some(WT_SESSION_GONE));
         match outcome {
             Outcome::Complete => {
                 written.extend(rig.received.read_available());

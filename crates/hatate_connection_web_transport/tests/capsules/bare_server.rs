@@ -2,7 +2,7 @@ use std::pin::Pin;
 
 use hatate_connection::test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers};
 use hatate_connection_web_transport::FinishCapsule as _;
-use hatate_wire_web_transport::{WT_ALPN_ERROR, WT_SESSION_GONE};
+use hatate_wire_web_transport::WT_ALPN_ERROR;
 
 use super::{
     End, Live, Role, Session, SessionEnd, SessionEvent, SessionState, Wt, close_session, complete,
@@ -122,7 +122,7 @@ fn a_client_aborts_an_established_session_with_wt_alpn_error() {
 }
 
 #[test]
-fn a_client_close_is_one_data_frame_then_the_end_of_the_stream_and_stop_sending() {
+fn a_client_close_is_one_data_frame_then_the_end_of_the_stream() {
     let mut bare = BareServer::new();
     complete(
         &[&bare.client],
@@ -136,5 +136,5 @@ fn a_client_close_is_one_data_frame_then_the_end_of_the_stream_and_stop_sending(
     assert_eq!(request[1..], [(0x00, close_capsule(3, b"x"))]);
     assert!(bare.stream.receive.finished());
     assert!(poll(Pin::new(&mut bare.session.driver)).is_pending());
-    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
+    assert_eq!(bare.stream.send.stopped(), None);
 }

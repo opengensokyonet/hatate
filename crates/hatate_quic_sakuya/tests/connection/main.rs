@@ -26,14 +26,17 @@ use endpoints::{
     within,
 };
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, Http, LayerChoices, PseudoHeaders,
-    RequestPseudoHeaders, SharedConnectionDriver, error::ConnectionEnd, quic::BidirectionalStream,
+    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, Http, LayerChoices,
+    PseudoHeaders, RequestPseudoHeaders, Server, SharedConnectionDriver, error::ConnectionEnd,
+    quic::BidirectionalStream,
 };
 use hatate_connection_datagram::{
     DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _,
 };
 use hatate_connection_extended_connect::{Headers, RequestStreamFrame};
-use hatate_connection_web_transport::{Commitment, ResponseHeaders, Session};
+use hatate_connection_web_transport::{
+    Commitment, ReceivedClose, ResponseHeaders, Session, SessionEnd, SessionEvent,
+};
 use hatate_quic_sakuya::{DatagramHandles, LayerAdapter};
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_web_transport::StreamErrorCode;
@@ -52,6 +55,7 @@ use nitori_io::{
     Read, ReadChunk, ReadChunkHostExt as _,
     calls::{WriteAllError, WriteAllHostExt as _},
 };
+use nitori_sync::RefCellSynchronization;
 use sakuya_connection::prelude::*;
 use sakuya_connection_datagram::application::Datagrams;
 use sakuya_endpoint_v1::config::BindingDeclarations;
@@ -75,6 +79,9 @@ fn quic_layer<L: Datagrams + Clone>(handle: &L) -> LayerAdapter<L, DatagramHandl
 type Http3Config<C> = ConnectionConfig<LayerChoices<Layer<C>>>;
 
 type Http3Handle<C> = ConnectionHandle<Arc<Mutex<ConnectionDriver<C>>>>;
+
+/// The session of a side of that connection.
+type SessionOf<C, R> = Session<Arc<Mutex<ConnectionDriver<C>>>, R>;
 
 /// HTTP/3 with WebTransport for one side, on the connections of a composition
 /// of sakuya: the type of the layer is different on each side.
@@ -386,22 +393,75 @@ async fn datagrams(connected: Connected) {
     .await;
 }
 
+/// Accepts the request of the client, and establishes a session on it.
+async fn accept_session(http: &Http3Handle<Http3Server>) -> SessionOf<Http3Server, Server> {
+    let mut request = http.accept_request().await.unwrap();
+    let head = request
+        .receive
+        .next_frame::<RequestStreamFrame<_>>()
+        .await
+        .unwrap();
+    assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
+    // the session takes what the client announced, which may arrive later
+    http.peer_settings(|_| ()).await.unwrap();
+    let mut session = Session::declare(request).unwrap();
+    session.write_response(ok()).await.unwrap();
+    session
+}
+
+/// Asks the server for a session, and waits until it is established.
+async fn open_session(http: &Http3Handle<Http3Client>) -> SessionOf<Http3Client, Client> {
+    // an extended CONNECT request waits for the server to announce it
+    http.peer_settings(|_| ()).await.unwrap();
+    let mut request = http.open_request().await.unwrap();
+    request
+        .send
+        .write_headers(connect_with("webtransport-h3"))
+        .await
+        .unwrap();
+    let mut session = Session::declare(request).unwrap();
+    let head = session.read_response::<ResponseHeaders>().await.unwrap();
+    assert_eq!(head.status().get(), 200);
+    session
+}
+
+/// The client ends a session, and closes the connection once the driver of the
+/// session returned. The server reads the end of the session late, and gets it all
+/// the same.
+async fn session_ended_before_the_connection(connected: Connected) {
+    let Connected { client, server, .. } = &connected;
+    let http = Http3Client::start(quic_layer(&client.layer));
+    let serving = Http3Server::start(quic_layer(&server.layer));
+    let served = spawn_local(async move {
+        let session = accept_session(&serving).await;
+        let Ok(mut running) = session.start::<RefCellSynchronization>() else {
+            panic!("the session was established");
+        };
+        // much longer than the client waits for an answer of the transport alone
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (end, event) = tokio::join!(running.driver, running.reader.next_event());
+        assert_eq!(end, SessionEnd::PeerClosed);
+        assert!(matches!(
+            event,
+            Ok(SessionEvent::Closed(ReceivedClose::Fin))
+        ));
+    });
+    let session = open_session(&http).await;
+    let Ok(mut running) = session.start::<RefCellSynchronization>() else {
+        panic!("the session was established");
+    };
+    running.writer.finish().unwrap();
+    assert_eq!(running.driver.await, SessionEnd::LocallyClosed);
+    close(&http, &server.connection).await;
+    served.await.unwrap();
+}
+
 /// A WebTransport session with a datagram there and back, and unidirectional
 /// streams which the client finishes, resets at an offset, and is asked to
 /// stop.
 async fn session(connected: Connected) {
     let serve = async |http: Http3Handle<Http3Server>| {
-        let mut request = http.accept_request().await.unwrap();
-        let head = request
-            .receive
-            .next_frame::<RequestStreamFrame<_>>()
-            .await
-            .unwrap();
-        assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
-        // the session takes what the client announced, which may arrive later
-        http.peer_settings(|_| ()).await.unwrap();
-        let mut session = Session::declare(request).unwrap();
-        session.write_response(ok()).await.unwrap();
+        let session = accept_session(&http).await;
 
         // the client opens its first stream once a datagram came back
         let echo = async {
@@ -434,17 +494,7 @@ async fn session(connected: Connected) {
         stopped.stop_sending(StreamErrorCode::new(62)).unwrap();
     };
     exchange(connected, serve, async |http| {
-        // an extended CONNECT request waits for the server to announce it
-        http.peer_settings(|_| ()).await.unwrap();
-        let mut request = http.open_request().await.unwrap();
-        request
-            .send
-            .write_headers(connect_with("webtransport-h3"))
-            .await
-            .unwrap();
-        let mut session = Session::declare(request).unwrap();
-        let head = session.read_response::<ResponseHeaders>().await.unwrap();
-        assert_eq!(head.status().get(), 200);
+        let session = open_session(http).await;
 
         let ping = || {
             session
@@ -560,6 +610,13 @@ fn datagrams_over_udp() {
 #[test]
 fn a_session_on_a_network_in_memory() {
     run(true, async { session(in_memory().await).await });
+}
+
+#[test]
+fn a_session_ended_before_the_connection() {
+    run(true, async {
+        session_ended_before_the_connection(in_memory().await).await;
+    });
 }
 
 #[test]

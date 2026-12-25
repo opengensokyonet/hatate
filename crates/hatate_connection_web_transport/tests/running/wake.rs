@@ -20,8 +20,7 @@ fn finishing_each_side_wakes_the_driver_waiting_for_peer_input() {
     assert!(resident.take(), "finishing must wake the parked driver");
     assert!(resident.poll(driver.as_mut()).is_pending());
     let _ = resident.take();
-    // The driver stopped the client, so its finish resets the stream.
-    assert!(pin!(pair.client_session).finish().is_err());
+    pin!(pair.client_session).finish().unwrap();
     assert!(resident.take(), "the peer's end must wake the driver");
     assert_eq!(
         resident.poll(driver.as_mut()),

@@ -59,7 +59,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> StoppedReader<S, R> {
         }
     }
 
-    /// Stops the peer now, to wait until it ends the stream.
+    /// Lets the peer go on, to wait until it ends the stream.
     pub(super) fn closing(mut self) -> Option<Closing<S>> {
         Closing::new(self.reader.take()?, self.code)
     }

@@ -373,6 +373,16 @@ fn a_client_rejects_a_forbidden_success_status_from_an_ordinary_http_peer() {
     }
 }
 
+/// The transport of the server can reset by itself what the client stops, before
+/// the application read anything (RFC 9000 §3.5), as sakuya does.
+fn closing_pair(resets_when_stopped: bool) -> (End<Wt>, End<Wt>) {
+    let (client, server) = default_pair();
+    if resets_when_stopped {
+        server.layer.enable_reliable_replies();
+    }
+    (client, server)
+}
+
 /// Either endpoint can close a session.
 fn closes(
     ends: &[&End<Wt>],
@@ -409,30 +419,31 @@ fn closes(
 
 #[test]
 fn a_client_closes_the_session_with_a_code_and_a_message() {
-    let pair = EstablishedPair::new();
-    closes(
-        &[&pair.client, &pair.server],
-        pair.client_session,
-        pair.server_session,
-    );
-    // A terminated session is not kept: another is declared, at both ends.
-    let common::Sessions {
-        client_session,
-        server_session,
-    } = establish(&pair.client, &pair.server, "/again");
-    assert_eq!(client_session.state(), SessionState::Established);
-    assert_eq!(server_session.state(), SessionState::Established);
+    for resets_when_stopped in [false, true] {
+        let (client, server) = closing_pair(resets_when_stopped);
+        let sessions = establish(&client, &server, "/session");
+        closes(
+            &[&client, &server],
+            sessions.client_session,
+            sessions.server_session,
+        );
+        // A terminated session is not kept: another is declared, at both ends.
+        let sessions = establish(&client, &server, "/again");
+        assert_eq!(sessions.client_session.state(), SessionState::Established);
+        assert_eq!(sessions.server_session.state(), SessionState::Established);
+    }
 }
 
 #[test]
 fn a_server_closes_the_session_with_a_code_and_a_message() {
-    let pair = EstablishedPair::new();
+    let (client, server) = default_pair();
+    let sessions = establish(&client, &server, "/session");
     closes(
-        &[&pair.client, &pair.server],
-        pair.server_session,
-        pair.client_session,
+        &[&client, &server],
+        sessions.server_session,
+        sessions.client_session,
     );
-    establish(&pair.client, &pair.server, "/again");
+    establish(&client, &server, "/again");
 }
 
 #[test]
