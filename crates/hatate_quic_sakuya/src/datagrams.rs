@@ -1,15 +1,19 @@
 //! The datagrams of the layer.
 use core::{
-    pin::pin,
-    task::{Context, Poll, Waker},
+    future::Future,
+    pin::{Pin, pin},
+    task::{Context, Poll, Waker, ready},
 };
 
 use bytes::Bytes;
 use hatate_connection::quic::{DatagramFrameLimits, DatagramLayer, QuicLayer, SendDatagramError};
-use sakuya_connection::prelude::AwaitLayerEnd;
-use sakuya_connection_datagram::application::{
-    self as sakuya, DatagramReader, DatagramSend, DatagramWriter, Datagrams,
+use nitori_call::Receiver;
+use nitori_io::{
+    ReceiveItem,
+    calls::{SendError, SendHostExt as _},
 };
+use sakuya_connection::prelude::EstablishedLayerEnded;
+use sakuya_connection_datagram::application::{self as sakuya, DatagramWriter, Datagrams};
 use sakuya_stream_v1::connection::LayerEndedError;
 
 use crate::layer::LayerAdapter;
@@ -55,14 +59,12 @@ impl<L: Datagrams> LayerAdapter<L, DatagramHandles<L>> {
 impl<L, C> DatagramLayer for LayerAdapter<L, DatagramHandles<L>>
 where
     Self: QuicLayer<Error = LayerEndedError<C>>,
-    L: Datagrams<
-            SendCapability: DatagramSend<CloseCause = C>,
-            Reader: DatagramReader<CloseCause = C>,
-        > + AwaitLayerEnd<CloseCause = C>,
+    L: Datagrams<CloseCause = C> + EstablishedLayerEnded,
+    DatagramWriter<L::SendCapability>: Clone,
 {
-    type ReceivedDatagram = <L::Reader as DatagramReader>::Received;
+    type ReceivedDatagram = Bytes;
     type ReceiveDatagram<'a>
-        = <L::Reader as DatagramReader>::Recv<'a>
+        = ReceiveDatagram<L::Reader>
     where
         Self: 'a;
 
@@ -84,10 +86,12 @@ where
     }
 
     fn send_datagram(&self, payload: Bytes) -> Result<(), SendDatagramError<Self::Error>> {
-        self.datagrams
-            .writer
-            .send_and_release(payload)
-            .map_err(|error| match error {
+        // a writer sends through `&mut`: each datagram has a clone of its own
+        let mut writer = self.datagrams.writer.clone();
+        match writer.sync_send_unpin(payload, ()) {
+            // the ticket is dropped: the datagram goes all the same
+            Ok(_) => Ok(()),
+            Err(SendError::Receiver { source }) => Err(match source {
                 sakuya::SendDatagramError::NotSupportedByPeer => {
                     SendDatagramError::NotSupportedByPeer
                 }
@@ -98,10 +102,36 @@ where
                 sakuya::SendDatagramError::LayerEnded { source } => {
                     SendDatagramError::LayerEnded { error: source }
                 }
-            })
+            }),
+            Err(SendError::SendZero) => {
+                unreachable!("a datagram writer takes the datagram or tells why not")
+            }
+        }
     }
 
     fn receive_datagram(&self) -> Self::ReceiveDatagram<'_> {
-        self.datagrams.reader.recv()
+        ReceiveDatagram {
+            reader: self.datagrams.reader.clone(),
+        }
+    }
+}
+
+/// The next datagram of `reader`, a clone that only this wait has: a wait
+/// that is dropped takes its waker along.
+#[must_use = "futures do nothing unless polled"]
+pub struct ReceiveDatagram<R> {
+    reader: R,
+}
+
+impl<R> Future for ReceiveDatagram<R>
+where
+    R: Receiver<Family = R> + ReceiveItem + Unpin,
+{
+    type Output = Result<R::Item, R::Error>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let reader = pin!(Pin::new(&mut self.get_mut().reader).view());
+        let datagram = ready!(R::poll_receive_item(reader, cx))?;
+        Poll::Ready(Ok(datagram.expect("a datagram reader never ends").value))
     }
 }

@@ -7,7 +7,8 @@ use hatate_wire::error_code::ErrorCode;
 use nitori_sync::{IsExclusive, SyncShare};
 use sakuya_connection::{
     prelude::{
-        AcceptStreams, AwaitLayerEnd, CloseLayerConnection, ConnectionCloseCause, OpenStreams,
+        AcceptStreams, CloseLayerConnection, ConnectionCloseCause, EstablishedLayerEnded,
+        OpenStreams,
     },
     v1::{
         application_handles::stream::StreamWriter,
@@ -143,7 +144,7 @@ where
         + AcceptStreams<
             SendStream = <L as OpenStreams>::SendStream,
             ReceiveStream = <L as OpenStreams>::ReceiveStream,
-        > + AwaitLayerEnd
+        > + EstablishedLayerEnded
         + CloseLayerConnection<ApplicationError: From<ErrorCode>>
         + Clone
         + 'static,

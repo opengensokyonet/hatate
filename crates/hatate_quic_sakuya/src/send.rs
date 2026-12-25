@@ -16,7 +16,7 @@ use nitori_call::{Receiver, family_receiver};
 use nitori_io::{Write, WriteSegment};
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 use sakuya_connection::{
-    prelude::{self as sakuya, ConnectionCloseCause, StreamWrite},
+    prelude::{self as sakuya, CloseStream as _, ConnectionCloseCause, StreamWrite},
     v1::application_handles::stream::{AllAcknowledgedError, StreamWriter},
 };
 use sakuya_connection_reset_stream_at as reliable;

@@ -159,7 +159,7 @@ impl<E: sakuya::AbortReading + sakuya::IsReadingEnded> AbortReading for ReceiveA
 
 impl<E, X> ResetReceived for ReceiveAdapter<E>
 where
-    E: sakuya::AwaitReset<Error = X>,
+    E: sakuya::ResetReceived<Error = X>,
     X: core::error::Error + 'static,
 {
     type Error = ReceiveStreamError<X>;
