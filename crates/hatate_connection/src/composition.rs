@@ -1,6 +1,5 @@
 //! The parts of a connection: what it is made of, declared for the driver,
 //! and the driver they compose.
-use alloc::vec::Vec;
 use core::{
     future::Future,
     marker::PhantomData,
@@ -55,6 +54,7 @@ use crate::{
         __nitori_HandleRequest_RequestHandler, Connection, ConnectionHandler, ConnectionStart,
         PeerHandler, PeerUnidirectional, RequestHandler, RequestStream, WakePriority,
     },
+    waiters::{WaiterKey, Waiters},
     wakes::Wakes,
 };
 
@@ -72,6 +72,17 @@ pub(crate) use teardown::EndedOutside;
 use teardown::{Kept, Tree};
 pub(crate) use waiting_writes::WaitingWriteKey;
 use waiting_writes::WaitingWrites;
+
+/// What a task of the application waits for on a handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitsFor {
+    /// A request stream to accept.
+    Request,
+    /// The peer's SETTINGS frame.
+    Settings,
+    /// How the connection ended, after the layer did.
+    End,
+}
 
 #[derive(Numbered)]
 pub struct CoreTag;
@@ -332,9 +343,9 @@ pub struct ConnectionDriver<T: ConnectionComposition> {
     role: Role,
     /// The waker of the last poll of the driving future.
     outer: Option<Waker>,
-    /// The wakers of the tasks of the application waiting for the connection
-    /// to end, after the layer ended while they opened a request stream.
-    opening: Vec<Waker>,
+    /// The waits of the application for the connection to end, after the layer
+    /// ended while they opened a request stream.
+    opening: Waiters,
     /// The tasks of the application whose writes wait, maybe for their
     /// payloads and not for their streams.
     writes: WaitingWrites,
@@ -359,7 +370,7 @@ impl<T: ConnectionComposition> Unpin for ConnectionDriver<T> {}
 impl<T: ConnectionComposition> Drop for ConnectionDriver<T> {
     fn drop(&mut self) {
         // Woken and dropped as `released` is dropped, after the tree.
-        self.released.wakes.wake_all(self.opening.drain(..));
+        self.opening.wake_all(&mut self.released.wakes);
         self.released.wakes.wake_all(self.writes.take());
         if let Some(outer) = self.outer.take() {
             self.released.wakes.discard(outer);
@@ -445,7 +456,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             )),
             role,
             outer: None,
-            opening: Vec::new(),
+            opening: Waiters::new(),
             writes: WaitingWrites::default(),
             released: Kept::new(wakes),
             parts_later: false,
@@ -590,16 +601,17 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
 
     /// The request stream queued first, waiting for one, for a task of the
     /// application: its waker is woken when a stream is queued or the
-    /// connection ended.
+    /// connection ended, for the wait that keeps `key`.
     ///
     /// # Errors
     ///
     /// How the connection ended, if it did.
     pub(crate) fn poll_request(
         &mut self,
-        cx: &mut Context<'_>,
+        key: &mut Option<WaiterKey>,
+        cx: &Context<'_>,
     ) -> Poll<Result<AcceptedRequest<T>, ConnectionEnd>> {
-        if let Some(polled) = self.try_enter(|core| core.incoming.poll_next(cx)) {
+        if let Some(polled) = self.try_enter(|core| core.incoming.poll_next(key, cx)) {
             return match polled {
                 Poll::Ready(request) => {
                     // The application takes it over now.
@@ -610,6 +622,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
                 Poll::Pending => Poll::Pending,
             };
         }
+        // The end took the waker.
+        *key = None;
         let end = self.end().cloned().expect("ended after try_enter failed");
         Poll::Ready(Err(end))
     }
@@ -644,15 +658,35 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
 
     /// How the connection ended, for a task of the application whose layer
     /// ended: the connection completes soon, and the waker of `cx` is woken
-    /// then.
-    pub(crate) fn poll_end(&mut self, cx: &Context<'_>) -> Poll<ConnectionEnd> {
+    /// then, for the wait that keeps `key`.
+    pub(crate) fn poll_end(
+        &mut self,
+        key: &mut Option<WaiterKey>,
+        cx: &Context<'_>,
+    ) -> Poll<ConnectionEnd> {
         if let Some(end) = self.end_mut() {
-            return Poll::Ready(end.clone());
+            let end = end.clone();
+            // The end took the waker.
+            *key = None;
+            return Poll::Ready(end);
         }
-        if !self.opening.iter().any(|waker| waker.will_wake(cx.waker())) {
-            self.opening.push(cx.waker().clone());
-        }
+        self.opening
+            .register(key, cx.waker(), &mut self.released.wakes);
         Poll::Pending
+    }
+
+    /// The wait for `what` that kept `key` was dropped: its waker is dropped,
+    /// if there still is one.
+    pub(crate) fn waits_no_more(&mut self, what: WaitsFor, key: WaiterKey) {
+        match what {
+            WaitsFor::Request => {
+                self.try_enter(|core| core.incoming.wait_over(key));
+            }
+            WaitsFor::Settings => {
+                self.try_enter(|core| core.peer.settings_wait_over(key));
+            }
+            WaitsFor::End => self.opening.withdraw(key, &mut self.released.wakes),
+        }
     }
 
     /// How the connection ended, once its closing call has settled it.
@@ -697,7 +731,12 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// The request stream queued first, without waiting, as the application
     /// takes it over.
     pub(crate) fn take_request(&mut self) -> Option<AcceptedRequest<T>> {
-        match self.poll_request(&mut Context::from_waker(core::task::Waker::noop())) {
+        let mut key = None;
+        let polled = self.poll_request(&mut key, &Context::from_waker(Waker::noop()));
+        if let Some(key) = key {
+            self.waits_no_more(WaitsFor::Request, key);
+        }
+        match polled {
             Poll::Ready(Ok(request)) => Some(request),
             Poll::Ready(Err(_)) | Poll::Pending => None,
         }

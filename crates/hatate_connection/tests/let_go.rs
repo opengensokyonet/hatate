@@ -181,15 +181,35 @@ fn an_operation_of_a_handle_wakes_the_driving_future_outside_the_connection() {
 fn the_settings_wake_the_tasks_that_wait_for_them_outside_the_connection() {
     let mut case = Case::new();
     let handle = case.handle.clone();
-    let mut settings = pin!(handle.peer_settings(|_| ()));
-    // Another waker replaces nothing: each task that polled is woken.
-    assert!(probe(FIRST, settings.as_mut()).is_pending());
-    assert!(probe(SECOND, settings.as_mut()).is_pending());
+    let mut first = pin!(handle.peer_settings(|_| ()));
+    let mut second = pin!(handle.peer_settings(|_| ()));
+    assert!(probe(FIRST, first.as_mut()).is_pending());
+    assert!(probe(SECOND, second.as_mut()).is_pending());
     case.peer.open_unidirectional().write(&[0, 4, 0]);
     reset();
     assert!(probe(DRIVING, pin!(&mut case.driver)).is_pending());
     assert_eq!((woken(FIRST), woken(SECOND)), (1, 1));
-    assert!(matches!(probe(FIRST, settings), Poll::Ready(Ok(()))));
+    assert!(matches!(probe(FIRST, first), Poll::Ready(Ok(()))));
+    assert!(matches!(probe(SECOND, second), Poll::Ready(Ok(()))));
+}
+
+/// A wait that another task takes over leaves the connection with the waker of
+/// that task alone, and a wait that is dropped with none.
+#[test]
+fn the_waker_of_a_wait_is_dropped_outside_the_connection() {
+    let case = Case::new();
+    let handle = case.handle.clone();
+    let mut settings = Box::pin(handle.peer_settings(|_| ()));
+    let mut request = Box::pin(handle.accept_request());
+    assert!(probe(FIRST, settings.as_mut()).is_pending());
+    assert!(probe(FIRST, request.as_mut()).is_pending());
+    assert_eq!(DROPPED.get(), 0);
+    assert!(probe(SECOND, settings.as_mut()).is_pending());
+    assert!(probe(SECOND, request.as_mut()).is_pending());
+    assert_eq!(DROPPED.get(), 2);
+    drop((settings, request));
+    assert_eq!(DROPPED.get(), 4);
+    assert_eq!((woken(FIRST), woken(SECOND)), (0, 0));
 }
 
 #[test]
@@ -393,16 +413,18 @@ fn panic_of(op: impl FnOnce()) -> Option<&'static str> {
 fn a_task_that_panics_does_not_keep_an_operation_from_waking_the_others() {
     let mut case = Case::new();
     let handle = case.handle.clone();
-    let mut settings = pin!(handle.peer_settings(|_| ()));
+    let mut first = pin!(handle.peer_settings(|_| ()));
+    let mut panics = pin!(handle.peer_settings(|_| ()));
+    let mut second = pin!(handle.peer_settings(|_| ()));
     let waiting = Waker::from(Arc::new(PanicsWoken));
-    assert!(probe(FIRST, settings.as_mut()).is_pending());
+    assert!(probe(FIRST, first.as_mut()).is_pending());
     assert!(
-        settings
+        panics
             .as_mut()
             .poll(&mut Context::from_waker(&waiting))
             .is_pending()
     );
-    assert!(probe(SECOND, settings.as_mut()).is_pending());
+    assert!(probe(SECOND, second.as_mut()).is_pending());
     case.peer.open_unidirectional().write(&[0, 4, 0]);
     reset();
     let panic = panic_of(|| {
@@ -412,7 +434,7 @@ fn a_task_that_panics_does_not_keep_an_operation_from_waking_the_others() {
     assert_eq!((woken(FIRST), woken(SECOND)), (1, 1));
     // The operation itself was over: the connection goes on.
     assert!(case.handle.end().is_none());
-    assert!(matches!(probe(FIRST, settings), Poll::Ready(Ok(()))));
+    assert!(matches!(probe(FIRST, first), Poll::Ready(Ok(()))));
     assert!(probe(DRIVING, pin!(&mut case.driver)).is_pending());
 }
 
@@ -420,11 +442,12 @@ fn a_task_that_panics_does_not_keep_an_operation_from_waking_the_others() {
 fn a_task_that_panics_does_not_keep_the_end_of_a_connection_from_the_others() {
     let case = Case::new();
     let handle = case.handle.clone();
+    let mut panics = pin!(handle.peer_settings(|_| ()));
     let mut settings = pin!(handle.peer_settings(|_| ()));
     let mut request = pin!(handle.accept_request());
     let waiting = Waker::from(Arc::new(PanicsWoken));
     assert!(
-        settings
+        panics
             .as_mut()
             .poll(&mut Context::from_waker(&waiting))
             .is_pending()
@@ -510,7 +533,8 @@ fn a_driver_that_is_dropped_lets_go_of_its_task_although_another_one_panics() {
             .poll(&mut Context::from_waker(&waiting))
             .is_pending()
     );
-    drop(settings);
+    // It leaves its waker behind, and no borrow of the handle.
+    std::mem::forget(settings);
     drop(waiting);
     drop(handle);
     let mut driver = Rc::into_inner(shared).unwrap().into_inner();

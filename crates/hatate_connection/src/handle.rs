@@ -18,7 +18,7 @@ use snafu::Snafu;
 use crate::{
     Client, ConnectionComposition, ConnectionEnded, ConnectionLoan, KeptOutside, ReceiveEnd,
     RequestStreamReader, RequestStreamRole, RequestStreamWriter, SendEnd, Server, SharedConnection,
-    composition::RequestLayerError,
+    composition::{RequestLayerError, WaitsFor},
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, SharedBidirectionalStreamError},
     message::SendStreamOf,
     protocol::{
@@ -32,6 +32,7 @@ use crate::{
     request_record::RequestRecord,
     shared::Operate as _,
     state::{AcceptedRequest, KeptRequestEnds},
+    waiters::Wait,
 };
 
 /// The error codes that the protocol parts of the connection `S` define.
@@ -186,7 +187,8 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// # Cancellation
     ///
     /// Dropping the future loses nothing: the stream stays for the next
-    /// call.
+    /// call. A future that waited borrows the connection as it is dropped, to
+    /// take its waker back.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
@@ -203,12 +205,13 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         if self.shared.operate(|driver| driver.role()) != Role::Server {
             return Err(AcceptRequestError::NotServer);
         }
+        let mut wait = Wait::new(&self.shared, WaitsFor::Request);
         let AcceptedRequest {
             id,
             frames,
             send,
             request,
-        } = poll_fn(|cx| self.shared.operate(|driver| driver.poll_request(cx)))
+        } = poll_fn(|cx| wait.poll(|driver, key| driver.poll_request(key, cx)))
             .await
             .map_err(|end| ConnectionEndedError { end })?;
         Ok(self.request_ends(id, StartedStream::Frames(frames), send, request))
@@ -252,7 +255,9 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// Dropping the future before the stream was opened loses nothing. The
     /// stream is opened by the last step of the future, so a future that
     /// succeeds gives both ends. A shared stream is given up in that
-    /// same step.
+    /// same step. A future that waited for the connection to end, after the
+    /// layer did, borrows the connection as it is dropped, to take its waker
+    /// back.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
@@ -283,7 +288,8 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             Ok(opened) => crate::exclusive::take_bidirectional(opened)?,
             Err(_) => {
                 // The layer ended: the connection completes soon.
-                let end = poll_fn(|cx| self.shared.operate(|driver| driver.poll_end(cx))).await;
+                let mut wait = Wait::new(&self.shared, WaitsFor::End);
+                let end = poll_fn(|cx| wait.poll(|driver, key| driver.poll_end(key, cx))).await;
                 return Err(ConnectionEndedError { end }.into());
             }
         };
@@ -454,10 +460,9 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// connection ended if it had.
     ///
     /// Any number of tasks may wait; each is woken when the frame arrives
-    /// or the connection ends, and a task that dropped its wait leaves its
-    /// waker until then. Like the other operations of the handle, it borrows
-    /// the connection while it runs, not while it waits: `read` runs under
-    /// the shared borrow, once, and must not reenter this connection.
+    /// or the connection ends. Like the other operations of the handle, it
+    /// borrows the connection while it runs, not while it waits: `read` runs
+    /// under the shared borrow, once, and must not reenter this connection.
     ///
     /// # Errors
     ///
@@ -467,7 +472,8 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// # Cancellation
     ///
     /// Dropping the future loses nothing and leaves nothing to clean up:
-    /// `read` runs only in the poll that completes it.
+    /// `read` runs only in the poll that completes it. A future that waited
+    /// borrows the connection as it is dropped, to take its waker back.
     ///
     /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
     pub async fn peer_settings<R>(
@@ -477,12 +483,10 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         ) -> R,
     ) -> Result<R, ConnectionEndedError> {
         let mut read = Some(read);
-        poll_fn(|cx| {
-            self.shared
-                .operate(|driver| driver.poll_settings_received(cx, &mut read))
-        })
-        .await
-        .map_err(|end| ConnectionEndedError { end })
+        let mut wait = Wait::new(&self.shared, WaitsFor::Settings);
+        poll_fn(|cx| wait.poll(|driver, key| driver.poll_settings_received(key, cx, &mut read)))
+            .await
+            .map_err(|end| ConnectionEndedError { end })
     }
 
     /// Whether the peer's SETTINGS frame arrived ([RFC 9114 §7.2.4]).

@@ -477,9 +477,8 @@ fn a_dropped_wait_for_the_peer_settings_leaves_nothing_to_clean_up() {
                 .is_pending()
         );
     }
-    // The waker stays until the next wake, which is harmless.
     exchange_settings(&mut pair);
-    assert_eq!(wakes(&counter), 1);
+    assert_eq!(wakes(&counter), 0);
     let mut wait = core::pin::pin!(handle.peer_settings(|_| 5));
     assert_eq!(
         wait.as_mut().poll(&mut Context::from_waker(Waker::noop())),

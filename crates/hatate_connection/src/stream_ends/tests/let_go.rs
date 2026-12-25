@@ -273,9 +273,11 @@ impl Case {
     /// woken.
     fn wait_with_a_waker_that_panics(&self) {
         let waker = Waker::from(Arc::new(Panics));
-        let waits = self
-            .connection
-            .with(|driver| driver.poll_end(&Context::from_waker(&waker)).is_pending());
+        let waits = self.connection.with(|driver| {
+            driver
+                .poll_end(&mut None, &Context::from_waker(&waker))
+                .is_pending()
+        });
         assert!(waits);
         self.borrows();
     }
