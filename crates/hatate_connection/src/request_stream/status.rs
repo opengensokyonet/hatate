@@ -1,11 +1,14 @@
 //! What the components know of their message and of the request, for the
 //! application and for protocol parts.
-use hatate_wire::Role;
+use hatate_wire::{
+    Role,
+    stream::{FrameStream, FrameStreamParts},
+};
 
 use super::{
     RequestStreamReader, RequestStreamWriter, checks,
-    receive::{ConnectionOf, HttpReceive, HttpReceiveEnd, Input, RoleOf, Stage},
-    send::{HttpSend, HttpSendEnd, SendConnectionOf, SendRoleOf},
+    receive::{At, ConnectionOf, HttpReceive, HttpReceiveEnd, Input, RoleOf, Stage},
+    send::{HttpSend, HttpSendEnd, SendConnectionOf, SendRoleOf, Step},
 };
 use crate::{
     ConnectionHandle, KeptOutside, RemainsOfPart, RequestStreamRole, SharedConnection,
@@ -45,6 +48,32 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     #[doc(hidden)]
     pub fn past_head(&self) -> bool {
         self.stage != Stage::Head || matches!(self.input, Input::Aborted(_) | Input::Failed)
+    }
+
+    /// Whether no later read gives a frame: one was dropped inside a frame head
+    /// or a field section, or failed, or the stream ended, was stopped or was
+    /// handed out. For a protocol part that waits for the head. Not stable.
+    #[doc(hidden)]
+    pub fn is_abandoned(&mut self) -> bool {
+        match core::mem::replace(&mut self.input, Input::Failed) {
+            Input::Unread(io) => {
+                let begun = io.check().is_err();
+                self.input = Input::Unread(io);
+                begun
+            }
+            Input::Frames { frames, at } => {
+                // Only the parts show the poison state.
+                let FrameStreamParts { io, state } = frames.into_parts();
+                let begun = at == At::InSection || io.check().is_err();
+                let frames = FrameStream::from_parts(FrameStreamParts { io, state });
+                self.input = Input::Frames { frames, at };
+                begun
+            }
+            over @ (Input::Ended | Input::Aborted(_) | Input::Failed) => {
+                self.input = over;
+                true
+            }
+        }
     }
 
     /// The handle with which the protocol part that keeps `K` aborts this
@@ -99,6 +128,15 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     #[doc(hidden)]
     pub fn past_head(&self) -> bool {
         self.stage != checks::Stage::Head
+    }
+
+    /// Whether no later write writes a frame: one was dropped or failed inside
+    /// a frame, or the stream was finished, reset or handed out. A write that
+    /// was dropped before the stream took an octet, or that the stream failed,
+    /// does not count. For a protocol part that waits for the head. Not stable.
+    #[doc(hidden)]
+    pub fn is_abandoned(&self) -> bool {
+        self.step != Step::Ready
     }
 
     /// Whether the head of the request is known for good: a server read it, or

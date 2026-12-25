@@ -119,7 +119,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         let receiver = ends.receive.part_end_mut::<DatagramPart>().share_receiver();
         let sender = ends.send.part_end_mut::<DatagramPart>().share_sender();
         let Ends { receive, send } = ends;
-        Ok(Self {
+        let mut session = Self {
             id: stream,
             connection,
             reader: ConnectReader::Handshake {
@@ -130,7 +130,12 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
             phase: SessionState::Declared,
             datagram_sender: WtDatagramSender::new(sender, stream),
             datagram_receiver: WtDatagramReceiver::new(receiver),
-        })
+        };
+        // The application may have cancelled a head before.
+        if session.head_is_abandoned() {
+            super::unanswered(&session.datagram_receiver, stream);
+        }
+        Ok(session)
     }
 }
 

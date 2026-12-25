@@ -97,6 +97,9 @@ struct KeptSession {
 enum Phase {
     /// Before its final response.
     Declared,
+    /// Before its final response, which can no longer be written or read whole.
+    /// The application still ends the session.
+    Unanswered,
     /// Its final response had a 2xx status.
     Established,
 }
@@ -124,7 +127,11 @@ fn session_state(session: Option<&KeptSession>, stream: StreamId) -> SessionStat
             phase: Phase::Established,
             ..
         }) => SessionState::Established,
-        None => SessionState::Rejected,
+        Some(KeptSession {
+            phase: Phase::Unanswered,
+            ..
+        })
+        | None => SessionState::Rejected,
     }
 }
 
@@ -256,6 +263,21 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
         core::mem::take(&mut self.flow_control_aborts)
     }
 
+    /// The final response of the declared session on `stream` can no longer be
+    /// written or read whole, so the session is never established: its streams
+    /// end as for one that is rejected. It still counts as the session of the
+    /// connection until it is terminated or released. Whether it was declared.
+    pub(crate) fn unanswered(&mut self, stream: StreamId) -> bool {
+        match self.of(stream) {
+            Some(session) if session.phase == Phase::Declared => {
+                session.phase = Phase::Unanswered;
+            }
+            _ => return false,
+        }
+        self.streams.end(stream, true);
+        true
+    }
+
     /// The session on `stream` was terminated ([draft §6]): it no longer
     /// counts as the session of the connection, and another may be
     /// declared.
@@ -284,7 +306,8 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
     }
 
     /// The state of the session on `stream`, which the application holds
-    /// and did not see terminated: one that is not kept was rejected.
+    /// and did not see terminated: one that is not kept was rejected, and one
+    /// that is never answered counts as rejected.
     pub(crate) fn state(&self, stream: StreamId) -> SessionState {
         session_state(self.session.as_ref(), stream)
     }

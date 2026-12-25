@@ -73,6 +73,9 @@ pin_project_lite::pin_project! {
     /// An interrupted write before that point leaves the session declared.
     /// Use [`Self::abort`] to end an interrupted exchange.
     ///
+    /// What waits for establishment ends as on rejection once the final
+    /// response can no longer be exchanged ([`SessionState::Declared`]).
+    ///
     /// Other final responses reject the session. A server rejects as soon
     /// as its writer accepts the final status, before encoding the frame.
     /// The Capsule Protocol forbids 204, 205 and 206 (RFC 9297 §3.2).
@@ -410,7 +413,15 @@ pub enum FinishSessionError<W> {
 pub enum SessionState {
     /// The session is waiting for the final response. This includes the
     /// time a server is writing a successful response, until the entire
-    /// HEADERS frame has been handed to QUIC.
+    /// HEADERS frame has been handed to QUIC. It stays so when that failed or
+    /// was cancelled.
+    ///
+    /// The session is never established once the write of a head failed on the
+    /// stream or was cancelled after QUIC took part of it, or once a read was
+    /// cancelled inside a frame. What waits for establishment ends then. The
+    /// session keeps its slot until it is aborted, finished or dropped, or until
+    /// another write rejects it. A peer that stops or resets the stream is
+    /// noticed by the next read or write of a head only.
     Declared,
     /// The server finished writing or the client read a valid 2xx response
     /// other than 204, 205 or 206.
@@ -589,6 +600,20 @@ fn forget<S: WebTransportConnection>(receiver: &WtDatagramReceiver<S>, stream: S
             loan.datagrams.close_datagrams_for_protocol(declared);
         }
         Err(ended) => ended.kept.terminated(stream),
+    });
+}
+
+/// Ends what waits for the establishment of the declared session on `stream`,
+/// which its final response can no longer give. The session itself goes on until
+/// the application ends it.
+fn unanswered<S: WebTransportConnection>(receiver: &WtDatagramReceiver<S>, stream: StreamId) {
+    receiver.with_session(|loan| {
+        // The end of the connection ended the waits.
+        if let Ok(mut loan) = loan
+            && loan.owner.unanswered(stream)
+        {
+            loan.datagrams.close_datagrams_for_protocol(true);
+        }
     });
 }
 

@@ -8,6 +8,7 @@ mod response {
     mod release;
     mod send_and_stop;
     mod teardown;
+    mod unanswered;
     pub(super) mod unwritten;
 }
 

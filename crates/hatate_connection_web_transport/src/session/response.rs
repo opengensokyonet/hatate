@@ -18,7 +18,7 @@ use hatate_connection::{
     quic::StreamId,
 };
 use hatate_connection_extended_connect::{RequestPseudoHeaders, ResponseHead};
-use hatate_wire::error_code::ErrorCode;
+use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use iku_capsule::CapsuleMessageFieldError;
 use iku_semantics::{
@@ -173,6 +173,59 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
             Err(HandshakeError::FinalResponseReached)
         }
     }
+
+    /// Whether the end that has the final response can no longer read or write
+    /// a head, for a session that waits for it.
+    pub(super) fn head_is_abandoned(&mut self) -> bool {
+        match R::ROLE {
+            Role::Server => {
+                matches!(&self.writer, ConnectWriter::Open(writer) if writer.is_abandoned())
+            }
+            Role::Client => match &mut self.reader {
+                super::ConnectReader::Handshake {
+                    reader: Some(reader),
+                } => reader.is_abandoned(),
+                _ => false,
+            },
+        }
+    }
+}
+
+/// A session while it reads or writes a head. When the operation is over, or is
+/// dropped, and the session waits for a final response that can no longer come,
+/// this ends what waits for its establishment. Nothing borrows the connection
+/// then.
+struct Handshake<'s, S: WebTransportConnection, R: RequestStreamRole> {
+    session: &'s mut Session<S, R>,
+    /// The stream failed under a write. The writer does not keep that.
+    failed: bool,
+}
+
+impl<'s, S: WebTransportConnection, R: RequestStreamRole> Handshake<'s, S, R> {
+    const fn new(session: &'s mut Session<S, R>) -> Self {
+        Self {
+            session,
+            failed: false,
+        }
+    }
+}
+
+impl<S: WebTransportConnection, R: RequestStreamRole> Drop for Handshake<'_, S, R> {
+    fn drop(&mut self) {
+        let Self { session, failed } = self;
+        if session.check_handshake().is_ok() && (*failed || session.head_is_abandoned()) {
+            super::unanswered(&session.datagram_receiver, session.id);
+        }
+    }
+}
+
+/// Notes in `failed` whether `error` says that the stream takes no more.
+fn head_unwritten<W>(
+    failed: &mut bool,
+    error: WriteRequestStreamError<W>,
+) -> WriteResponseError<W> {
+    *failed |= matches!(error, WriteRequestStreamError::Stream { .. });
+    error.into()
 }
 
 /// Runs `poll`, a poll of the last write of an accepting response with
@@ -220,6 +273,11 @@ impl<S: WebTransportConnection> Session<S, Client> {
     /// revokes all early streams and datagrams before returning the
     /// original error. Later calls report an inactive handshake.
     ///
+    /// A read that is cancelled while it waits for a frame to begin loses
+    /// nothing. One cancelled inside a frame leaves the session
+    /// [`SessionState::Declared`] and revokes the early streams and datagrams at
+    /// once, and the next call fails.
+    ///
     /// [`ReadResponseError::ForbiddenField`] takes priority over local
     /// collection failure. A response that would enable the Capsule Protocol
     /// with Content-Length or Content-Type ends the session before it can
@@ -232,9 +290,11 @@ impl<S: WebTransportConnection> Session<S, Client> {
         B::Output: iku_semantics::head::ResponseControl,
     {
         self.check_handshake()?;
+        let handshake = Handshake::new(self);
+        let session = &mut *handshake.session;
         let super::ConnectReader::Handshake {
             reader: Some(reader),
-        } = &mut self.reader
+        } = &mut session.reader
         else {
             unreachable!("a response precedes rejection")
         };
@@ -251,25 +311,25 @@ impl<S: WebTransportConnection> Session<S, Client> {
         .inspect_err(|error| {
             // The response reader cannot recover from a stream failure.
             // A local builder error is inside the Ok result.
-            super::forget(&self.datagram_receiver, self.id);
-            self.end = Some(super::SessionEnd::ReadFailed);
+            super::forget(&session.datagram_receiver, session.id);
+            session.end = Some(super::SessionEnd::ReadFailed);
             let code = match error {
                 ReadRequestStreamError::Malformed { .. } => ErrorCode::H3_MESSAGE_ERROR,
                 _ => WT_SESSION_GONE,
             };
-            self.writer.reset(code);
+            session.writer.reset(code);
         })
         .context(read_response_error::ReadSnafu)?;
         match settled {
             Some((SessionState::Established, Some(field))) => {
-                self.end = Some(super::SessionEnd::ReadFailed);
+                session.end = Some(super::SessionEnd::ReadFailed);
                 RequestStreamReader::new(reader).stop_sending(ErrorCode::H3_MESSAGE_ERROR);
-                self.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
+                session.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
                 return Err(ReadResponseError::ForbiddenField {
                     source: prohibited(field),
                 });
             }
-            Some((state, _)) => self.phase = state,
+            Some((state, _)) => session.phase = state,
             None => {}
         }
         head.context(read_response_error::BuildSnafu)
@@ -289,6 +349,12 @@ impl<S: WebTransportConnection> Session<S, Server> {
     /// An interruption partway through the successful HEADERS frame leaves
     /// [`Self::state`] at [`SessionState::Declared`]. Use [`Self::abort`] to
     /// end that exchange. The request writer cannot restart a partial frame.
+    ///
+    /// After such an interruption, or a failure of the stream, no response can
+    /// establish the session: early streams and datagrams are revoked at once,
+    /// also when the head was informational. A write that is cancelled before
+    /// QUIC took a byte of the frame changes nothing, and another head can be
+    /// written.
     pub async fn write_response<H: IntoHeaders>(
         &mut self,
         headers: H,
@@ -298,10 +364,12 @@ impl<S: WebTransportConnection> Session<S, Server> {
     {
         use write_response_error::ForbiddenFieldSnafu;
         self.check_handshake()?;
-        let ConnectWriter::Open(writer) = &mut self.writer else {
+        let mut handshake = Handshake::new(self);
+        let Handshake { session, failed } = &mut handshake;
+        let ConnectWriter::Open(writer) = &mut session.writer else {
             unreachable!("a declared session holds the writer")
         };
-        let stream = self.id;
+        let stream = session.id;
         let mut writer = RequestStreamWriter::new(writer);
         // The connection learns the status as the writer takes it. It settles a
         // refusal there and then, which holds even if the writer fails after.
@@ -320,12 +388,17 @@ impl<S: WebTransportConnection> Session<S, Server> {
             Ok(())
         });
         if taken == Some(SessionState::Rejected) {
-            self.phase = SessionState::Rejected;
+            session.phase = SessionState::Rejected;
         }
         let checked = checked?;
         let status = match checked.final_status() {
             Some(status) if taken == Some(SessionState::Established) => status,
-            _ => return checked.encode()?.await.into_result().map_err(Into::into),
+            _ => {
+                let sent = checked.encode()?.await;
+                return sent
+                    .into_result()
+                    .map_err(|error| head_unwritten(failed, error));
+            }
         };
         let write = checked.encode()?;
         let mut send = pin!(write);
@@ -335,15 +408,16 @@ impl<S: WebTransportConnection> Session<S, Server> {
         let sent = poll_fn(|cx| {
             relay.poll(cx, |cx| {
                 commit(
-                    &self.datagram_receiver,
+                    &session.datagram_receiver,
                     stream,
-                    &mut self.phase,
+                    &mut session.phase,
                     status,
                     || send.as_mut().poll(cx),
                 )
             })
         })
         .await;
-        sent.into_result().map_err(Into::into)
+        sent.into_result()
+            .map_err(|error| head_unwritten(failed, error))
     }
 }

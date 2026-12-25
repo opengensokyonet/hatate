@@ -88,9 +88,8 @@ fn exercise(outcome: Response) {
                 }
             }
             if matches!(outcome, Response::Cancel) {
+                // The rest of the head cannot be written any more.
                 assert_eq!(rig.session.state(), SessionState::Declared);
-                waiting();
-                drop(rig.session);
                 assert_stopped();
             }
             assert_released();
@@ -145,6 +144,6 @@ fn rejection_wakes_all_three_waiters_without_write_credit() {
 }
 
 #[test]
-fn cancelling_a_success_prefix_keeps_all_three_waiting_until_session_drop() {
+fn cancelling_a_success_prefix_releases_all_three_waiters_before_the_session_ends() {
     exercise(Response::Cancel);
 }

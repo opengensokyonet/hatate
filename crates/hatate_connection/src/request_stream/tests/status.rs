@@ -61,6 +61,59 @@ fn a_writer_is_past_the_head_once_it_wrote_all_of_it() {
     assert!(writer.http().past_head());
 }
 
+#[test]
+fn a_writer_is_abandoned_once_a_write_stopped_inside_a_frame() {
+    use super::scripted::{Script, Then, ready, scripted};
+
+    for (room, abandoned) in [(0, false), (1, true)] {
+        let mut rig = Rig::new();
+        rig.own.limit_next_write(room);
+        let (http, _peer) = rig.http_send(Server, &RequestRecord::new());
+        let mut writer = RequestStreamWriter::new(http);
+        assert!(!writer.http().is_abandoned());
+        {
+            let mut write =
+                alloc::boxed::Box::pin(HeadersFrame(response(103, &[])).encode_into(&mut writer));
+            assert!(rig.waits(&mut write));
+        }
+        assert_eq!(writer.http().is_abandoned(), abandoned, "{room}");
+    }
+    for room in [0, 1] {
+        let mut cut = scripted(Script::until(room, Then::TakesNothing));
+        ready(HeadersFrame(response(103, &[])).encode_into(&mut cut.writer)).unwrap_err();
+        assert!(cut.writer.http().is_abandoned(), "{room}");
+    }
+}
+
+#[test]
+fn a_reader_is_abandoned_once_a_read_stopped_inside_a_frame() {
+    let first = received("103", &[]);
+    for already_read in [&[][..], &first] {
+        for begun in 0..first.len() {
+            let mut rig = Rig::new();
+            let bytes = [already_read, &first[..begun]].concat();
+            let (mut http, peer) = rig.http_unread(Client, &bytes, &RequestRecord::new());
+            if !already_read.is_empty() {
+                rig.run(next(&mut RequestStreamReader::new(&mut http)))
+                    .unwrap();
+            }
+            assert!(!http.is_abandoned());
+            {
+                let mut reader = RequestStreamReader::new(&mut http);
+                let mut read = alloc::boxed::Box::pin(next(&mut reader));
+                assert!(rig.waits(&mut read));
+            }
+            // Asking leaves the component as it is.
+            for _ in 0..2 {
+                assert_eq!(http.is_abandoned(), begun > 0, "{begun}");
+            }
+            peer.write(&first[begun..]);
+            let read = rig.run(next(&mut RequestStreamReader::new(&mut http)));
+            assert_eq!(read.is_ok(), begun == 0, "{begun}");
+        }
+    }
+}
+
 fn extended_connect(marks: ExtendedConnectMarks) -> RequestFacts {
     RequestFacts::ExtendedConnect(ExtendedConnectFacts {
         protocol: Protocol::new(bytes::Bytes::from_static(b"websocket")).unwrap(),

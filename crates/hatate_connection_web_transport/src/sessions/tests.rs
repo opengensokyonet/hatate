@@ -111,6 +111,35 @@ fn a_session_is_forgotten_once_neither_end_of_its_stream_is_held() {
 }
 
 #[test]
+fn a_session_that_is_never_answered_keeps_its_place_until_it_is_terminated() {
+    let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
+        hatate_connection::test_support::memory_layers().0,
+        crate::EarlyStreams::default(),
+        Default::default,
+    );
+    sessions
+        .declare(stream(0), RequestAbortHandle::for_test())
+        .unwrap();
+    assert!(!sessions.unanswered(stream(4)));
+    assert_eq!(sessions.state(stream(0)), SessionState::Declared);
+    assert!(sessions.unanswered(stream(0)));
+    assert!(!sessions.unanswered(stream(0)));
+    assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
+    assert_eq!(
+        sessions.declare(stream(4), RequestAbortHandle::for_test()),
+        Err(AnotherSession)
+    );
+    sessions.terminated(stream(0));
+    sessions
+        .declare(stream(4), RequestAbortHandle::for_test())
+        .unwrap();
+    // An established session was answered.
+    sessions.final_response(stream(4), status(200));
+    assert!(!sessions.unanswered(stream(4)));
+    assert_eq!(sessions.state(stream(4)), SessionState::Established);
+}
+
+#[test]
 fn a_terminated_session_is_forgotten() {
     let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
         hatate_connection::test_support::memory_layers().0,
