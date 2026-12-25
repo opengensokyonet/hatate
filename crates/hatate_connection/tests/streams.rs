@@ -6,7 +6,7 @@ use common::{CONTROL_WITH_SETTINGS, Connection, played, settle};
 use hatate_connection::{
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
     quic::{LayerEnd, ResetStream},
-    test_support::memory_layers,
+    test_support::{closed_by_peer, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 
@@ -234,7 +234,7 @@ fn a_connection_closed_by_the_peer_ends_the_connection() {
         ended,
         [
             Some(ConnectionEnd::LayerEnded {
-                end: LayerEnd::ConnectionClosed
+                end: closed_by_peer(ErrorCode::H3_STREAM_CREATION_ERROR)
             }),
             Some(ConnectionEnd::Failed {
                 error: ConnectionError::DuplicateStream {

@@ -26,6 +26,8 @@ use snafu::Snafu;
 
 use nitori_sync::IsExclusive;
 
+mod close;
+pub use close::{CloseReason, ConnectionClose};
 mod shared;
 pub(crate) use shared::SendReport;
 pub use shared::{
@@ -60,14 +62,25 @@ impl StreamId {
 ///
 /// [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2
 /// [RFC 9114 §3.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3.3
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LayerEnd {
     /// The server rejected the 0-RTT data this layer was built on, and the
     /// connection goes on with a new layer.
     ZeroRttRejected,
-    /// The connection closed: by either endpoint, by an error, or by idle
-    /// timeout.
-    ConnectionClosed,
+    /// The QUIC connection closed.
+    ConnectionClosed {
+        /// Why it closed.
+        reason: CloseReason,
+    },
+}
+
+impl fmt::Display for LayerEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroRttRejected => f.write_str("the server rejected the 0-RTT data"),
+            Self::ConnectionClosed { reason } => reason.fmt(f),
+        }
+    }
 }
 
 /// The metadata of bytes read from a receiving end of the layer `Y`.

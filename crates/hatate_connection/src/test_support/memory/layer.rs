@@ -18,8 +18,8 @@ use super::{
     pipe::{MemoryReceiveStream, MemorySendStream, Pipe, SharedPipe},
 };
 use crate::quic::{
-    BidirectionalStream, DatagramFrameLimits, DatagramLayer, LayerEnd, QuicLayer,
-    ResetStreamAtLayer, SendDatagramError, StreamDirection, StreamId,
+    BidirectionalStream, CloseReason, ConnectionClose, DatagramFrameLimits, DatagramLayer,
+    LayerEnd, QuicLayer, ResetStreamAtLayer, SendDatagramError, StreamDirection, StreamId,
 };
 
 /// The ends of a pair, 0 the client and 1 the server.
@@ -30,6 +30,27 @@ const DATAGRAM_FRAME_LIMITS: DatagramFrameLimits = DatagramFrameLimits {
     guaranteed: 1000,
     peer: 1200,
 };
+
+/// How the layer of an end ends when the other end closed with `code`.
+pub const fn closed_by_peer(code: ErrorCode) -> LayerEnd {
+    LayerEnd::ConnectionClosed {
+        reason: CloseReason::Peer(close_with(code)),
+    }
+}
+
+/// How the layer of an end ends when that end closed with `code`.
+pub const fn closed_here(code: ErrorCode) -> LayerEnd {
+    LayerEnd::ConnectionClosed {
+        reason: CloseReason::Local(close_with(code)),
+    }
+}
+
+const fn close_with(code: ErrorCode) -> ConnectionClose {
+    ConnectionClose::Application {
+        code,
+        reason_phrase: Bytes::new(),
+    }
+}
 
 /// What the two ends share.
 struct World {
@@ -665,8 +686,12 @@ impl QuicLayer for MemoryLayer {
                 if world.rejected[end] {
                     return Poll::Ready(LayerEnd::ZeroRttRejected);
                 }
-                if world.closed.is_some() {
-                    return Poll::Ready(LayerEnd::ConnectionClosed);
+                if let Some((by, code)) = world.closed {
+                    return Poll::Ready(if by == end {
+                        closed_here(code)
+                    } else {
+                        closed_by_peer(code)
+                    });
                 }
                 Poll::Pending
             },

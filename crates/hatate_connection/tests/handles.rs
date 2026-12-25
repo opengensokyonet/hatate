@@ -5,6 +5,7 @@ mod common;
 
 use std::{
     cell::{Cell, RefCell},
+    error::Error as _,
     future::Future,
     pin::pin,
     task::{Context, Poll},
@@ -17,9 +18,10 @@ use common::{
 use hatate_connection::{
     AcceptRequestError, CloseError, Headers, OpenRequestError, ReadRequestStreamError,
     WriteRequestStreamError,
-    error::{ConnectionEnd, ConnectionEndedError, SendGoawayError},
+    error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     frame,
     quic::{LayerEnd, StreamIdentity},
+    test_support::closed_by_peer,
 };
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 use iku_semantics::method::Method;
@@ -31,6 +33,50 @@ fn ended(end: ConnectionEnd) -> ConnectionEndedError {
 
 fn goaway_id(value: u32) -> GoawayId {
     GoawayId::new(VarInt::from_u32(value))
+}
+
+#[test]
+fn the_error_of_an_ended_connection_says_how_it_ended() {
+    let code = ErrorCode::H3_EXCESSIVE_LOAD;
+    for (end, said) in [
+        (
+            ConnectionEnd::LayerEnded {
+                end: closed_by_peer(code),
+            },
+            "the peer closed the connection with application error 0x0107",
+        ),
+        (
+            ConnectionEnd::LayerEnded {
+                end: LayerEnd::ZeroRttRejected,
+            },
+            "the server rejected the 0-RTT data",
+        ),
+        (
+            ConnectionEnd::Closed { code },
+            "the application of this endpoint closed it with 0x0107",
+        ),
+        (ConnectionEnd::DriverDropped, "its driver was dropped"),
+        (
+            ConnectionEnd::Panicked,
+            "its driver, or an operation on a handle, panicked",
+        ),
+    ] {
+        let error = ended(end);
+        assert_eq!(error.to_string(), format!("the connection ended: {said}"));
+        assert!(error.source().is_none(), "{error}");
+    }
+
+    // the failure is told once, as the source
+    let failure = ConnectionError::ServerBidirectionalStream;
+    let error = ended(ConnectionEnd::Failed {
+        error: failure.clone(),
+    });
+    assert_eq!(
+        error.to_string(),
+        "the connection ended: it failed at this endpoint"
+    );
+    let source = error.source().and_then(|source| source.downcast_ref());
+    assert_eq!(source, Some(&failure));
 }
 
 /// A HEADERS frame with ":method GET, :scheme https, :authority x, :path /".
@@ -282,7 +328,7 @@ fn what_waits_fails_once_the_connection_ended_and_says_how() {
         code: ErrorCode::H3_NO_ERROR,
     };
     let layer_ended = ConnectionEnd::LayerEnded {
-        end: LayerEnd::ConnectionClosed,
+        end: closed_by_peer(ErrorCode::H3_NO_ERROR),
     };
     assert_eq!(client.end(), Some(closed.clone()));
     assert_eq!(server.end(), Some(layer_ended.clone()));

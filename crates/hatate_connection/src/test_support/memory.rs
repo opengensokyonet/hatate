@@ -8,7 +8,8 @@ mod tests;
 
 pub use interruption::Interruption;
 pub use layer::{
-    MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture, memory_layers,
+    MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture, closed_by_peer,
+    closed_here, memory_layers,
 };
 pub use pipe::{
     MemoryPrefixError, MemoryReadError, MemoryReceiveStream, MemoryResetError, MemorySendStream,

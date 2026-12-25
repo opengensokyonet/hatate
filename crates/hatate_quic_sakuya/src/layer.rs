@@ -1,7 +1,7 @@
 //! The established layer.
 use hatate_connection::quic::{
-    BidirectionalStream, LayerEnd, QuicLayer, ReceiveStream, ResetStreamAt, ResetStreamAtLayer,
-    SendStream,
+    BidirectionalStream, CloseReason, ConnectionClose, LayerEnd, QuicLayer, ReceiveStream,
+    ResetStreamAt, ResetStreamAtLayer, SendStream,
 };
 use hatate_wire::error_code::ErrorCode;
 use nitori_sync::{IsExclusive, SyncShare};
@@ -9,12 +9,18 @@ use sakuya_connection::{
     prelude::{
         AcceptStreams, AwaitLayerEnd, CloseLayerConnection, ConnectionCloseCause, OpenStreams,
     },
-    v1::application_handles::stream::StreamWriter,
+    v1::{
+        application_handles::stream::StreamWriter,
+        close::{ApplicationClose, LocalCloseCause, TransportClose},
+    },
 };
 use sakuya_connection_reset_stream_at::PeerResetStreamAt;
-use sakuya_stream_v1::connection::{LayerEnd as SakuyaLayerEnd, LayerEndedError};
+use sakuya_stream_v1::connection::{
+    ApplicationImmediateClose, CloseReason as SakuyaCloseReason, ImmediateClose,
+    LayerEnd as SakuyaLayerEnd, LayerEndedError, TransportImmediateClose,
+};
 
-use crate::{mapped::Mapped, receive::ReceiveAdapter, send::SendAdapter};
+use crate::{codes::http3_code, mapped::Mapped, receive::ReceiveAdapter, send::SendAdapter};
 
 /// An established layer of a sakuya connection as the layer an HTTP/3
 /// connection runs on.
@@ -70,16 +76,70 @@ fn both<L: OpenStreams>(
     })
 }
 
-fn layer_end<C>(end: SakuyaLayerEnd<C>) -> LayerEnd {
+fn connection_close(close: ImmediateClose) -> ConnectionClose {
+    match close {
+        ImmediateClose::Application(ApplicationImmediateClose {
+            code,
+            reason_phrase,
+        }) => ConnectionClose::Application {
+            code: http3_code(code),
+            reason_phrase,
+        },
+        ImmediateClose::Transport(TransportImmediateClose {
+            code,
+            frame_type,
+            reason_phrase,
+        }) => ConnectionClose::Transport {
+            code: code.get(),
+            frame_type,
+            reason_phrase,
+        },
+    }
+}
+
+fn close_reason<E, H, A, R>(reason: SakuyaCloseReason<LocalCloseCause<E, H, A, R>>) -> CloseReason
+where
+    E: TransportClose,
+    H: TransportClose,
+    A: ApplicationClose,
+{
+    match reason {
+        SakuyaCloseReason::Peer(close) => CloseReason::Peer(connection_close(close)),
+        SakuyaCloseReason::Local(cause) => match cause.immediate_close() {
+            Some(close) => CloseReason::Local(connection_close(close)),
+            None => CloseReason::Aborted,
+        },
+        SakuyaCloseReason::IdleTimeout => CloseReason::IdleTimeout,
+        SakuyaCloseReason::StatelessReset => CloseReason::StatelessReset,
+        // Only a client ends for the first two. HTTP/3 meets them on the layer
+        // for 0-RTT, which is there before the server has answered.
+        SakuyaCloseReason::VersionNegotiation { .. }
+        | SakuyaCloseReason::RetryAbandoned
+        | SakuyaCloseReason::Aborted(_) => CloseReason::Aborted,
+    }
+}
+
+fn layer_end<E, H, A, R>(end: SakuyaLayerEnd<LocalCloseCause<E, H, A, R>>) -> LayerEnd
+where
+    E: TransportClose,
+    H: TransportClose,
+    A: ApplicationClose,
+{
     match end {
-        SakuyaLayerEnd::ConnectionClosed(_) => LayerEnd::ConnectionClosed,
+        SakuyaLayerEnd::ConnectionClosed(reason) => LayerEnd::ConnectionClosed {
+            reason: close_reason(reason),
+        },
         SakuyaLayerEnd::ZeroRttRejected => LayerEnd::ZeroRttRejected,
     }
 }
 
-impl<L, D> QuicLayer for LayerAdapter<L, D>
+impl<L, D, E, H, A, R> QuicLayer for LayerAdapter<L, D>
 where
-    L: OpenStreams<CloseCause: core::fmt::Debug>
+    LocalCloseCause<E, H, A, R>: core::fmt::Debug,
+    E: TransportClose,
+    H: TransportClose,
+    A: ApplicationClose,
+    L: OpenStreams<CloseCause = LocalCloseCause<E, H, A, R>>
         + AcceptStreams<
             SendStream = <L as OpenStreams>::SendStream,
             ReceiveStream = <L as OpenStreams>::ReceiveStream,
@@ -136,5 +196,61 @@ where
 {
     fn peer_advertises_reset_stream_at(&self) -> Result<bool, Self::Error> {
         self.layer.peer_supports_reset_stream_at()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use sakuya_stream_v1::connection::AbortCause;
+    use sakuya_var_int::VarInt;
+    use sakuya_wire_v1::{
+        application_error::ApplicationErrorCode, transport_error::TransportErrorCode,
+    };
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::codes::application_code;
+
+    /// The application of the tests closes with no error.
+    struct Done;
+
+    impl ApplicationClose for Done {
+        fn code(&self) -> ApplicationErrorCode {
+            application_code(ErrorCode::H3_NO_ERROR)
+        }
+    }
+
+    type Reason = SakuyaCloseReason<LocalCloseCause<!, !, Done, ()>>;
+
+    #[test]
+    fn an_end_without_a_close_is_not_a_close_of_this_endpoint() {
+        for reason in [
+            Reason::Local(Arc::new(LocalCloseCause::LinkEnded(()))),
+            Reason::VersionNegotiation {
+                versions: Arc::new([]),
+            },
+            Reason::RetryAbandoned,
+            Reason::Aborted(AbortCause::DriverDropped),
+        ] {
+            assert_eq!(close_reason(reason), CloseReason::Aborted);
+        }
+    }
+
+    #[test]
+    fn a_close_of_the_transport_keeps_every_field() {
+        let reason = Reason::Peer(ImmediateClose::Transport(TransportImmediateClose {
+            code: TransportErrorCode::APPLICATION_ERROR,
+            frame_type: Some(VarInt::from_u32(6)),
+            reason_phrase: Bytes::from_static(b"bad"),
+        }));
+        assert_eq!(
+            close_reason(reason),
+            CloseReason::Peer(ConnectionClose::Transport {
+                code: VarInt::from_u32(0x0c),
+                frame_type: Some(VarInt::from_u32(6)),
+                reason_phrase: Bytes::from_static(b"bad"),
+            })
+        );
     }
 }

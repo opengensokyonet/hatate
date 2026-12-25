@@ -3,10 +3,10 @@ use std::{future::poll_fn, num::NonZeroUsize, pin::Pin, task::Poll, time::Durati
 
 use bytes::{Buf as _, Bytes};
 use hatate_connection::quic::{
-    AbortReading as _, Committed, CommittedEnd, FinishSending as _, LayerEnd, PeerResetCode as _,
-    PeerStopCode, QuicLayer, ReceiveError, RequirePrefix as _, ResetReceived as _,
-    ResetStream as _, ResetStreamAt as _, SendError, StopSending as _, StreamIdentity as _,
-    WtLayer,
+    AbortReading as _, CloseReason, Committed, CommittedEnd, ConnectionClose, FinishSending as _,
+    LayerEnd, PeerResetCode as _, PeerStopCode, QuicLayer, ReceiveError, RequirePrefix as _,
+    ResetReceived as _, ResetStream as _, ResetStreamAt as _, SendError, StopSending as _,
+    StreamIdentity as _, WtLayer,
 };
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf as _};
 use nitori_io::{
@@ -15,11 +15,11 @@ use nitori_io::{
 };
 use nitori_sync::{IntoShared, SyncShare};
 use sakuya_connection::prelude::CloseConnection as _;
-use sakuya_stream_v1::connection::CloseReason;
+use sakuya_stream_v1::connection::CloseReason as SakuyaCloseReason;
 use sakuya_var_int::VarInt;
 
 use crate::{
-    endpoints::{locked, owned},
+    endpoints::{CLOSE_PHRASE, locked, owned},
     quic_layer, read_to_end, run,
 };
 
@@ -228,8 +228,22 @@ where
     assert!(limits.peer >= limits.guaranteed && limits.guaranteed > 0);
     assert!(client.peer_advertises_reset_stream_at().unwrap());
     client.close(ErrorCode::H3_NO_ERROR);
-    assert_eq!(server.ended().await, LayerEnd::ConnectionClosed);
-    assert_eq!(client.ended().await, LayerEnd::ConnectionClosed);
+    let close = ConnectionClose::Application {
+        code: ErrorCode::H3_NO_ERROR,
+        reason_phrase: Bytes::from_static(CLOSE_PHRASE.as_bytes()),
+    };
+    assert_eq!(
+        server.ended().await,
+        LayerEnd::ConnectionClosed {
+            reason: CloseReason::Peer(close.clone())
+        }
+    );
+    assert_eq!(
+        client.ended().await,
+        LayerEnd::ConnectionClosed {
+            reason: CloseReason::Local(close)
+        }
+    );
     // what one handle was told stays, for the others too
     assert_eq!(committed(&mut sending).await, CommittedEnd::Fin);
     assert_eq!(committed(&mut other).await, kept);
@@ -247,7 +261,7 @@ fn the_ends_of_a_stream() {
         let owned::Connected { client, server, .. } = &owned::in_memory().await;
         check(quic_layer(&client.layer), quic_layer(&server.layer)).await;
         let reason = server.connection.closed().await;
-        assert!(matches!(reason, CloseReason::Peer(_)), "{reason:?}");
+        assert!(matches!(reason, SakuyaCloseReason::Peer(_)), "{reason:?}");
     });
 }
 
@@ -257,6 +271,6 @@ fn the_ends_of_a_stream_with_a_lock_of_its_own() {
         let locked::Connected { client, server, .. } = &locked::in_memory().await;
         check(quic_layer(&client.layer), quic_layer(&server.layer)).await;
         let reason = server.connection.closed().await;
-        assert!(matches!(reason, CloseReason::Peer(_)), "{reason:?}");
+        assert!(matches!(reason, SakuyaCloseReason::Peer(_)), "{reason:?}");
     });
 }

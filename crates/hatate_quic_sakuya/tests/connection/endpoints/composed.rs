@@ -73,6 +73,10 @@ where
 pub struct Connected {
     pub client: Side<ClientComposition>,
     pub server: Side<ServerComposition>,
+    /// Makes the client give up its handshake, which goes on for the messages
+    /// that follow it.
+    #[allow(dead_code, reason = "one of the two modules made from this has no use for it")]
+    pub give_up_handshake: oneshot::Sender<()>,
     _endpoints: [Endpoint<Host>; 2],
 }
 
@@ -80,6 +84,7 @@ pub struct Connected {
 pub struct Started {
     pub client: ConnectionHandle<Shared<ClientComposition>>,
     pub server: ConnectionHandle<Shared<ServerComposition>>,
+    give_up_handshake: oneshot::Sender<()>,
     endpoints: [Endpoint<Host>; 2],
 }
 
@@ -89,6 +94,7 @@ impl Started {
         let Self {
             client,
             server,
+            give_up_handshake,
             endpoints,
         } = self;
         Connected {
@@ -104,6 +110,7 @@ impl Started {
                     .unwrap(),
                 connection: server,
             },
+            give_up_handshake,
             _endpoints: endpoints,
         }
     }
@@ -177,9 +184,17 @@ pub async fn start(
     let outgoing = link(&client_endpoint, address)
         .await
         .configure::<Client>(config, target);
+    let (give_up_handshake, give_up) = oneshot::channel();
     let SharedStart { connection, driver } = driving::share(
         outgoing.start().unwrap(),
-        tls::client_configuration_with_tickets(&sessions.clock, 1, sessions.client.clone()),
+        GivenUp {
+            handshake: tls::client_configuration_with_tickets(
+                &sessions.clock,
+                1,
+                sessions.client.clone(),
+            ),
+            give_up,
+        },
         |driver| Arc::new(Mutex::new(driver)),
     );
     spawn_local(driver);
@@ -216,6 +231,7 @@ pub async fn start(
     Started {
         client,
         server,
+        give_up_handshake,
         endpoints: [client_endpoint, server_endpoint],
     }
 }
@@ -231,30 +247,28 @@ pub async fn in_memory() -> Connected {
 
 /// Starts a connection on a network of its own like that of [`in_memory`].
 pub async fn start_in_memory(sessions: &Sessions, service: Service) -> Started {
-    let address = SocketAddr::from(([10, 0, 0, 1], 443));
-    let network = MemoryNetwork::new(
-        TokioClock,
-        1,
-        address,
-        Impairments::both(DirectionImpairments {
-            delay: Duration::from_millis(10),
-            ..Default::default()
-        }),
-    );
+    start_on(&memory_network(), sessions, service).await
+}
+
+/// Starts a connection between [`CLIENT`] and [`SERVER`] on `network`.
+pub async fn start_on(
+    network: &MemoryNetwork<TokioClock>,
+    sessions: &Sessions,
+    service: Service,
+) -> Started {
     start(
         sessions,
         service,
         |server| {
             let (_, driver) = server
-                .add_accepting_binding(network.bind(address), BindingDeclarations::default())
+                .add_accepting_binding(network.bind(SERVER), BindingDeclarations::default())
                 .unwrap();
             spawn_local(driver);
-            address
+            SERVER
         },
         async |client, server| {
-            let local = SocketAddr::from(([10, 0, 0, 2], 50_000));
             let (binding, driver) = client
-                .add_connect_only_binding(network.bind(local), BindingDeclarations::default())
+                .add_connect_only_binding(network.bind(CLIENT), BindingDeclarations::default())
                 .unwrap();
             spawn_local(driver);
             binding.connect_link(server).await.unwrap()

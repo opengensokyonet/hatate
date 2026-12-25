@@ -16,5 +16,5 @@ pub use head::{HeadersFailure, HeadersOutcome, decode_headers, encode_headers};
 pub use memory::{
     Interruption, MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture,
     MemoryPrefixError, MemoryReadError, MemoryReceiveStream, MemoryResetError, MemorySendStream,
-    MemoryWriteError, memory_layers,
+    MemoryWriteError, closed_by_peer, closed_here, memory_layers,
 };

@@ -37,10 +37,9 @@ use hatate_connection::{
     frame::IntoHeaders,
     protocol::{PartLocals, Selected, SendRequest},
     quic::{
-        BidirectionalStream, DatagramFrameLimits, DatagramLayer as _, LayerEnd, QuicLayer,
-        SendDatagramError,
+        BidirectionalStream, DatagramFrameLimits, DatagramLayer as _, QuicLayer, SendDatagramError,
     },
-    test_support::{MemoryLayer, MemoryLayerError, memory_layers},
+    test_support::{MemoryLayer, MemoryLayerError, closed_by_peer, memory_layers},
 };
 use hatate_connection_datagram::{
     Config, DatagramDeclaration, DatagramLimits, DatagramLimitsError, DatagramReceiveExt as _,
@@ -668,7 +667,7 @@ fn the_limits_are_not_told_once_the_layer_or_the_connection_ended() {
             Err(DatagramLimitsError::ConnectionEnded {
                 source: ConnectionEndedError {
                     end: ConnectionEnd::LayerEnded {
-                        end: LayerEnd::ConnectionClosed
+                        end: closed_by_peer(ErrorCode::H3_NO_ERROR)
                     }
                 }
             })

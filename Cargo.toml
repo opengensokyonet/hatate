@@ -49,6 +49,7 @@ iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", r
 sakuya_connection = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1" }
 sakuya_connection_datagram = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1" }
 sakuya_connection_defaults = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1" }
+sakuya_connection_handshake = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1" }
 sakuya_connection_reset_stream_at = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1" }
 sakuya_datagram_routing_v1 = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1" }
 sakuya_endpoint_v1 = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "4d2e5e02c5d823d08ba9a2bcbf865f7219e156f1" }

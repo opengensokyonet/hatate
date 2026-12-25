@@ -16,7 +16,8 @@ use hatate_connection::{
     WriteRequestStreamError,
     driver_declarations::LocalSide,
     error::{ConnectionEnd, ConnectionEndedError},
-    quic::{LayerEnd, QuicLayer as _},
+    quic::QuicLayer as _,
+    test_support::{closed_by_peer, closed_here},
 };
 use hatate_connection_datagram::SendHttpDatagramError;
 use hatate_connection_web_transport::{
@@ -53,7 +54,7 @@ impl EndKind {
                 target.layer.close(ErrorCode::H3_NO_ERROR);
                 settle(target, other);
                 ConnectionEnd::LayerEnded {
-                    end: LayerEnd::ConnectionClosed,
+                    end: closed_here(ErrorCode::H3_NO_ERROR),
                 }
             }
             Self::DriverDropped => {
@@ -262,7 +263,7 @@ fn rejected_session_after_closed_and_panicked_preserves_state_and_reports_outcom
         let expected_client_end = kind.trigger_on(&client, &server);
         let expected_server_end = match kind {
             EndKind::Closed => ConnectionEnd::LayerEnded {
-                end: LayerEnd::ConnectionClosed,
+                end: closed_by_peer(ErrorCode::H3_NO_ERROR),
             },
             EndKind::Panicked => kind.trigger_on(&server, &client),
             EndKind::LayerEnded | EndKind::DriverDropped => unreachable!(),

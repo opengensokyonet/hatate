@@ -3,6 +3,7 @@
 //! request stream, a WebTransport session, and requests in 0-RTT.
 #![recursion_limit = "512"]
 
+mod close_reasons;
 mod endpoints;
 mod ends;
 mod zero_rtt;

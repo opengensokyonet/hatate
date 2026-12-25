@@ -5,12 +5,13 @@
 //! and UDP sockets, so that there is one composition for each side, with the
 //! streams and datagram queues of [`owned`] or [`locked`].
 use std::{
-    future::Future,
-    net::SocketAddr,
+    future::{Future, pending},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use bytes::Bytes;
 use hatate_wire::error_code::ErrorCode;
 use kasen_handshake::{client::ServerTarget, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
@@ -19,15 +20,18 @@ use nitori_crypto_aws_lc::AwsLcBackend;
 use sakuya_connection::{
     connection_driver::ConnectionDriver,
     prelude::*,
+    shared::SharedConnection,
     v1::{
         self,
         application_handles::{
             connection::ConnectionHandle, established_layer::EstablishedLayerHandle,
         },
+        handshake::HandshakeConnection,
         retry::ContinueOnRetry,
     },
 };
 use sakuya_connection_datagram::{self as datagram, DatagramConnectionArgs};
+use sakuya_connection_handshake::connection_io::{HandshakeIo, SharedHandshakeIo};
 use sakuya_connection_reset_stream_at::{self as reset_stream_at, ResetStreamAtConnectionArgs};
 use sakuya_datagram_routing_v1::route::recognizer::{ConnectionIdGenerator, ConnectionIdLengths};
 use sakuya_endpoint_v1::{
@@ -57,7 +61,7 @@ use sakuya_endpoint_v1::{
 use sakuya_recovery_v1::loss::LossThresholds;
 use sakuya_sync_std::endpoint::LockingEndpointSynchronization;
 use sakuya_test_support::{
-    driving::{self, SharedStart},
+    driving::{self, DirectFunction, SharedFunction, SharedStart, TestHandshake},
     network::{DirectionImpairments, Impairments, MemoryLink, MemoryNetwork},
     tls::{
         self, ClientTickets, KasenClientConfiguration, KasenServerConfiguration, ServerTickets,
@@ -80,7 +84,10 @@ use sakuya_wire_v1::{
     },
 };
 use snafu::Snafu;
-use tokio::{sync::mpsc, task::spawn_local};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::spawn_local,
+};
 
 /// The endpoints of the tests.
 pub struct Host;
@@ -97,6 +104,15 @@ impl EndpointChoices for Host {
     type Synchronization = LockingEndpointSynchronization;
 }
 
+/// The stateless reset token of `id`: a test that saw the connection ID on the
+/// network can make a stateless reset.
+pub fn stateless_reset_token(id: [u8; 8]) -> StatelessResetToken {
+    let mut token = [0; 16];
+    token[..8].copy_from_slice(&id);
+    token[8..].copy_from_slice(&id);
+    StatelessResetToken::new(token)
+}
+
 /// Connection IDs of eight random bytes.
 #[derive(Clone)]
 pub struct RandomConnectionIds;
@@ -110,10 +126,9 @@ impl ConnectionIdGenerator for RandomConnectionIds {
 
     fn generate(&mut self) -> (NonEmptyCid, StatelessResetToken) {
         let id: [u8; 8] = AwsLcBackend.random().unwrap();
-        let token: [u8; 16] = AwsLcBackend.random().unwrap();
         (
             NonEmptyCid::try_from(&id[..]).unwrap(),
-            StatelessResetToken::new(token),
+            stateless_reset_token(id),
         )
     }
 
@@ -121,6 +136,9 @@ impl ConnectionIdGenerator for RandomConnectionIds {
         None
     }
 }
+
+/// The reason phrase of each close of an application.
+pub const CLOSE_PHRASE: &str = "closed by the test";
 
 /// What HTTP/3 closes the connection for.
 #[derive(Debug, PartialEq, Eq, Snafu)]
@@ -138,6 +156,41 @@ impl From<ErrorCode> for Http3Close {
 impl v1::close::ApplicationClose for Http3Close {
     fn code(&self) -> ApplicationErrorCode {
         ApplicationErrorCode::new(self.code.value())
+    }
+
+    fn reason_phrase(&self) -> Bytes {
+        Bytes::from_static(CLOSE_PHRASE.as_bytes())
+    }
+}
+
+/// A handshake that is given up when `give_up` says so, however far it got.
+struct GivenUp<H> {
+    handshake: H,
+    give_up: oneshot::Receiver<()>,
+}
+
+impl<C: HandshakeConnection, H: TestHandshake<C>> TestHandshake<C> for GivenUp<H> {
+    fn run_direct(self, _: HandshakeIo<C>) -> DirectFunction<C> {
+        unimplemented!("the tests share their connections")
+    }
+
+    fn run_shared<S: SharedConnection<Composition = C> + 'static>(
+        self,
+        io: SharedHandshakeIo<S>,
+    ) -> SharedFunction {
+        let handshake = self.handshake.run_shared(io);
+        let give_up = self.give_up;
+        Box::pin(async move {
+            let given_up = async {
+                if give_up.await.is_err() {
+                    pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                () = handshake => {}
+                () = given_up => {}
+            }
+        })
     }
 }
 
@@ -208,6 +261,23 @@ impl Default for Service {
             target: "web",
         }
     }
+}
+
+/// The addresses on the networks in memory.
+pub const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443);
+pub const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 50_000);
+
+/// A network in memory whose datagrams take 10 ms each way.
+pub fn memory_network() -> MemoryNetwork<TokioClock> {
+    MemoryNetwork::new(
+        TokioClock,
+        1,
+        SERVER,
+        Impairments::both(DirectionImpairments {
+            delay: Duration::from_millis(10),
+            ..Default::default()
+        }),
+    )
 }
 
 /// Connections whose streams and datagram queues belong to the connection, as by

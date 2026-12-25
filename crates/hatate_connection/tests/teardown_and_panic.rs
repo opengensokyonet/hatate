@@ -26,8 +26,8 @@ use hatate_connection::{
     driver_declarations::{Connection, ConnectionStart, PeerSide},
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError},
     protocol::{DivideLocal, DividedLocal, Part, PartKeeps, PartStart, TrackRequestStreams},
-    quic::{BidirectionalStream, LayerEnd, QuicLayer as _},
-    test_support::{MemoryLayer, memory_layers},
+    quic::{BidirectionalStream, QuicLayer as _},
+    test_support::{MemoryLayer, closed_by_peer, closed_here, memory_layers},
 };
 use hatate_wire::settings::set::SettingList;
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
@@ -492,10 +492,15 @@ fn failed_and_layer_ended_connections_drop_tree_immediately() {
     assert_eq!(
         c_end,
         Some(ConnectionEnd::LayerEnded {
-            end: LayerEnd::ConnectionClosed,
+            end: closed_here(ErrorCode::H3_GENERAL_PROTOCOL_ERROR),
         })
     );
-    assert!(matches!(s_end, Some(ConnectionEnd::LayerEnded { .. })));
+    assert_eq!(
+        s_end,
+        Some(ConnectionEnd::LayerEnded {
+            end: closed_by_peer(ErrorCode::H3_GENERAL_PROTOCOL_ERROR),
+        })
+    );
     assert_eq!(client_drops.load(Ordering::SeqCst), 1);
     assert_eq!(server_drops.load(Ordering::SeqCst), 1);
     assert!(server.peer_settings_received());

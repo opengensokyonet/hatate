@@ -365,11 +365,49 @@ pub enum ConnectionEnd {
 /// The connection has ended: what an operation of the application asked of
 /// it cannot be done. It is the one definition of this failure; the errors of
 /// the operations wrap it as their source.
-#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
-#[snafu(display("the connection ended"))]
+///
+/// Its text says how the connection ended, with the code and the reason
+/// phrase when the QUIC connection was closed with them; how a phrase of the
+/// peer is shown is told at [`ConnectionClose`]. When the connection failed at
+/// this endpoint, the failure is the source.
+///
+/// [`ConnectionClose`]: crate::quic::ConnectionClose
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionEndedError {
     /// How it ended.
     pub end: ConnectionEnd,
+}
+
+impl fmt::Display for ConnectionEndedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the connection ended: ")?;
+        match &self.end {
+            ConnectionEnd::LayerEnded { end } => end.fmt(f),
+            // the failure is the source, which is shown on its own
+            ConnectionEnd::Failed { .. } => f.write_str("it failed at this endpoint"),
+            ConnectionEnd::Closed { code } => {
+                write!(f, "the application of this endpoint closed it with {code}")
+            }
+            ConnectionEnd::DriverDropped => f.write_str("its driver was dropped"),
+            ConnectionEnd::Panicked => {
+                f.write_str("its driver, or an operation on a handle, panicked")
+            }
+        }
+    }
+}
+
+// Written by hand: SNAFU gives a type a source or none, and here the end
+// decides.
+impl core::error::Error for ConnectionEndedError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match &self.end {
+            ConnectionEnd::Failed { error } => Some(error),
+            ConnectionEnd::LayerEnded { .. }
+            | ConnectionEnd::Closed { .. }
+            | ConnectionEnd::DriverDropped
+            | ConnectionEnd::Panicked => None,
+        }
+    }
 }
 
 /// The sending end of a stream cannot be written any more: the peer stopped

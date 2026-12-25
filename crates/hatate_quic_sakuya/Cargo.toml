@@ -37,6 +37,7 @@ nitori_crypto.workspace = true
 nitori_crypto_aws_lc.workspace = true
 nitori_hetero.workspace = true
 sakuya_connection_defaults = { workspace = true, features = ["datagram", "reset_stream_at"] }
+sakuya_connection_handshake.workspace = true
 sakuya_datagram_routing_v1.workspace = true
 sakuya_endpoint_v1.workspace = true
 sakuya_recovery_v1.workspace = true
