@@ -28,6 +28,8 @@ fn probes() -> Vec<VarInt> {
         }
     }
     values.extend([0x40, 0x3fff, 0x4000, (1 << 62) - 1]);
+    // The WebTransport settings.
+    values.extend([0x2b61, 0x2b64, 0x2b65, 0x20b8_933b]);
     values.sort_unstable();
     values.dedup();
     values
@@ -113,22 +115,41 @@ fn the_claims_of_the_list_of_all_parts_agree_with_what_it_reads() {
     for value in probes() {
         assert_eq!(
             <<All as SettingsOf>::Settings as SettingList>::IDENTIFIERS.contains(value),
-            [0x01, 0x06, 0x07, 0x08, 0x33, 0x20b8_933b].contains(&value.get()),
+            [
+                0x01,
+                0x06,
+                0x07,
+                0x08,
+                0x33,
+                0x2b61,
+                0x2b64,
+                0x2b65,
+                0x20b8_933b
+            ]
+            .contains(&value.get()),
             "{value:?}"
         );
     }
 }
 
 #[test]
-fn the_part_claims_one_setting_one_stream_type_and_one_signal() {
-    use hatate_wire_web_transport::WtEnabled;
+fn the_part_claims_four_settings_one_stream_type_and_one_signal() {
+    use hatate_wire_web_transport::{
+        WtEnabled, WtInitialMaxData, WtInitialMaxStreamsBidi, WtInitialMaxStreamsUni,
+    };
     type WebTransport = List![hatate_wire_web_transport::Part];
     assert_eq!(WtEnabled::IDENTIFIER.get(), 0x20b8_933b);
-    for value in probes().into_iter().chain([WtEnabled::IDENTIFIER]) {
+    let settings = [
+        WtEnabled::IDENTIFIER,
+        WtInitialMaxStreamsUni::IDENTIFIER,
+        WtInitialMaxStreamsBidi::IDENTIFIER,
+        WtInitialMaxData::IDENTIFIER,
+    ];
+    for value in probes().into_iter().chain(settings) {
         assert_eq!(
             <<hatate_wire_web_transport::Part as SettingsPart>::Settings as SettingList>::IDENTIFIERS
                 .contains(value),
-            value == WtEnabled::IDENTIFIER
+            settings.contains(&value)
         );
         let signal = value.get() == 0x41;
         let unidirectional = value.get() == 0x54;

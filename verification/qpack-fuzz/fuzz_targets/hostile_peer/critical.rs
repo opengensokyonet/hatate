@@ -67,8 +67,12 @@ impl Peer {
                         WT_ENABLED,
                         0x21,
                         0x04,
+                        // The initial limits of WebTransport flow control.
+                        0x2b61,
+                        0x2b64,
+                        0x2b65,
                     ];
-                    let setting = known[usize::from(input.byte() % 24).min(7)];
+                    let setting = known[usize::from(input.byte() % 24) % known.len()];
                     let value = input.var_int().get();
                     let flag =
                         matches!(setting, H3_DATAGRAM | ENABLE_CONNECT_PROTOCOL | WT_ENABLED);

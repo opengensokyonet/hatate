@@ -2,12 +2,15 @@
 //! ([draft-ietf-webtrans-http3-17][draft]): the wire part.
 //!
 //! The extension adds the setting SETTINGS_WT_ENABLED, with which an endpoint
-//! states that it supports WebTransport over HTTP/3, and the error codes
+//! states that it supports WebTransport over HTTP/3, the settings
+//! [`WtInitialMaxStreamsUni`], [`WtInitialMaxStreamsBidi`] and
+//! [`WtInitialMaxData`], which give the initial limits of session flow control
+//! ([draft §5.5]), and the error codes
 //! [`WT_ALPN_ERROR`], [`WT_REQUIREMENTS_NOT_MET`],
 //! [`WT_BUFFERED_STREAM_REJECTED`], [`WT_SESSION_GONE`] and
 //! [`WT_FLOW_CONTROL_ERROR`].
-//! Select [`Part`] to read the setting and both WebTransport stream starts.
-//! Without it, the setting is unknown and ignored. [`StreamHeader`] retains
+//! Select [`Part`] to read the settings and both WebTransport stream starts.
+//! Without it, the settings are unknown and ignored. [`StreamHeader`] retains
 //! the encoding and metadata of both fields. Application data follows
 //! the session ID. [`StreamErrorCode`] maps application errors to HTTP/3.
 //!
@@ -28,6 +31,7 @@
 //! setting.
 //!
 //! [draft]: https://datatracker.ietf.org/doc/draft-ietf-webtrans-http3/17/
+//! [draft §5.5]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.5
 //! [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
 //! [draft §9.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-9.2
 #![no_std]
@@ -67,6 +71,10 @@ use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 use snafu::Snafu;
 
+mod flow_control;
+pub use flow_control::{
+    WtInitialMaxData, WtInitialMaxStreamsBidi, WtInitialMaxStreamsError, WtInitialMaxStreamsUni,
+};
 mod stream_header;
 use stream_header::finish_header;
 pub use stream_header::{
@@ -115,7 +123,7 @@ pub const WT_SESSION_GONE: ErrorCode = ErrorCode::new(VarInt::from_u32(0x170d_7b
 /// [draft §9.5]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-9.5
 pub const WT_FLOW_CONTROL_ERROR: ErrorCode = ErrorCode::new(VarInt::from_u32(0x045d_4487));
 
-/// The WebTransport setting, unidirectional stream type and bidirectional
+/// The WebTransport settings, unidirectional stream type and bidirectional
 /// stream signal. The signal occupies a frame type number without a Length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Part;
@@ -200,7 +208,12 @@ impl WtEnabledValueError {
 }
 
 impl SettingsPart for Part {
-    type Settings = List![WtEnabled];
+    type Settings = List![
+        WtEnabled,
+        WtInitialMaxStreamsUni,
+        WtInitialMaxStreamsBidi,
+        WtInitialMaxData
+    ];
 }
 
 const SIGNAL: VarInt = VarInt::from_u32(0x41);

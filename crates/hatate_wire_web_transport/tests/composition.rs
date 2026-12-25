@@ -28,7 +28,10 @@ use hatate_wire::{
 use hatate_wire_datagram::H3Datagram;
 use hatate_wire_extended_connect::EnableConnectProtocol;
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
-use hatate_wire_web_transport::{WtEnabled, WtEnabledValueError};
+use hatate_wire_web_transport::{
+    WtEnabled, WtEnabledValueError, WtInitialMaxData, WtInitialMaxStreamsBidi,
+    WtInitialMaxStreamsUni,
+};
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::host::EncodeHostExt as _;
 use nitori_hetero::{
@@ -328,7 +331,18 @@ fn the_value_error_reports_the_value_and_0_and_1_are_taken_at_any_width() {
 #[test]
 fn only_wt_enabled_of_a_client_is_ignored() {
     for sender in [Role::Client, Role::Server] {
-        for identifier in [0x01, 0x06, 0x07, 0x08, 0x33, 0x21, 0x20b8_933b] {
+        for identifier in [
+            0x01,
+            0x06,
+            0x07,
+            0x08,
+            0x33,
+            0x21,
+            0x2b61,
+            0x2b64,
+            0x2b65,
+            0x20b8_933b,
+        ] {
             assert_eq!(
                 AllList::ignores(VarInt::from_u32(identifier), sender),
                 identifier == 0x20b8_933b && sender == Role::Client,
@@ -430,6 +444,62 @@ fn the_setting_is_written_and_read_back() {
         .unwrap();
     assert_eq!(read, settings);
     assert!(input.rest().is_empty());
+}
+
+#[test]
+fn the_flow_control_settings_are_written_and_read_back() {
+    let settings: Vec<Setting<AllSetting>> = vec![
+        keyed(WtInitialMaxStreamsUni::new(VarInt::from_u32(3)).unwrap()),
+        keyed(WtInitialMaxStreamsBidi::new(VarInt::from_u32(100)).unwrap()),
+        keyed(WtInitialMaxData::new(VarInt::from_u32(0x10_0000))),
+    ];
+    let wire = write_settings(settings.clone());
+    assert_eq!(
+        wire,
+        [
+            0x04, 13, 0x6b, 0x64, 3, 0x6b, 0x65, 0x40, 100, 0x6b, 0x61, 0x80, 0x10, 0, 0
+        ]
+    );
+    let mut held = Settings::<AllList>::new();
+    let read = PacedSlice::new(&wire)
+        .sync_read_settings_unpin(&mut held)
+        .unwrap();
+    assert_eq!(read, settings);
+    // Each setting is in the slot of its own type.
+    let uni = held.get::<WtInitialMaxStreamsUni, _>().unwrap();
+    assert_eq!(uni.value().get().get(), 3);
+    let bidi = held.get::<WtInitialMaxStreamsBidi, _>().unwrap();
+    assert_eq!(bidi.value().get().get(), 100);
+    let data = held.get::<WtInitialMaxData, _>().unwrap();
+    assert_eq!(data.value().get().get(), 0x10_0000);
+}
+
+#[test]
+fn an_endpoint_offers_at_most_2_60_streams_and_reads_any_value() {
+    let most = VarInt::new(1 << 60).unwrap();
+    let more = VarInt::new((1 << 60) + 1).unwrap();
+    assert_eq!(
+        WtInitialMaxStreamsUni::new(most).unwrap().value().get(),
+        most
+    );
+    assert_eq!(
+        WtInitialMaxStreamsBidi::new(most).unwrap().value().get(),
+        most
+    );
+    let error = WtInitialMaxStreamsUni::new(more).unwrap_err();
+    assert_eq!(error.value(), more);
+    assert_eq!(WtInitialMaxStreamsBidi::new(more).unwrap_err(), error);
+    assert_eq!(
+        error.to_string(),
+        "an initial limit of 1152921504606846977 streams exceeds 2^60"
+    );
+    assert_eq!(WtInitialMaxData::new(more).value().get(), more);
+
+    let mut held = Settings::<AllList>::new();
+    let value = [0xd0, 0, 0, 0, 0, 0, 0, 1];
+    read_all_into(&[&[0x6b, 0x64][..], &value].concat(), &mut held).unwrap();
+    let uni = held.get::<WtInitialMaxStreamsUni, _>().unwrap();
+    assert_eq!(uni.value().get(), more);
 }
 
 #[test]

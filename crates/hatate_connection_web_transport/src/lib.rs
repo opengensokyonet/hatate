@@ -459,6 +459,8 @@ impl PartStart for Part {
         local: Settings,
         _role: Role,
     ) -> <<hatate_wire_web_transport::Part as SettingsPart>::Settings as SettingList>::Slots {
-        nitori_driver::nitori_hetero::list![local.wt_enabled.map(Keyed::new)]
+        // Sessions do no flow control yet. An initial limit above zero would
+        // promise it to the peer (draft-ietf-webtrans-http3-17 §5.1).
+        nitori_driver::nitori_hetero::list![local.wt_enabled.map(Keyed::new), None, None, None]
     }
 }
