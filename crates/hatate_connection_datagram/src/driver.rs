@@ -6,6 +6,7 @@
     reason = "its call is public for the hidden driver declarations only, and the fields of a call have no documentation"
 )]
 
+use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use hatate_connection::{
@@ -20,6 +21,7 @@ use hatate_connection::{
     },
     quic::{DatagramLayer, StreamId},
 };
+use iku_semantics::protocol::Protocol;
 use nitori_call::{LentAccess, call};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds as _, RootOf},
@@ -44,7 +46,7 @@ mod tests;
 
 /// The arguments of the driver part of HTTP Datagrams, from
 /// [`Config`](crate::Config). Not stable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatagramDriverArgs {
     /// [`Config::stream_queue`](crate::Config::stream_queue).
     pub(crate) stream_queue: QueueBounds,
@@ -52,6 +54,8 @@ pub struct DatagramDriverArgs {
     pub(crate) unclaimed: QueueBounds,
     /// Whether this endpoint sends SETTINGS_H3_DATAGRAM with the value 1.
     pub(crate) sent_h3_datagram: bool,
+    /// [`Config::datagram_protocols`](crate::Config::datagram_protocols).
+    pub(crate) datagram_protocols: Vec<Protocol>,
 }
 
 #[derive(Numbered)]
@@ -101,7 +105,7 @@ where
         _: &ArgsOf<L>,
         _: View<'_, Self::BuildNeeds, P>,
     ) -> Self {
-        Self::new(*own, start.layer_clone(), start.wakes())
+        Self::new(own.clone(), start.layer_clone(), start.wakes())
     }
 }
 

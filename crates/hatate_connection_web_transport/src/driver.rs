@@ -20,7 +20,7 @@ use hatate_connection::{
     },
     quic::{StreamId, WtLayer},
 };
-use iku_semantics::status::StatusCode;
+use iku_semantics::{protocol::Protocol, status::StatusCode};
 use nitori_driver::{
     call::RootOf,
     component::{ArgsOf, Build, Component, Part, PartList},
@@ -37,6 +37,9 @@ use crate::{
     sessions::{WebTransportSessions, WebTransportSessionsRemains},
     streams::given_up::GivenUp,
 };
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Numbered)]
 pub struct WebTransportDriverPartTag;
@@ -113,6 +116,16 @@ hatate_connection::__composition! {
     >
 }
 
+/// Whether `protocol` is `webtransport-h3`, the upgrade token of WebTransport
+/// over HTTP/3 ([draft §3.2]). An upgrade token ignores the case of its name
+/// ([RFC 9110 §7.8]), and this one has no version.
+///
+/// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
+/// [RFC 9110 §7.8]: https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8
+fn is_web_transport(protocol: &Protocol) -> bool {
+    protocol.version().is_none() && protocol.name().eq_ignore_ascii_case(b"webtransport-h3")
+}
+
 /// The connection forgets the request once neither end is held.
 impl<T: LendsSessionAndDatagrams> TrackRequestStreams<T> for crate::Part
 where
@@ -121,6 +134,10 @@ where
 {
     const TRACKS: bool = true;
     type Later = GivenUp<LayerOf<T::Choices>, StreamShareOf<T::Choices>>;
+
+    fn uses_datagrams(protocol: &Protocol) -> bool {
+        is_web_transport(protocol)
+    }
 
     fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId, _: RequestAbortHandle) {
         driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.streams.delivered(stream));
