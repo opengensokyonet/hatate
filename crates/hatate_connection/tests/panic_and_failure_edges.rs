@@ -57,6 +57,21 @@ use nitori_io::{FlushHostExt as _, adapters::UnitWriteBuffer, calls::WriteAllHos
 mod tracker {
     use super::*;
 
+    /// Makes the call panic in the driver's next poll.
+    #[derive(Default)]
+    pub struct PanicSwitch {
+        on: AtomicBool,
+        call: Mutex<Option<Waker>>,
+    }
+    impl PanicSwitch {
+        pub fn turn_on(&self) {
+            self.on.store(true, Ordering::SeqCst);
+            if let Some(call) = self.call.lock().unwrap().take() {
+                call.wake();
+            }
+        }
+    }
+
     #[derive(Numbered)]
     pub struct TrackPart;
 
@@ -65,14 +80,14 @@ mod tracker {
     #[derive(Clone, Default)]
     pub struct TrackLocal {
         pub drop_count: Arc<AtomicUsize>,
-        pub panic_on_poll: Option<Arc<AtomicBool>>,
+        pub panic_on_poll: Option<Arc<PanicSwitch>>,
         pub panic_on_take_kept: Option<Arc<AtomicBool>>,
     }
 
     #[derive(Clone)]
     pub struct TrackDriverArgs {
         pub drop_count: Arc<AtomicUsize>,
-        pub panic_on_poll: Option<Arc<AtomicBool>>,
+        pub panic_on_poll: Option<Arc<PanicSwitch>>,
         pub panic_on_take_kept: Option<Arc<AtomicBool>>,
     }
 
@@ -109,7 +124,7 @@ mod tracker {
     #[derive(Numbered)]
     pub struct TrackState {
         drop_count: Arc<AtomicUsize>,
-        panic_on_poll: Option<Arc<AtomicBool>>,
+        panic_on_poll: Option<Arc<PanicSwitch>>,
         panic_on_take_kept: Option<Arc<AtomicBool>>,
     }
 
@@ -194,15 +209,16 @@ mod tracker {
     >(
         host: &mut impl LentAccess<Family = W>,
     ) {
-        let flag = host.with(|mut view| {
+        let switch = host.with(|mut view| {
             let nitori_driver::nitori_hetero::list_pat![state] = view.needs();
             state.panic_on_poll.clone()
         });
-        let Some(flag) = flag else {
+        let Some(switch) = switch else {
             return;
         };
-        poll_fn(|_| {
-            if flag.load(Ordering::SeqCst) {
+        poll_fn(|cx| {
+            *switch.call.lock().unwrap() = Some(cx.waker().clone());
+            if switch.on.load(Ordering::SeqCst) {
                 panic!("boom inside driver poll");
             }
             Poll::<()>::Pending
@@ -415,7 +431,7 @@ fn connection_end_failed_tears_down_tree_and_keeps_summary() {
 #[test]
 fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let panic_flag = Arc::new(AtomicBool::new(false));
+    let panic_switch = Arc::new(tracker::PanicSwitch::default());
     let (peer_layer, layer) = memory_layers();
     let driver_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
         layer.clone(),
@@ -425,7 +441,7 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
             (),
             tracker::TrackLocal {
                 drop_count: drops.clone(),
-                panic_on_poll: Some(panic_flag.clone()),
+                panic_on_poll: Some(panic_switch.clone()),
                 panic_on_take_kept: None,
             }
         ],
@@ -439,7 +455,7 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
     );
     assert_eq!(drops.load(Ordering::SeqCst), 0);
 
-    panic_flag.store(true, Ordering::SeqCst);
+    panic_switch.turn_on();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = Pin::new(&mut *driver_shared.borrow_mut())
             .poll(&mut Context::from_waker(Waker::noop()));
