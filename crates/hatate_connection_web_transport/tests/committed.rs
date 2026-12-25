@@ -268,7 +268,7 @@ fn a_wake_during_poll_is_not_lost_and_an_old_waker_cannot_restore_a_finished_str
 }
 
 #[test]
-fn changing_the_driver_waker_registers_the_same_live_streams_again() {
+fn a_stream_waiting_for_its_fin_wakes_the_task_that_polls_the_driver_now() {
     let pair = EstablishedPair::new();
     let a = pair.client_session.share();
     let mut app = complete(&[&pair.client], a.open_unidirectional())
@@ -279,18 +279,16 @@ fn changing_the_driver_waker_registers_the_same_live_streams_again() {
     drop(app);
     let first = Waker::from(Arc::new(Notify::default()));
     drive(&pair.client, &first);
-    let stale = raw.commit_waker().unwrap();
     let second = Arc::new(Notify::default());
     let second_waker = Waker::from(second.clone());
     drive(&pair.client, &second_waker);
-    assert_eq!(raw.observations(), 2);
+    assert_eq!(raw.observations(), 1);
     let n = second.count();
-    stale.wake();
     assert!(raw.acknowledge_fin());
     assert!(second.count() > n);
     drive(&pair.client, &second_waker);
     assert_eq!(raw.sending_handles(), 0);
-    assert_eq!(raw.observations(), 3);
+    assert_eq!(raw.observations(), 2);
 }
 
 #[test]
