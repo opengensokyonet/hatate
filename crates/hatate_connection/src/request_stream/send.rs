@@ -318,7 +318,9 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         // what it has of it.
         let unwritten = !self.begun && self.step == Step::Ready;
         if R::ROLE == Role::Client && unwritten {
-            // The connection will not learn what the request is.
+            // The connection will not learn what the request is, and the
+            // response is not read as one to that head.
+            self.request.forget_request();
             if ConnectionDriver::<S::Composition>::TRACKS {
                 let id = self.id;
                 self.connection

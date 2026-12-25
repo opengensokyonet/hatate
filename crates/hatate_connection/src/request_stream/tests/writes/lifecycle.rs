@@ -412,6 +412,36 @@ fn the_client_tells_the_reader_of_the_response_the_method_of_its_request() {
     );
 }
 
+/// The peer may answer a request of which it has only a part, and stop it.
+#[test]
+fn the_reader_keeps_the_method_of_a_head_that_the_stream_failed_inside() {
+    let mut rig = Rig::new();
+    rig.own.limit_next_write(3);
+    let record = RequestRecord::new();
+    let mut open = rig.http_writer_sharing(Client, record.clone());
+    {
+        let mut write =
+            Box::pin(HeadersFrame(standard(Method::HEAD, &[])).encode_into(&mut open.writer));
+        assert!(rig.waits(&mut write));
+        assert_eq!(open.peer_receive.read_available().len(), 3);
+        open.peer_receive.stop_sending(ErrorCode::H3_NO_ERROR);
+        let written = rig.run(write);
+        assert!(
+            matches!(written, Err(WriteRequestStreamError::Stream { .. })),
+            "{written:?}"
+        );
+    }
+    assert!(open.writer.into_send_stream().is_some());
+    let answer = received::response("431", &[("content-length", "10")]);
+    let (mut reader, peer) = rig.http_reader_on_sharing(Client, &answer, &record);
+    peer.end();
+    assert!(matches!(
+        rig.run(read_frame(&mut reader)).unwrap(),
+        Seen::Headers(_)
+    ));
+    assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
+}
+
 /// A head of a request whose method is `method`.
 trait WithMethod {
     fn with_method(self, method: Method) -> Self;

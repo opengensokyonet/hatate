@@ -355,6 +355,15 @@ impl RequestRecord {
             });
     }
 
+    /// Forgets what the head of the request says: a client gave up a head of
+    /// which nothing was sent, and the connection does not learn what the
+    /// request is.
+    pub(crate) fn forget_request(&self) {
+        // The method first: who sees the method sees the marks of its head.
+        self.0.state.fetch_and(!METHOD, Ordering::AcqRel);
+        self.0.extended.store(0, Ordering::Release);
+    }
+
     /// The class of the method of the request, or `None` while the request
     /// head has not been seen.
     pub(crate) fn method(&self) -> Option<MethodClass> {
@@ -435,6 +444,22 @@ mod tests {
         record.note_request(&RequestFacts::Plain(MethodClass::Head));
         assert_eq!(record.method(), Some(MethodClass::Head));
         assert_eq!(record.extended_connect(), None);
+    }
+
+    #[test]
+    fn a_head_that_is_forgotten_leaves_the_rest_of_the_state() {
+        let record = RequestRecord::new();
+        let reason = RequestAbort::WtFlowControl;
+        record.abort_handle().abort(StreamSide::Receive, reason);
+        record.note_final_response();
+        for marks in every_marks() {
+            record.note_request(&extended(marks));
+            record.forget_request();
+            assert_eq!(record.method(), None);
+            assert_eq!(record.extended_connect(), None);
+        }
+        assert!(record.final_response_reached());
+        assert_eq!(record.0.take(StreamSide::Receive), Some(reason));
     }
 
     #[test]

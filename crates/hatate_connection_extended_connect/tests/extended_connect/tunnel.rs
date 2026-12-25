@@ -701,3 +701,50 @@ fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_au
         );
     }
 }
+
+#[test]
+fn a_response_is_not_read_as_a_tunnel_of_a_head_that_was_given_up() {
+    let (client, peer) = memory_layers();
+    let client_obs = client.clone();
+    let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let control = peer.open_unidirectional();
+    control.write(&[0x00, 0x04, 0x02, 0x08, 0x01]);
+    drive(
+        &mut [&mut driver],
+        poll_fn(|_| match handle.peer_settings_received() {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }),
+    );
+    client_obs.limit_next_write(0);
+    let BidirectionalStream {
+        receive: mut reader,
+        send: mut writer,
+    } = drive(&mut [&mut driver], handle.open_request()).unwrap();
+    let raw = peer.accept_bidirectional().unwrap();
+    {
+        let write = HeadersFrame(extended(b"example.com")).encode_into(&mut writer);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(core::pin::pin!(write).poll(&mut cx).is_pending());
+    }
+    assert!(!writer.http().request_is_extended_connect());
+    let _stream = writer.into_send_stream().expect("the raw stream");
+    assert_eq!(raw.receive.read_available(), []);
+
+    // The application writes another request to the raw stream, and gets a
+    // response with trailers.
+    raw.send.write(&wire_headers(&[(b":status", b"200")]));
+    raw.send.write(&wire_data(b"ab"));
+    raw.send.write(&wire_headers(&[(b"x-trailer", b"v")]));
+    raw.send.end();
+    drive(&mut [&mut driver], async {
+        let head = reader.next_frame::<Headers>().await.unwrap();
+        assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
+        let data = reader.next_frame::<Headers>().await.unwrap();
+        assert!(matches!(data, Some(RequestStreamFrame::Data(_))));
+        let trailers = reader.next_frame::<Headers>().await.unwrap();
+        assert!(matches!(trailers, Some(RequestStreamFrame::Headers(_))));
+        assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
+    });
+    assert_eq!(client_obs.closed(), None);
+}

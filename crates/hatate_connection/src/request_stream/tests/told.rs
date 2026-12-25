@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 
 use hatate_wire::error_code::ErrorCode;
-use iku_semantics::status::StatusCode;
+use iku_semantics::{method::Method, status::StatusCode};
 use nitori_codec::EncodeInto as _;
 
 use super::{
@@ -16,7 +16,7 @@ use crate::{
     protocol::StreamSide,
     quic::StopSending as _,
     request_stream::tests::received,
-    request_stream::tests::written::{connect, get, response},
+    request_stream::tests::written::{connect, get, response, standard},
 };
 
 fn answered(status: u16) -> Event {
@@ -128,4 +128,67 @@ fn a_head_of_which_nothing_was_written_is_given_up_with_the_stream() {
         };
         assert_eq!(events(), told, "room for {room}");
     }
+}
+
+/// The application writes another request to the raw stream then, and the
+/// response is that of a request the connection does not know.
+#[test]
+fn a_response_is_not_read_as_one_to_a_head_that_was_given_up() {
+    let bytes = [
+        received::response("200", &[]),
+        received::data_frame(b"ab"),
+        received::trailers(&[("x-t", "v")]),
+    ]
+    .concat();
+    // A response to HEAD has no content, and one to CONNECT no trailers.
+    for head in [|| standard(Method::HEAD, &[]), connect] {
+        let mut tracked = request(Client, &bytes, Some(0));
+        tracked.peer.send.end();
+        drop_a_write(&mut tracked, head());
+        assert!(tracked.record.method().is_some());
+        assert!(tracked.writer.into_send_stream().is_some());
+        assert_eq!(tracked.peer.receive.read_available(), []);
+        assert_eq!(tracked.record.method(), None);
+        let mut seen = Vec::new();
+        while seen.last() != Some(&Seen::End) {
+            seen.push(run(&mut tracked.driver, next(&mut tracked.reader)).unwrap());
+        }
+        assert_whole(&seen);
+
+        // Also where no part tracks requests.
+        let mut rig = Rig::new();
+        rig.own.limit_next_write(0);
+        let record = RequestRecord::new();
+        let (http, _written) = rig.http_send(Client, &record);
+        let mut writer = RequestStreamWriter::new(http);
+        {
+            let mut write = Box::pin(HeadersFrame(head()).encode_into(&mut writer));
+            assert!(rig.waits(&mut write));
+        }
+        assert!(record.method().is_some());
+        assert!(writer.into_send_stream().is_some());
+        let (http, peer) = rig.http_unread(Client, &bytes, &record);
+        peer.end();
+        let mut reader = RequestStreamReader::new(http);
+        let mut seen = Vec::new();
+        while seen.last() != Some(&Seen::End) {
+            seen.push(rig.run(next(&mut reader)).unwrap());
+        }
+        assert_whole(&seen);
+        rig.settle();
+        assert_eq!(rig.closed_with(), None);
+    }
+}
+
+fn assert_whole(seen: &[Seen]) {
+    let [
+        Seen::Headers(_),
+        Seen::Data(data),
+        Seen::Headers(_),
+        Seen::End,
+    ] = seen
+    else {
+        panic!("a head, DATA and trailers: {seen:?}");
+    };
+    assert_eq!(data, b"ab");
 }
