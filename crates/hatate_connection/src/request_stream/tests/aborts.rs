@@ -12,7 +12,7 @@ use iku_semantics::status::StatusCode;
 use nitori_call::ReceiverAccess;
 use nitori_codec::{EncodeInto as _, EncodeOn};
 use nitori_io::{
-    Combine, FlushHostExt as _, Write,
+    AtEndHostExt as _, Combine, FlushHostExt as _, ReadChunkHostExt as _, Write,
     adapters::UnitWriteBuffer,
     calls::{WriteAllError, WriteAllExt as _, WriteAllHostExt as _},
 };
@@ -26,7 +26,7 @@ use super::{
 use crate::{
     FinishRequestStreamError, ReadRequestStreamError, Server, WriteRequestStreamError,
     protocol::StreamSide,
-    request_stream::tests::received::{get, headers_frame},
+    request_stream::tests::received::{data_frame, get, headers_frame, trailers},
     request_stream::tests::written::{Told, data, response},
 };
 
@@ -452,4 +452,31 @@ fn an_end_tells_once_that_its_side_closed_and_is_released_when_it_is_dropped() {
     assert_eq!(events(), [Event::SideClosed(StreamSide::Receive)]);
     drop(end);
     assert_eq!(events(), [Event::Released(StreamSide::Receive)]);
+}
+
+#[test]
+fn an_abort_fails_a_read_of_the_content_before_and_after_it() {
+    let message = [get(), data_frame(b"abc"), trailers(&[("x-t", "v")])].concat();
+    for frames in [0, 3] {
+        let mut request = request(Server, &message, None);
+        for _ in 0..frames {
+            run(&mut request.driver, next(&mut request.reader)).unwrap();
+        }
+        request
+            .record
+            .abort_handle()
+            .abort(StreamSide::Receive, REASON);
+        let mut stream = pin!(DataStreamReader::new(request.reader));
+        let error = run(&mut request.driver, stream.as_mut().at_end()).unwrap_err();
+        assert_eq!(
+            error.error_code(),
+            Some(REASON.code()),
+            "{frames} {error:?}"
+        );
+        let error = run(&mut request.driver, stream.read_chunk(most())).unwrap_err();
+        assert!(
+            matches!(error, ReadRequestStreamError::Failed),
+            "{frames} {error:?}"
+        );
+    }
 }

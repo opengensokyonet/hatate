@@ -32,8 +32,9 @@ pin_project_lite::pin_project! {
     /// is dropped meanwhile loses nothing, and the next one goes on.
     ///
     /// Before the head of the message was read there are no bytes, and a read
-    /// of them is at the end at once. Once a read of that head was dropped
-    /// inside it, it fails with [`ReadRequestStreamError::Interrupted`].
+    /// of them is at the end at once, unless the request was aborted. Once a
+    /// read of that head was dropped inside it, it fails with
+    /// [`ReadRequestStreamError::Interrupted`].
     ///
     /// [`frames`](Self::frames) and [`next_frame`](Self::next_frame) first
     /// finish such a read. The frame it finds was not given yet, DATA

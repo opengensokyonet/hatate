@@ -124,20 +124,21 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     /// no content to read: before it, after it, and at a frame that no read
     /// gave. A DATA frame that no read gave is the next segment.
     ///
-    /// Fails where a read was dropped inside a frame head or a field section,
-    /// also in the head of the message, after which no content comes.
+    /// Fails once the request was aborted, unless the stream was read to its
+    /// end before, and where a read was dropped inside a frame head or a field
+    /// section, also in the head of the message, after which no content comes.
     fn content(&mut self) -> Result<Option<Current<'_, S>>, ReadErrorOf<S>> {
-        match (&self.input, self.stage) {
-            (Input::Aborted(_) | Input::Failed, _) => return Err(self.no_stream()),
-            (Input::Ended, _) | (_, Stage::Trailers) => return Ok(None),
-            (_, Stage::Head | Stage::Content(_)) => {}
-        }
-        let in_head = self.stage == Stage::Head;
-        if in_head && !self.is_cut() {
-            return Ok(None);
+        match self.input {
+            Input::Aborted(_) | Input::Failed => return Err(self.no_stream()),
+            Input::Ended => return Ok(None),
+            Input::Unread(_) | Input::Frames { .. } => {}
         }
         if let Some(reason) = self.aborted() {
             return Err(ReadRequestStreamError::aborted(reason));
+        }
+        let in_head = self.stage == Stage::Head;
+        if self.stage == Stage::Trailers || (in_head && !self.is_cut()) {
+            return Ok(None);
         }
         let in_section = matches!(
             self.input,
