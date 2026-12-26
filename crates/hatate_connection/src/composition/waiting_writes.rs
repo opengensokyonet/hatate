@@ -5,9 +5,10 @@
 //! polled it last only. So a write may be woken twice, by the layer and by the
 //! connection.
 //!
-//! The write that polled the stream last has the place there. Once it is over,
-//! those of other tasks on its stream are woken: the stream has nobody else to
-//! wake once there is room.
+//! Of the writes that polled the stream, the last to wait wakes the others
+//! once it is over. A write that waits inside a frame may have left no waker
+//! with the stream, so it must wake even its own task if another write of
+//! that task still waits for its first octet.
 //!
 //! A write takes its waker back as it completes or is dropped. One whose
 //! future is forgotten ([`mem::forget`](core::mem::forget)) does neither: its
@@ -45,21 +46,24 @@ impl WaitingWriteKey {
 pub(crate) enum WriteWaitsFor {
     /// The length of its payload. It has not polled the stream.
     Length,
-    /// The stream, or the payload of the frame that the stream is inside.
-    Stream,
+    /// The stream to take the first octet of the frame.
+    FirstOctet,
+    /// The stream or the application, once the frame has begun.
+    InFrame,
 }
 
 struct Waiting {
     waker: Waker,
-    /// When it polled the stream last, if it did: later is higher.
-    polled: Option<u64>,
+    what: WriteWaitsFor,
+    /// When it last waited. Only polls of the stream count for waking others.
+    polled: u64,
 }
 
 /// Those writes, with their wakers.
 #[derive(Default)]
 pub(super) struct WaitingWrites {
     waiting: BTreeMap<WaitingWriteKey, Waiting>,
-    /// The number of the next write, or of the next poll of a stream.
+    /// The number of the next write, or of the next wait.
     next: u64,
 }
 
@@ -77,25 +81,27 @@ impl WaitingWrites {
         number
     }
 
-    /// Whether none of those of `stream` polled it after `polled`, when another
-    /// write did.
-    fn polled_last(&self, stream: StreamId, polled: Option<u64>) -> bool {
-        polled.is_some()
+    /// Waiting for a length neither takes the place at the stream nor gives
+    /// it up for another write.
+    fn polled_last(&self, stream: StreamId, write: &Waiting) -> bool {
+        write.what != WriteWaitsFor::Length
             && self
                 .waiting
                 .range(WaitingWriteKey::all_of(stream))
-                .all(|(_, other)| other.polled < polled)
+                .all(|(_, other)| {
+                    other.what == WriteWaitsFor::Length || other.polled < write.polled
+                })
     }
 
     /// Takes those of `stream` that `takes` says.
     fn take_of(
         &mut self,
         stream: StreamId,
-        takes: impl Fn(&Waker) -> bool,
+        takes: impl Fn(&Waiting) -> bool,
     ) -> impl Iterator<Item = Waker> {
         self.waiting
             .extract_if(WaitingWriteKey::all_of(stream), move |_, write| {
-                takes(&write.waker)
+                takes(write)
             })
             .map(|(_, write)| write.waker)
     }
@@ -123,19 +129,18 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             stream,
             number: self.writes.number(),
         });
-        let polled = match what {
-            WriteWaitsFor::Length => None,
-            WriteWaitsFor::Stream => Some(self.writes.number()),
-        };
+        let polled = self.writes.number();
         match self.writes.waiting.entry(key) {
             Entry::Occupied(kept) => {
                 let kept = kept.into_mut();
                 self.released.wakes.replace(&mut kept.waker, waker);
+                kept.what = what;
                 kept.polled = polled;
             }
             Entry::Vacant(place) => {
                 place.insert(Waiting {
                     waker: waker.clone(),
+                    what,
                     polled,
                 });
             }
@@ -148,23 +153,24 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// Otherwise the write that has the place wakes them once it is over, or it is
     /// over and did so.
     ///
-    /// Those with the same waker are passed over: the stream has that waker, and a
-    /// task that tries a write each time it runs would run again at once. Two
-    /// tasks that both do so still wake each other, and one task with two wakers
-    /// counts as two.
+    /// A write that waits for its first octet left its waker with the stream.
+    /// Waking the same task here would let it keep running by trying a write
+    /// and dropping it each time. Inside a frame the write may instead have
+    /// waited only for its payload, with nobody to wake an earlier write.
     pub(crate) fn write_waits_no_more(&mut self, key: WaitingWriteKey) {
         // The one that has the place keeps its waker here: only its own end takes
         // those of the others, or an end that wakes them all.
-        let Some(Waiting { waker, polled }) = self.writes.waiting.remove(&key) else {
+        let Some(write) = self.writes.waiting.remove(&key) else {
             return;
         };
-        if self.writes.polled_last(key.stream, polled) {
-            let others = self
-                .writes
-                .take_of(key.stream, |other| !other.will_wake(&waker));
+        if self.writes.polled_last(key.stream, &write) {
+            let others = self.writes.take_of(key.stream, |other| {
+                (write.what == WriteWaitsFor::InFrame && other.what == WriteWaitsFor::FirstOctet)
+                    || !other.waker.will_wake(&write.waker)
+            });
             self.released.wakes.wake_all(others);
         }
-        self.released.wakes.discard(waker);
+        self.released.wakes.discard(write.waker);
     }
 
     /// The writes of `stream` that wait are woken, once nothing borrows the

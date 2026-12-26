@@ -64,12 +64,18 @@ pub(super) type FrameSink<S> = Noting<SendFamily<S>>;
 /// once more or drops it. One that waits for the length of its payload then still
 /// waits for that, and tells that it is interrupted if the length is valid.
 ///
-/// The stream may wake only the write that polled it last when it has room. Once
-/// that one is over, those of other tasks are woken, and wait in its place. If it
-/// completes, this is before its poll gives the component back: a waker that runs
-/// its task at once finds the component still lent. Tasks that each try and drop
-/// a write whenever they run while others wait keep each other running. So does
-/// one task that polls its writes with different wakers.
+/// When there is room, the stream may wake only the last write to wait on it.
+/// Of the writes that polled the stream, the last to wait wakes the others
+/// when it completes or is dropped. It skips those with the same waker, except
+/// that a write that waited inside a frame wakes every write still waiting for
+/// its first octet. It may have waited for the payload alone, leaving no waker
+/// with the stream.
+///
+/// A completing write wakes the others before it gives the component back.
+/// A waker that runs its task at once finds the component still lent. Tasks
+/// that each try and drop a write whenever they run while others wait keep
+/// each other running. So does one task that polls its writes with different
+/// wakers.
 pub struct HttpSend<S: SharedConnection, R: RequestStreamRole> {
     pub(super) connection: ConnectionHandle<S>,
     pub(super) id: StreamId,
@@ -292,7 +298,14 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         match self.poll_stream(cx, stage, taken, poll) {
             Some(Poll::Ready(written)) => Poll::Ready(Ok(written)),
             Some(Poll::Pending) => {
-                let waits = self.waits(WriteWaitsFor::Stream, waiting, cx);
+                // Once the frame has begun, the payload alone may have kept
+                // the poll pending, even if the stream took every octet offered.
+                let what = if *taken {
+                    WriteWaitsFor::InFrame
+                } else {
+                    WriteWaitsFor::FirstOctet
+                };
+                let waits = self.waits(what, waiting, cx);
                 if waits.is_ready() {
                     self.leave_frame();
                 }

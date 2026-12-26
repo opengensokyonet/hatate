@@ -32,7 +32,7 @@ type WriteError<L, E> = WriteRequestStreamError<MemoryWriteError, L, E>;
 
 /// What a payload waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum For {
+pub(super) enum For {
     /// Its length, before the frame begins.
     Length,
     /// Its octets, once the head of the frame is written.
@@ -45,7 +45,7 @@ const WAITS: [For; 2] = [For::Length, For::Octets];
 const LENGTH: usize = 5;
 
 /// Encodes `octets` once `come` is set, and wakes nothing then.
-struct Late {
+pub(super) struct Late {
     come: Rc<Cell<bool>>,
     octets: &'static [u8],
 }
@@ -74,7 +74,11 @@ where
 }
 
 /// A payload that waits for `waits` until `come` is set.
-fn late(waits: For, come: &Rc<Cell<bool>>, octets: &'static [u8]) -> Told<Late, usize, !> {
+pub(super) fn late(
+    waits: For,
+    come: &Rc<Cell<bool>>,
+    octets: &'static [u8],
+) -> Told<Late, usize, !> {
     let there = Rc::new(Cell::new(true));
     let (length, octets_come) = match waits {
         For::Length => (come.clone(), there),

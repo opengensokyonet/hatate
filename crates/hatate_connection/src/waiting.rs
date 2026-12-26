@@ -18,8 +18,9 @@ use crate::{
 /// write. So a write leaves its waker with the connection, whatever protocol
 /// parts that has. It holds one of these while it runs, and takes the waker
 /// back once it is over, completed or dropped, so that the connection does not
-/// keep the memory of a task that does not wait. If it polled the stream last,
-/// that wakes the writes of other tasks on the stream. The connection is
+/// keep the memory of a task that does not wait. The last write to wait after
+/// polling the stream wakes the other tasks, and if it waited inside a frame,
+/// even its own task when it still waits for a first octet. The connection is
 /// borrowed for this only when the write waits, and then once more when it is
 /// over.
 pub(crate) struct WaitingWrite<S: SharedConnection>(Option<(S, WaitingWriteKey)>);

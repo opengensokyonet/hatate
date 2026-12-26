@@ -20,6 +20,7 @@ use super::{
         Connection, Counter, REASON, Request, abort_end, abort_with_the_head, attempt, request,
         request_with, run,
     },
+    waiting_writes::{For, late},
     writes::{outstanding, with_table},
     *,
 };
@@ -386,6 +387,66 @@ fn a_write_that_a_later_one_took_the_place_of_is_woken_once_that_is_over() {
         let written = poll_write(waits.as_mut(), &mut first, http, &waker);
         assert!(matches!(written, Poll::Ready(Ok(()))), "{written:?}");
     }
+}
+
+/// Only the second task hears that there is room. The first task starts a
+/// frame whose payload waits without leaving a waker with the stream.
+fn assert_woken_after_payload(completes: bool) {
+    let mut request = responding();
+    request.peer.receive.read_available();
+    let [(a, first_waker), (b, other_waker)] = [counter(), counter()];
+    let http = request.writer.view().http;
+    let mut waits = pin!(CallSlot::new());
+    let mut first = Some(EncodeOperation::new(Data(data(b"first"))));
+    assert!(poll_write(waits.as_mut(), &mut first, http, &first_waker).is_pending());
+    let mut other = Box::pin(CallSlot::new());
+    let mut next = Some(EncodeOperation::new(Data(data(b"next"))));
+    assert!(poll_write(other.as_mut(), &mut next, http, &other_waker).is_pending());
+    assert_eq!((a.count(), b.count()), (0, 0));
+
+    request.peer.receive.grant_write(1000);
+    assert_eq!((a.count(), b.count()), (0, 1));
+    let come = Rc::default();
+    let mut begun = Box::pin(CallSlot::new());
+    let payload = late(For::Octets, &come, b"hello");
+    let mut frame = Some(EncodeOperation::new(Data(payload)));
+    assert!(poll_write(begun.as_mut(), &mut frame, http, &first_waker).is_pending());
+    assert_eq!(request.peer.receive.read_available(), b"\x00\x05");
+    drop(other);
+    assert_eq!(a.count(), 0, "the frame is still waiting for its payload");
+    if completes {
+        come.set(true);
+        let written = poll_write(begun.as_mut(), &mut frame, http, &other_waker);
+        assert!(matches!(written, Poll::Ready(Ok(()))), "{written:?}");
+        assert_eq!(request.peer.receive.read_available(), b"hello");
+    } else {
+        drop(begun);
+    }
+
+    assert_ne!(a.count(), 0, "the first write must be woken");
+    let written = poll_write(waits.as_mut(), &mut first, http, &first_waker);
+    if completes {
+        assert!(matches!(written, Poll::Ready(Ok(()))), "{written:?}");
+        assert_eq!(request.peer.receive.read_available(), b"\x00\x05first");
+    } else {
+        assert!(
+            matches!(
+                written,
+                Poll::Ready(Err(WriteRequestStreamError::Interrupted))
+            ),
+            "{written:?}"
+        );
+    }
+}
+
+#[test]
+fn dropping_a_frame_waiting_for_its_payload_wakes_the_first_write() {
+    assert_woken_after_payload(false);
+}
+
+#[test]
+fn completing_a_frame_waiting_for_its_payload_on_another_task_wakes_the_first_write() {
+    assert_woken_after_payload(true);
 }
 
 /// A task may begin its next write before it drops the one that waits. The next
