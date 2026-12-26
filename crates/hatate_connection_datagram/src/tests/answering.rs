@@ -349,3 +349,45 @@ fn a_head_of_which_nothing_was_written_does_not_count_once_the_stream_is_taken()
     assert!(client.writer.into_send_stream().is_some());
     assert_eq!(answers(&client.receive), Answers::Application);
 }
+#[test]
+fn a_head_of_which_nothing_was_written_does_not_count_after_a_reset() {
+    for ended in [false, true] {
+        let pair = Pair::new();
+        pair.client.layer.limit_next_write(0);
+        let mut client = pair.open();
+        {
+            let mut write = pin!(HeadersFrame(get()).encode_into(&mut client.writer));
+            assert!(poll(write.as_mut()).is_pending());
+        }
+        if ended {
+            pair.client.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
+            pair.settle();
+            assert!(pair.client.driver.borrow().is_none());
+        }
+        RequestStreamWriter::new(client.writer.get_mut()).reset(ErrorCode::H3_REQUEST_CANCELLED);
+        assert_eq!(
+            client.receive.move_to_stream_queue(),
+            Err(NoDatagramSemanticsError.into())
+        );
+        assert!(client.writer.into_send_stream().is_some());
+        client.receive.move_to_stream_queue().unwrap();
+        if !ended {
+            assert_eq!(answers(&client.receive), Answers::Application);
+        }
+    }
+}
+
+#[test]
+fn a_head_of_which_nothing_was_written_does_not_count_after_the_connection_ended() {
+    let pair = Pair::new();
+    pair.client.layer.limit_next_write(0);
+    let mut client = pair.open();
+    {
+        let mut write = pin!(HeadersFrame(get()).encode_into(&mut client.writer));
+        assert!(poll(write.as_mut()).is_pending());
+    }
+    pair.client.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
+    pair.settle();
+    assert!(client.writer.into_send_stream().is_some());
+    client.receive.move_to_stream_queue().unwrap();
+}

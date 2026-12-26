@@ -195,10 +195,6 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         self.store.head_settled(stream, head, &mut self.effects);
     }
 
-    pub(crate) fn request_head_given_up(&mut self, stream: StreamId) {
-        self.store.head_given_up(stream);
-    }
-
     pub(crate) fn side_closed(&mut self, stream: StreamId, side: StreamSide) {
         self.store.side_closed(stream, side, &mut self.effects);
     }

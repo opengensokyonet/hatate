@@ -203,10 +203,11 @@ impl<E: HttpSendEnd> RequestStreamWriter<E> {
     /// [`FinishRequestStreamError`]: the message is not complete, which is
     /// the case for a client that wrote no request head and a server that
     /// wrote no final response ([RFC 9114 §4.1]), the stream cannot be
-    /// written, or an earlier write was dropped inside a frame. The end is
-    /// dropped with the writer, which then resets the stream with
-    /// H3_REQUEST_CANCELLED. Or a protocol part aborted the stream, which is
-    /// reset with the code of the abort.
+    /// written, or an earlier write was dropped inside a frame. A message that
+    /// is not complete, or that a write was dropped inside a frame of, is
+    /// abandoned: the stream is reset with H3_REQUEST_CANCELLED, also when this
+    /// is the writer of a borrowed end. Or a protocol part aborted the stream,
+    /// which is reset with the code of the abort.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     pub fn finish(

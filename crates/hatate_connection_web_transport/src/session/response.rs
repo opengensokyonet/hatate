@@ -197,35 +197,21 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
 /// then.
 struct Handshake<'s, S: WebTransportConnection, R: RequestStreamRole> {
     session: &'s mut Session<S, R>,
-    /// The stream failed under a write. The writer does not keep that.
-    failed: bool,
 }
 
 impl<'s, S: WebTransportConnection, R: RequestStreamRole> Handshake<'s, S, R> {
     const fn new(session: &'s mut Session<S, R>) -> Self {
-        Self {
-            session,
-            failed: false,
-        }
+        Self { session }
     }
 }
 
 impl<S: WebTransportConnection, R: RequestStreamRole> Drop for Handshake<'_, S, R> {
     fn drop(&mut self) {
-        let Self { session, failed } = self;
-        if session.check_handshake().is_ok() && (*failed || session.head_is_abandoned()) {
+        let Self { session } = self;
+        if session.check_handshake().is_ok() && session.head_is_abandoned() {
             super::unanswered(&session.datagram_receiver, session.id);
         }
     }
-}
-
-/// Notes in `failed` whether `error` says that the stream takes no more.
-fn head_unwritten<W>(
-    failed: &mut bool,
-    error: WriteRequestStreamError<W>,
-) -> WriteResponseError<W> {
-    *failed |= matches!(error, WriteRequestStreamError::Stream { .. });
-    error.into()
 }
 
 /// Runs `poll`, a poll of the last write of an accepting response with
@@ -365,7 +351,7 @@ impl<S: WebTransportConnection> Session<S, Server> {
         use write_response_error::ForbiddenFieldSnafu;
         self.check_handshake()?;
         let mut handshake = Handshake::new(self);
-        let Handshake { session, failed } = &mut handshake;
+        let Handshake { session } = &mut handshake;
         let ConnectWriter::Open(writer) = &mut session.writer else {
             unreachable!("a declared session holds the writer")
         };
@@ -395,9 +381,7 @@ impl<S: WebTransportConnection> Session<S, Server> {
             Some(status) if taken == Some(SessionState::Established) => status,
             _ => {
                 let sent = checked.encode()?.await;
-                return sent
-                    .into_result()
-                    .map_err(|error| head_unwritten(failed, error));
+                return sent.into_result().map_err(WriteResponseError::from);
             }
         };
         let write = checked.encode()?;
@@ -417,7 +401,6 @@ impl<S: WebTransportConnection> Session<S, Server> {
             })
         })
         .await;
-        sent.into_result()
-            .map_err(|error| head_unwritten(failed, error))
+        sent.into_result().map_err(WriteResponseError::from)
     }
 }

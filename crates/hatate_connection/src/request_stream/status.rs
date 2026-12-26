@@ -149,12 +149,12 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     }
 
     /// Whether no later write writes a frame: one was dropped or failed inside
-    /// a frame, or the stream was finished, reset or handed out. A write that
-    /// was dropped before the stream took an octet, or that the stream failed,
-    /// does not count. For a protocol part that waits for the head. Not stable.
+    /// a frame, or the stream failed or was finished, reset or handed out. A
+    /// write that was dropped before the stream took an octet does not count.
+    /// For a protocol part that waits for the head. Not stable.
     #[doc(hidden)]
     pub fn is_abandoned(&self) -> bool {
-        self.step != Step::Ready
+        self.stream_failed || self.step != Step::Ready
     }
 
     /// Whether the head of the request is known for good: a server read it, or

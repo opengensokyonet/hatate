@@ -111,6 +111,65 @@ fn a_message_that_is_not_complete_is_not_finished() {
 }
 
 #[test]
+fn a_finish_that_fails_resets_the_stream_of_an_end_that_stays() {
+    // A client that wrote nothing, a server that wrote an informational
+    // response only, and a write that was dropped inside its frame.
+    let mut rig = Rig::new();
+    let (mut http, peer) = rig.http_send(Client, &RequestRecord::new());
+    let error = RequestStreamWriter::new(&mut http).finish().unwrap_err();
+    assert!(
+        matches!(error, FinishRequestStreamError::Incomplete),
+        "{error:?}"
+    );
+    assert_eq!(
+        peer.peer.reset_code(),
+        Some(ErrorCode::H3_REQUEST_CANCELLED)
+    );
+
+    let (mut http, peer) = rig.http_send(Server, &RequestRecord::new());
+    let mut writer = RequestStreamWriter::new(&mut http);
+    rig.run(HeadersFrame(&response(103, &[])).encode_into(&mut writer))
+        .unwrap();
+    let error = writer.finish().unwrap_err();
+    assert!(
+        matches!(error, FinishRequestStreamError::Incomplete),
+        "{error:?}"
+    );
+    assert_eq!(
+        peer.peer.reset_code(),
+        Some(ErrorCode::H3_REQUEST_CANCELLED)
+    );
+    let error = rig
+        .run(
+            HeadersFrame(&response(200, &[])).encode_into(&mut RequestStreamWriter::new(&mut http)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, WriteRequestStreamError::Interrupted),
+        "{error:?}"
+    );
+
+    let (mut http, peer) = rig.http_send(Client, &RequestRecord::new());
+    let mut writer = RequestStreamWriter::new(&mut http);
+    rig.run(HeadersFrame(&get(&[])).encode_into(&mut writer))
+        .unwrap();
+    {
+        let mut write =
+            Box::pin(Data(Told::new(Stalls, Ok::<_, !>(10_usize))).encode_into(&mut writer));
+        assert!(rig.waits(&mut write), "the payload waits for ever");
+    }
+    let error = writer.finish().unwrap_err();
+    assert!(
+        matches!(error, FinishRequestStreamError::Interrupted),
+        "{error:?}"
+    );
+    assert_eq!(
+        peer.peer.reset_code(),
+        Some(ErrorCode::H3_REQUEST_CANCELLED)
+    );
+}
+
+#[test]
 fn a_writer_dropped_before_it_finished_resets_the_stream() {
     let mut rig = Rig::new();
     let mut open = rig.http_writer(Client);

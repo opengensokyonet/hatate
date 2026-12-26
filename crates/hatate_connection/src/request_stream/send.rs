@@ -66,6 +66,8 @@ pub struct HttpSend<S: SharedConnection, R: RequestStreamRole> {
     pub(super) stage: Stage,
     /// Whether the stream took an octet of the message.
     begun: bool,
+    /// Whether the stream failed: it takes nothing more.
+    pub(super) stream_failed: bool,
     pub(super) last_section: LastSection,
     _role: PhantomData<R>,
     /// Tells the connection that this side closed when the stream is finished
@@ -117,6 +119,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
             step: Step::Ready,
             stage: Stage::Head,
             begun: false,
+            stream_failed: false,
             last_section: LastSection::default(),
             _role: PhantomData,
         }
@@ -170,7 +173,10 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         E: From<ConnectionEndedError> + From<StreamWriteError<SendErrorOf<S>>> + Interrupted,
     {
         match failure {
-            SendFailure::Stream(source) => self.write_failed(StreamWriteError { source }.into()),
+            SendFailure::Stream(source) => {
+                self.stream_failed = true;
+                self.write_failed(StreamWriteError { source }.into())
+            }
             SendFailure::Abandoned => self.aborted().map_or_else(E::interrupted, E::aborted),
         }
     }
@@ -278,8 +284,19 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         Some(polled)
     }
 
-    /// Ends the message: the peer reads the end of the stream after it.
+    /// Ends the message: the peer reads the end of the stream after it. A
+    /// message that cannot be completed is abandoned.
     pub(super) fn finish(&mut self) -> Result<(), FinishRequestStreamError<SendErrorOf<S>>> {
+        let finished = self.finish_stream();
+        if let Err(FinishRequestStreamError::Incomplete | FinishRequestStreamError::Interrupted) =
+            finished
+        {
+            self.reset(ErrorCode::H3_REQUEST_CANCELLED);
+        }
+        finished
+    }
+
+    fn finish_stream(&mut self) -> Result<(), FinishRequestStreamError<SendErrorOf<S>>> {
         self.ready::<FinishRequestStreamError<_>>()?;
         if self.stage == Stage::Head {
             return Err(FinishRequestStreamError::Incomplete);
@@ -314,9 +331,9 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         let stream = self.stream.take()?;
         let open = !matches!(self.step, Step::Aborted(_) | Step::Ended);
         // A head of which nothing was written may have settled, and does not
-        // count. One that the stream failed inside does: the peer may answer
-        // what it has of it.
-        let unwritten = !self.begun && self.step == Step::Ready;
+        // count, also after a reset. One that the stream failed inside does:
+        // the peer may answer what it has of it.
+        let unwritten = !self.begun && matches!(self.step, Step::Ready | Step::Ended);
         if R::ROLE == Role::Client && unwritten {
             // The connection will not learn what the request is, and the
             // response is not read as one to that head.

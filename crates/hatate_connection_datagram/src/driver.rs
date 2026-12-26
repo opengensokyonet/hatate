@@ -228,7 +228,8 @@ where
     }
 
     fn request_head_given_up(driver: &mut ConnectionDriver<T>, stream: StreamId) {
-        with_datagrams(driver, |datagrams| datagrams.request_head_given_up(stream));
+        // The application may take the stream out after the connection ended.
+        with_store_in::<T>(driver, |store, _| store.head_given_up(stream));
     }
 
     fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
@@ -321,6 +322,20 @@ pub(crate) fn with_store_of<S: DatagramConnection>(
     driver: &mut ConnectionDriver<S::Composition>,
     op: impl FnOnce(&mut DatagramStore<MetadataOf<S>>, &mut Effects),
 ) {
+    with_store_in(driver, op);
+}
+
+/// Runs `op` on the store of `driver`, or on what the connection left of it
+/// once it ended.
+fn with_store_in<T: LendsStreamDatagrams>(
+    driver: &mut ConnectionDriver<T>,
+    op: impl FnOnce(
+        &mut DatagramStore<<LayerOf<T::Choices> as DatagramLayer>::DatagramMetadata>,
+        &mut Effects,
+    ),
+) where
+    T::Protocol: FindPartKept<T, crate::Part>,
+{
     let mut op = Some(op);
     let live = with_datagrams(driver, |datagrams| {
         if let Some(op) = op.take() {
