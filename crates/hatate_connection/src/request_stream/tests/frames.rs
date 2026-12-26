@@ -1,11 +1,12 @@
 //! Decoding the frames of a stream.
 use alloc::{boxed::Box, vec};
+use core::pin::pin;
 
 use hatate_wire::error_code::ErrorCode;
 use iku_semantics::field::{FieldLine, WithIndexing};
 use iku_uri::Authority;
 use nitori_codec::DecodeFrom as _;
-use nitori_io::SkipExt as _;
+use nitori_io::{ReadChunkHostExt as _, SkipExt as _};
 
 use super::*;
 use crate::{
@@ -122,6 +123,30 @@ fn another_reader_of_the_end_goes_on_inside_a_frame() {
         rig.run(next(&mut reader)).unwrap(),
         Seen::Data(b"f".to_vec())
     );
+}
+
+#[test]
+fn another_reader_of_the_end_reads_the_rest_of_a_frame() {
+    let mut rig = Rig::new();
+    let bytes = [get(), data_frame(b"abc"), data_frame(b"de")].concat();
+    let (mut http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
+    peer.end();
+    let mut reader = RequestStreamReader::new(&mut http);
+    rig.run(next(&mut reader)).unwrap();
+    let Some(RequestStreamFrame::Data(mut payload)) =
+        rig.run(reader.next_frame::<Headers>()).unwrap()
+    else {
+        panic!("the content");
+    };
+    assert_eq!(rig.run(payload.skip(1_u64)).unwrap(), Some(1));
+
+    let mut stream = pin!(DataStreamReader::new(RequestStreamReader::new(&mut http)));
+    let mut rest = Vec::new();
+    while let Some(segment) = rig.run(stream.as_mut().read_chunk(most())).unwrap() {
+        let mut chunk = segment.chunk;
+        rest.extend(chunk.copy_to_bytes(chunk.remaining()));
+    }
+    assert_eq!(rest, b"bcde");
 }
 
 #[test]

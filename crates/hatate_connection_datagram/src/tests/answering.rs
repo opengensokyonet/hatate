@@ -1,9 +1,6 @@
 //! Who answers for a request without datagram semantics: the connection, until
 //! the application or a protocol does.
-use sakuya_var_int::VarInt;
-
 use super::*;
-use crate::connection::with_store;
 
 /// What the application did before the head was settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,8 +134,8 @@ fn no_response_decides_about_an_extended_connect() {
 
             // The response is written and read, though datagrams came.
             pair.write(&mut server, response(status)).unwrap();
-            pair.read_head(&mut client);
             let case = (before, status);
+            assert_eq!(pair.read_head(&mut client), Some(status), "{case:?}");
             for (receive, expected) in [
                 (&mut server.receive, item(b"for the server")),
                 (&mut client.receive, item(b"for the client")),
@@ -157,7 +154,7 @@ fn after_a_refusal_the_application_can_still_say_that_a_request_has_no_semantics
         let (mut client, mut server) = pair.request(extended());
         pair.read_head(&mut server);
         pair.write(&mut server, response(status)).unwrap();
-        pair.read_head(&mut client);
+        assert_eq!(pair.read_head(&mut client), Some(status));
         // This also says that it has none.
         assert_eq!(answers(&client.receive), Answers::Connection, "{status}");
         assert_eq!(answers(&server.receive), Answers::Connection, "{status}");
@@ -183,7 +180,7 @@ fn a_response_to_an_unknown_protocol_is_written_only_if_no_datagram_came() {
     pair.read_head(&mut server);
     server.send.forbid_datagrams().unwrap();
     pair.write(&mut server, response(501)).unwrap();
-    pair.read_head(&mut client);
+    assert_eq!(pair.read_head(&mut client), Some(501));
     // The receiving side is still open.
     aborts(&pair, &mut client, &mut server);
 }
@@ -198,18 +195,12 @@ fn the_datagrams_of_a_refused_request_go_with_its_receiving_component() {
         pair.datagram_to_server(0, b"early");
         pair.write(&mut server, response(403)).unwrap();
         pair.datagram_to_server(0, b"late");
-        let waiting = || {
-            with_store(&pair.server.handle, |store, _| {
-                let queued = store.queued(StreamId::new(VarInt::from_u32(0)));
-                queued.unwrap().0 + store.unclaimed().0.len()
-            })
-        };
-        assert_eq!(waiting(), 2, "{before:?}");
+        assert_eq!(pair.waiting_at_server(), 2, "{before:?}");
         drop(server.receive);
-        assert_eq!(waiting(), 0, "{before:?}");
+        assert_eq!(pair.waiting_at_server(), 0, "{before:?}");
         // The next one is not kept either.
         pair.datagram_to_server(0, b"later");
-        assert_eq!(waiting(), 0, "{before:?}");
+        assert_eq!(pair.waiting_at_server(), 0, "{before:?}");
     }
 }
 
@@ -217,20 +208,34 @@ fn the_datagrams_of_a_refused_request_go_with_its_receiving_component() {
 fn a_response_before_the_head_is_read_leaves_the_decision_to_the_head() {
     for before in BEFORE {
         for status in [200, 403] {
-            for (head, expected) in [
-                (extended(), Answers::Connection),
-                (get(), Answers::Forbidden),
-            ] {
+            let case = (before, status);
+            let answered = |head| {
                 let pair = Pair::new();
-                let (_client, mut server) = pair.request(head);
+                let (client, mut server) = pair.request(head);
                 before.apply(&server.receive);
                 pair.datagram_to_server(0, b"early");
                 // It is written, though a datagram came.
                 pair.write(&mut server, response(status)).unwrap();
+                assert_eq!(pair.waiting_at_server(), 1, "{case:?}");
                 pair.read_head(&mut server);
-                let case = (before, status);
-                assert_eq!(answers(&server.receive), expected, "{case:?}");
-            }
+                (pair, client, server)
+            };
+
+            let (pair, mut client, mut server) = answered(extended());
+            assert_eq!(pair.waiting_at_server(), 1, "{case:?}");
+            assert_eq!(
+                payload(receive_once!(server.receive)),
+                item(b"early"),
+                "{case:?}"
+            );
+            // The stream goes on.
+            server.writer.finish().unwrap();
+            assert_eq!(pair.read_head(&mut client), Some(status), "{case:?}");
+            let end = pair.complete(client.reader.next_frame::<Headers>());
+            assert!(matches!(end, Ok(None)), "{case:?}");
+
+            let (pair, mut client, mut server) = answered(get());
+            aborted(&pair, &mut client, &mut server);
         }
     }
 }
@@ -349,6 +354,7 @@ fn a_head_of_which_nothing_was_written_does_not_count_once_the_stream_is_taken()
     assert!(client.writer.into_send_stream().is_some());
     assert_eq!(answers(&client.receive), Answers::Application);
 }
+
 #[test]
 fn a_head_of_which_nothing_was_written_does_not_count_after_a_reset() {
     for ended in [false, true] {

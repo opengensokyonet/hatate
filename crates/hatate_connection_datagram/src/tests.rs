@@ -39,6 +39,7 @@ use nitori_driver::nitori_hetero::{
     sum::Sum2,
 };
 use nitori_io::{Value, prelude::*};
+use sakuya_var_int::VarInt;
 
 use crate::{
     Config, DatagramControlError, DatagramReceive, DatagramReceiveTag, DatagramReceiver,
@@ -254,10 +255,25 @@ impl Pair {
         }
     }
 
-    /// Reads a frame, which is HEADERS.
-    fn read_head<R: RequestStreamRole>(&self, ends: &mut Ends<R>) {
+    /// Reads a frame, which is HEADERS. Gives the status, if it is a response.
+    fn read_head<R: RequestStreamRole>(&self, ends: &mut Ends<R>) -> Option<u16> {
         let frame = self.complete(ends.reader.next_frame::<Headers>()).unwrap();
-        assert!(matches!(frame, Some(RequestStreamFrame::Headers(_))));
+        let Some(RequestStreamFrame::Headers(head)) = frame else {
+            panic!("a head comes");
+        };
+        let Ok(head) = head.headers;
+        match head.pseudo {
+            PseudoHeaders::Response(status) => Some(status.value.get()),
+            _ => None,
+        }
+    }
+
+    /// How many datagrams of the first request wait at the server.
+    fn waiting_at_server(&self) -> usize {
+        crate::connection::with_store(&self.server.handle, |store, _| {
+            let queued = store.queued(StreamId::new(VarInt::from_u32(0)));
+            queued.unwrap().0 + store.unclaimed().0.len()
+        })
     }
 
     /// The peer of the server sends `payload` for the stream with the Quarter
