@@ -126,8 +126,11 @@ struct PollingFrame<'a, S: SharedConnection, R: RequestStreamRole> {
 
 impl<S: SharedConnection, R: RequestStreamRole> Drop for PollingFrame<'_, S, R> {
     fn drop(&mut self) {
-        self.waiting
-            .unwound(self.http.connection.shared(), self.http.id);
+        self.waiting.unwound(
+            self.http.connection.shared(),
+            self.http.id,
+            &self.http.request,
+        );
     }
 }
 
@@ -265,6 +268,11 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         }
     }
 
+    /// The request that every view lent to this write must belong to.
+    pub(super) fn waiting(&self) -> WaitingWrite<S> {
+        WaitingWrite::new(self.id, &self.request)
+    }
+
     /// A write waits for `what`: its task is woken as [`WaitingWrite::on`] says.
     /// Ready with the error of the write if the request was aborted or the
     /// connection ended before.
@@ -277,7 +285,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     where
         E: From<ConnectionEndedError> + Interrupted,
     {
-        let ended = waiting.on(self.connection.shared(), self.id, what, cx);
+        let ended = waiting.on(self.connection.shared(), what, cx);
         if let Some(reason) = self.aborted() {
             return Poll::Ready(Err(E::aborted(reason)));
         }
@@ -587,13 +595,16 @@ where
     poll_fn(|cx| io.poll_access(cx, |access, cx| body(access.into_pin().get_mut().http, cx))).await
 }
 
-/// Polls `body` on the component of the stream `id`, which each view of `io`
-/// lends. One that lends the component of another stream interrupts it, and
-/// leaves that component as it is.
+/// Each view must lend the request on which the write began. Another
+/// request interrupts the write and is left as it is.
 pub(super) async fn poll_stream<A, S, R, T, E>(
     io: &mut A,
-    id: StreamId,
-    mut body: impl FnMut(&mut HttpSend<S, R>, &mut Context<'_>) -> Poll<Result<T, E>>,
+    waiting: &mut WaitingWrite<S>,
+    mut body: impl FnMut(
+        &mut HttpSend<S, R>,
+        &mut WaitingWrite<S>,
+        &mut Context<'_>,
+    ) -> Poll<Result<T, E>>,
 ) -> Result<T, E>
 where
     S: SharedConnection,
@@ -602,8 +613,8 @@ where
     E: Interrupted,
 {
     poll_http(io, |http, cx| {
-        if http.id == id {
-            body(http, cx)
+        if waiting.is_for(http.id, &http.request) {
+            body(http, waiting, cx)
         } else {
             Poll::Ready(Err(E::interrupted()))
         }

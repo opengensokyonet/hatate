@@ -28,7 +28,7 @@ use crate::{
     qpack_table::{self, SectionToken},
     quic::StreamId,
     shared::Operate as _,
-    waiting::WaitingWrite,
+    unwinding::Steps,
 };
 
 /// A HEADERS frame with the head or the trailers `H`, encoded into a
@@ -66,8 +66,14 @@ pub(super) struct Section<S: SharedConnection> {
 impl<S: SharedConnection> Drop for Section<S> {
     fn drop(&mut self) {
         if let (Some(token), false) = (self.token, self.taken) {
-            self.shared
-                .operate(|driver| driver.rollback_headers(self.id, token));
+            // Returning the write registration may have poisoned the host's
+            // lock. A failed rollback must not replace that panic either.
+            let mut steps = Steps::new();
+            steps.run(|| {
+                self.shared
+                    .operate(|driver| driver.rollback_headers(self.id, token));
+            });
+            steps.finish();
         }
     }
 }
@@ -139,21 +145,22 @@ where
         async move {
             // Dropped last: the other writes are woken once the section is
             // given up.
-            let mut waiting = WaitingWrite::new();
+            let (mut waiting, prepared) = with_http(io, |http| {
+                let checked = http.check(self.0)?;
+                http.accept(&checked)?;
+                http.encode(checked)
+                    .map(|prepared| (http.waiting(), prepared))
+            })
+            .await?;
             let Prepared {
                 frame,
                 mut section,
                 stage,
                 next,
-            } = with_http(io, |http| {
-                let checked = http.check(self.0)?;
-                http.accept(&checked)?;
-                http.encode(checked)
-            })
-            .await?;
+            } = prepared;
             let mut operation = Some(EncodeOperation::new(frame));
             let mut call = pin!(CallSlot::<FrameSink<S>, _>::new());
-            poll_stream(io, section.id, |http, cx| {
+            poll_stream(io, &mut waiting, |http, waiting, cx| {
                 if http.last_section.number != section.number {
                     return Poll::Ready(Err(http.failed(SendFailure::Abandoned)));
                 }
@@ -167,7 +174,7 @@ where
                     return Poll::Ready(Err(http.refused(refused)));
                 }
                 let taken = &mut section.taken;
-                http.poll_frame::<_, WriteErrorOf<S>>(cx, stage, taken, &mut waiting, |view, cx| {
+                http.poll_frame::<_, WriteErrorOf<S>>(cx, stage, taken, waiting, |view, cx| {
                     call.as_mut().poll_with(view, cx, |_| operation.take())
                 })
                 .map(|written| {

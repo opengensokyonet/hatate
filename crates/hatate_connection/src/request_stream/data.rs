@@ -40,7 +40,6 @@ use crate::{
     RequestStreamRole, SharedConnection, WriteRequestStreamError,
     composition::WriteWaitsFor,
     message::{Interrupted as _, SendFailure, SendFamily, connection_ended},
-    quic::StreamId,
     request_record::RequestRecord,
     waiting::WaitingWrite,
 };
@@ -95,16 +94,15 @@ impl<'s, F: Write<(), Report: Combine>> Start<'s, ReceiverSlot<'s, F>> for Write
 }
 
 /// Where a frame begins.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Begun {
-    pub(super) stream: StreamId,
+pub(super) struct Begun<S: SharedConnection> {
+    pub(super) waiting: WaitingWrite<S>,
     /// The stage of the message.
     pub(super) stage: Stage,
 }
 
 impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     /// Whether a DATA frame may begin, and where it does.
-    pub(super) fn begin_data<L, E>(&mut self) -> Result<Begun, WriteErrorOf<S, L, E>> {
+    pub(super) fn begin_data<L, E>(&mut self) -> Result<Begun<S>, WriteErrorOf<S, L, E>> {
         self.ready::<WriteErrorOf<S, L, E>>()?;
         if let Some(ended) = connection_ended(self.connection.shared()) {
             return Err(ended.into());
@@ -112,7 +110,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         // The request may have been aborted since the first look.
         checks::data(self.stage).map_err(|failure| self.refused(failure))?;
         Ok(Begun {
-            stream: self.id,
+            waiting: self.waiting(),
             stage: self.stage,
         })
     }
@@ -121,7 +119,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     pub(super) fn begin_data_of(
         &mut self,
         length: u64,
-    ) -> Result<(Begun, VarInt), WriteErrorOf<S>> {
+    ) -> Result<(Begun<S>, VarInt), WriteErrorOf<S>> {
         let begun = self.begin_data()?;
         let length = VarInt::new(length)
             .map_err(|_| self.refused(WriteRequestStreamError::PayloadTooLong { length }))?;
@@ -156,20 +154,15 @@ where
 
     fn encode_on(self, io: &'x mut A) -> Self::EncodingOn {
         async move {
-            let (Begun { stream, stage }, length) =
+            let (Begun { mut waiting, stage }, length) =
                 with_http(io, |http| http.begin_data_of(self.len)).await?;
             let mut operation = Some(WriteHead(length));
             let mut call = pin!(CallSlot::<FrameSink<S>, WriteHead>::new());
             let mut taken = false;
-            let mut waiting = WaitingWrite::new();
-            let request = poll_stream(io, stream, |http, cx| {
-                http.poll_frame::<_, WriteErrorOf<S>>(
-                    cx,
-                    stage,
-                    &mut taken,
-                    &mut waiting,
-                    |view, cx| call.as_mut().poll_with(view, cx, |_| operation.take()),
-                )
+            let request = poll_stream(io, &mut waiting, |http, waiting, cx| {
+                http.poll_frame::<_, WriteErrorOf<S>>(cx, stage, &mut taken, waiting, |view, cx| {
+                    call.as_mut().poll_with(view, cx, |_| operation.take())
+                })
                 .map(|written| {
                     // invariant: the first poll starts the operation.
                     written?
@@ -410,15 +403,14 @@ where
             // The payload may do something as it becomes an access, which comes
             // before the checks.
             let payload = self.0.into_receiver_access();
-            let Begun { stream, stage } = with_http(io, |http| http.begin_data()).await?;
-            let mut waiting = WaitingWrite::new();
+            let Begun { mut waiting, stage } = with_http(io, |http| http.begin_data()).await?;
             let told = {
                 let mut frame = pin!(Frame::new_async(Http3FrameType::Data, payload));
                 poll_fn(|cx| match frame.as_mut().poll(cx) {
                     Poll::Ready(frame) => Poll::Ready(Ok(frame)),
                     Poll::Pending => io.poll_access(cx, |access, cx| {
                         let http = &mut *access.into_pin().get_mut().http;
-                        if http.id != stream {
+                        if !waiting.is_for(http.id, &http.request) {
                             return Poll::Ready(Err(WriteRequestStreamError::Interrupted));
                         }
                         http.waits(WriteWaitsFor::Length, &mut waiting, cx)
@@ -441,7 +433,7 @@ where
                 // An abort or the end of the connection may be why.
                 Err(failure) => {
                     let mut failure = Some(failure);
-                    return poll_stream(io, stream, |http, _| {
+                    return poll_stream(io, &mut waiting, |http, _, _| {
                         // invariant: the poll that takes it is ready.
                         let failure = failure.take().expect("the failure is told once");
                         Poll::Ready(Err(http.refused(failure)))
@@ -452,12 +444,12 @@ where
             let mut operation = Some(EncodeOperation::new(frame));
             let mut call = pin!(CallSlot::<FrameSink<S>, _>::new());
             let mut taken = false;
-            poll_stream(io, stream, |http, cx| {
+            poll_stream(io, &mut waiting, |http, waiting, cx| {
                 let written = ready!(http.poll_frame::<_, Self::Error>(
                     cx,
                     stage,
                     &mut taken,
-                    &mut waiting,
+                    waiting,
                     |view, cx| call.as_mut().poll_with(view, cx, |_| operation.take()),
                 ))?;
                 // invariant: the first poll starts the operation.

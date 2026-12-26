@@ -6,7 +6,9 @@ use crate::{
     composition::{WaitingWriteKey, WriteWaitsFor},
     error::ConnectionEndedError,
     quic::StreamId,
+    request_record::RequestRecord,
     shared::Operate as _,
+    unwinding::Steps,
 };
 
 /// Whether the connection keeps the waker of one write, and as which one.
@@ -23,15 +25,32 @@ use crate::{
 /// even its own task when it still waits for a first octet. The connection is
 /// borrowed for this only when the write waits, and then once more when it is
 /// over, unless a poll of the stream unwinds before the write can wait.
-pub(crate) struct WaitingWrite<S: SharedConnection>(Option<(S, WaitingWriteKey)>);
+pub(crate) struct WaitingWrite<S: SharedConnection> {
+    stream: StreamId,
+    request: RequestRecord,
+    kept: Option<(S, WaitingWriteKey)>,
+    #[cfg(not(feature = "std"))]
+    registering: bool,
+}
 
 impl<S: SharedConnection> WaitingWrite<S> {
-    /// Nothing is kept of the write yet.
-    pub(crate) const fn new() -> Self {
-        Self(None)
+    /// Bind the write to the request before the next view is lent.
+    pub(crate) fn new(stream: StreamId, request: &RequestRecord) -> Self {
+        Self {
+            stream,
+            request: request.clone(),
+            kept: None,
+            #[cfg(not(feature = "std"))]
+            registering: false,
+        }
     }
 
-    /// The write of `stream` waits for `what`: the connection wakes its task when
+    /// A stream number alone identifies a stream only within one connection.
+    pub(crate) fn is_for(&self, stream: StreamId, request: &RequestRecord) -> bool {
+        self.stream == stream && self.request.same_request(request)
+    }
+
+    /// The write waits for `what`: the connection wakes its task when
     /// the connection ends, and when the sending side is aborted or the application
     /// ends it, if a protocol part tracks request streams. The write looks for an
     /// abort after this, not only before: one that came before the connection had
@@ -40,46 +59,79 @@ impl<S: SharedConnection> WaitingWrite<S> {
     pub(crate) fn on(
         &mut self,
         shared: &S,
-        stream: StreamId,
         what: WriteWaitsFor,
         cx: &Context<'_>,
     ) -> Option<ConnectionEndedError> {
-        let kept = self.0.as_ref().map(|(_, key)| *key);
+        let kept = self.kept.as_ref().map(|(_, key)| *key);
         // Cloning the wrapper may panic, as may giving the borrow back.
         // Take the key between the two, as soon as the driver has the waker.
         let mut owner = kept.is_none().then(|| shared.clone());
+        // Without std a panic can cross the host borrow. Like HeldWakes,
+        // do not borrow again if the operation never gave it back.
+        #[cfg(not(feature = "std"))]
+        {
+            self.registering = true;
+        }
         let registered = shared.operate(|driver| {
-            let key = driver.write_waits(stream, kept, what, cx.waker())?;
+            let key = driver.write_waits(self.stream, kept, what, cx.waker())?;
             if let Some(owner) = owner.take() {
-                self.0 = Some((owner, key));
+                self.kept = Some((owner, key));
             }
             Ok(())
         });
+        #[cfg(not(feature = "std"))]
+        {
+            self.registering = false;
+        }
         registered.err().map(|end| {
             // The end took the waker.
-            self.0 = None;
+            self.kept = None;
             ConnectionEndedError { end }
         })
     }
 
     /// The stream may have replaced another write's waker before this write
     /// could take responsibility for waking it. Withdraw our own waker first.
-    pub(crate) fn unwound(&mut self, shared: &S, stream: StreamId) {
-        let kept = self.0.take();
-        shared.operate(|driver| {
-            if let Some((_, key)) = &kept {
-                driver.write_waits_no_more(*key);
+    pub(crate) fn unwound(&mut self, shared: &S, stream: StreamId, request: &RequestRecord) {
+        self.finish(Some((shared, stream, request)));
+    }
+
+    /// Only the owner can withdraw the key. For the same request, wake the
+    /// other writes in that borrow, before a woken task can register again.
+    fn finish(&mut self, mut polled: Option<(&S, StreamId, &RequestRecord)>) {
+        #[cfg(not(feature = "std"))]
+        if self.registering {
+            return;
+        }
+
+        // The host can panic outside the driver's operation, even when
+        // returning a borrow or dropping its handle. Protect each separately.
+        let mut steps = Steps::new();
+        if let Some((owner, key)) = self.kept.take() {
+            let same = polled.is_some_and(|(_, stream, request)| self.is_for(stream, request));
+            steps.run(|| {
+                owner.operate(|driver| {
+                    driver.write_waits_no_more(key);
+                    if same {
+                        driver.wake_first_octet_writes(self.stream);
+                    }
+                });
+            });
+            steps.run(|| drop(owner));
+            if same {
+                polled = None;
             }
-            driver.wake_first_octet_writes(stream);
-        });
+        }
+        if let Some((shared, stream, _)) = polled {
+            steps.run(|| shared.operate(|driver| driver.wake_first_octet_writes(stream)));
+        }
+        steps.finish();
     }
 }
 
 /// The write is over: its waker is dropped, if one is kept.
 impl<S: SharedConnection> Drop for WaitingWrite<S> {
     fn drop(&mut self) {
-        if let Some((shared, key)) = self.0.take() {
-            shared.operate(|driver| driver.write_waits_no_more(key));
-        }
+        self.finish(None);
     }
 }

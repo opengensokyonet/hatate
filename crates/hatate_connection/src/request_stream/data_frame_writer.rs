@@ -30,7 +30,6 @@ use super::{
 use crate::{
     RequestStreamRole, SharedConnection, WriteRequestStreamError,
     message::{SendFailure, connection_ended},
-    waiting::WaitingWrite,
 };
 
 impl<E: HttpSendEnd> RequestStreamWriter<E> {
@@ -179,21 +178,20 @@ where
         })
     })
     .await?;
-    let mut waiting = WaitingWrite::new();
     poll_fn(|cx| {
         io.poll_access(cx, |access, cx| {
             let view = access.into_pin();
             let payload = view.as_ref().get_ref().payload();
             let http = &mut *view.get_pin_mut().get_mut().http;
-            http.poll_data_frame(cx, &mut frame, &mut waiting, payload)
+            http.poll_data_frame(cx, &mut frame, payload)
         })
     })
     .await
 }
 
 /// A DATA frame that is being written.
-struct DataFrameProgress {
-    begun: Begun,
+struct DataFrameProgress<S: SharedConnection> {
+    begun: Begun<S>,
     /// Whether the stream took an octet of the frame.
     taken: bool,
     /// The Type and the Length, encoded.
@@ -207,7 +205,7 @@ struct DataFrameProgress {
 
 impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     /// Checks a DATA frame with a payload of `length` octets.
-    fn begin_data_frame(&mut self, length: usize) -> Result<DataFrameProgress, WriteErrorOf<S>> {
+    fn begin_data_frame(&mut self, length: usize) -> Result<DataFrameProgress<S>, WriteErrorOf<S>> {
         let (begun, encoded_length) = self.begin_data_of(Widen::<u64>::widen(length))?;
         let mut head = [0; 2 * VarInt::MAX_ENCODED_LEN];
         let (r#type, type_len) =
@@ -231,12 +229,11 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     fn poll_data_frame(
         &mut self,
         cx: &mut Context<'_>,
-        frame: &mut DataFrameProgress,
-        waiting: &mut WaitingWrite<S>,
+        frame: &mut DataFrameProgress<S>,
         payload: &[u8],
     ) -> Poll<Result<(), WriteErrorOf<S>>> {
         let DataFrameProgress {
-            begun: Begun { stream, stage },
+            begun: Begun { waiting, stage },
             taken,
             head,
             head_len,
@@ -244,7 +241,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
             length,
             payload_written,
         } = frame;
-        if self.id() != *stream {
+        if !waiting.is_for(self.id, &self.request) {
             return Poll::Ready(Err(WriteRequestStreamError::Interrupted));
         }
         let written = ready!(self.poll_frame::<_, WriteErrorOf<S>>(
