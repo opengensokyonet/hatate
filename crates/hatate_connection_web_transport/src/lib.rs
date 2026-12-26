@@ -74,7 +74,9 @@
 //!
 //! # Data streams
 //!
-//! An application can open streams and send datagrams from declaration.
+//! An application can open streams and send datagrams from declaration. A
+//! session whose CONNECT stream had a closed side before has no datagrams
+//! ([`Session::declare`]).
 //! The peer may refuse early streams or drop early datagrams ([draft §4.6]).
 //! Incoming streams, datagrams and replies on locally opened streams wait
 //! for the local endpoint to establish the session. Advance the handshake

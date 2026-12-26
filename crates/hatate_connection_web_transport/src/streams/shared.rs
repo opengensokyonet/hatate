@@ -161,15 +161,19 @@ impl<S: WebTransportConnection> SharedSession<S> {
         self.address.session
     }
 
-    /// Send from declaration until rejection or termination. Sending borrows the
-    /// handle mutably, so each task has a clone.
+    /// Send from declaration until rejection or termination, unless a side of
+    /// the CONNECT stream closed before the declaration
+    /// ([`Session::declare`]). Sending borrows the handle mutably, so each task
+    /// has a clone.
     pub const fn datagram_sender(&self) -> &WtDatagramSender<S> {
         &self.sender
     }
 
     /// Receive datagrams after the local handshake succeeds. An established
-    /// session's existing queue remains available after termination. Receiving
-    /// borrows the handle mutably, so each task has a clone.
+    /// session's existing queue remains available after termination. There are
+    /// none if a side of the CONNECT stream closed before the declaration
+    /// ([`Session::declare`]). Receiving borrows the handle mutably, so each
+    /// task has a clone.
     pub const fn datagram_receiver(&self) -> &WtDatagramReceiver<S> {
         &self.receiver
     }

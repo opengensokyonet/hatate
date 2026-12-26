@@ -573,7 +573,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     }
 
     /// Sends HTTP datagrams for this session. All clones can send as soon
-    /// as the session is declared and stop on rejection or termination.
+    /// as the session is declared and stop on rejection or termination. They
+    /// cannot send at all if a side of the CONNECT stream closed before the
+    /// declaration ([`Self::declare`]).
     /// Sending borrows the handle mutably, so each task has a clone.
     pub const fn datagram_sender(&self) -> &WtDatagramSender<S> {
         &self.datagram_sender
@@ -584,6 +586,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// If the session ends before then, including by rejection, the queue
     /// is discarded. Otherwise receivers can drain the datagrams already
     /// queued when the session terminates or the connection ends normally.
+    /// If a side of the CONNECT stream closed before the declaration, there
+    /// are no datagrams from the start ([`Self::declare`]).
     /// Receiving borrows the handle mutably, so each task has a clone.
     pub const fn datagram_receiver(&self) -> &WtDatagramReceiver<S> {
         &self.datagram_receiver
