@@ -173,10 +173,13 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         request: Request<S, R>,
     },
     /// Another holder can still operate an end of this request or its
-    /// datagrams. Neither end was reset or stopped by this call.
+    /// datagrams. Neither end was reset or stopped by this call. An end whose
+    /// stream was handed out stays so, and the request cannot be declared any
+    /// more, also once that stream is gone.
     #[snafu(display("another holder can operate the request or its datagrams"))]
     SharedRequest {
-        /// The two ends, to try again once the other handles are gone.
+        /// The two ends, to try again once the other copies of the components
+        /// for datagrams are gone.
         request: Request<S, R>,
     },
     /// The peer's SETTINGS have not arrived: whether it meets the

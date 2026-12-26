@@ -89,7 +89,8 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     /// This request has no HTTP datagram semantics, but a datagram arrived
     /// while its receiving direction was open ([RFC 9297 §2]). The connection
     /// finds that from the head of a request that is not an extended CONNECT,
-    /// and of one that is, the application says so: no response decides it.
+    /// unless the application answers for its datagrams. Of an extended CONNECT
+    /// request only the application says so. No response decides it.
     /// Finding it after a datagram came aborts the request as a later arrival
     /// does. The connection then resets the sending direction with
     /// H3_DATAGRAM_ERROR at once if it is open, whoever holds it, and wakes a

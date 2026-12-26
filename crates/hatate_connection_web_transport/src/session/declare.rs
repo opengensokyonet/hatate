@@ -84,7 +84,12 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// the peer's SETTINGS have not arrived, or the layer ended. A shared request retains
     /// its queue and takes no session slot. The application
     /// can try again once the other copies have been released, provided
-    /// the final response has not been reached.
+    /// the final response has not been reached. An end whose stream was handed
+    /// out stays shared.
+    ///
+    /// If a side of the stream closed before, the datagrams that came early are
+    /// dropped, and none is received or sent after that. The final response
+    /// decides as usual whether the session is established.
     ///
     /// Omit Content-Length (including zero) and Content-Type on requests
     /// for WebTransport. A server receiving either must treat the request
@@ -250,8 +255,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R> {
                     .map_err(|AnotherSession| Refusal::AnotherSession(R::ROLE))?;
                 datagrams.take_over();
                 if !sessions.streams.open_sides(stream).both() {
-                    // As if the side closed now: the session is never
-                    // established.
+                    // As if the side closed now. A final response may still
+                    // establish the session, which has no datagrams then.
                     datagrams.close_datagrams_for_protocol(true);
                 }
                 Ok(())

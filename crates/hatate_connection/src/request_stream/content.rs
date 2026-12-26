@@ -125,7 +125,8 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     /// gave. A DATA frame that no read gave is the next segment.
     ///
     /// Fails once the request was aborted, unless the stream was read to its
-    /// end before, and where a read was dropped inside a frame head or a field
+    /// end before, or the connection has ended and no read told of the abort,
+    /// and where a read was dropped inside a frame head or a field
     /// section, also in the head of the message, after which no content comes.
     fn content(&mut self) -> Result<Option<Current<'_, S>>, ReadErrorOf<S>> {
         match self.input {

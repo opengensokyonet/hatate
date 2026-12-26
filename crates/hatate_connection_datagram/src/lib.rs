@@ -203,8 +203,9 @@
 //!
 //! An application that takes the raw stream of the request head, which is the
 //! receiving one of a server and the sending one of a client, out of its end
-//! before the head is known answers for the datagrams of the request. Taking the
-//! other stream changes nothing.
+//! before the head is known answers for the datagrams of the request. So does a
+//! client that takes it after it encoded a head of which the stream took no
+//! octet. Taking the other stream changes nothing.
 //!
 //! [RFC 9297]: https://www.rfc-editor.org/rfc/rfc9297.html
 //! [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2

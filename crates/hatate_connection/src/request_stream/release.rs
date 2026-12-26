@@ -156,8 +156,9 @@ impl<E: HttpSendEnd> RequestStreamWriter<E> {
     ///
     /// It is inside a frame if a write was dropped there, and reset if a
     /// protocol part aborted the request. A client that hands the stream out
-    /// before the head of the request was encoded does not tell the connection
-    /// what the request is. The other components of the end are dropped, unless
+    /// before an octet of the head of the request was written does not tell the
+    /// connection what the request is: the head of a write that was dropped
+    /// before that counts no more. The other components of the end are dropped, unless
     /// the writer has a borrow of the end: then they stay, and the writes
     /// through it fail.
     ///
