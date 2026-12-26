@@ -22,7 +22,9 @@ use hatate_connection_datagram::{
     HttpDatagramSendComponent as _, SendHttpDatagramError, StopReceivingDatagrams as _,
 };
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{DeclareSessionError, Session, SessionState};
+use hatate_connection_web_transport::{
+    DeclareSessionError, Session, SessionState, StreamsEndedError,
+};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_codec::EncodeInto as _;
@@ -513,6 +515,10 @@ fn a_response_that_failed_before_the_declaration_ends_the_datagrams() {
         let mut request = request_streams(&client, &server, connect("/early"));
         let early = client.layer.open_unidirectional();
         early.write(&[0x40, 0x54, 0, b'u']);
+        client
+            .layer
+            .send_datagram(Bytes::from_static(b"\x00early"))
+            .unwrap();
         settle(&client, &server);
         request
             .client
@@ -530,6 +536,11 @@ fn a_response_that_failed_before_the_declaration_ends_the_datagrams() {
                 assert_eq!(session.state(), SessionState::Declared);
                 assert_without_datagrams(&session);
                 assert_eq!(early.stopped(), Some(WT_SESSION_GONE));
+                let streams = session.share();
+                assert!(matches!(
+                    poll(pin!(streams.accept_unidirectional())),
+                    Poll::Ready(Err(StreamsEndedError))
+                ));
             }
             Err(error) => {
                 assert_eq!(status, 200);
