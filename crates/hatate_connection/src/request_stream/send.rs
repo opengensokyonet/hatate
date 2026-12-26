@@ -56,9 +56,11 @@ pub(super) type FrameSink<S> = Noting<SendFamily<S>>;
 /// write before the stream took an octet of the first. A HEADERS frame is then
 /// given up once another one is encoded, and its write is interrupted: it tells
 /// so when it is polled again, and need not be woken for that. An abort of the
-/// request and the end of the connection wake each write that waits. A holder
-/// that resets, finishes or drops the component itself polls the writes that
-/// wait again: only some of them may be woken.
+/// request and the end of the connection wake each write that waits. When the
+/// holder itself resets or finishes the component, only some of them may be
+/// woken, so it polls each once more or drops it. One that waits for the length
+/// of its payload then still waits for that before it tells that it is
+/// interrupted.
 ///
 /// The stream may wake only the write that polled it last when it has room. Once
 /// a write that waited is over, those of other tasks are woken, and wait in its
@@ -236,8 +238,9 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         }
     }
 
-    /// A write waits: its task is woken as [`WaitingWrite::on`] says.
-    /// Ready with the error of the write if one of them came before.
+    /// A write waits: its task is woken as [`WaitingWrite::on`] says. Ready with
+    /// the error of the write if the request was aborted or the connection ended
+    /// before.
     pub(super) fn waits<T, E>(
         &mut self,
         waiting: &mut WaitingWrite<S>,

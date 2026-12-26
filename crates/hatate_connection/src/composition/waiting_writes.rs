@@ -57,9 +57,9 @@ impl WaitingWrites {
 }
 
 impl<T: ConnectionComposition> ConnectionDriver<T> {
-    /// A write of the request stream `stream` waits: what the module tells of
-    /// wakes the last `waker` it left. It is `kept` if it waited before, and
-    /// gives what it is kept as.
+    /// A write of the request stream `stream` waits. The last `waker` it left is
+    /// woken in the cases that the module lists. The write is `kept` if it waited
+    /// before. Gives what it is kept as.
     ///
     /// # Errors
     ///
