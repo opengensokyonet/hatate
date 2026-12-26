@@ -41,6 +41,11 @@ fn protocol() -> Protocol {
     Protocol::from_static(PROTOCOL).expect("a protocol")
 }
 
+/// Whether an extended CONNECT request with `requested` asks for a session.
+fn asks_for_session(requested: &Protocol) -> bool {
+    *requested == protocol()
+}
+
 /// How long the end of a session that failed has to reach the server until the
 /// client closes the connection, which drops what the server has not read yet.
 pub(super) const ENDING: Duration = Duration::from_millis(100);
@@ -228,7 +233,7 @@ pub(super) async fn read(mut stream: ServerStream) -> Result<Request, AnswerErro
     let PseudoHeaders::Request(Sum2::V1(connect)) = &head.pseudo else {
         return Ok(Request::Other(stream, status(404)));
     };
-    if connect.protocol.value != protocol() {
+    if !asks_for_session(&connect.protocol.value) {
         // nor are its datagrams known here (RFC 9297 §2)
         stream
             .send
@@ -334,7 +339,7 @@ mod tests {
             ("webtransport-h3/1", false),
         ] {
             let requested = Protocol::from_static(name).unwrap();
-            assert_eq!(requested == protocol(), known, "{name}");
+            assert_eq!(asks_for_session(&requested), known, "{name}");
         }
     }
 

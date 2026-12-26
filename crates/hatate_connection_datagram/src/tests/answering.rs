@@ -1,5 +1,8 @@
 //! Who answers for a request without datagram semantics: the connection, until
 //! the application or a protocol does.
+use hatate_connection::{Data, error::StreamWriteError, test_support::MemoryWriteError};
+use nitori_call::DirectAccess;
+
 use super::*;
 
 /// What the application did before the head was settled.
@@ -54,16 +57,9 @@ fn aborts(pair: &Pair, client: &mut Ends<Client>, server: &mut Ends<Server>) {
 }
 
 fn aborted(pair: &Pair, client: &mut Ends<Client>, server: &mut Ends<Server>) {
+    // The peer finds it before anything touches the ends of the server.
     pair.settle();
-    assert_eq!(
-        pair.write(server, response(200)),
-        Err(WriteFailure::DatagramWithoutSemantics)
-    );
-    let read = pair.complete(server.reader.next_frame::<Headers>());
-    assert!(matches!(
-        read,
-        Err(ReadRequestStreamError::DatagramWithoutSemantics)
-    ));
+    assert_eq!(stopped_with(pair, client), H3_DATAGRAM_ERROR);
     loop {
         match pair.complete(client.reader.next_frame::<Headers>()) {
             Ok(Some(RequestStreamFrame::Headers(_))) => {}
@@ -74,10 +70,33 @@ fn aborted(pair: &Pair, client: &mut Ends<Client>, server: &mut Ends<Server>) {
                     },
             }) => {
                 assert_eq!(code, H3_DATAGRAM_ERROR);
-                return;
+                break;
             }
             _ => panic!("the server resets the stream"),
         }
+    }
+    assert_eq!(
+        pair.write(server, response(200)),
+        Err(WriteFailure::DatagramWithoutSemantics)
+    );
+    let read = pair.complete(server.reader.next_frame::<Headers>());
+    assert!(matches!(
+        read,
+        Err(ReadRequestStreamError::DatagramWithoutSemantics)
+    ));
+}
+
+/// The code with which the peer of `client` stopped the request.
+fn stopped_with(pair: &Pair, client: &mut Ends<Client>) -> ErrorCode {
+    let body = Data(DirectAccess(Bytes::from_static(b"x")));
+    match pair.complete(body.encode_into(&mut client.writer)) {
+        Err(WriteRequestStreamError::Stream {
+            source:
+                StreamWriteError {
+                    source: MemoryWriteError::Stopped { code },
+                },
+        }) => code,
+        other => panic!("the server stops the client: {other:?}"),
     }
 }
 

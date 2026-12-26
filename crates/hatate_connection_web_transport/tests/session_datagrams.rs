@@ -24,6 +24,7 @@ use hatate_connection_datagram::{
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{DeclareSessionError, Session, SessionState};
 use hatate_wire::error_code::ErrorCode;
+use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_codec::EncodeInto as _;
 
 #[derive(Default)]
@@ -464,9 +465,8 @@ fn early_receivers_can_stop_and_discard_before_the_handshake_ends() {
     }
 }
 
-/// What a session that is declared too late to be answered gives its holders.
-fn assert_never_established<R: hatate_connection::RequestStreamRole>(session: &WtSession<R>) {
-    assert_eq!(session.state(), SessionState::Declared);
+/// The declared `session` neither keeps nor waits for datagrams, and sends none.
+fn assert_without_datagrams<R: hatate_connection::RequestStreamRole>(session: &WtSession<R>) {
     let received = poll(pin!(receive(&mut session.datagram_receiver().clone())));
     assert!(matches!(received, Poll::Ready(Ok(None))), "{received:?}");
     let sent = send(&mut session.datagram_sender().clone(), Bytes::new());
@@ -482,14 +482,27 @@ fn a_side_that_closed_before_the_declaration_ends_the_datagrams() {
         .layer
         .send_datagram(Bytes::from_static(b"\x00early"))
         .unwrap();
+    // It waits at the server before the side closes.
+    settle(&client, &server);
     RequestStreamWriter::new(request.client.send.get_mut())
         .finish()
         .unwrap();
     let ended = complete(&ends, request.server.receive.next_frame::<Headers>()).unwrap();
     assert!(ended.is_none());
     settle(&client, &server);
-    assert_never_established(&Session::declare(request.server).unwrap());
-    assert_never_established(&Session::declare(request.client).unwrap());
+    let mut remote = Session::declare(request.server).unwrap();
+    let mut local = Session::declare(request.client).unwrap();
+    assert_eq!(remote.state(), SessionState::Declared);
+    assert_eq!(local.state(), SessionState::Declared);
+    assert_without_datagrams(&remote);
+    assert_without_datagrams(&local);
+    // The response still establishes the session, which goes on without them.
+    write_response(&ends, &mut remote, response(200));
+    assert_eq!(read_response(&client, &server, &mut local), 200);
+    assert_eq!(remote.state(), SessionState::Established);
+    assert_eq!(local.state(), SessionState::Established);
+    assert_without_datagrams(&remote);
+    assert_without_datagrams(&local);
 }
 
 #[test]
@@ -498,6 +511,9 @@ fn a_response_that_failed_before_the_declaration_ends_the_datagrams() {
         let (client, server) = default_pair();
         let ends = [&client, &server];
         let mut request = request_streams(&client, &server, connect("/early"));
+        let early = client.layer.open_unidirectional();
+        early.write(&[0x40, 0x54, 0, b'u']);
+        settle(&client, &server);
         request
             .client
             .receive
@@ -511,7 +527,9 @@ fn a_response_that_failed_before_the_declaration_ends_the_datagrams() {
         match Session::declare(request.server) {
             Ok(session) => {
                 assert_eq!(status, 103);
-                assert_never_established(&session);
+                assert_eq!(session.state(), SessionState::Declared);
+                assert_without_datagrams(&session);
+                assert_eq!(early.stopped(), Some(WT_SESSION_GONE));
             }
             Err(error) => {
                 assert_eq!(status, 200);
