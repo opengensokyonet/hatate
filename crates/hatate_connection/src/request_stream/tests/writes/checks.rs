@@ -197,6 +197,7 @@ fn trailers_that_wait_are_not_written_into_the_tunnel_of_a_connect() {
             stream,
             peer,
             script,
+            ..
         } = opening(Script::ALL);
         let record = RequestRecord::new();
         let http = HttpSend::<_, Server>::new(shared, stream, record.clone());
@@ -237,6 +238,7 @@ fn trailers_that_the_stream_took_some_of_are_written_to_their_end() {
         stream,
         peer,
         script,
+        ..
     } = opening(Script::ALL);
     let record = RequestRecord::new();
     let http = HttpSend::<_, Server>::new(shared, stream, record.clone());

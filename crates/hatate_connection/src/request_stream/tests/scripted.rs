@@ -74,6 +74,7 @@ pub(super) struct ScriptedStream {
     /// It has waited before the write to come.
     waited: bool,
     script: Rc<Cell<Script>>,
+    resets: Rc<Cell<usize>>,
 }
 
 family_receiver!(impl [] for ScriptedStream);
@@ -148,6 +149,7 @@ impl FinishSending for ScriptedStream {
 
 impl ResetStream for ScriptedStream {
     fn reset(&mut self, code: ErrorCode) {
+        self.resets.update(|resets| resets + 1);
         self.inner.reset(code);
     }
 }
@@ -197,6 +199,8 @@ pub(super) struct Scripted {
     pub(super) writer: RequestStreamWriter<HttpSend<ScriptedConnection, Server>>,
     pub(super) peer: MemoryReceiveStream,
     pub(super) script: Rc<Cell<Script>>,
+    /// How often the stream was reset, also when that changed nothing.
+    pub(super) resets: Rc<Cell<usize>>,
 }
 
 /// A sending end on which nothing was written, and its connection.
@@ -205,6 +209,7 @@ pub(super) struct Opening {
     pub(super) stream: ScriptedStream,
     pub(super) peer: MemoryReceiveStream,
     pub(super) script: Rc<Cell<Script>>,
+    pub(super) resets: Rc<Cell<usize>>,
 }
 
 pub(super) fn opening(script: Script) -> Opening {
@@ -218,16 +223,19 @@ pub(super) fn opening(script: Script) -> Opening {
     let stream = own.open_bidirectional();
     let raw = peer.accept_bidirectional().expect("the stream is opened");
     let script = Rc::new(Cell::new(script));
+    let resets = Rc::default();
     let send = ScriptedStream {
         inner: stream.send,
         waited: false,
         script: script.clone(),
+        resets: Rc::clone(&resets),
     };
     Opening {
         shared,
         stream: send,
         peer: raw.receive,
         script,
+        resets,
     }
 }
 
@@ -238,11 +246,13 @@ pub(super) fn scripted(script: Script) -> Scripted {
         stream,
         peer,
         script,
+        resets,
     } = opening(script);
     Scripted {
         writer: RequestStreamWriter::new(HttpSend::new(shared, stream, RequestRecord::new())),
         peer,
         script,
+        resets,
     }
 }
 

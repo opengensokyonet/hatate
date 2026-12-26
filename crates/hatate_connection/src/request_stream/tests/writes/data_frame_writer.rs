@@ -332,6 +332,7 @@ fn a_frame_that_failed_after_part_of_it_was_written_is_not_written_again() {
         mut writer,
         peer,
         script,
+        ..
     } = trickling(1);
     {
         let mut buffer = pin!(UnitWriteBuffer::new(writer.data_frame_writer(), [0u8; 4]).unwrap());
@@ -390,6 +391,7 @@ fn a_frame_that_failed_before_any_of_it_was_written_leaves_the_writer_as_it_was(
         mut writer,
         peer,
         script,
+        ..
     } = trickling(4);
     {
         let mut buffer = pin!(UnitWriteBuffer::new(writer.data_frame_writer(), [0u8; 4]).unwrap());

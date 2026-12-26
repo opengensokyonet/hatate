@@ -32,6 +32,7 @@ mod one_view;
 mod reads;
 pub(crate) mod received;
 mod released;
+mod resets;
 mod responses;
 mod scripted;
 mod status;

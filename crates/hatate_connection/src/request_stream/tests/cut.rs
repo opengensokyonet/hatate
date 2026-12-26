@@ -1,4 +1,5 @@
 //! Frames that the stream took in part, or not at all.
+use alloc::boxed::Box;
 use core::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 
@@ -8,11 +9,13 @@ use nitori_io::calls::{WriteAllError, WriteAllExt as _};
 
 use super::{
     scripted::{Opening, STOPPED, Script, Scripted, Then, after_head, opening, ready, scripted},
+    tracked::{Request, attempt, request, run},
     *,
 };
 use crate::{
-    Client, FinishRequestStreamError, WriteRequestStreamError,
+    Client, FinishRequestStreamError, Server, WriteRequestStreamError,
     error::StreamWriteError,
+    quic::StopSending as _,
     request_stream::tests::written::{data, get, response, trailers},
     test_support::MemoryWriteError,
 };
@@ -25,6 +28,7 @@ fn assert_abandoned(scripted: Scripted) {
         mut writer,
         peer,
         script,
+        ..
     } = scripted;
     peer.read_available();
     script.set(Script::ALL);
@@ -224,4 +228,45 @@ fn a_stream_that_fails_inside_a_headers_frame_fails_the_writes_after_it() {
             "{error:?}"
         );
     }
+}
+
+/// The peer stops the stream inside the trailers. The write and the end of the
+/// message fail with the code of the peer.
+#[test]
+fn a_stream_that_is_stopped_inside_the_trailers_fails_the_finish_too() {
+    // The head of the response, and an octet more.
+    let Request {
+        mut driver,
+        mut writer,
+        mut peer,
+        ..
+    } = request(Server, &[], Some(6));
+    let head = HeadersFrame(response(200, &[])).encode_into(&mut writer);
+    run(&mut driver, head).unwrap();
+    peer.receive.read_available();
+    {
+        let trailers = HeadersFrame(trailers(&[("x-t", "v")]));
+        let mut write = Box::pin(trailers.encode_into(&mut writer));
+        assert!(attempt(&mut driver, &mut write).is_pending());
+        assert_eq!(peer.receive.read_available(), [0x01]);
+        peer.receive.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
+        let error = run(&mut driver, write).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WriteRequestStreamError::Stream { source: StreamWriteError { source } }
+                    if source == STOPPED
+            ),
+            "{error:?}"
+        );
+    }
+    let error = writer.finish().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FinishRequestStreamError::Stream { source: StreamWriteError { source } }
+                if source == STOPPED
+        ),
+        "{error:?}"
+    );
 }
