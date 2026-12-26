@@ -1,9 +1,18 @@
 //! What a writer refuses to write: the frame is not written, and the writer
 //! is as it was.
+use core::{
+    pin::pin,
+    task::{Context, Waker},
+};
+
 use super::*;
 use crate::{
-    error::MalformedMessageError, head::test_support::section,
-    request_stream::tests::received::headers_frame,
+    error::MalformedMessageError,
+    head::test_support::section,
+    request_stream::tests::{
+        received::headers_frame,
+        scripted::{Opening, Script, opening, ready},
+    },
 };
 
 /// Writes `head` and expects the error `matches`, nothing written, and the
@@ -176,6 +185,48 @@ fn a_response_before_the_request_is_known_starts_the_tunnel_of_a_connect() {
     slot.set(&Method::CONNECT);
     rig.run(HeadersFrame(&trailers(&[])).encode_into(&mut open.writer))
         .unwrap();
+}
+
+/// The method is looked at again as long as the stream took nothing of the
+/// trailers.
+#[test]
+fn trailers_that_wait_are_not_written_into_the_tunnel_of_a_connect() {
+    for (method, tunnel) in [(Method::CONNECT, true), (Method::GET, false)] {
+        let Opening {
+            shared,
+            stream,
+            peer,
+            script,
+        } = opening(Script::ALL);
+        let record = RequestRecord::new();
+        let http = HttpSend::<_, Server>::new(shared, stream, record.clone());
+        let mut writer = RequestStreamWriter::new(http);
+        ready(HeadersFrame(&response(200, &[])).encode_into(&mut writer)).unwrap();
+        peer.read_available();
+        script.set(Script {
+            waits: true,
+            ..Script::ALL
+        });
+        let written = {
+            let trailers = trailers(&[]);
+            let mut write = pin!(HeadersFrame(&trailers).encode_into(&mut writer));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            record.set(&method);
+            ready(write)
+        };
+        if tunnel {
+            assert!(
+                matches!(written, Err(WriteRequestStreamError::HeadersInTunnel)),
+                "{written:?}"
+            );
+            assert_eq!(peer.read_available(), []);
+            ready(Data(data(b"x")).encode_into(&mut writer)).unwrap();
+        } else {
+            written.unwrap();
+        }
+        writer.finish().unwrap();
+    }
 }
 
 #[test]

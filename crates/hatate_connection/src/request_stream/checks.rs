@@ -60,6 +60,15 @@ pub(super) fn data<W, L, E>(stage: Stage) -> Result<(), WriteRequestStreamError<
     }
 }
 
+/// Whether `stage` is that of a tunnel, now that `request` may be known.
+pub(super) fn in_tunnel(stage: Stage, request: &RequestRecord) -> bool {
+    match stage {
+        Stage::Tunnel => true,
+        Stage::ContentOrTunnel => request.method().is_some_and(MethodClass::starts_tunnel),
+        Stage::Head | Stage::Content | Stage::Trailers => false,
+    }
+}
+
 /// Whether an endpoint in `role` may write a HEADERS frame of `headers` at
 /// `stage`, and the stage after it. Only a response depends on the method of
 /// the `request`.
@@ -72,7 +81,7 @@ pub(super) fn headers<N: AsBuf, V: AsBuf, W, L, E>(
     match stage {
         Stage::Trailers => Err(WriteRequestStreamError::FrameAfterTrailers),
         Stage::Tunnel => Err(WriteRequestStreamError::HeadersInTunnel),
-        Stage::ContentOrTunnel if request.method().is_some_and(MethodClass::starts_tunnel) => {
+        Stage::ContentOrTunnel if in_tunnel(stage, request) => {
             Err(WriteRequestStreamError::HeadersInTunnel)
         }
         Stage::Content | Stage::ContentOrTunnel => {

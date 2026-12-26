@@ -37,6 +37,13 @@ use crate::{
 /// if they break a rule. Encoding again after a write that was dropped before
 /// the stream took an octet starts from the same QPACK state. So does encoding
 /// another one while such a write still waits, which is interrupted then.
+///
+/// A server may answer before it read the request. If it then writes trailers
+/// after a successful response, they are refused as soon as the request turns
+/// out to be a CONNECT request ([`WriteRequestStreamError::HeadersInTunnel`]),
+/// also while their write waits for the stream to take a first octet. Trailers
+/// that were written before that are not taken back, and the client of a
+/// CONNECT request fails the connection for them.
 #[derive(Clone, Copy, Debug)]
 pub struct HeadersFrame<H>(pub H);
 
@@ -144,6 +151,10 @@ where
             poll_stream(io, section.id, |http, cx| {
                 if http.last_section.number != section.number {
                     return Poll::Ready(Err(http.failed(SendFailure::Abandoned)));
+                }
+                // The request may have become known while the frame waited.
+                if !section.taken && checks::in_tunnel(stage, &http.request) {
+                    return Poll::Ready(Err(WriteRequestStreamError::HeadersInTunnel));
                 }
                 http.poll_frame::<_, WriteErrorOf<S>>(cx, stage, &mut section.taken, |view, cx| {
                     call.as_mut().poll_with(view, cx, |_| operation.take())
