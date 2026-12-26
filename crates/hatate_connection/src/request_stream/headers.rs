@@ -52,7 +52,7 @@ pub struct HeadersFrame<H>(pub H);
 /// An encoded section, and what is to become of the QPACK references it holds
 /// if it is not written.
 pub(super) struct Section<S: SharedConnection> {
-    shared: S,
+    shared: Option<S>,
     id: StreamId,
     /// Which one it is of the sections of the stream ([`LastSection`]).
     number: u64,
@@ -65,16 +65,16 @@ pub(super) struct Section<S: SharedConnection> {
 
 impl<S: SharedConnection> Drop for Section<S> {
     fn drop(&mut self) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        // The host may panic both when borrowing for rollback and on drop.
+        let mut steps = Steps::new();
         if let (Some(token), false) = (self.token, self.taken) {
-            // Returning the write registration may have poisoned the host's
-            // lock. A failed rollback must not replace that panic either.
-            let mut steps = Steps::new();
-            steps.run(|| {
-                self.shared
-                    .operate(|driver| driver.rollback_headers(self.id, token));
-            });
-            steps.finish();
+            steps.run(|| shared.operate(|driver| driver.rollback_headers(self.id, token)));
         }
+        steps.run(|| drop(shared));
+        steps.finish();
     }
 }
 
@@ -291,7 +291,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         // It gives the references back also if a task that is woken as the
         // connection is given back panics.
         let mut section = Section {
-            shared: self.connection.shared().clone(),
+            shared: Some(self.connection.shared().clone()),
             id,
             number,
             token: None,

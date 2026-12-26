@@ -29,8 +29,6 @@ pub(crate) struct WaitingWrite<S: SharedConnection> {
     stream: StreamId,
     request: RequestRecord,
     kept: Option<(S, WaitingWriteKey)>,
-    #[cfg(not(feature = "std"))]
-    registering: bool,
 }
 
 impl<S: SharedConnection> WaitingWrite<S> {
@@ -40,8 +38,6 @@ impl<S: SharedConnection> WaitingWrite<S> {
             stream,
             request: request.clone(),
             kept: None,
-            #[cfg(not(feature = "std"))]
-            registering: false,
         }
     }
 
@@ -62,27 +58,29 @@ impl<S: SharedConnection> WaitingWrite<S> {
         what: WriteWaitsFor,
         cx: &Context<'_>,
     ) -> Option<ConnectionEndedError> {
-        let kept = self.kept.as_ref().map(|(_, key)| *key);
-        // Cloning the wrapper may panic, as may giving the borrow back.
-        // Take the key between the two, as soon as the driver has the waker.
-        let mut owner = kept.is_none().then(|| shared.clone());
-        // Without std a panic can cross the host borrow. Like HeldWakes,
-        // do not borrow again if the operation never gave it back.
-        #[cfg(not(feature = "std"))]
-        {
-            self.registering = true;
+        // The host may panic before we get a key, then again on drop.
+        struct Owner<S>(Option<S>);
+        impl<S> Drop for Owner<S> {
+            fn drop(&mut self) {
+                if let Some(owner) = self.0.take() {
+                    let mut steps = Steps::new();
+                    steps.run(|| drop(owner));
+                    steps.finish();
+                }
+            }
         }
+
+        let kept = self.kept.as_ref().map(|(_, key)| *key);
+        // Take the key as soon as the driver has the waker, before giving
+        // the borrow back can panic.
+        let mut owner = Owner(kept.is_none().then(|| shared.clone()));
         let registered = shared.operate(|driver| {
             let key = driver.write_waits(self.stream, kept, what, cx.waker())?;
-            if let Some(owner) = owner.take() {
+            if let Some(owner) = owner.0.take() {
                 self.kept = Some((owner, key));
             }
             Ok(())
         });
-        #[cfg(not(feature = "std"))]
-        {
-            self.registering = false;
-        }
         registered.err().map(|end| {
             // The end took the waker.
             self.kept = None;
@@ -99,11 +97,6 @@ impl<S: SharedConnection> WaitingWrite<S> {
     /// Only the owner can withdraw the key. For the same request, wake the
     /// other writes in that borrow, before a woken task can register again.
     fn finish(&mut self, mut polled: Option<(&S, StreamId, &RequestRecord)>) {
-        #[cfg(not(feature = "std"))]
-        if self.registering {
-            return;
-        }
-
         // The host can panic outside the driver's operation, even when
         // returning a borrow or dropping its handle. Protect each separately.
         let mut steps = Steps::new();

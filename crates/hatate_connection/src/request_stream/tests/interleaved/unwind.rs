@@ -201,12 +201,14 @@ impl Returning {
         (http, peer)
     }
 
-    fn assert_poisoned(&self, borrow: usize, poll: impl FnOnce()) {
+    fn assert_poisoned(&self, borrow: usize, cleanup_borrows: usize, poll: impl FnOnce()) {
+        self.borrows.set(0);
         self.remaining.set(borrow);
         let unwound = catch_unwind(AssertUnwindSafe(poll));
         let poisoned = self.driver.is_poisoned();
         self.driver.clear_poison();
         assert!(poisoned);
+        assert_eq!(self.borrows.get(), borrow + cleanup_borrows);
         assert_eq!(
             unwound.unwrap_err().downcast_ref(),
             Some(&"returning the borrow")
@@ -254,7 +256,7 @@ fn assert_poisoned(wait: For) {
     let payload = late(wait, &Rc::default(), b"hello");
     let mut frame = Some(EncodeOperation::new(Data(payload)));
     // Check for the end in begin_data, then register.
-    host.assert_poisoned(2, || {
+    host.assert_poisoned(2, 1, || {
         let _ = poll_write(second.as_mut(), &mut frame, &mut http, &waker);
     });
     // The driver still has the registration: it refused the cleanup borrow.
@@ -276,6 +278,32 @@ fn a_poisoned_lock_during_length_cleanup_preserves_the_original_panic() {
 }
 
 #[test]
+fn unwinding_after_encoding_headers_rolls_back_even_if_the_handle_panics_on_drop() {
+    let mut rig = Rig::new();
+    let _table = with_table(&mut rig);
+    let host = Returning::new(&rig, false);
+    let stream = rig.own.open_bidirectional();
+    let _peer = rig.peer.accept_bidirectional().unwrap();
+    let mut http = HttpSend::<_, Client>::new(host.clone(), stream.send, RequestRecord::new());
+    let mut slot = pin!(CallSlot::new());
+    let mut frame = Some(EncodeOperation::new(HeadersFrame(get(&[]))));
+    // The second borrow encodes the section, before the write can register.
+    host.borrows.set(0);
+    host.remaining.set(2);
+    host.panic_on_drop.set(true);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _ = poll_write(slot.as_mut(), &mut frame, &mut http, Waker::noop());
+    }));
+    assert_eq!(
+        unwound.unwrap_err().downcast_ref(),
+        Some(&"returning the borrow")
+    );
+    assert!(!host.panic_on_drop.get());
+    assert_eq!(host.borrows.get(), 3, "check, encode, rollback");
+    assert_eq!(outstanding(&rig), 0);
+}
+
+#[test]
 fn a_poisoned_lock_during_headers_cleanup_preserves_the_original_panic() {
     let mut rig = Rig::new();
     let _table = with_table(&mut rig);
@@ -287,7 +315,8 @@ fn a_poisoned_lock_during_headers_cleanup_preserves_the_original_panic() {
     let mut slot = pin!(CallSlot::new());
     let mut frame = Some(EncodeOperation::new(HeadersFrame(get(&[]))));
     // Check, encode a section that refers to the table, then register.
-    host.assert_poisoned(3, || {
+    // Both withdrawal and rollback try to borrow the poisoned lock.
+    host.assert_poisoned(3, 2, || {
         let _ = poll_write(slot.as_mut(), &mut frame, &mut http, Waker::noop());
     });
     assert_eq!(outstanding(&rig), 1);
