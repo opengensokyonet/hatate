@@ -7,7 +7,10 @@ use core::{
     pin::{Pin, pin},
     task::{Context, Waker},
 };
-use std::{panic::catch_unwind, thread_local};
+use std::{
+    panic::{catch_unwind, panic_any},
+    thread_local,
+};
 
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::Receiver as _;
@@ -340,6 +343,42 @@ fn the_stream_is_stopped_and_reset_while_nothing_borrows_the_connection() {
         assert_eq!(WOKEN.take(), [false]);
         WATCHED.take();
     }
+}
+
+/// A task that panics as it is woken.
+struct Panics;
+
+impl Wake for Panics {
+    fn wake(self: Arc<Self>) {
+        panic_any("woken");
+    }
+}
+
+/// The stream wakes the tasks that wait for it from the call that gives it up.
+#[test]
+fn a_side_closes_though_giving_its_stream_up_unwinds() {
+    let mut case = Case::<Tracked>::new();
+    let waker = Waker::from(Arc::new(Panics));
+    let mut cx = Context::from_waker(&waker);
+    let write = MemorySendStream::poll_write(
+        pin!(Pin::new(&mut case.peer.send).view()),
+        &mut cx,
+        &mut &b"x"[..],
+        &(),
+    );
+    assert!(write.is_pending());
+    {
+        let mut read = pin!(case.peer.receive.read_chunk_unpin(most()));
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+    }
+    let mut stop = || case.receive.stop(ErrorCode::H3_NO_ERROR);
+    let panic = catch_unwind(AssertUnwindSafe(&mut stop)).unwrap_err();
+    assert_eq!(panic.downcast_ref(), Some(&"woken"));
+    assert_eq!(events(), [Event::SideClosed(StreamSide::Receive)]);
+    let mut reset = || case.send.reset(ErrorCode::H3_REQUEST_CANCELLED);
+    let panic = catch_unwind(AssertUnwindSafe(&mut reset)).unwrap_err();
+    assert_eq!(panic.downcast_ref(), Some(&"woken"));
+    assert_eq!(events(), [Event::SideClosed(StreamSide::Send)]);
 }
 
 /// What the panic of dropping `end` says.

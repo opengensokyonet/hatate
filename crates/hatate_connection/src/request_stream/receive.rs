@@ -40,6 +40,7 @@ use crate::{
     quic::{ReceiveError, StreamId},
     request_record::RequestRecord,
     state::{RequestFrames, RequestIo, RequestReceiveEnd},
+    unwinding::Steps,
 };
 
 /// The failure of the stream of a request on the connection `S`.
@@ -224,12 +225,27 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
         }
     }
 
+    /// Gives the stream up with `leave`, and then has `tell` tell the
+    /// connection. The first wakes the tasks that wait on the stream.
+    fn give_up(
+        &mut self,
+        leave: impl FnOnce(&mut GivenUp<S>, RequestIo<S::Composition>),
+        tell: impl FnOnce(&mut CancelOnDrop<S>),
+    ) {
+        let mut steps = Steps::new();
+        if let Some(io) = self.take_io() {
+            steps.run(|| leave(&mut self.given_up, io));
+        }
+        steps.run(|| tell(&mut self.cancellation));
+        steps.finish();
+    }
+
     /// Stops the peer with `code`, and reads no more.
     pub(super) fn stop(&mut self, code: ErrorCode) {
-        if let Some(io) = self.take_io() {
-            self.given_up.stop(io, code);
-        }
-        self.cancellation.cancel_now();
+        self.give_up(
+            |given_up, io| given_up.stop(io, code),
+            CancelOnDrop::cancel_now,
+        );
     }
 
     /// Carries out an abort of the request that is due.
@@ -266,10 +282,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     /// An earlier read was dropped inside a frame head or a field section.
     /// Dropped here, the stream stops the peer with the code it was given.
     pub(super) fn interrupted(&mut self) -> ReadErrorOf<S> {
-        if let Some(io) = self.take_io() {
-            self.given_up.leave(io);
-        }
-        self.cancellation.cancel_now();
+        self.give_up(GivenUp::leave, CancelOnDrop::cancel_now);
         ReadRequestStreamError::Interrupted
     }
 
@@ -305,10 +318,9 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     }
 
     pub(super) fn fail_connection(&mut self, breach: Breach) -> ReadErrorOf<S> {
-        if let Some(io) = self.take_io() {
-            self.given_up.done(io);
-        }
-        self.cancellation.fail_connection(breach.connection_error());
+        self.give_up(GivenUp::done, |cancellation| {
+            cancellation.fail_connection(breach.connection_error());
+        });
         breach.into_error()
     }
 
@@ -320,10 +332,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
 
     /// The stream failed with `source`, or because the connection ended.
     pub(super) fn stream_failed(&mut self, source: Option<StreamErrorOf<S>>) -> ReadErrorOf<S> {
-        if let Some(io) = self.take_io() {
-            self.given_up.done(io);
-        }
-        self.cancellation.cancel_now();
+        self.give_up(GivenUp::done, CancelOnDrop::cancel_now);
         match (connection_ended(self.connection.shared()), source) {
             (Some(ended), _) => ended.into(),
             (None, Some(source)) => source.into(),

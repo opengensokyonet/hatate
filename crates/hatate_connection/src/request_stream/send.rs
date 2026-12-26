@@ -32,6 +32,7 @@ use crate::{
     quic::{FinishSending as _, ResetStream as _, SendError, StreamId, StreamIdentity as _},
     request_record::RequestRecord,
     shared::Operate as _,
+    unwinding::Steps,
     waiting::WaitingWrite,
 };
 
@@ -150,10 +151,15 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     /// Resets the stream with `code`, which leaves it at `step`.
     fn close(&mut self, step: Step, code: ErrorCode) {
         self.step = step;
-        if let Some(stream) = &mut self.stream {
-            stream.reset(code);
-        }
-        self.side.close();
+        let mut steps = Steps::new();
+        // This wakes the tasks that wait on the stream.
+        steps.run(|| {
+            if let Some(stream) = &mut self.stream {
+                stream.reset(code);
+            }
+        });
+        steps.run(|| self.side.close());
+        steps.finish();
     }
 
     /// Whether a frame may begin.
@@ -268,8 +274,9 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
             return None;
         }
         let stream = self.stream.as_mut()?;
-        // This is what stays if the stream unwinds.
+        // This is what stays if the stream unwinds, which may have taken some.
         self.step = Step::InFrame;
+        let begun = core::mem::replace(&mut self.begun, true);
         let polled = poll(
             pin!(NotingView {
                 end: Pin::new(stream).view(),
@@ -277,7 +284,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
             }),
             cx,
         );
-        self.begun |= *taken;
+        self.begun = begun || *taken;
         if polled.is_pending() && !*taken {
             self.step = Step::Ready;
         }
@@ -285,11 +292,15 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     }
 
     /// Ends the message: the peer reads the end of the stream after it. A
-    /// message that cannot be completed is abandoned.
+    /// message that cannot be completed, or that the stream failed to end, is
+    /// abandoned.
     pub(super) fn finish(&mut self) -> Result<(), FinishRequestStreamError<SendErrorOf<S>>> {
         let finished = self.finish_stream();
-        if let Err(FinishRequestStreamError::Incomplete | FinishRequestStreamError::Interrupted) =
-            finished
+        if let Err(
+            FinishRequestStreamError::Incomplete
+            | FinishRequestStreamError::Interrupted
+            | FinishRequestStreamError::Stream { .. },
+        ) = finished
         {
             self.reset(ErrorCode::H3_REQUEST_CANCELLED);
         }

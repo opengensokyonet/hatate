@@ -5,8 +5,8 @@ use std::pin::Pin;
 
 use bytes::Bytes;
 use hatate_connection::{
-    Client, ReleasedReceiveStream, RequestReceiveStream, RequestSendStream, RequestStreamReader,
-    RequestStreamWriter, Server,
+    Client, FinishRequestStreamError, ReleasedReceiveStream, RequestReceiveStream,
+    RequestSendStream, RequestStreamReader, RequestStreamWriter, Server,
     quic::{AbortReading as _, DatagramLayer as _, FinishSending as _, ResetStream as _},
 };
 use hatate_connection_datagram::{
@@ -153,6 +153,27 @@ fn a_sending_end_that_was_given_up_closes_its_side_when_it_is_dropped() {
     assert_eq!(send(b"the side is open"), Ok(()));
     drop(stream);
     assert_eq!(send(b"late"), Err(SendHttpDatagramError::SendSideClosed));
+}
+
+#[test]
+fn a_finish_that_fails_on_the_stream_closes_the_side_of_an_end_that_stays() {
+    let (client, server) = default_pair();
+    let mut streams = request_streams(&client, &server);
+    let mut sender = streams.server_send.share_sender();
+    write_head(&client, &server, &mut streams.server_send, response(200)).unwrap();
+    RequestStreamReader::new(&mut streams.client_receive)
+        .stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
+    settle(&client, &server);
+    assert_eq!(send(&mut sender, Bytes::from_static(b"open")), Ok(()));
+    let finished = RequestStreamWriter::new(&mut streams.server_send).finish();
+    assert!(matches!(
+        finished,
+        Err(FinishRequestStreamError::Stream { .. })
+    ));
+    assert_eq!(
+        send(&mut sender, Bytes::from_static(b"late")),
+        Err(SendHttpDatagramError::SendSideClosed)
+    );
 }
 
 #[test]

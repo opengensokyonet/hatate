@@ -7,13 +7,13 @@ use nitori_codec::EncodeInto as _;
 use nitori_io::calls::{WriteAllError, WriteAllExt as _};
 
 use super::{
-    scripted::{STOPPED, Script, Scripted, Then, after_head, ready, scripted},
+    scripted::{Opening, STOPPED, Script, Scripted, Then, after_head, opening, ready, scripted},
     *,
 };
 use crate::{
-    FinishRequestStreamError, WriteRequestStreamError,
+    Client, FinishRequestStreamError, WriteRequestStreamError,
     error::StreamWriteError,
-    request_stream::tests::written::{data, response, trailers},
+    request_stream::tests::written::{data, get, response, trailers},
     test_support::MemoryWriteError,
 };
 
@@ -155,6 +155,32 @@ fn a_frame_whose_write_unwinds_is_cut_short() {
         let frame = Data(data(b"abc")).encode_into(&mut scripted.writer);
         assert!(catch_unwind(AssertUnwindSafe(|| ready(frame))).is_err());
         assert_abandoned(scripted);
+    }
+}
+
+/// The peer has some of the head, and may answer it.
+#[test]
+fn a_head_whose_write_unwinds_is_not_given_up_with_the_stream() {
+    for finishes in [false, true] {
+        let Opening {
+            shared,
+            stream,
+            peer,
+            ..
+        } = opening(Script::until(0, Then::Unwinds));
+        let record = RequestRecord::new();
+        let mut http = HttpSend::<_, Client>::new(shared, stream, record.clone());
+        let mut writer = RequestStreamWriter::new(&mut http);
+        let head = HeadersFrame(get(&[])).encode_into(&mut writer);
+        assert!(catch_unwind(AssertUnwindSafe(|| ready(head))).is_err());
+        assert_ne!(peer.read_available(), []);
+        if finishes {
+            assert!(writer.finish().is_err());
+        } else {
+            writer.reset(ErrorCode::H3_REQUEST_CANCELLED);
+        }
+        assert!(http.take_stream().is_some());
+        assert!(record.method().is_some());
     }
 }
 

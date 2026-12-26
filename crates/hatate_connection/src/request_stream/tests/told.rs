@@ -11,7 +11,7 @@ use super::{
     *,
 };
 use crate::{
-    Client, Server, WriteRequestStreamError,
+    Client, FinishRequestStreamError, Server, WriteRequestStreamError,
     frame::IntoHeaders,
     protocol::StreamSide,
     quic::StopSending as _,
@@ -110,6 +110,51 @@ fn a_server_tells_of_each_final_response_it_takes() {
             Event::Released(StreamSide::Send)
         ]
     );
+}
+
+/// How an end that stays finishes its message.
+#[derive(Clone, Copy, Debug)]
+enum Finish {
+    Whole,
+    /// Only an informational response was written.
+    Incomplete,
+    /// The peer stopped the stream before.
+    Stopped,
+}
+
+#[test]
+fn a_finish_closes_the_side_once_whatever_it_gives() {
+    for finish in [Finish::Whole, Finish::Incomplete, Finish::Stopped] {
+        let mut request = request(Server, &[], None);
+        let status = match finish {
+            Finish::Whole | Finish::Stopped => 200,
+            Finish::Incomplete => 103,
+        };
+        let head = HeadersFrame(response(status, &[])).encode_into(&mut request.writer);
+        run(&mut request.driver, head).unwrap();
+        if let Finish::Stopped = finish {
+            request.peer.receive.stop_sending(ErrorCode::H3_NO_ERROR);
+        }
+        events();
+        let mut end = request.writer.into_inner();
+        let finished = RequestStreamWriter::new(&mut end).finish();
+        let expected = match finish {
+            Finish::Whole => matches!(finished, Ok(())),
+            Finish::Incomplete => matches!(finished, Err(FinishRequestStreamError::Incomplete)),
+            Finish::Stopped => matches!(finished, Err(FinishRequestStreamError::Stream { .. })),
+        };
+        assert!(expected, "{finish:?} {finished:?}");
+        assert_eq!(
+            events(),
+            [Event::SideClosed(StreamSide::Send)],
+            "{finish:?}"
+        );
+        assert!(RequestStreamWriter::new(&mut end).finish().is_err());
+        RequestStreamWriter::new(&mut end).reset(ErrorCode::H3_REQUEST_CANCELLED);
+        assert_eq!(events(), [], "{finish:?}");
+        drop(end);
+        assert_eq!(events(), [Event::Released(StreamSide::Send)], "{finish:?}");
+    }
 }
 
 #[test]

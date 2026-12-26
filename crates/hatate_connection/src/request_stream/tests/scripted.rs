@@ -157,29 +157,29 @@ impl ResetStream for ScriptedStream {
 pub(super) struct ScriptedLayer(MemoryLayer);
 
 type Opened = BidirectionalStream<MemoryReceiveStream, ScriptedStream>;
-type Opening<'a, T> = MemoryLayerFuture<'a, Result<T, MemoryLayerError>>;
+type Opens<'a, T> = MemoryLayerFuture<'a, Result<T, MemoryLayerError>>;
 
 impl QuicLayer for ScriptedLayer {
     type Error = MemoryLayerError;
     type DefaultShare = nitori_sync::LocalShare;
     type ReceiveStream = MemoryReceiveStream;
     type SendStream = ScriptedStream;
-    type AcceptUnidirectional<'a> = Opening<'a, MemoryReceiveStream>;
-    type OpenUnidirectional<'a> = Opening<'a, ScriptedStream>;
-    type AcceptBidirectional<'a> = Opening<'a, Opened>;
-    type OpenBidirectional<'a> = Opening<'a, Opened>;
+    type AcceptUnidirectional<'a> = Opens<'a, MemoryReceiveStream>;
+    type OpenUnidirectional<'a> = Opens<'a, ScriptedStream>;
+    type AcceptBidirectional<'a> = Opens<'a, Opened>;
+    type OpenBidirectional<'a> = Opens<'a, Opened>;
     type Ended<'a> = MemoryLayerFuture<'a, LayerEnd>;
 
-    fn accept_unidirectional(&self) -> Opening<'_, MemoryReceiveStream> {
+    fn accept_unidirectional(&self) -> Opens<'_, MemoryReceiveStream> {
         unreachable!("the connection is not polled")
     }
-    fn open_unidirectional(&self) -> Opening<'_, ScriptedStream> {
+    fn open_unidirectional(&self) -> Opens<'_, ScriptedStream> {
         unreachable!("the connection is not polled")
     }
-    fn accept_bidirectional(&self) -> Opening<'_, Opened> {
+    fn accept_bidirectional(&self) -> Opens<'_, Opened> {
         unreachable!("the connection is not polled")
     }
-    fn open_bidirectional(&self) -> Opening<'_, Opened> {
+    fn open_bidirectional(&self) -> Opens<'_, Opened> {
         unreachable!("the connection is not polled")
     }
     fn close(&self, code: ErrorCode) {
@@ -190,7 +190,7 @@ impl QuicLayer for ScriptedLayer {
     }
 }
 
-type ScriptedConnection = Rc<RefCell<ConnectionDriver<LayerChoices<ScriptedLayer>>>>;
+pub(super) type ScriptedConnection = Rc<RefCell<ConnectionDriver<LayerChoices<ScriptedLayer>>>>;
 
 /// A writer of a server on a [`ScriptedStream`].
 pub(super) struct Scripted {
@@ -199,8 +199,15 @@ pub(super) struct Scripted {
     pub(super) script: Rc<Cell<Script>>,
 }
 
-/// A writer that wrote nothing.
-pub(super) fn scripted(script: Script) -> Scripted {
+/// A sending end on which nothing was written, and its connection.
+pub(super) struct Opening {
+    pub(super) shared: ScriptedConnection,
+    pub(super) stream: ScriptedStream,
+    pub(super) peer: MemoryReceiveStream,
+    pub(super) script: Rc<Cell<Script>>,
+}
+
+pub(super) fn opening(script: Script) -> Opening {
     let (own, peer) = memory_layers();
     let shared = Rc::new(RefCell::new(
         ConnectionDriver::<LayerChoices<ScriptedLayer>>::new(
@@ -216,9 +223,25 @@ pub(super) fn scripted(script: Script) -> Scripted {
         waited: false,
         script: script.clone(),
     };
-    Scripted {
-        writer: RequestStreamWriter::new(HttpSend::new(shared, send, RequestRecord::new())),
+    Opening {
+        shared,
+        stream: send,
         peer: raw.receive,
+        script,
+    }
+}
+
+/// A writer that wrote nothing.
+pub(super) fn scripted(script: Script) -> Scripted {
+    let Opening {
+        shared,
+        stream,
+        peer,
+        script,
+    } = opening(script);
+    Scripted {
+        writer: RequestStreamWriter::new(HttpSend::new(shared, stream, RequestRecord::new())),
+        peer,
         script,
     }
 }
