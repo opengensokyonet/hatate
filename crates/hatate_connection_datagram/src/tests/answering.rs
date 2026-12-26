@@ -420,18 +420,15 @@ fn a_head_of_which_nothing_was_written_does_not_count_after_the_connection_ended
     client.receive.move_to_stream_queue().unwrap();
 }
 
-/// Trailers whose fields come from a function, which may do something first.
+/// Headers that come from a function, which may do something first.
 struct Late<F>(F);
 
-impl<F: FnOnce() -> FieldSection> IntoHeaders for Late<F> {
+impl<F: FnOnce() -> Headers> IntoHeaders for Late<F> {
     type Request = hatate_connection_extended_connect::RequestPseudoHeaders;
     type Fields = FieldSection;
 
     fn into_headers(self) -> Headers {
-        Headers {
-            pseudo: PseudoHeaders::Trailers,
-            fields: self.0(),
-        }
+        self.0()
     }
 }
 
@@ -457,7 +454,10 @@ fn an_abort_is_told_before_what_is_wrong_with_trailers() {
                     FieldName::from_static("connection").unwrap(),
                     FieldValue::from_static("close").unwrap(),
                 );
-                [connection].into_iter().collect()
+                Headers {
+                    pseudo: PseudoHeaders::Trailers,
+                    fields: [connection].into_iter().collect(),
+                }
             });
             let written = pair.complete(HeadersFrame(trailers).encode_into(writer));
             let told = match &written {
@@ -468,5 +468,29 @@ fn an_abort_is_told_before_what_is_wrong_with_trailers() {
             };
             assert!(told, "early: {early}, tunnel: {tunnel}: {written:?}");
         }
+    }
+}
+
+/// A datagram comes while the head is taken that the settings of the server do
+/// not allow.
+#[test]
+fn an_abort_is_told_before_what_the_settings_do_not_allow() {
+    for comes in [true, false] {
+        let pair = Pair::without_extended_connect();
+        let mut client = pair.open();
+        client.receive.forbid_datagrams().unwrap();
+        let head = Late(|| {
+            if comes {
+                pair.datagram_to_client(0, b"unwanted");
+            }
+            extended()
+        });
+        let written = pair.complete(HeadersFrame(head).encode_into(&mut client.writer));
+        let told = match &written {
+            Err(WriteRequestStreamError::DatagramWithoutSemantics) => comes,
+            Err(WriteRequestStreamError::ExtendedConnectNotEnabled) => !comes,
+            _ => false,
+        };
+        assert!(told, "{comes}: {written:?}");
     }
 }

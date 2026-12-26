@@ -113,7 +113,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             let end = self.take_request_end(stream, side);
             self.released.let_go(end);
             if side == StreamSide::Send {
-                self.discard_waiting_writes(stream);
+                self.wake_waiting_writes(stream);
             }
         }
     }

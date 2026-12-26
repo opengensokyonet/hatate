@@ -1,6 +1,6 @@
 //! The writes of request streams that wait, for the application or for the
-//! stream. An abort of the sending side and the end of the connection wake
-//! them. The stream knows nothing of those that wait for the application, and
+//! stream. The end of the sending side and that of the connection wake them.
+//! The stream knows nothing of those that wait for the application, and
 //! may keep the waker of the write that polled it last only. So a write may be
 //! woken twice, by the layer and by the connection.
 //!
@@ -41,18 +41,22 @@ impl WaitingWrites {
         core::mem::take(&mut self.wakers).into_values()
     }
 
-    /// Takes those of `stream`.
-    fn take_of(&mut self, stream: StreamId) -> impl Iterator<Item = Waker> {
+    /// Takes those of `stream` that `takes` says.
+    fn take_of(
+        &mut self,
+        stream: StreamId,
+        takes: impl Fn(&Waker) -> bool,
+    ) -> impl Iterator<Item = Waker> {
         let key = |number| WaitingWriteKey { stream, number };
         self.wakers
-            .extract_if(key(0)..=key(u64::MAX), |_, _| true)
+            .extract_if(key(0)..=key(u64::MAX), move |_, waker| takes(waker))
             .map(|(_, waker)| waker)
     }
 }
 
 impl<T: ConnectionComposition> ConnectionDriver<T> {
-    /// A write of the request stream `stream` waits: an abort of the sending
-    /// side, the end of the connection and that of another write of the stream
+    /// A write of the request stream `stream` waits: the end of the sending
+    /// side, that of the connection and that of another write of the stream
     /// wake the last `waker` it left. It is `kept` if it waited before, and
     /// gives what it is kept as.
     ///
@@ -83,29 +87,26 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     /// The write `key` completed or was dropped: its waker is dropped, if
-    /// there still is one, and the other writes of its stream are woken.
+    /// there still is one, and the other writes of its stream are woken. Those of
+    /// its own task are not: the stream has nothing but the waker of that task,
+    /// if it has the one of this write. A task that tries a write each time it
+    /// runs would run again at once.
     pub(crate) fn write_waits_no_more(&mut self, key: WaitingWriteKey) {
-        if let Some(waker) = self.writes.wakers.remove(&key) {
-            self.released.wakes.discard(waker);
-        }
-        self.wake_waiting_writes(key.stream);
-    }
-
-    /// The sending side of `stream` closed: the wakers of its writes are
-    /// dropped. The stream woke the one that it knows of as it ended. Others,
-    /// when the application itself closed the stream under them, are not
-    /// woken, and are interrupted when they are polled again.
-    pub(super) fn discard_waiting_writes(&mut self, stream: StreamId) {
-        for waker in self.writes.take_of(stream) {
-            self.released.wakes.discard(waker);
-        }
+        let Some(waker) = self.writes.wakers.remove(&key) else {
+            return;
+        };
+        self.released.wakes.wake_all(
+            self.writes
+                .take_of(key.stream, |other| !other.will_wake(&waker)),
+        );
+        self.released.wakes.discard(waker);
     }
 
     /// The writes of `stream` that wait are woken, once nothing borrows the
-    /// connection, and the stream is reset if its sending side is aborted.
+    /// connection: its sending side closed, or is aborted once the borrow is
+    /// over.
     pub(super) fn wake_waiting_writes(&mut self, stream: StreamId) {
-        for waker in self.writes.take_of(stream) {
-            self.released.wakes.wake(waker);
-        }
+        let writes = self.writes.take_of(stream, |_| true);
+        self.released.wakes.wake_all(writes);
     }
 }

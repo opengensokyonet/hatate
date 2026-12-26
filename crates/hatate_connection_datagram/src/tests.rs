@@ -22,7 +22,7 @@ use hatate_connection::{
     quic::{BidirectionalStream, DatagramLayer as _, QuicLayer as _, StreamId},
     test_support::{MemoryLayer, MemoryReadError, memory_layers},
 };
-use hatate_connection_extended_connect::Headers;
+use hatate_connection_extended_connect::{Headers, Settings};
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::H3_DATAGRAM_ERROR;
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
@@ -94,8 +94,8 @@ struct End {
 }
 
 impl End {
-    fn new(layer: MemoryLayer, role: Role, config: Config) -> Self {
-        let locals: PartLocals<Mine> = list![(), Default::default(), config, ()];
+    fn new(layer: MemoryLayer, role: Role, extended: Settings, config: Config) -> Self {
+        let locals: PartLocals<Mine> = list![(), extended, config, ()];
         let shared = Counted {
             driver: Rc::new(RefCell::new(ConnectionDriver::with_settings(
                 Numbering::new(layer.clone()),
@@ -187,10 +187,22 @@ impl Pair {
     }
 
     fn with(client: Config, server: Config) -> Self {
+        Self::with_settings(client, server, Settings::default())
+    }
+
+    /// The server does not send SETTINGS_ENABLE_CONNECT_PROTOCOL.
+    fn without_extended_connect() -> Self {
+        let none = Settings {
+            enable_connect_protocol: None,
+        };
+        Self::with_settings(Config::default(), Config::default(), none)
+    }
+
+    fn with_settings(client: Config, server: Config, extended: Settings) -> Self {
         let (client_layer, server_layer) = memory_layers();
         let pair = Self {
-            client: End::new(client_layer, Role::Client, client),
-            server: End::new(server_layer, Role::Server, server),
+            client: End::new(client_layer, Role::Client, Settings::default(), client),
+            server: End::new(server_layer, Role::Server, extended, server),
         };
         pair.settle();
         pair

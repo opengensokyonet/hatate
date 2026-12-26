@@ -398,7 +398,7 @@ fn forbidding_datagrams_wakes_both_ends_after_a_datagram() {
 }
 
 /// The connection keeps one waker for a write, however often it is polled,
-/// and drops it with the sending end when the write was never dropped.
+/// and lets go of it with the sending end when the write was never dropped.
 #[test]
 fn the_connection_keeps_one_waker_until_the_sending_side_closes() {
     let (mut case, mut stream, peer) = responding(64);
@@ -419,6 +419,6 @@ fn the_connection_keeps_one_waker_until_the_sending_side_closes() {
     std::mem::forget(write);
     drop(stream.send);
     assert_eq!(Arc::strong_count(&wakes), alone);
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     assert!(peer.receive.reset_code().is_some());
 }

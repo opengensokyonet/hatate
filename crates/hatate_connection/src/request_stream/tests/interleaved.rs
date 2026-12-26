@@ -223,6 +223,8 @@ type Component = HttpSendSource<Connection, Server>;
 #[derive(Clone, Copy, Debug)]
 enum Then {
     Ends(Ends),
+    /// The application resets the stream itself.
+    Reset,
     /// There is room, first for the write that waited last.
     Room,
     /// The write that waited last is dropped, and then there is room.
@@ -240,6 +242,7 @@ where
     for then in [
         Then::Ends(Ends::Abort),
         Then::Ends(Ends::Connection),
+        Then::Reset,
         Then::Room,
         Then::Dropped,
     ] {
@@ -273,6 +276,19 @@ where
                 };
                 assert_ended(&error, ends, &case);
             }
+            Then::Reset => {
+                http.reset(ErrorCode::H3_REQUEST_CANCELLED);
+                assert_ne!(first_wakes.count(), 0, "{case}");
+                assert_ne!(next_wakes.count(), 0, "{case}");
+                let written = poll_write(waits.as_mut(), &mut operation, http, &first_waker);
+                let Poll::Ready(Err(error)) = written else {
+                    panic!("{case}: the write is over");
+                };
+                assert!(
+                    matches!(error, WriteRequestStreamError::Interrupted),
+                    "{case}: {error:?}"
+                );
+            }
             Then::Room | Then::Dropped => {
                 if let Then::Dropped = then {
                     next.set(CallSlot::new());
@@ -302,6 +318,30 @@ where
 fn writes_that_wait_for_their_first_octets_are_each_woken() {
     assert_each_is_woken(|| EncodeOperation::new(HeadersFrame(trailers(&[]))));
     assert_each_is_woken(|| EncodeOperation::new(Data(data(b"first"))));
+}
+
+/// A task may try another write each time it runs, and drop it as it waits. That
+/// does not wake the task, for which the write that stays waits as well.
+#[test]
+fn a_write_that_is_tried_and_dropped_does_not_wake_its_own_task() {
+    let mut request = responding();
+    let (counter, waker) = counter();
+    let mut waits = pin!(CallSlot::new());
+    let mut first = Some(EncodeOperation::new(HeadersFrame(trailers(&[]))));
+    let http = request.writer.view().http;
+    for _ in 0..3 {
+        assert!(poll_write(waits.as_mut(), &mut first, http, &waker).is_pending());
+        let mut tried = Box::pin(CallSlot::new());
+        let mut frame = Some(EncodeOperation::new(Data(data(b"tried"))));
+        assert!(poll_write(tried.as_mut(), &mut frame, http, &waker).is_pending());
+        drop(tried);
+        assert_eq!(counter.count(), 0);
+    }
+    request.peer.receive.grant_write(1000);
+    assert_ne!(counter.count(), 0);
+    let http = request.writer.view().http;
+    let written = poll_write(waits.as_mut(), &mut first, http, &waker);
+    assert!(matches!(written, Poll::Ready(Ok(()))), "{written:?}");
 }
 
 /// A write that waits for the length of its payload is not inside a frame.

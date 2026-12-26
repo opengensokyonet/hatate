@@ -113,7 +113,7 @@ fn the_end_of_a_session_wakes_a_blocked_capsule_outside_its_state() {
         } = session;
         let mut writing = Box::pin(async move { while writer.request_drain().await.is_ok() {} });
         wait(WRITING, writing.as_mut());
-        // The task is woken by the layer only.
+        // The task is woken from below the session.
         reset();
         match ends {
             Ends::Finish | Ends::Reset => {
@@ -131,8 +131,8 @@ fn the_end_of_a_session_wakes_a_blocked_capsule_outside_its_state() {
         let woken = WOKEN.get()[WRITING];
         assert_ne!(woken, 0, "{ends:?}");
         if let Ends::Write = ends {
-            // By the layer, and not by the session.
-            assert_eq!(woken, 1);
+            // By the layer and the connection, and not by the session.
+            assert_eq!(woken, 2);
         }
     }
 }

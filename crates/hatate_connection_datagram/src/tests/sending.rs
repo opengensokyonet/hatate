@@ -238,7 +238,7 @@ fn closed_datagrams_stop_every_sender_and_leave_the_stream() {
 #[test]
 fn nothing_is_sent_until_both_settings_are_there_or_unless_both_allow_it() {
     let (layer, peer) = memory_layers();
-    let client = End::new(layer, Role::Client, Config::default());
+    let client = End::new(layer, Role::Client, Settings::default(), Config::default());
     let Poll::Ready(Ok(stream)) = poll(pin!(client.handle.open_request())) else {
         panic!("the peer allows streams");
     };
