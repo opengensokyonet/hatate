@@ -220,7 +220,6 @@ fn a_stream_without_a_record_has_nothing_and_refuses_nothing() {
         store.let_go(stream(1), Receive, &mut effects);
         store.side_closed(stream(1), Send, &mut effects);
         store.head_given_up(stream(1));
-        store.final_response(stream(1), status(404), &mut effects);
         store.head_settled(stream(1), RequestHead::WithoutProtocol, &mut effects);
         store.wake_receivers(stream(1), &mut effects);
         assert!(store.is_empty());

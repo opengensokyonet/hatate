@@ -293,7 +293,6 @@ dependencies = [
  "hatate_connection",
  "hatate_wire",
  "hatate_wire_datagram",
- "iku_semantics",
  "nitori_call",
  "nitori_driver",
  "nitori_io",

@@ -1,4 +1,4 @@
-//! What the connection tells: heads, responses, closed directions, its end.
+//! What the connection tells: heads, closed directions, its end.
 use super::*;
 
 fn both_aborted(effects: &Effects) -> bool {
@@ -9,8 +9,7 @@ fn both_aborted(effects: &Effects) -> bool {
 fn a_head_decides_only_while_the_connection_answers() {
     for (head, after) in [
         (PLAIN, [Forbidden, Forbidden]),
-        (LISTED, [Managed, ManagedQueue]),
-        (UNLISTED, [Initial, Deferred]),
+        (EXTENDED, [Initial, Deferred]),
     ] {
         for stage in STAGES {
             let mut effects = effects();
@@ -44,17 +43,11 @@ fn delivered(queue: bool) -> Store {
 
 #[test]
 fn a_later_head_takes_the_place_of_an_earlier_one() {
-    // Such as a GET and then an extended CONNECT that is listed, and the other
-    // way round.
-    for earlier in [PLAIN, LISTED, UNLISTED] {
-        for (head, after, outcome) in [
-            (PLAIN, [Forbidden, Forbidden], ForbidOutcome::Forbidden),
-            (
-                LISTED,
-                [Managed, ManagedQueue],
-                ForbidOutcome::AlreadyAppManaged,
-            ),
-            (UNLISTED, [Initial, Deferred], ForbidOutcome::Forbidden),
+    // Such as a GET and then an extended CONNECT, and the other way round.
+    for earlier in [PLAIN, EXTENDED] {
+        for (head, after) in [
+            (PLAIN, [Forbidden, Forbidden]),
+            (EXTENDED, [Initial, Deferred]),
         ] {
             for queue in [false, true] {
                 let case = (earlier, head, queue);
@@ -72,7 +65,11 @@ fn a_later_head_takes_the_place_of_an_earlier_one() {
                 assert_eq!(both_aborted(&effects), forbidden, "{case:?}");
                 let left: &[u8] = if forbidden { &[] } else { &[1] };
                 assert_eq!(waiting(&store, stream(1)), left, "{case:?}");
-                assert_eq!(store.forbid(stream(1), &mut effects), outcome, "{case:?}");
+                // The application can still say that it has none, which aborts
+                // it for the same datagram.
+                let outcome = store.forbid(stream(1), &mut effects);
+                assert_eq!(outcome, ForbidOutcome::Forbidden, "{case:?}");
+                assert!(both_aborted(&effects), "{case:?}");
             }
         }
     }
@@ -80,33 +77,16 @@ fn a_later_head_takes_the_place_of_an_earlier_one() {
 
 #[test]
 fn a_later_head_aborts_for_a_datagram_that_came_under_an_earlier_one() {
-    for earlier in [LISTED, UNLISTED] {
-        for stage in [Initial, Deferred] {
-            let mut effects = effects();
-            let mut store = in_stage(stage, &mut effects);
-            store.head_settled(stream(1), earlier, &mut effects);
-            assert_eq!(waiting(&store, stream(1)), [1, 2]);
-            store.head_settled(stream(1), PLAIN, &mut effects);
-            assert!(both_aborted(&effects), "{earlier:?} {stage:?}");
-            assert_eq!(waiting(&store, stream(1)), vec![0_u8; 0]);
-            assert_eq!(waiting(&store, stream(2)), [9]);
-        }
+    for stage in [Initial, Deferred] {
+        let mut effects = effects();
+        let mut store = in_stage(stage, &mut effects);
+        store.head_settled(stream(1), EXTENDED, &mut effects);
+        assert_eq!(waiting(&store, stream(1)), [1, 2]);
+        store.head_settled(stream(1), PLAIN, &mut effects);
+        assert!(both_aborted(&effects), "{stage:?}");
+        assert_eq!(waiting(&store, stream(1)), vec![0_u8; 0]);
+        assert_eq!(waiting(&store, stream(2)), [9]);
     }
-}
-
-#[test]
-fn a_later_final_response_takes_the_place_of_an_earlier_one() {
-    let mut effects = effects();
-    let mut store = delivered(false);
-    store.head_settled(stream(1), UNLISTED, &mut effects);
-    for (code, expected) in [(403, Forbidden), (200, Initial), (501, Forbidden)] {
-        store.final_response(stream(1), status(code), &mut effects);
-        assert_eq!(stage_of(&store, stream(1)), Some(expected), "{code}");
-        assert!(effects.aborts.is_empty());
-    }
-    // A head that lists the protocol comes before any response.
-    store.head_settled(stream(1), LISTED, &mut effects);
-    assert_eq!(stage_of(&store, stream(1)), Some(Managed));
 }
 
 #[test]
@@ -115,8 +95,9 @@ fn nothing_later_changes_a_request_that_a_datagram_aborted() {
     let forbids: [Forbid; 2] = [
         |store, effects| store.head_settled(stream(1), PLAIN, effects),
         |store, effects| {
-            store.head_settled(stream(1), UNLISTED, effects);
-            store.final_response(stream(1), status(403), effects);
+            store.head_settled(stream(1), EXTENDED, effects);
+            let outcome = store.forbid(stream(1), effects);
+            assert_eq!(outcome, ForbidOutcome::Forbidden);
         },
     ];
     for forbid in forbids {
@@ -131,9 +112,7 @@ fn nothing_later_changes_a_request_that_a_datagram_aborted() {
                 receive(&mut store, stream(1), item(b"x", 1), &mut effects);
             }
             assert!(both_aborted(&effects));
-            store.head_settled(stream(1), LISTED, &mut effects);
-            store.final_response(stream(1), status(200), &mut effects);
-            store.head_settled(stream(1), UNLISTED, &mut effects);
+            store.head_settled(stream(1), EXTENDED, &mut effects);
             assert_eq!(stage_of(&store, stream(1)), Some(Forbidden));
             assert_eq!(sides(&store, stream(1)), (Side::Closed, Side::Closed));
             assert!(both_aborted(&effects));
@@ -144,40 +123,27 @@ fn nothing_later_changes_a_request_that_a_datagram_aborted() {
 #[test]
 fn nothing_later_changes_what_the_application_decided_or_used() {
     type Decide = fn(&mut Store, &mut Effects);
-    let decisions: [(RequestHead, Decide, Stage); 5] = [
+    const FORBID: Decide = |store, effects| {
+        let outcome = store.forbid(stream(1), effects);
+        assert_eq!(outcome, ForbidOutcome::Forbidden);
+    };
+    let decisions: [(RequestHead, Decide, Stage); 4] = [
         (
-            LISTED,
+            EXTENDED,
             |store, _| store.disable_fallback(stream(1)).unwrap(),
             Managed,
         ),
-        (
-            LISTED,
-            |store, _| store.move_to_stream_queue(stream(1)).unwrap(),
-            ManagedQueue,
-        ),
-        (LISTED, |store, _| store.open(stream(1)).unwrap(), Open),
-        (
-            PLAIN,
-            |store, effects| {
-                let outcome = store.forbid(stream(1), effects);
-                assert_eq!(outcome, ForbidOutcome::Forbidden);
-            },
-            Forbidden,
-        ),
-        (
-            UNLISTED,
-            |store, _| store.disable_fallback(stream(1)).unwrap(),
-            Managed,
-        ),
+        (EXTENDED, |store, _| store.open(stream(1)).unwrap(), Open),
+        (EXTENDED, FORBID, Forbidden),
+        (PLAIN, FORBID, Forbidden),
     ];
     for (index, (head, decide, stage)) in decisions.into_iter().enumerate() {
-        for later in [PLAIN, LISTED, UNLISTED] {
+        for later in [PLAIN, EXTENDED] {
             let mut effects = effects();
             let mut store = delivered(false);
             store.head_settled(stream(1), head, &mut effects);
             decide(&mut store, &mut effects);
             store.head_settled(stream(1), later, &mut effects);
-            store.final_response(stream(1), status(403), &mut effects);
             let case = (index, later);
             assert_eq!(stage_of(&store, stream(1)), Some(stage), "{case:?}");
         }
@@ -197,71 +163,8 @@ fn an_operation_that_is_refused_decides_nothing() {
     ] {
         assert_eq!(refused, Err(NoDatagramSemanticsError));
     }
-    store.head_settled(stream(1), LISTED, &mut effects);
-    assert_eq!(stage_of(&store, stream(1)), Some(Managed));
-    assert_eq!(
-        store.forbid(stream(1), &mut effects),
-        ForbidOutcome::AlreadyAppManaged
-    );
-    store.head_settled(stream(1), UNLISTED, &mut effects);
+    store.head_settled(stream(1), EXTENDED, &mut effects);
     assert_eq!(stage_of(&store, stream(1)), Some(Initial));
-}
-
-#[test]
-fn a_refusal_forbids_an_unlisted_request_nothing_was_done_about() {
-    for code in [200, 204, 299, 300, 403, 501] {
-        for response_first in [false, true] {
-            for stage in STAGES {
-                let mut effects = effects();
-                let mut store = in_stage(stage, &mut effects);
-                if response_first {
-                    store.final_response(stream(1), status(code), &mut effects);
-                    // Without the head nothing can be told yet.
-                    assert_eq!(stage_of(&store, stream(1)), Some(stage));
-                    store.head_settled(stream(1), UNLISTED, &mut effects);
-                } else {
-                    store.head_settled(stream(1), UNLISTED, &mut effects);
-                    store.final_response(stream(1), status(code), &mut effects);
-                }
-                let case = (code, response_first, stage);
-                let forbidden = code >= 300 && stage == Initial;
-                let expected = if forbidden { Forbidden } else { stage };
-                assert_eq!(stage_of(&store, stream(1)), Some(expected), "{case:?}");
-                assert_eq!(both_aborted(&effects), forbidden, "{case:?}");
-            }
-        }
-    }
-}
-
-#[test]
-fn a_refusal_before_the_head_does_not_forbid_a_listed_request() {
-    let mut effects = effects();
-    let mut store = in_stage(Initial, &mut effects);
-    store.final_response(stream(1), status(403), &mut effects);
-    store.head_settled(stream(1), LISTED, &mut effects);
-    assert_eq!(stage_of(&store, stream(1)), Some(Managed));
-    assert!(effects.aborts.is_empty());
-}
-
-#[test]
-fn the_last_final_response_before_the_head_counts() {
-    let mut effects = effects();
-    let mut store = in_stage(Initial, &mut effects);
-    store.final_response(stream(1), status(403), &mut effects);
-    store.final_response(stream(1), status(200), &mut effects);
-    store.head_settled(stream(1), UNLISTED, &mut effects);
-    assert_eq!(stage_of(&store, stream(1)), Some(Initial));
-}
-
-#[test]
-fn a_refusal_before_the_head_is_forgotten_once_the_stream_has_a_queue() {
-    let mut effects = effects();
-    let mut store = in_stage(Initial, &mut effects);
-    store.final_response(stream(1), status(403), &mut effects);
-    store.move_to_stream_queue(stream(1)).unwrap();
-    store.head_settled(stream(1), UNLISTED, &mut effects);
-    assert_eq!(stage_of(&store, stream(1)), Some(Deferred));
-    assert_eq!(waiting(&store, stream(1)), [1, 2]);
 }
 
 #[test]
@@ -282,7 +185,7 @@ fn a_head_that_is_given_up_leaves_the_datagrams_to_the_application() {
 
 #[test]
 fn a_head_that_was_told_and_is_given_up_does_not_count() {
-    for head in [PLAIN, LISTED, UNLISTED] {
+    for head in [PLAIN, EXTENDED] {
         for queue in [false, true] {
             let case = (head, queue);
             let mut effects = effects();
@@ -293,7 +196,7 @@ fn a_head_that_was_told_and_is_given_up_does_not_count() {
             assert_eq!(stage_of(&store, stream(1)), Some(expected), "{case:?}");
             // A datagram is kept, whatever is told later.
             receive(&mut store, stream(1), item(b"x", 1), &mut effects);
-            store.final_response(stream(1), status(403), &mut effects);
+            store.head_settled(stream(1), PLAIN, &mut effects);
             assert_eq!(waiting(&store, stream(1)), [1], "{case:?}");
             assert!(effects.aborts.is_empty(), "{case:?}");
         }

@@ -11,7 +11,6 @@ hatate_connection.workspace = true
 hatate_wire.workspace = true
 hatate_wire_datagram.workspace = true
 bytes.workspace = true
-iku_semantics.workspace = true
 nitori_call.workspace = true
 nitori_driver.workspace = true
 nitori_io.workspace = true

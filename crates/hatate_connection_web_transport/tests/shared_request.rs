@@ -5,10 +5,10 @@ use std::mem::swap;
 
 use bytes::Bytes;
 use common::{
-    CLIENT_CONTROL, End, Locals, Request, Wt, bytes, complete, connect, connect_for, default_pair,
-    from_ends, get, into_ends, read_response, receive, receiver_of, request_streams, reset_code,
-    response, send, sender_of, settle, share_receiver, share_sender, stop_code, wire_connect,
-    write_raw, write_response,
+    CLIENT_CONTROL, End, Locals, Request, Wt, bytes, complete, connect, default_pair, from_ends,
+    get, into_ends, read_response, receive, receiver_of, request_streams, reset_code, response,
+    send, sender_of, settle, share_receiver, share_sender, stop_code, wire_connect, write_raw,
+    write_response,
 };
 use hatate_connection::{
     Data, DataStreamReader, HeadersFrame, RequestStreamFrame, quic::DatagramLayer as _,
@@ -275,9 +275,7 @@ fn a_mismatch_connection_end_and_wrong_request_form_all_precede_sharing() {
 fn a_datagram_denial_is_not_a_final_response() {
     for use_sender in [true, false] {
         let (client, server) = default_pair();
-        // The connection knows that WebTransport uses datagrams, and nothing
-        // of this protocol.
-        let req = request_streams(&client, &server, connect_for("unlisted", "/denied"));
+        let req = request_streams(&client, &server, connect("/denied"));
         let request = into_ends(req.server);
         if use_sender {
             request.send.forbid_datagrams().unwrap();
@@ -692,7 +690,7 @@ fn closed_datagrams_leave_the_stream_but_no_datagrams_for_a_session() {
 fn earlier_datagram_decisions_precede_external_copies_but_not_the_final_response() {
     for closed in [false, true] {
         let (client, server) = default_pair();
-        let req = request_streams(&client, &server, connect_for("unlisted", "/still-shared"));
+        let req = request_streams(&client, &server, connect("/still-shared"));
         let mut request = into_ends(req.server);
         let rx = receiver_of(&mut request.receive);
         let tx = sender_of(&mut request.send);

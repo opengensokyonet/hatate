@@ -45,53 +45,27 @@ pub(super) enum State<M> {
     Forbidden { abort: RequestAbortHandle },
 }
 
-/// What the connection knows of a request, from which it tells who answers. A
-/// later head or final response takes the place of an earlier one.
+/// What the connection knows of a request that the application decided nothing
+/// about. A later head takes the place of an earlier one.
 ///
-/// When the answer is [`Answers::Nobody`], no datagram came: one that does, or
-/// did, makes it [`State::Forbidden`].
+/// When the request has [no semantics](Self::has_no_semantics), no datagram
+/// came: one that does, or did, makes it [`State::Forbidden`].
 pub(super) struct Automatic<M> {
     pub(super) place: Place<M>,
     /// Whether a datagram came, also one that was dropped since.
     pub(super) received: bool,
     /// The last head. A server can respond before it read one.
     pub(super) head: Option<RequestHead>,
-    /// Whether the last final response is not a successful one.
-    pub(super) refused: bool,
     pub(super) abort: RequestAbortHandle,
 }
 
-/// Who answers for the datagrams of a request that the application decided
-/// nothing about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Answers {
-    /// The connection: once it knows the request to have no datagram
-    /// semantics, it aborts the request for a datagram ([RFC 9297 §2]).
-    ///
-    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-    Connection,
-    /// The application, for the protocol of the request uses datagrams.
-    Application,
-    /// Nobody: the request has no datagram semantics.
-    Nobody,
-}
-
 impl<M> Automatic<M> {
-    pub(super) const fn answers(&self) -> Answers {
-        match self.head {
-            None => Answers::Connection,
-            Some(RequestHead::WithoutProtocol) => Answers::Nobody,
-            Some(RequestHead::ExtendedConnect { listed: true }) => Answers::Application,
-            Some(RequestHead::ExtendedConnect { listed: false }) => {
-                // To give the stream a queue is a decision about the request,
-                // which a refusal does not undo.
-                if self.refused && matches!(self.place, Place::Connection) {
-                    Answers::Nobody
-                } else {
-                    Answers::Connection
-                }
-            }
-        }
+    /// Whether the head tells that the request has no datagram semantics. For
+    /// an extended CONNECT only the application can tell, as they depend on the
+    /// protocol. No response does it for the application: a refusal does not
+    /// say whether the protocol is known.
+    pub(super) const fn has_no_semantics(&self) -> bool {
+        matches!(self.head, Some(RequestHead::WithoutProtocol))
     }
 }
 
@@ -141,7 +115,6 @@ impl<M> StoredStream<M> {
                 place: Place::Connection,
                 received,
                 head: None,
-                refused: false,
                 abort,
             }),
             receive: Side::Open,
@@ -155,16 +128,12 @@ impl<M> StoredStream<M> {
     pub(super) const fn check_semantics(&self) -> Result<(), NoDatagramSemanticsError> {
         match &self.state {
             State::Forbidden { .. } => Err(NoDatagramSemanticsError),
-            State::Automatic(known) => match known.answers() {
-                Answers::Nobody => Err(NoDatagramSemanticsError),
-                Answers::Connection | Answers::Application => Ok(()),
-            },
-            State::SelfManaged { .. } | State::Open { .. } => Ok(()),
+            State::Automatic(known) if known.has_no_semantics() => Err(NoDatagramSemanticsError),
+            State::Automatic(_) | State::SelfManaged { .. } | State::Open { .. } => Ok(()),
         }
     }
 
-    /// Has the datagrams wait in a queue of the stream. When the application
-    /// already answers for them, this is its own decision to.
+    /// Has the datagrams wait in a queue of the stream.
     pub(super) fn move_to_stream_queue(
         &mut self,
         stream: StreamId,
@@ -172,11 +141,6 @@ impl<M> StoredStream<M> {
         bounds: QueueBounds,
     ) -> Result<(), NoDatagramSemanticsError> {
         self.check_semantics()?;
-        if let State::Automatic(known) = &self.state
-            && known.answers() == Answers::Application
-        {
-            self.leave_fallback();
-        }
         if let State::Automatic(Automatic { place, .. }) | State::SelfManaged { place } =
             &mut self.state
             && matches!(place, Place::Connection)
@@ -239,7 +203,7 @@ impl<M> StoredStream<M> {
     ) {
         if let State::Automatic(known) = &self.state
             && known.received
-            && known.answers() == Answers::Nobody
+            && known.has_no_semantics()
         {
             self.forbid(stream, unclaimed, effects);
         }

@@ -64,7 +64,7 @@ fn is_used(component: &impl HttpDatagramControl) -> bool {
 
 /// An extended CONNECT that the connection still answers for.
 fn undecided(pair: &Pair) -> (Ends<Client>, Ends<Server>) {
-    let (client, mut server) = pair.request(extended("unlisted"));
+    let (client, mut server) = pair.request(extended());
     pair.read_head(&mut server);
     (client, server)
 }

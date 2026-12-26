@@ -38,14 +38,14 @@ enum Stage {
 const STAGES: [Stage; 6] = [Initial, Deferred, Managed, ManagedQueue, Open, Forbidden];
 
 const PLAIN: RequestHead = RequestHead::WithoutProtocol;
-const LISTED: RequestHead = RequestHead::ExtendedConnect { listed: true };
-const UNLISTED: RequestHead = RequestHead::ExtendedConnect { listed: false };
+const EXTENDED: RequestHead = RequestHead::ExtendedConnect;
 
 /// Puts the stream 1, which was just delivered, into a stage.
 type Bring = fn(&mut Store, Stage, &mut Effects);
 
-/// By what the application does, and by the head of the request where that can.
-const WAYS: [Bring; 2] = [bring_to, bring_to_by_head];
+/// By what the application asks for, and by what the connection tells where that
+/// can.
+const WAYS: [Bring; 2] = [bring_to, bring_to_as_told];
 
 #[derive(Default)]
 struct Task(AtomicUsize);
@@ -97,10 +97,6 @@ fn store() -> Store {
     DatagramStore::new(StoreBounds::default())
 }
 
-fn status(code: u16) -> StatusCode {
-    StatusCode::new(code).unwrap()
-}
-
 /// A datagram for a stream that is still read, or that the application can
 /// still be given.
 fn receive(store: &mut Store, id: StreamId, item: Value<Bytes, u8>, effects: &mut Effects) {
@@ -135,14 +131,15 @@ fn stages_and_ways() -> impl Iterator<Item = (Stage, (usize, Bring))> {
         .flat_map(|stage| WAYS.into_iter().enumerate().map(move |way| (stage, way)))
 }
 
-/// As [`bring_to`], by the head of the request if that can decide `stage`.
-fn bring_to_by_head(store: &mut Store, stage: Stage, effects: &mut Effects) {
+/// As [`bring_to`], by the head of the request, or by the stream that the
+/// application took before it, if that can decide `stage`.
+fn bring_to_as_told(store: &mut Store, stage: Stage, effects: &mut Effects) {
     let id = stream(1);
     match stage {
-        Managed => store.head_settled(id, LISTED, effects),
+        Managed => store.head_given_up(id),
         ManagedQueue => {
             store.move_to_stream_queue(id).unwrap();
-            store.head_settled(id, LISTED, effects);
+            store.head_given_up(id);
         }
         Forbidden => store.head_settled(id, PLAIN, effects),
         Initial | Deferred | Open => bring_to(store, stage, effects),
@@ -172,12 +169,10 @@ fn in_stage_by(bring: Bring, stage: Stage, effects: &mut Effects) -> Store {
 
 fn stage_of<M>(store: &DatagramStore<M>, id: StreamId) -> Option<Stage> {
     store.streams.get(&id).map(|stored| match &stored.state {
-        State::Automatic(known) => match (known.answers(), &known.place) {
-            (Answers::Connection, Place::Connection) => Initial,
-            (Answers::Connection, Place::Stream(_)) => Deferred,
-            (Answers::Application, Place::Connection) => Managed,
-            (Answers::Application, Place::Stream(_)) => ManagedQueue,
-            (Answers::Nobody, _) => Forbidden,
+        State::Automatic(known) if known.has_no_semantics() => Forbidden,
+        State::Automatic(known) => match known.place {
+            Place::Connection => Initial,
+            Place::Stream(_) => Deferred,
         },
         State::SelfManaged {
             place: Place::Connection,

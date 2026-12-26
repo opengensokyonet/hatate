@@ -45,11 +45,7 @@ impl<C: ConnectionChoices, P> hatate_connection::protocol::Part<C, P> for Owner 
     type Output = P;
 }
 
-impl<T: ConnectionComposition> TrackRequestStreams<T> for Owner {
-    fn uses_datagrams(protocol: &Protocol) -> bool {
-        protocol.name() == b"owned"
-    }
-}
+impl<T: ConnectionComposition> TrackRequestStreams<T> for Owner {}
 impl<T: ConnectionComposition> PartKeeps<T> for Owner {}
 impl<T: ConnectionComposition> PartStreamEnds<T> for Owner {}
 

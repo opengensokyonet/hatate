@@ -195,15 +195,6 @@ impl Pair {
         pair
     }
 
-    /// Both list the protocol "listed".
-    fn listing() -> Self {
-        let config = Config {
-            datagram_protocols: vec![Protocol::from_static("listed").unwrap()],
-            ..Config::default()
-        };
-        Self::with(config.clone(), config)
-    }
-
     /// Polls both drivers a few times.
     fn settle(&self) {
         for _ in 0..20 {
@@ -273,6 +264,15 @@ impl Pair {
     /// Stream ID `quarter`, whether or not it may.
     fn datagram_to_server(&self, quarter: u8, payload: &[u8]) {
         self.client
+            .layer
+            .send_datagram(datagram(quarter, payload))
+            .unwrap();
+        self.settle();
+    }
+
+    /// The same for the client.
+    fn datagram_to_client(&self, quarter: u8, payload: &[u8]) {
+        self.server
             .layer
             .send_datagram(datagram(quarter, payload))
             .unwrap();
@@ -383,12 +383,11 @@ fn connect() -> Headers {
     }))
 }
 
-/// An extended CONNECT for `protocol`. The configuration of
-/// [`Pair::listing`] lists "listed", and [`owner::Owner`] implements "owned".
-fn extended(protocol: &'static str) -> Headers {
+/// An extended CONNECT.
+fn extended() -> Headers {
     headers(Sum2::V1(ExtendedConnect {
         method_indexing: FieldIndexing::Allow,
-        protocol: allow(Protocol::from_static(protocol).unwrap()),
+        protocol: allow(Protocol::from_static("example").unwrap()),
         scheme: allow(Scheme::HTTPS),
         authority: Some(authority()),
         path: allow(PathAndQuery::ROOT),

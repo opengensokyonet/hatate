@@ -10,7 +10,6 @@ use hatate_connection::{
     quic::{DatagramLayer, StreamId},
 };
 use hatate_wire_datagram::{ReadDatagramError, read_datagram};
-use iku_semantics::{protocol::Protocol, status::StatusCode};
 use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 use nitori_io::Value;
 
@@ -62,7 +61,6 @@ pub struct StreamDatagrams<Y: DatagramLayer> {
     /// streams that the peer may have open.
     lost_before_accept: BTreeMap<StreamId, u64>,
     sent_h3_datagram: bool,
-    datagram_protocols: Vec<Protocol>,
     /// A sender submits a datagram through this layer while it still holds
     /// the connection operation that checked its sending side.
     layer: Y,
@@ -90,7 +88,6 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             stream_queue,
             unclaimed,
             sent_h3_datagram,
-            datagram_protocols,
         } = args;
         Self {
             store: DatagramStore::new(StoreBounds {
@@ -100,7 +97,6 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             delivered: None,
             lost_before_accept: BTreeMap::new(),
             sent_h3_datagram,
-            datagram_protocols,
             layer,
             effects: Effects {
                 aborts: Vec::new(),
@@ -116,11 +112,6 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
     /// Whether this endpoint sends SETTINGS_H3_DATAGRAM with the value 1.
     pub(crate) const fn sent_h3_datagram(&self) -> bool {
         self.sent_h3_datagram
-    }
-
-    /// Whether the application listed `protocol` as one that uses datagrams.
-    pub(crate) fn lists(&self, protocol: &Protocol) -> bool {
-        self.datagram_protocols.contains(protocol)
     }
 
     pub(crate) const fn store(&self) -> &DatagramStore<Y::DatagramMetadata> {
@@ -206,10 +197,6 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
 
     pub(crate) fn request_head_given_up(&mut self, stream: StreamId) {
         self.store.head_given_up(stream);
-    }
-
-    pub(crate) fn final_response(&mut self, stream: StreamId, status: StatusCode) {
-        self.store.final_response(stream, status, &mut self.effects);
     }
 
     pub(crate) fn side_closed(&mut self, stream: StreamId, side: StreamSide) {

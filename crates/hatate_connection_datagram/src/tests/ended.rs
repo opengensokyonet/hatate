@@ -48,7 +48,7 @@ fn what_waits_can_be_received_or_dropped_and_nothing_can_be_forbidden() {
     for prepare in states {
         for discard in [false, true] {
             let pair = Pair::new();
-            let (_client, mut server) = pair.request(extended("unlisted"));
+            let (_client, mut server) = pair.request(extended());
             pair.datagram_to_server(0, b"one");
             pair.datagram_to_server(0, b"two");
             prepare(&server);
@@ -71,7 +71,7 @@ fn what_waits_can_be_received_or_dropped_and_nothing_can_be_forbidden() {
 #[test]
 fn a_request_without_semantics_stays_so() {
     let pair = Pair::new();
-    let (_client, mut server) = pair.request(extended("unlisted"));
+    let (_client, mut server) = pair.request(extended());
     server.receive.forbid_datagrams().unwrap();
     end(&pair);
     server.receive.forbid_datagrams().unwrap();
@@ -101,7 +101,7 @@ fn what_was_lost_before_is_still_told() {
         },
     );
     let mut client = pair.open();
-    pair.write(&mut client, extended("unlisted")).unwrap();
+    pair.write(&mut client, extended()).unwrap();
     pair.settle();
     pair.datagram_to_server(0, b"one");
     pair.datagram_to_server(0, b"two");
@@ -113,7 +113,7 @@ fn what_was_lost_before_is_still_told() {
 #[test]
 fn nothing_is_left_once_every_holder_is_gone() {
     let pair = Pair::new();
-    let (_client, mut server) = pair.request(extended("unlisted"));
+    let (_client, mut server) = pair.request(extended());
     let receiver = server.receive.share_receiver();
     let sender = server.send.share_sender();
     pair.datagram_to_server(0, b"one");
@@ -130,7 +130,7 @@ fn nothing_is_left_once_every_holder_is_gone() {
 #[test]
 fn components_let_go_after_the_end_as_before_it() {
     let pair = Pair::new();
-    let (_client, server) = pair.request(extended("unlisted"));
+    let (_client, server) = pair.request(extended());
     pair.datagram_to_server(0, b"one");
     end(&pair);
     assert_eq!(pair.server.borrows(|| drop(server.send)), 1);
@@ -142,7 +142,7 @@ fn components_let_go_after_the_end_as_before_it() {
 fn a_request_that_nobody_was_given_leaves_nothing() {
     let pair = Pair::new();
     let mut client = pair.open();
-    pair.write(&mut client, extended("unlisted")).unwrap();
+    pair.write(&mut client, extended()).unwrap();
     pair.settle();
     pair.datagram_to_server(0, b"one");
     end(&pair);

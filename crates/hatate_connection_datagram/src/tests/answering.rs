@@ -1,6 +1,9 @@
 //! Who answers for a request without datagram semantics: the connection, until
 //! the application or a protocol does.
+use sakuya_var_int::VarInt;
+
 use super::*;
+use crate::connection::with_store;
 
 /// What the application did before the head was settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,136 +122,117 @@ fn a_datagram_that_came_before_the_head_aborts_as_the_head_is_read() {
 }
 
 #[test]
-fn the_application_or_a_protocol_answers_for_the_protocols_that_use_datagrams() {
+fn no_response_decides_about_an_extended_connect() {
     for before in BEFORE {
-        for protocol in ["listed", "owned"] {
-            let pair = Pair::listing();
+        for status in [103, 200, 403, 501] {
+            let pair = Pair::new();
             let mut client = pair.open();
             before.apply(&client.receive);
-            pair.write(&mut client, extended(protocol)).unwrap();
-            assert_eq!(answers(&client.send), Answers::Application, "{protocol}");
-
+            pair.write(&mut client, extended()).unwrap();
             let mut server = pair.accept();
             before.apply(&server.receive);
-            pair.datagram_to_server(0, b"early");
             pair.read_head(&mut server);
-            assert_eq!(answers(&server.receive), Answers::Application, "{protocol}");
-            // Not even a refusal aborts it.
-            pair.write(&mut server, response(403)).unwrap();
-            assert_eq!(answers(&server.receive), Answers::Application, "{protocol}");
-            assert_eq!(payload(receive_once!(server.receive)), item(b"early"));
-            assert_eq!(answers(&server.receive), Answers::Opened);
+            pair.datagram_to_server(0, b"for the server");
+            pair.datagram_to_client(0, b"for the client");
+
+            // The response is written and read, though datagrams came.
+            pair.write(&mut server, response(status)).unwrap();
+            pair.read_head(&mut client);
+            let case = (before, status);
+            for (receive, expected) in [
+                (&mut server.receive, item(b"for the server")),
+                (&mut client.receive, item(b"for the client")),
+            ] {
+                assert_eq!(payload(receive_once!(receive)), expected, "{case:?}");
+                assert_eq!(answers(receive), Answers::Opened, "{case:?}");
+            }
         }
     }
 }
 
 #[test]
-fn a_protocol_is_listed_by_each_endpoint_for_itself() {
-    let config = Config {
-        datagram_protocols: vec![Protocol::from_static("listed").unwrap()],
-        ..Config::default()
-    };
-    let pair = Pair::with(Config::default(), config);
-    let (client, mut server) = pair.request(extended("listed"));
-    pair.read_head(&mut server);
-    assert_eq!(answers(&client.send), Answers::Connection);
-    assert_eq!(answers(&server.send), Answers::Application);
-}
-
-#[test]
-fn another_protocol_is_left_open_until_a_response_refuses_it() {
-    let pair = Pair::listing();
-    let (mut client, mut server) = pair.request(extended("unlisted"));
-    pair.read_head(&mut server);
-    pair.write(&mut server, response(103)).unwrap();
-    pair.read_head(&mut client);
-    client.receive.move_to_stream_queue().unwrap();
-    pair.write(&mut server, response(501)).unwrap();
-    assert_eq!(answers(&server.receive), Answers::Forbidden);
-    // The client said something about its datagrams, and decides itself.
-    pair.read_head(&mut client);
-    assert_eq!(answers(&client.receive), Answers::Connection);
-    // The response was written, and the abort does not overtake it.
-    pair.datagram_to_server(0, b"unwanted");
-    assert!(matches!(
-        pair.complete(server.reader.next_frame::<Headers>()),
-        Err(ReadRequestStreamError::DatagramWithoutSemantics)
-    ));
-}
-
-#[test]
-fn a_client_whose_request_is_refused_has_no_semantics_either() {
-    for (status, expected) in [(200, Answers::Connection), (404, Answers::Forbidden)] {
+fn after_a_refusal_the_application_can_still_say_that_a_request_has_no_semantics() {
+    for status in [200, 403, 501] {
         let pair = Pair::new();
-        let (mut client, mut server) = pair.request(extended("unlisted"));
+        let (mut client, mut server) = pair.request(extended());
         pair.read_head(&mut server);
         pair.write(&mut server, response(status)).unwrap();
         pair.read_head(&mut client);
-        assert_eq!(answers(&client.receive), expected, "{status}");
-        assert_eq!(answers(&server.receive), expected, "{status}");
+        // This also says that it has none.
+        assert_eq!(answers(&client.receive), Answers::Connection, "{status}");
+        assert_eq!(answers(&server.receive), Answers::Connection, "{status}");
+        aborts(&pair, &mut client, &mut server);
     }
 }
 
 #[test]
-fn a_refusal_after_an_early_datagram_is_not_written() {
+fn a_response_to_an_unknown_protocol_is_written_only_if_no_datagram_came() {
     let pair = Pair::new();
-    let (mut client, mut server) = pair.request(extended("unlisted"));
+    let (mut client, mut server) = pair.request(extended());
     pair.read_head(&mut server);
     pair.datagram_to_server(0, b"early");
+    server.send.forbid_datagrams().unwrap();
     assert_eq!(
-        pair.write(&mut server, response(403)),
+        pair.write(&mut server, response(501)),
         Err(WriteFailure::DatagramWithoutSemantics)
     );
     aborted(&pair, &mut client, &mut server);
-}
 
-#[test]
-fn a_success_after_an_early_datagram_is_written_and_the_datagram_stays() {
     let pair = Pair::new();
-    let (_client, mut server) = pair.request(extended("unlisted"));
+    let (mut client, mut server) = pair.request(extended());
     pair.read_head(&mut server);
-    pair.datagram_to_server(0, b"early");
-    pair.write(&mut server, response(200)).unwrap();
-    assert_eq!(payload(receive_once!(server.receive)), item(b"early"));
+    server.send.forbid_datagrams().unwrap();
+    pair.write(&mut server, response(501)).unwrap();
+    pair.read_head(&mut client);
+    // The receiving side is still open.
+    aborts(&pair, &mut client, &mut server);
 }
 
 #[test]
-fn a_request_with_a_queue_of_its_own_is_not_forbidden_by_a_refusal() {
-    let pair = Pair::new();
-    let (_client, mut server) = pair.request(extended("unlisted"));
-    pair.read_head(&mut server);
-    server.send.move_to_stream_queue().unwrap();
-    pair.datagram_to_server(0, b"early");
-    pair.write(&mut server, response(403)).unwrap();
-    assert_eq!(answers(&server.send), Answers::Connection);
-}
-
-#[test]
-fn a_refusal_before_the_head_is_read_waits_for_the_head() {
-    for (protocol, before, expected) in [
-        ("unlisted", Before::Nothing, Answers::Forbidden),
-        ("unlisted", Before::StreamQueue, Answers::Connection),
-        ("listed", Before::Nothing, Answers::Application),
-        ("owned", Before::Nothing, Answers::Application),
-    ] {
-        let pair = Pair::listing();
-        let (_client, mut server) = pair.request(extended(protocol));
+fn the_datagrams_of_a_refused_request_go_with_its_receiving_component() {
+    for before in BEFORE {
+        let pair = Pair::new();
+        let (_client, mut server) = pair.request(extended());
         before.apply(&server.receive);
-        pair.datagram_to_server(0, b"early");
-        // It is written, though a datagram came.
-        pair.write(&mut server, response(403)).unwrap();
         pair.read_head(&mut server);
-        assert_eq!(answers(&server.receive), expected, "{protocol} {before:?}");
+        pair.datagram_to_server(0, b"early");
+        pair.write(&mut server, response(403)).unwrap();
+        pair.datagram_to_server(0, b"late");
+        let waiting = || {
+            with_store(&pair.server.handle, |store, _| {
+                let queued = store.queued(StreamId::new(VarInt::from_u32(0)));
+                queued.unwrap().0 + store.unclaimed().0.len()
+            })
+        };
+        assert_eq!(waiting(), 2, "{before:?}");
+        drop(server.receive);
+        assert_eq!(waiting(), 0, "{before:?}");
+        // The next one is not kept either.
+        pair.datagram_to_server(0, b"later");
+        assert_eq!(waiting(), 0, "{before:?}");
     }
 }
 
 #[test]
-fn a_success_before_the_head_is_read_forbids_nothing() {
-    let pair = Pair::new();
-    let (_client, mut server) = pair.request(extended("unlisted"));
-    pair.write(&mut server, response(200)).unwrap();
-    pair.read_head(&mut server);
-    assert_eq!(answers(&server.receive), Answers::Connection);
+fn a_response_before_the_head_is_read_leaves_the_decision_to_the_head() {
+    for before in BEFORE {
+        for status in [200, 403] {
+            for (head, expected) in [
+                (extended(), Answers::Connection),
+                (get(), Answers::Forbidden),
+            ] {
+                let pair = Pair::new();
+                let (_client, mut server) = pair.request(head);
+                before.apply(&server.receive);
+                pair.datagram_to_server(0, b"early");
+                // It is written, though a datagram came.
+                pair.write(&mut server, response(status)).unwrap();
+                pair.read_head(&mut server);
+                let case = (before, status);
+                assert_eq!(answers(&server.receive), expected, "{case:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -269,7 +253,7 @@ fn an_application_that_answers_keeps_the_datagrams_of_any_request() {
 #[test]
 fn an_application_that_forbids_datagrams_has_the_next_one_abort_the_request() {
     let pair = Pair::new();
-    let (mut client, mut server) = pair.request(extended("unlisted"));
+    let (mut client, mut server) = pair.request(extended());
     pair.read_head(&mut server);
     server.receive.forbid_datagrams().unwrap();
     server.send.forbid_datagrams().unwrap();
@@ -296,7 +280,7 @@ fn an_application_that_forbids_datagrams_has_the_next_one_abort_the_request() {
 #[test]
 fn a_datagram_that_waits_aborts_the_request_as_it_is_forbidden() {
     let pair = Pair::new();
-    let (mut client, mut server) = pair.request(extended("unlisted"));
+    let (mut client, mut server) = pair.request(extended());
     pair.datagram_to_server(0, b"early");
     server.send.forbid_datagrams().unwrap();
     aborted(&pair, &mut client, &mut server);
@@ -327,7 +311,7 @@ fn a_complete_receiving_end_that_gives_its_stream_leaves_the_datagrams_to_the_ap
 fn a_receiving_stream_taken_after_its_head_was_read_changes_nothing() {
     for (head, expected) in [
         (get(), Answers::Forbidden),
-        (extended("unlisted"), Answers::Connection),
+        (extended(), Answers::Connection),
     ] {
         let pair = Pair::new();
         let (_client, mut server) = pair.request(head);
@@ -344,7 +328,7 @@ fn a_sending_stream_taken_before_a_head_leaves_the_datagrams_to_the_application(
     assert!(client.writer.into_send_stream().is_some());
     assert_eq!(answers(&client.receive), Answers::Application);
     // A server writes no head of a request.
-    let (_client, server) = pair.request(extended("unlisted"));
+    let (_client, server) = pair.request(extended());
     assert!(server.writer.into_send_stream().is_some());
     assert_eq!(answers(&server.receive), Answers::Connection);
 }

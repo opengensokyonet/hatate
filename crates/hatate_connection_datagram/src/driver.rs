@@ -6,7 +6,6 @@
     reason = "its call is public for the hidden driver declarations only, and the fields of a call have no documentation"
 )]
 
-use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use hatate_connection::{
@@ -17,13 +16,12 @@ use hatate_connection::{
     },
     error::ConnectionError,
     protocol::{
-        ContentField, FindPartKept, PartKeeps, RequestAbort, RequestAbortHandle,
-        SettledRequestHead, StreamSide, TrackRequestStreams,
+        FindPartKept, PartKeeps, RequestAbort, RequestAbortHandle, SettledRequestHead, StreamSide,
+        TrackRequestStreams,
         stream_ends::{PartStreamEnds, ReceiveStart, SendStart, StreamEndsOf},
     },
     quic::{DatagramLayer, StreamId},
 };
-use iku_semantics::{protocol::Protocol, status::StatusCode};
 use nitori_call::{LentAccess, call};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds as _, RootOf},
@@ -51,7 +49,7 @@ mod tests;
 
 /// The arguments of the driver part of HTTP Datagrams, from
 /// [`Config`](crate::Config). Not stable.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DatagramDriverArgs {
     /// [`Config::stream_queue`](crate::Config::stream_queue).
     pub(crate) stream_queue: QueueBounds,
@@ -59,8 +57,6 @@ pub struct DatagramDriverArgs {
     pub(crate) unclaimed: QueueBounds,
     /// Whether this endpoint sends SETTINGS_H3_DATAGRAM with the value 1.
     pub(crate) sent_h3_datagram: bool,
-    /// [`Config::datagram_protocols`](crate::Config::datagram_protocols).
-    pub(crate) datagram_protocols: Vec<Protocol>,
 }
 
 #[derive(Numbered)]
@@ -110,7 +106,7 @@ where
         _: &ArgsOf<L>,
         _: View<'_, Self::BuildNeeds, P>,
     ) -> Self {
-        Self::new(own.clone(), start.layer_clone(), start.wakes())
+        Self::new(*own, start.layer_clone(), start.wakes())
     }
 }
 
@@ -203,8 +199,8 @@ hatate_connection::__composition! {
     >
 }
 
-/// The connection answers for a request until the application does, or a
-/// protocol that uses datagrams.
+/// The connection answers for a request until the application or a protocol
+/// does.
 impl<T: LendsStreamDatagrams> TrackRequestStreams<T> for crate::Part
 where
     T::Protocol: FindPartKept<T, crate::Part>,
@@ -220,18 +216,14 @@ where
         stream: StreamId,
         head: SettledRequestHead<'_>,
     ) {
+        let head = match head {
+            SettledRequestHead::Ordinary | SettledRequestHead::Connect => {
+                RequestHead::WithoutProtocol
+            }
+            SettledRequestHead::ExtendedConnect { .. } => RequestHead::ExtendedConnect,
+        };
         with_datagrams(driver, |datagrams| {
-            let head = match head {
-                SettledRequestHead::Ordinary | SettledRequestHead::Connect => {
-                    RequestHead::WithoutProtocol
-                }
-                SettledRequestHead::ExtendedConnect { protocol, .. } => {
-                    RequestHead::ExtendedConnect {
-                        listed: datagrams.lists(protocol) || a_part_uses_datagrams::<T>(protocol),
-                    }
-                }
-            };
-            datagrams.request_head_settled(stream, head);
+            datagrams.request_head_settled(stream, head)
         });
     }
 
@@ -241,16 +233,6 @@ where
 
     fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
         with_datagrams(driver, |datagrams| datagrams.side_closed(stream, side));
-    }
-
-    fn final_response(
-        driver: &mut ConnectionDriver<T>,
-        stream: StreamId,
-        _: StreamSide,
-        status: StatusCode,
-        _: Option<ContentField>,
-    ) {
-        with_datagrams(driver, |datagrams| datagrams.final_response(stream, status));
     }
 
     fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
@@ -305,10 +287,6 @@ where
     {
         DatagramSend::new(start.connection().clone(), start.stream_id())
     }
-}
-
-fn a_part_uses_datagrams<T: ConnectionComposition>(protocol: &Protocol) -> bool {
-    <T::Protocol as TrackRequestStreams<T>>::uses_datagrams(protocol)
 }
 
 impl<T: LendsStreamDatagrams> PartKeeps<T> for crate::Part {

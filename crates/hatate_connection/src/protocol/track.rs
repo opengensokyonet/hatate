@@ -74,16 +74,6 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// then.
     type Later: Default = ();
 
-    /// Whether a request for `protocol`, extended CONNECT with this value of
-    /// `:protocol`, has datagram semantics that this part knows of
-    /// ([RFC 9297 §2]). It is asked about the protocol alone, whether or not
-    /// the part serves the request.
-    ///
-    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-    fn uses_datagrams(_protocol: &Protocol) -> bool {
-        false
-    }
-
     /// The application took over the request stream `stream`: a server
     /// accepted it, or a client opened it. A part that may stop the request
     /// later keeps `abort`, with which it leaves the reason for the two ends of
@@ -191,11 +181,6 @@ macro_rules! track_request_streams {
         {
             const TRACKS: bool = $head::TRACKS $(|| $ty::TRACKS)* || $r::TRACKS;
             type Later = ($head::Later, $($ty::Later,)* $r::Later);
-            fn uses_datagrams(protocol: &Protocol) -> bool {
-                $head::uses_datagrams(protocol)
-                    $(|| $ty::uses_datagrams(protocol))*
-                    || $r::uses_datagrams(protocol)
-            }
             fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId, abort: RequestAbortHandle) {
                 $head::delivered(driver, stream, abort.clone());
                 $($ty::delivered(driver, stream, abort.clone());)*

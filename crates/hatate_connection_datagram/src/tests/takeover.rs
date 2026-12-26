@@ -32,7 +32,7 @@ fn live<R>(
 
 /// A request for the protocol, whose head the server read, and a receiver.
 fn owned(pair: &Pair) -> (Ends<Client>, Ends<Server>, DatagramReceiver<Counted>) {
-    let (client, mut server) = pair.request(extended("owned"));
+    let (client, mut server) = pair.request(extended());
     pair.read_head(&mut server);
     let receiver = server.receive.share_receiver();
     (client, server, receiver)
@@ -101,7 +101,7 @@ fn only_what_nobody_used_can_be_taken_over() {
     for (prepare, expected) in cases {
         let pair = Pair::new();
         // The connection does not know the protocol, so all of it is possible.
-        let (_client, mut server) = pair.request(extended("unlisted"));
+        let (_client, mut server) = pair.request(extended());
         pair.read_head(&mut server);
         prepare(&mut server);
         assert_eq!(
@@ -317,7 +317,7 @@ fn a_protocol_is_told_the_same_as_any_sender() {
     ];
     for (index, (prepare, expected)) in cases.into_iter().enumerate() {
         let pair = Pair::new();
-        let (_client, mut server) = pair.request(extended("unlisted"));
+        let (_client, mut server) = pair.request(extended());
         pair.read_head(&mut server);
         lend!(server.receive, |loan| loan.owner.delivers = true);
         let sender = server.send.share_sender();

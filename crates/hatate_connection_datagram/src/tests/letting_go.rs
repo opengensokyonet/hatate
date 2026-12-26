@@ -29,7 +29,7 @@ fn kept_by_server(pair: &Pair) -> Arc<()> {
 #[test]
 fn only_the_last_holder_of_a_direction_tells_the_connection() {
     let pair = Pair::new();
-    let (_client, mut server) = pair.request(extended("unlisted"));
+    let (_client, mut server) = pair.request(extended());
     let copies = [
         server.receive.share_receiver(),
         server.receive.share_receiver(),
@@ -51,7 +51,7 @@ fn only_the_last_holder_of_a_direction_tells_the_connection() {
 fn a_component_without_copies_drops_what_waits() {
     for own_queue in [false, true] {
         let pair = Pair::new();
-        let (_client, server) = pair.request(extended("unlisted"));
+        let (_client, server) = pair.request(extended());
         if own_queue {
             server.receive.move_to_stream_queue().unwrap();
         }
@@ -102,7 +102,7 @@ fn a_datagram_is_noted_without_a_receiver() {
 #[test]
 fn a_component_is_exclusive_while_it_has_no_copies() {
     let pair = Pair::new();
-    let (_client, mut server) = pair.request(extended("unlisted"));
+    let (_client, mut server) = pair.request(extended());
     let exclusive = |server: &Ends<Server>| {
         let both = IsExclusive::is_exclusive(&server.receive);
         assert_eq!(StreamEndPart::is_exclusive(&server.receive), both);
@@ -126,7 +126,7 @@ fn a_component_is_exclusive_while_it_has_no_copies() {
 fn a_complete_end_lets_go_in_one_borrow() {
     let pair = Pair::new();
     let mut client = pair.open();
-    pair.write(&mut client, extended("unlisted")).unwrap();
+    pair.write(&mut client, extended()).unwrap();
     let BidirectionalStream { receive, send } = pair.accept_stream();
     let mut receive = receive.into_end();
     let (waiting, waker) = task();
@@ -146,7 +146,7 @@ fn a_complete_end_drops_what_waits_unless_a_copy_can_take_it() {
     for copied in [false, true] {
         let pair = Pair::new();
         let mut client = pair.open();
-        pair.write(&mut client, extended("unlisted")).unwrap();
+        pair.write(&mut client, extended()).unwrap();
         let mut receive = pair.accept_stream().receive.into_end();
         let copy = copied
             .then(|| LookupBy::<DatagramReceiveTag, _>::get_by_mut(&mut receive).share_receiver());
@@ -162,7 +162,7 @@ fn a_complete_end_drops_what_waits_unless_a_copy_can_take_it() {
 #[test]
 fn a_component_that_waits_withdraws_that_though_it_has_copies() {
     let pair = Pair::new();
-    let (_client, mut server) = pair.request(extended("unlisted"));
+    let (_client, mut server) = pair.request(extended());
     let mut copy = server.receive.share_receiver();
     let (waiting, waker) = task();
     assert!(receive_once!(server.receive, &waker).is_pending());

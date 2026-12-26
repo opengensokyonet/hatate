@@ -27,14 +27,65 @@ use crate::{
 /// At first the connection does, and the datagrams that come wait in a buffer
 /// that all requests share. An ordinary request and a CONNECT without
 /// `:protocol` have no datagram semantics, which the connection notes when the
-/// head of the request is read or sent. For an extended CONNECT, whose protocol
-/// is neither listed in [`Config`](crate::Config) nor known to a part of the
-/// connection, it does so only when a final response other than a 2xx refuses a
-/// request about which the application decided nothing. A later head or final
-/// response takes the place of an earlier one, until a datagram aborted the
-/// request. An application that answers such a request with a 2xx, and does not
-/// support its protocol, calls [`forbid_datagrams`](Self::forbid_datagrams)
-/// itself.
+/// head of the request is read or sent. A later head takes the place of an
+/// earlier one, until a datagram aborted the request.
+///
+/// Whether an extended CONNECT has datagram semantics depends on its protocol,
+/// and the connection leaves that to the application. No response decides it:
+/// each is written or read as usual, also after a datagram came.
+///
+/// - An application that does not know the protocol calls
+///   [`forbid_datagrams`](Self::forbid_datagrams), and then responds with 501
+///   ([RFC 9220 §3]). If a datagram came before, the call aborts the request,
+///   and the response is not written ([RFC 9297 §2]). Otherwise the response is
+///   written, and a datagram that comes later aborts the request while its
+///   receiving side is open.
+/// - An application that knows the protocol, and refuses this request, only
+///   responds, such as with 403. It has no need to call
+///   [`close_datagrams`](Self::close_datagrams) first: the datagrams that came
+///   are dropped with the receiving component and its copies, and until then
+///   take no more room than [`Config`](crate::Config) allows.
+///
+/// ```
+/// # use std::{cell::RefCell, rc::Rc};
+/// # use hatate_connection::{
+/// #     ConnectionDriver, Http, LayerChoices, PseudoHeaders, test_support::MemoryLayer,
+/// # };
+/// # use iku_semantics::{
+/// #     field::{FieldIndexing, FieldSection, WithIndexing},
+/// #     status::StatusCode,
+/// # };
+/// use hatate_connection::{Headers, HeadersFrame, RequestStreamWriter, SendEnd, Server};
+/// use hatate_connection_datagram::{HttpDatagramControl as _, Part};
+/// use nitori_codec::EncodeInto as _;
+/// # struct Mine;
+/// # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
+/// # type Shared = Rc<RefCell<ConnectionDriver<Mine>>>;
+/// # fn response(status: u16) -> Headers {
+/// #     Headers {
+/// #         pseudo: PseudoHeaders::Response(WithIndexing {
+/// #             value: StatusCode::new(status).unwrap(),
+/// #             indexing: FieldIndexing::Allow,
+/// #         }),
+/// #         fields: FieldSection::new(),
+/// #     }
+/// # }
+///
+/// /// The server does not know the protocol of the request.
+/// async fn not_implemented(send: SendEnd<Shared, Server>) {
+///     // This fails if the application used the datagrams, which it did not.
+///     let _ = send.forbid_datagrams();
+///     let mut writer = RequestStreamWriter::new(send);
+///     // This fails with `DatagramWithoutSemantics` if a datagram came.
+///     let _ = HeadersFrame(response(501)).encode_into(&mut writer).await;
+/// }
+///
+/// /// The server knows the protocol, and does not allow this request.
+/// async fn forbidden(send: SendEnd<Shared, Server>) {
+///     let mut writer = RequestStreamWriter::new(send);
+///     let _ = HeadersFrame(response(403)).encode_into(&mut writer).await;
+/// }
+/// ```
 ///
 /// The connection stops answering for the request when datagrams are used in
 /// either direction, or on [`disable_fallback`](Self::disable_fallback). It is
@@ -45,15 +96,13 @@ use crate::{
 /// Both ends of a stream decide about the same request. The copies of a
 /// component do not have this.
 ///
+/// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+/// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
 pub trait HttpDatagramControl {
     /// Has the datagrams wait in a queue of their own from now on, those that
     /// wait already included, so that other requests do not displace them. This
-    /// is not a use of the datagrams. It is a decision about the request: a
-    /// response that refuses it no longer says that it has no datagram
-    /// semantics. Before such a response, call
-    /// [`close_datagrams`](Self::close_datagrams) or
-    /// [`forbid_datagrams`](Self::forbid_datagrams).
+    /// is neither a use of the datagrams nor a decision about the request.
     ///
     /// # Errors
     ///
@@ -63,6 +112,12 @@ pub trait HttpDatagramControl {
     /// The application answers for the datagrams of the request from now on.
     /// They wait where they did, and this is not a use of them.
     ///
+    /// This is for a request that the head would show to have no datagram
+    /// semantics, such as a GET to which an extension gives some, and is called
+    /// before the head is read or written. For an extended CONNECT whose head is
+    /// known there is no need: the connection finds nothing by itself, and this
+    /// only has [`forbid_datagrams`](Self::forbid_datagrams) fail.
+    ///
     /// # Errors
     ///
     /// [`DatagramControlError::WithoutSemantics`].
@@ -70,7 +125,9 @@ pub trait HttpDatagramControl {
 
     /// The request has no datagram semantics. It is aborted with
     /// H3_DATAGRAM_ERROR if a datagram came for it, and when one comes
-    /// ([RFC 9297 §2]).
+    /// ([RFC 9297 §2]). This is what an application says of an extended CONNECT
+    /// whose protocol it does not know, before it responds. To refuse a request
+    /// whose protocol it knows, it does not call this.
     ///
     /// # Errors
     ///
@@ -82,7 +139,12 @@ pub trait HttpDatagramControl {
     fn forbid_datagrams(&self) -> Result<(), DatagramControlError>;
 
     /// Ends datagrams in both directions, for all copies, and drops those that
-    /// wait. The stream itself goes on. This is a use of the datagrams: before
+    /// wait and those that still come. The stream itself goes on, and no datagram
+    /// aborts it. This is for a request that has datagram semantics and goes on
+    /// without datagrams; for one that has none, call
+    /// [`forbid_datagrams`](Self::forbid_datagrams). A refusal needs neither.
+    ///
+    /// This is a use of the datagrams: before
     /// the head of the request is known, the application takes it on itself that
     /// the request has datagram semantics. To leave that to the connection, call
     /// [`move_to_stream_queue`](Self::move_to_stream_queue) instead.
@@ -107,8 +169,10 @@ pub enum DatagramControlError {
     /// said to have no datagram semantics.
     #[snafu(display("the datagrams of the request were already used"))]
     AlreadyOpen,
-    /// The application or a protocol already answers for the request, so the
-    /// connection cannot.
+    /// The application already answers for the request, so the connection
+    /// cannot: it said so with
+    /// [`disable_fallback`](HttpDatagramControl::disable_fallback), or took the
+    /// raw stream before the head of the request was known.
     #[snafu(display("the connection no longer answers for the request"))]
     AlreadyAppManaged,
     /// The connection has ended, and can abort nothing.

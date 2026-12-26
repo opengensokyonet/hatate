@@ -154,13 +154,11 @@
 //!
 //! - an ordinary request, and a CONNECT without `:protocol`, has none once its
 //!   head is read or written;
-//! - an extended CONNECT whose protocol is in [`Config::datagram_protocols`], or
-//!   belongs to a protocol part of the connection that uses datagrams, is left
-//!   to the application or to that part;
-//! - any other extended CONNECT has none once a final response other than a 2xx
-//!   refuses it. An application that accepts such a request, and does not
-//!   support datagrams on it, calls
-//!   [`forbid_datagrams`](HttpDatagramControl::forbid_datagrams).
+//! - an extended CONNECT is left to the application, whatever the response is.
+//!   An application that does not know the protocol calls
+//!   [`forbid_datagrams`](HttpDatagramControl::forbid_datagrams) before it
+//!   responds. One that knows the protocol, and refuses the request, only
+//!   responds. [`HttpDatagramControl`] shows both.
 //!
 //! The connection stops answering for a request whose datagrams are used, which
 //! the first poll for a datagram, a datagram sent and the operations that stop
@@ -238,7 +236,6 @@ mod streams;
 #[cfg(test)]
 mod tests;
 
-use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
 use hatate_connection::{
@@ -257,7 +254,6 @@ use hatate_wire::{
     },
 };
 use hatate_wire_datagram::H3Datagram;
-use iku_semantics::protocol::Protocol;
 use nitori_driver::{id::Numbered, nitori_hetero::sum::Sum0};
 
 pub use connection::NoDatagramSemanticsError;
@@ -369,9 +365,9 @@ where
 }
 
 /// What the host gives HTTP Datagrams when the connection starts: the
-/// setting this endpoint sends, the bounds of the datagrams the connection
-/// keeps for the application, and the protocols that use datagrams.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// setting this endpoint sends, and the bounds of the datagrams the connection
+/// keeps for the application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     /// SETTINGS_H3_DATAGRAM, which both endpoints send: `None` leaves it
     /// out. The connection keeps the datagrams of the peer only while this
@@ -386,25 +382,15 @@ pub struct Config {
     /// Connection-wide limits of the datagrams of all other requests. The oldest
     /// are dropped to make room for new ones.
     pub unclaimed: QueueBounds,
-    /// The protocols of extended CONNECT that use HTTP datagrams, besides
-    /// those that a protocol part of the connection implements, such as
-    /// WebTransport. The connection never concludes on its own that a request
-    /// for one of them has no datagram semantics ([RFC 9297 §2]): that is left
-    /// to the application. Empty by default.
-    ///
-    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-    pub datagram_protocols: Vec<Protocol>,
 }
 
 impl Default for Config {
-    /// SETTINGS_H3_DATAGRAM with the value 1, the default bounds, and no
-    /// protocols.
+    /// SETTINGS_H3_DATAGRAM with the value 1, and the default bounds.
     fn default() -> Self {
         Self {
             h3_datagram: Some(H3Datagram::new(true)),
             stream_queue: QueueBounds::default(),
             unclaimed: QueueBounds::default(),
-            datagram_protocols: Vec::new(),
         }
     }
 }
@@ -439,7 +425,6 @@ impl DivideLocal<Option<H3Datagram>, DatagramDriverArgs> for Config {
                 stream_queue: self.stream_queue,
                 unclaimed: self.unclaimed,
                 sent_h3_datagram: self.h3_datagram.is_some_and(|setting| setting.enabled()),
-                datagram_protocols: self.datagram_protocols,
             },
         }
     }

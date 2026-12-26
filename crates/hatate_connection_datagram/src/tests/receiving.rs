@@ -10,7 +10,7 @@ use crate::{DatagramDriverArgs, HttpDatagramReceiveComponent as _, streams::Stre
 
 /// An extended CONNECT whose head the server read.
 fn undecided(pair: &Pair) -> (Ends<Client>, Ends<Server>) {
-    let (client, mut server) = pair.request(extended("unlisted"));
+    let (client, mut server) = pair.request(extended());
     pair.read_head(&mut server);
     (client, server)
 }
@@ -37,7 +37,7 @@ fn datagrams_keep_their_order_and_metadata_wherever_they_wait() {
     let pair = Pair::new();
     let mut client = pair.open();
     pair.datagram_to_server(0, b"unseen");
-    pair.write(&mut client, extended("unlisted")).unwrap();
+    pair.write(&mut client, extended()).unwrap();
     pair.settle();
     pair.datagram_to_server(0, b"unclaimed");
     let mut server = pair.accept();
@@ -276,8 +276,8 @@ fn the_datagrams_dropped_before_the_request_was_accepted_are_counted() {
     );
     let mut first = pair.open();
     let mut second = pair.open();
-    pair.write(&mut first, extended("unlisted")).unwrap();
-    pair.write(&mut second, extended("unlisted")).unwrap();
+    pair.write(&mut first, extended()).unwrap();
+    pair.write(&mut second, extended()).unwrap();
     pair.settle();
     for payload in [&b"1"[..], b"2", b"3", b"4", b"5"] {
         pair.datagram_to_server(0, payload);
@@ -324,7 +324,6 @@ fn datagrams_that_are_dropped_with_the_connection_wake_the_receivers() {
         stream_queue: QueueBounds::default(),
         unclaimed: QueueBounds::default(),
         sent_h3_datagram: true,
-        datagram_protocols: vec![],
     };
     let mut datagrams = StreamDatagrams::new(args, Numbering::new(layer), Wakes::of_connection());
     let stream = StreamId::new(VarInt::from_u32(0));
@@ -409,7 +408,7 @@ fn a_datagram_after_a_stream_that_was_taken_was_read_to_its_end_aborts_nothing()
     // The connection learns from the stream itself that it was read.
     for used in [false, true] {
         let pair = Pair::new();
-        let (client, server) = pair.request(extended("unlisted"));
+        let (client, server) = pair.request(extended());
         let Ends {
             id: _,
             reader,

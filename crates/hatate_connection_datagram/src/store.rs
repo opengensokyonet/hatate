@@ -13,7 +13,6 @@ use hatate_connection::{
     protocol::{RequestAbortHandle, StreamSide},
     quic::StreamId,
 };
-use iku_semantics::status::{StatusClass, StatusCode};
 use nitori_io::Value;
 
 use crate::{NoDatagramSemanticsError, QueueBounds};
@@ -25,7 +24,7 @@ mod state;
 mod waiters;
 
 use queue::{Queue, Unclaimed};
-use state::{Answers, Automatic, Opened, Place, Side, State, StoredStream};
+use state::{Automatic, Opened, Place, Side, State, StoredStream};
 pub(crate) use waiters::WaiterKey;
 
 /// The datagrams that came for the request streams of one connection, each
@@ -70,11 +69,8 @@ pub(crate) enum RequestHead {
     /// It has no `:protocol`, CONNECT included: the request has no datagram
     /// semantics.
     WithoutProtocol,
-    /// An extended CONNECT.
-    ExtendedConnect {
-        /// Whether its protocol is listed as one that uses datagrams.
-        listed: bool,
-    },
+    /// An extended CONNECT: its protocol decides, which the application knows.
+    ExtendedConnect,
 }
 
 /// What became of the wish to have a request without datagram semantics.
@@ -193,9 +189,6 @@ impl<M> DatagramStore<M> {
             match &stored.state {
                 State::Open { .. } => return ForbidOutcome::AlreadyOpen,
                 State::SelfManaged { .. } => return ForbidOutcome::AlreadyAppManaged,
-                State::Automatic(known) if known.answers() == Answers::Application => {
-                    return ForbidOutcome::AlreadyAppManaged;
-                }
                 State::Automatic(_) | State::Forbidden { .. } => {}
             }
         }
@@ -417,7 +410,13 @@ impl<M> DatagramStore<M> {
         head: RequestHead,
         effects: &mut Effects,
     ) {
-        self.know(stream, |known| known.head = Some(head), effects);
+        if let Some(stored) = self.streams.get_mut(&stream)
+            && let State::Automatic(known) = &mut stored.state
+        {
+            known.head = Some(head);
+            stored.settle(stream, &mut self.unclaimed, effects);
+            self.forget_if_done(stream, effects);
+        }
     }
 
     /// The head of the request on `stream` will not be known: the application
@@ -428,20 +427,6 @@ impl<M> DatagramStore<M> {
         if let Some(stored) = self.streams.get_mut(&stream) {
             stored.leave_fallback();
         }
-    }
-
-    /// The final response on `stream` has `status`. One that is not successful
-    /// refuses a request that nothing was done about: it has no datagram
-    /// semantics. A later response takes the place of an earlier one as a later
-    /// [head](Self::head_settled) does.
-    pub(crate) fn final_response(
-        &mut self,
-        stream: StreamId,
-        status: StatusCode,
-        effects: &mut Effects,
-    ) {
-        let refused = status.class() != StatusClass::Successful;
-        self.know(stream, |known| known.refused = refused, effects);
     }
 
     /// The direction `side` of `stream` closed.
@@ -481,23 +466,6 @@ impl<M> DatagramStore<M> {
                 .is_some_and(|stored| stored.holds_receive && stored.waits_unclaimed())
         });
         kept
-    }
-
-    /// Notes what the connection came to know of the request on `stream`, if
-    /// that still matters.
-    fn know(
-        &mut self,
-        stream: StreamId,
-        note: impl FnOnce(&mut Automatic<M>),
-        effects: &mut Effects,
-    ) {
-        if let Some(stored) = self.streams.get_mut(&stream)
-            && let State::Automatic(known) = &mut stored.state
-        {
-            note(known);
-            stored.settle(stream, &mut self.unclaimed, effects);
-            self.forget_if_done(stream, effects);
-        }
     }
 
     fn forget_if_done(&mut self, stream: StreamId, effects: &mut Effects) {

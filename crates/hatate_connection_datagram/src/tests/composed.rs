@@ -42,7 +42,7 @@ fn take_sender<E: TakeDatagramSend<I>, I>(end: E) -> Removed<E::Item, E::Rest> {
 #[test]
 fn the_components_are_found_by_what_they_do() {
     let pair = Pair::new();
-    let (_client, server) = pair.request(extended("unlisted"));
+    let (_client, server) = pair.request(extended());
     let id = server.id;
     let mut receiving = List3((), (), server.receive, List0);
     let mut sending = List3((), (), server.send, List0);
@@ -134,7 +134,7 @@ fn each_component_says_which_items_it_exchanges() {
 /// A request whose ends the server has complete.
 fn complete_ends(pair: &Pair) -> (Ends<Client>, ServerEnds) {
     let mut client = pair.open();
-    pair.write(&mut client, extended("unlisted")).unwrap();
+    pair.write(&mut client, extended()).unwrap();
     let BidirectionalStream { receive, send } = pair.accept_stream();
     (client, (receive.into_end(), send.into_end()))
 }

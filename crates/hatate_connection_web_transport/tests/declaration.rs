@@ -10,19 +10,16 @@ use std::{
 
 use bytes::Bytes;
 use common::{
-    End, Locals, Signal, Wt, WtSession, complete, connect, connect_for, default_pair, pair, poll,
-    read_response, receive, request_streams, response, send, settle, share_sender, write_response,
+    End, Signal, Wt, WtSession, complete, connect, default_pair, poll, read_response, receive,
+    request_streams, response, send, write_response,
 };
 use hatate_connection::{Client, ReadRequestStreamError, RequestStreamRole, Server};
-use hatate_connection_datagram::{
-    Config as DatagramConfig, SendHttpDatagramError, StopReceivingDatagrams as _,
-};
+use hatate_connection_datagram::{SendHttpDatagramError, StopReceivingDatagrams as _};
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     DeclareSessionError, ReadResponseError, Session, SessionState,
 };
 use hatate_wire::error_code::ErrorCode;
-use iku_semantics::protocol::Protocol;
 
 /// A session that both ends declared, and neither established.
 struct Declared {
@@ -86,33 +83,6 @@ fn a_client_whose_reader_failed_or_was_stopped_declares_no_session() {
         let next = request_streams(&client, &server, connect("/next"));
         assert!(Session::declare(next.client).is_ok());
     }
-}
-
-/// The application says that it uses the datagrams of a protocol, which wait
-/// for it from the first one on. Nothing of that is a use of them.
-#[test]
-fn a_request_of_a_protocol_that_uses_datagrams_can_be_declared() {
-    let locals = || Locals {
-        datagram: DatagramConfig {
-            datagram_protocols: vec![Protocol::from_static("listed").unwrap()],
-            ..DatagramConfig::default()
-        },
-        ..Locals::default()
-    };
-    let (client, server) = pair(locals(), locals());
-    let request = request_streams(&client, &server, connect_for("listed", "/session"));
-    let (mut sender, _writer) = share_sender(request.client.send);
-    send(&mut sender, Bytes::from_static(b"early")).unwrap();
-    settle(&client, &server);
-
-    let mut session = Session::declare(request.server).unwrap();
-    let mut receiver = session.datagram_receiver().clone();
-    assert!(poll(pin!(receive(&mut receiver))).is_pending());
-    write_response(&[&client, &server], &mut session, response(200));
-    assert_eq!(
-        poll(pin!(receive(&mut receiver))),
-        Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
-    );
 }
 
 #[test]

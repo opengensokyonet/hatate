@@ -261,16 +261,6 @@ pub fn connect_with_host(path: &'static str) -> Headers {
     headers
 }
 
-/// As [`connect`], for `protocol` in `:protocol`.
-pub fn connect_for(protocol: &'static str, path: &'static str) -> Headers {
-    let mut headers = connect(path);
-    let PseudoHeaders::Request(Sum2::V1(pseudo)) = &mut headers.pseudo else {
-        unreachable!("an extended CONNECT request")
-    };
-    pseudo.protocol = allow(Protocol::from_static(protocol).unwrap());
-    headers
-}
-
 /// As [`connect`], with `scheme` in `:scheme`.
 pub fn connect_with_scheme(scheme: Scheme, path: &'static str) -> Headers {
     Headers {
