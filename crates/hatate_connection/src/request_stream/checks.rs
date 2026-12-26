@@ -38,6 +38,10 @@ pub(super) enum Stage {
     Head,
     /// After the head: DATA frames, and then the trailers.
     Content,
+    /// After a successful response that a server wrote before it knew the
+    /// request: that of a tunnel if the request turns out to be a CONNECT
+    /// request, and of content otherwise.
+    ContentOrTunnel,
     /// After the head of a CONNECT request, or the successful response to
     /// one: only DATA frames ([RFC 9114 §4.4]).
     ///
@@ -52,7 +56,7 @@ pub(super) fn data<W, L, E>(stage: Stage) -> Result<(), WriteRequestStreamError<
     match stage {
         Stage::Head => Err(WriteRequestStreamError::DataBeforeHead),
         Stage::Trailers => Err(WriteRequestStreamError::FrameAfterTrailers),
-        Stage::Content | Stage::Tunnel => Ok(()),
+        Stage::Content | Stage::ContentOrTunnel | Stage::Tunnel => Ok(()),
     }
 }
 
@@ -68,7 +72,10 @@ pub(super) fn headers<N: AsBuf, V: AsBuf, W, L, E>(
     match stage {
         Stage::Trailers => Err(WriteRequestStreamError::FrameAfterTrailers),
         Stage::Tunnel => Err(WriteRequestStreamError::HeadersInTunnel),
-        Stage::Content => {
+        Stage::ContentOrTunnel if request.method().is_some_and(MethodClass::starts_tunnel) => {
+            Err(WriteRequestStreamError::HeadersInTunnel)
+        }
+        Stage::Content | Stage::ContentOrTunnel => {
             expect_kind(headers, HeadersKind::Trailers)?;
             fields(&headers.fields, false)?;
             Ok(Stage::Trailers)
@@ -124,7 +131,11 @@ fn response_head<N: AsBuf, V: AsBuf, W, L, E>(
         .map_err(|source| WriteRequestStreamError::Malformed { source })?;
     Ok(match status.class() {
         StatusClass::Informational => Stage::Head,
-        StatusClass::Successful if request.is_some_and(MethodClass::starts_tunnel) => Stage::Tunnel,
+        StatusClass::Successful => match request {
+            Some(method) if method.starts_tunnel() => Stage::Tunnel,
+            Some(_) => Stage::Content,
+            None => Stage::ContentOrTunnel,
+        },
         _ => Stage::Content,
     })
 }

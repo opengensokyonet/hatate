@@ -139,6 +139,46 @@ fn no_headers_follow_the_head_of_a_connect_request_or_its_successful_response() 
 }
 
 #[test]
+fn a_response_before_the_request_is_known_starts_the_tunnel_of_a_connect() {
+    for (method, tunnel) in [(Method::CONNECT, true), (Method::GET, false)] {
+        for known_before_content in [true, false] {
+            let mut rig = Rig::new();
+            let slot = RequestRecord::new();
+            let mut open = rig.http_writer_sharing(Server, slot.clone());
+            rig.run(HeadersFrame(&response(200, &[])).encode_into(&mut open.writer))
+                .unwrap();
+            if known_before_content {
+                slot.set(&method);
+            }
+            rig.run(Data(data(b"x")).encode_into(&mut open.writer))
+                .unwrap();
+            slot.set(&method);
+            open.written();
+            if tunnel {
+                refused!(
+                    rig,
+                    open,
+                    trailers(&[]),
+                    WriteRequestStreamError::HeadersInTunnel
+                );
+            } else {
+                rig.run(HeadersFrame(&trailers(&[])).encode_into(&mut open.writer))
+                    .unwrap();
+            }
+        }
+    }
+    // An unsuccessful response starts none, whatever the request is.
+    let mut rig = Rig::new();
+    let slot = RequestRecord::new();
+    let mut open = rig.http_writer_sharing(Server, slot.clone());
+    rig.run(HeadersFrame(&response(404, &[])).encode_into(&mut open.writer))
+        .unwrap();
+    slot.set(&Method::CONNECT);
+    rig.run(HeadersFrame(&trailers(&[])).encode_into(&mut open.writer))
+        .unwrap();
+}
+
+#[test]
 fn pseudo_header_fields_must_be_those_of_the_position() {
     let mut rig = Rig::new();
     let mismatch = |expected, found| {
