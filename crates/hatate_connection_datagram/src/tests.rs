@@ -1,6 +1,6 @@
 //! The components on connections between a client and a server that list this
 //! part, over the memory layer.
-use alloc::{rc::Rc, sync::Arc, task::Wake, vec};
+use alloc::{boxed::Box, rc::Rc, sync::Arc, task::Wake, vec};
 use core::{
     cell::{Cell, RefCell},
     future::Future,
@@ -72,7 +72,12 @@ hatate_connection::composition!(
 struct Counted {
     driver: Rc<RefCell<ConnectionDriver<Mine>>>,
     borrows: Rc<Cell<usize>>,
+    /// What happens before a later borrow, as on another thread, and how many
+    /// borrows come before that one.
+    meanwhile: Rc<RefCell<Option<Meanwhile>>>,
 }
+
+type Meanwhile = (usize, Box<dyn FnOnce()>);
 
 impl SharedConnection for Counted {
     type Choices = LayerChoices<Numbering>;
@@ -80,6 +85,14 @@ impl SharedConnection for Counted {
 
     fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Mine>) -> R) -> R {
         self.borrows.set(self.borrows.get() + 1);
+        let due = self.meanwhile.borrow_mut().take_if(|(left, _)| {
+            let due = *left == 0;
+            *left = left.saturating_sub(1);
+            due
+        });
+        if let Some((_, happens)) = due {
+            happens();
+        }
         op(&mut self.driver.borrow_mut())
     }
 }
@@ -104,6 +117,7 @@ impl End {
                 locals,
             ))),
             borrows: Rc::default(),
+            meanwhile: Rc::default(),
         };
         Self {
             handle: ConnectionHandle::new(shared.clone()),

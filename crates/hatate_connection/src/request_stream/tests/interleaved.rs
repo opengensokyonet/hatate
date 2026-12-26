@@ -1,12 +1,14 @@
 //! Writes that have the component only while they are polled, so that another
 //! write can begin on it before the stream took an octet of the first.
-use alloc::{boxed::Box, format, rc::Rc, sync::Arc};
+use alloc::{boxed::Box, format, rc::Rc, sync::Arc, task::Wake};
 use core::{
     cell::Cell,
     fmt::Debug,
+    panic::AssertUnwindSafe,
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
 };
+use std::panic::{catch_unwind, panic_any};
 
 use hatate_wire::error_code::ErrorCode;
 use iku_semantics::method::Method;
@@ -14,7 +16,10 @@ use nitori_call::{CallSlot, Operation, Receiver as _, RootOperation};
 use nitori_codec::{EncodeInto as _, host::EncodeOperation};
 
 use super::{
-    tracked::{Connection, Counter, REASON, Request, abort_end, attempt, request, run},
+    tracked::{
+        Connection, Counter, REASON, Request, abort_end, abort_with_the_head, attempt, request,
+        request_with, run,
+    },
     writes::{outstanding, with_table},
     *,
 };
@@ -382,6 +387,47 @@ fn a_write_passed_over_for_its_task_is_woken_by_the_next_one_that_is_over() {
         let written = poll_write(waits.as_mut(), &mut first, http, &waker);
         assert!(matches!(written, Poll::Ready(Ok(()))), "{written:?}");
     }
+}
+
+/// A task that is woken as a head is encoded panics, after the encoder counted
+/// the section: it gives its references back all the same.
+#[test]
+fn a_head_gives_its_references_back_though_a_task_panics_as_it_is_woken() {
+    struct Panics;
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic_any("woken");
+        }
+    }
+
+    let mut request = request_with(&[0x00, 0x04, 0x03, 0x01, 0x40, 0xdc], Client, &[], None);
+    // This puts the line into the table, which the peer acknowledges.
+    let head = HeadersFrame(get(&[])).encode_into(&mut request.writer);
+    run(&mut request.driver, head).unwrap();
+    let decoder = request.peer_layer.open_unidirectional();
+    decoder.write(&[0x03, 0x01]);
+    run(&mut request.driver, core::future::ready(()));
+    let (mut writer, record, peer) = request.open_another(Client, 0);
+    let outstanding = || request.shared.borrow_mut().outstanding_sections();
+    let before = outstanding();
+
+    let http = writer.view().http;
+    let panics = Waker::from(Arc::new(Panics));
+    let mut first = Box::pin(CallSlot::new());
+    let mut frame = Some(EncodeOperation::new(HeadersFrame(get(&[]))));
+    assert!(poll_write(first.as_mut(), &mut frame, http, &panics).is_pending());
+    assert_eq!(outstanding(), before + 1);
+    abort_with_the_head(&record);
+    let mut next = Box::pin(CallSlot::new());
+    let mut frame = Some(EncodeOperation::new(HeadersFrame(get(&[]))));
+    let woken = catch_unwind(AssertUnwindSafe(|| {
+        let _ = poll_write(next.as_mut(), &mut frame, http, Waker::noop());
+    }));
+    assert_eq!(woken.unwrap_err().downcast_ref(), Some(&"woken"));
+    drop((first, next));
+    assert_eq!(outstanding(), before);
+    assert_eq!(peer.receive.read_available(), []);
+    assert!(request.shared.borrow_mut().end_mut().is_none());
 }
 
 /// A write that waits for the length of its payload is not inside a frame.

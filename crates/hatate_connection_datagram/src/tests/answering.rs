@@ -494,3 +494,36 @@ fn an_abort_is_told_before_what_the_settings_do_not_allow() {
         assert!(told, "{comes}: {written:?}");
     }
 }
+
+/// A datagram aborts the request, and then the server turns it away, between
+/// two borrows of the connection by the write of the head.
+#[test]
+fn an_abort_is_told_before_a_goaway_frame_that_comes_after_it() {
+    for borrow in 0.. {
+        let pair = Rc::new(Pair::new());
+        let mut client = pair.open();
+        client.receive.forbid_datagrams().unwrap();
+        let both = Rc::clone(&pair);
+        let happens = Box::new(move || {
+            both.datagram_to_client(0, b"unwanted");
+            let first = hatate_wire::frame::GoawayId::new(VarInt::from_u32(0));
+            both.server.handle.send_goaway(first).unwrap();
+            both.settle();
+            assert!(both.client.handle.peer_goaway().is_some());
+        });
+        let meanwhile = &pair.client.shared.meanwhile;
+        *meanwhile.borrow_mut() = Some((borrow, happens));
+        let written = poll(pin!(HeadersFrame(get()).encode_into(&mut client.writer)));
+        if meanwhile.take().is_some() {
+            assert!(borrow > 1, "the write borrows the connection");
+            break;
+        }
+        assert!(
+            matches!(
+                written,
+                Poll::Ready(Ok(()) | Err(WriteRequestStreamError::DatagramWithoutSemantics))
+            ),
+            "{borrow}: {written:?}"
+        );
+    }
+}

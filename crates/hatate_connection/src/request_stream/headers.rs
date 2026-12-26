@@ -197,7 +197,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         let begins_request = R::ROLE == Role::Client && stage == Stage::Head;
         // The headers are not taken apart after the connection ended, or for
         // a request that the server said it turns away.
-        self.connection.shared().operate(|driver| {
+        let turned_away = self.connection.shared().operate(|driver| {
             if let Some(end) = driver.end_mut() {
                 return Err(ConnectionEndedError { end: end.clone() }.into());
             }
@@ -207,7 +207,9 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
                 }
                 _ => Ok(()),
             }
-        })?;
+        });
+        // The request may have been aborted before the server said so.
+        turned_away.map_err(|failure| self.refused(failure))?;
         // All the lines are taken before the section is checked, so that a
         // late invalid one causes no insertion in the QPACK table.
         let Headers { pseudo, fields } = headers.into_headers();
@@ -279,20 +281,30 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         self.last_section.number += 1;
         let number = self.last_section.number;
         let given_up = self.last_section.unwritten.take();
+        // It gives the references back also if a task that is woken as the
+        // connection is given back panics.
+        let mut section = Section {
+            shared: self.connection.shared().clone(),
+            id,
+            number,
+            token: None,
+            taken: false,
+        };
         let encoded = self.connection.shared().operate(|driver| {
             if let Some(token) = given_up {
                 driver.rollback_headers(id, token);
             }
-            let encoded = driver.encode_headers(id, headers)?;
+            let (frame, token) = driver.encode_headers(id, headers)?;
+            section.token = token;
             if let Some(facts) = &facts {
                 // The response may come before this write completes, and its
                 // reader needs them.
                 self.request.note_request(facts);
                 driver.request_head_settled(id, facts);
             }
-            Ok(encoded)
+            Ok(frame)
         });
-        let (frame, token) = encoded.map_err(|error| {
+        let frame = encoded.map_err(|error| {
             self.refused(match error {
                 EncodeHeadersError::SettingsPending => WriteRequestStreamError::SettingsPending,
                 EncodeHeadersError::ExtendedConnectNotEnabled => {
@@ -304,16 +316,10 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
                 }
             })
         })?;
-        self.last_section.unwritten = token;
+        self.last_section.unwritten = section.token;
         Ok(Prepared {
             frame,
-            section: Section {
-                shared: self.connection.shared().clone(),
-                id,
-                number,
-                token,
-                taken: false,
-            },
+            section,
             stage,
             next,
         })

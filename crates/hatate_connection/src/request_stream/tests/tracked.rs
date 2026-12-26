@@ -70,6 +70,13 @@ thread_local! {
     static PANICS_AT: Cell<Option<Event>> = const { Cell::new(None) };
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static ABORTED_BY_ITS_RESPONSE: RefCell<Option<RequestAbortHandle>> = const { RefCell::new(None) };
+    static ABORTED_BY_ITS_HEAD: RefCell<Option<RequestAbortHandle>> = const { RefCell::new(None) };
+}
+
+/// The part aborts the sending side of the request of `record` when it is told
+/// of its head.
+pub(super) fn abort_with_the_head(record: &RequestRecord) {
+    ABORTED_BY_ITS_HEAD.set(Some(record.abort_handle()));
 }
 
 /// The part aborts the request of `record` when it is told of its final
@@ -100,8 +107,8 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Tracking {
     const TRACKS: bool = true;
 
     fn request_head_settled(
-        _: &mut ConnectionDriver<T>,
-        _: StreamId,
+        driver: &mut ConnectionDriver<T>,
+        stream: StreamId,
         head: SettledRequestHead<'_>,
     ) {
         note(Event::HeadSettled(match head {
@@ -109,6 +116,10 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Tracking {
             SettledRequestHead::Connect => Form::Connect,
             SettledRequestHead::ExtendedConnect { .. } => Form::ExtendedConnect,
         }));
+        if let Some(abort) = ABORTED_BY_ITS_HEAD.take() {
+            abort.abort(StreamSide::Send, REASON);
+            driver.abort_request_end(stream, StreamSide::Send, REASON);
+        }
     }
     fn request_head_given_up(_: &mut ConnectionDriver<T>, _: StreamId) {
         note(Event::HeadGivenUp);
@@ -164,13 +175,28 @@ pub(super) struct Request<R: RequestStreamRole> {
     pub(super) writer: Writer<R>,
     pub(super) peer: MemoryBidirectionalStream,
     pub(super) peer_layer: MemoryLayer,
+    own: MemoryLayer,
     /// The control stream and the QPACK encoder stream of the peer.
     _peer_streams: [MemorySendStream; 2],
 }
 
 /// A request on whose stream the peer wrote `bytes`. The writer can write
 /// `room` octets.
-pub(super) fn request<R: RequestStreamRole>(_: R, bytes: &[u8], room: Option<usize>) -> Request<R> {
+pub(super) fn request<R: RequestStreamRole>(
+    role: R,
+    bytes: &[u8],
+    room: Option<usize>,
+) -> Request<R> {
+    request_with(&[0x00, 0x04, 0x00], role, bytes, room)
+}
+
+/// The same, with a peer whose control stream begins with `control_bytes`.
+pub(super) fn request_with<R: RequestStreamRole>(
+    control_bytes: &[u8],
+    role: R,
+    bytes: &[u8],
+    room: Option<usize>,
+) -> Request<R> {
     events();
     let (peer_layer, own) = memory_layers();
     let shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::new(
@@ -178,33 +204,69 @@ pub(super) fn request<R: RequestStreamRole>(_: R, bytes: &[u8], room: Option<usi
         Role::Server,
     )));
     let control = peer_layer.open_unidirectional();
-    control.write(&[0x00, 0x04, 0x00]);
+    control.write(control_bytes);
     let encoder = peer_layer.open_unidirectional();
     encoder.write(&[0x02]);
     if let Some(room) = room {
         own.limit_next_write(room);
     }
+    let (reader, writer, record, peer) = deliver(&shared, &own, &peer_layer, role);
+    peer.send.write(bytes);
+    Request {
+        driver: SharedConnectionDriver::new(shared.clone()),
+        shared,
+        record,
+        id: peer.receive.stream_id(),
+        reader,
+        writer,
+        peer,
+        peer_layer,
+        own,
+        _peer_streams: [control, encoder],
+    }
+}
+
+/// Opens a stream, and has the connection keep its share of the ends.
+fn deliver<R: RequestStreamRole>(
+    shared: &Connection,
+    own: &MemoryLayer,
+    peer_layer: &MemoryLayer,
+    _: R,
+) -> (
+    Reader<R>,
+    Writer<R>,
+    RequestRecord,
+    MemoryBidirectionalStream,
+) {
     let stream = own.open_bidirectional();
     let peer = peer_layer
         .accept_bidirectional()
         .expect("the stream is opened");
-    peer.send.write(bytes);
     let record = RequestRecord::new();
     let id = stream.receive.stream_id();
     let (receive, send, kept) = KeptRequestEnds::share(stream.receive, stream.send);
     shared.operate(|driver| driver.request_delivered(id, kept, &record));
     let receive = HttpReceive::unread(shared.clone(), id, receive, record.clone());
     let send = HttpSend::new(shared.clone(), send, record.clone());
-    Request {
-        driver: SharedConnectionDriver::new(shared.clone()),
-        shared,
+    (
+        RequestStreamReader::new(ReceiveEnd::from_parts(List2(receive, (), List0))),
+        RequestStreamWriter::new(SendEnd::from_parts(List2(send, (), List0))),
         record,
-        id,
-        reader: RequestStreamReader::new(ReceiveEnd::from_parts(List2(receive, (), List0))),
-        writer: RequestStreamWriter::new(SendEnd::from_parts(List2(send, (), List0))),
         peer,
-        peer_layer,
-        _peer_streams: [control, encoder],
+    )
+}
+
+impl<R: RequestStreamRole> Request<R> {
+    /// The writer of another request on the connection, which can write `room`
+    /// octets, its record, and the stream as the peer has it.
+    pub(super) fn open_another(
+        &self,
+        role: R,
+        room: usize,
+    ) -> (Writer<R>, RequestRecord, MemoryBidirectionalStream) {
+        self.own.limit_next_write(room);
+        let (_, writer, record, peer) = deliver(&self.shared, &self.own, &self.peer_layer, role);
+        (writer, record, peer)
     }
 }
 
