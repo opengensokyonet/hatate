@@ -285,7 +285,7 @@ pub enum FinishRequestStreamError<W> {
         source: ConnectionEndedError,
     },
     /// An earlier write was dropped before it completed, or failed inside a
-    /// frame: the stream is left inside a frame, and is reset with
+    /// DATA frame: the stream is left inside a frame, and is reset with
     /// H3_REQUEST_CANCELLED.
     #[snafu(display("an earlier write did not complete"))]
     Interrupted,

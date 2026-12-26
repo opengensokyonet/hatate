@@ -153,8 +153,12 @@ where
                 if http.last_section.number != section.number {
                     return Poll::Ready(Err(http.failed(SendFailure::Abandoned)));
                 }
-                // The request may have become known while the frame waited.
-                if !section.taken && checks::in_tunnel(stage, &http.request) {
+                // The request may have become known while the frame waited. If
+                // another write is inside a frame, that comes first.
+                if !section.taken
+                    && http.step == Step::Ready
+                    && checks::in_tunnel(stage, &http.request)
+                {
                     let refused = WriteRequestStreamError::HeadersInTunnel;
                     return Poll::Ready(Err(http.write_failed(refused)));
                 }

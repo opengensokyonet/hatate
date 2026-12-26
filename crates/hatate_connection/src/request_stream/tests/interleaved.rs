@@ -7,6 +7,7 @@ use core::{
 };
 
 use hatate_wire::error_code::ErrorCode;
+use iku_semantics::method::Method;
 use nitori_call::{CallSlot, Operation, Receiver as _, RootOperation};
 use nitori_codec::{EncodeInto as _, host::EncodeOperation};
 
@@ -18,7 +19,7 @@ use super::{
 use crate::{
     Client, ConnectionHandle, Server, SharedConnection, WriteRequestStreamError,
     protocol::StreamSide,
-    request_stream::tests::written::{Told, data, get, response},
+    request_stream::tests::written::{Told, data, get, response, trailers},
 };
 
 /// Polls the write that runs in `slot`, or is begun with `operation`, on a
@@ -190,4 +191,48 @@ fn a_write_that_waits_for_its_length_is_woken_also_after_another_one() {
             );
         }
     }
+}
+
+/// Trailers that wait do not say that they would be in a tunnel, nor touch the
+/// state of the writer, while another write is inside its frame.
+#[test]
+fn trailers_that_wait_leave_a_frame_that_was_begun_meanwhile() {
+    // The room that the head takes.
+    let mut request = request(Server, &[], Some(5));
+    let head = HeadersFrame(response(200, &[])).encode_into(&mut request.writer);
+    run(&mut request.driver, head).unwrap();
+
+    let mut waits = pin!(CallSlot::new());
+    let mut last = Some(EncodeOperation::new(HeadersFrame(trailers(&[]))));
+    let http = request.writer.view().http;
+    assert!(poll_write(waits.as_mut(), &mut last, http, Waker::noop()).is_pending());
+
+    request.peer.receive.grant_write(1);
+    let mut begun = pin!(CallSlot::new());
+    let mut frame = Some(EncodeOperation::new(Data(data(b"next"))));
+    assert!(poll_write(begun.as_mut(), &mut frame, http, Waker::noop()).is_pending());
+
+    request.record.set(&Method::CONNECT);
+    ConnectionHandle::new(request.shared.clone())
+        .close(ErrorCode::H3_NO_ERROR)
+        .unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut request.driver).poll(&mut cx).is_ready());
+
+    let written = poll_write(waits.as_mut(), &mut last, http, Waker::noop());
+    assert!(
+        matches!(
+            written,
+            Poll::Ready(Err(WriteRequestStreamError::Interrupted))
+        ),
+        "{written:?}"
+    );
+    let written = poll_write(begun.as_mut(), &mut frame, http, Waker::noop());
+    assert!(
+        matches!(
+            written,
+            Poll::Ready(Err(WriteRequestStreamError::ConnectionEnded { .. }))
+        ),
+        "{written:?}"
+    );
 }

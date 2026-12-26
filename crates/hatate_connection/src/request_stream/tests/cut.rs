@@ -218,5 +218,10 @@ fn a_stream_that_fails_inside_a_headers_frame_fails_the_writes_after_it() {
                 .unwrap_err();
             assert!(matches!(error, WriteError::Stream { .. }), "{error:?}");
         }
+        let error = scripted.writer.finish().unwrap_err();
+        assert!(
+            matches!(error, FinishRequestStreamError::Incomplete),
+            "{error:?}"
+        );
     }
 }
