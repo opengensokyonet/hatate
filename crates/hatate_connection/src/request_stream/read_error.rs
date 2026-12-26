@@ -150,12 +150,13 @@ pub enum ReadRequestStreamError<E> {
     Failed,
     /// This request has no HTTP datagram semantics, but a datagram arrived
     /// while its receiving direction was open ([RFC 9297 §2]). The connection
-    /// finds that from the request head, or from a final response that refuses
-    /// an extended CONNECT, or the application says so. Finding it after a
-    /// datagram came aborts the request as a later arrival does. The connection
-    /// then requests that the peer stop sending with H3_DATAGRAM_ERROR at once
-    /// if the receiving direction is open, whoever holds it, and wakes a read
-    /// that waits. It aborts the opposite direction the same way.
+    /// finds that from the head of a request that is not an extended CONNECT,
+    /// and of one that is, the application says so: no response decides it.
+    /// Finding it after a datagram came aborts the request as a later arrival
+    /// does. The connection then requests that the peer stop sending with
+    /// H3_DATAGRAM_ERROR at once if the receiving direction is open, whoever
+    /// holds it, and wakes a read that waits. It aborts the opposite direction
+    /// the same way.
     ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]

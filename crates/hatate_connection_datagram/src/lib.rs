@@ -201,8 +201,10 @@
 //! before it reads or skips stream bytes. Inspecting the header or the remaining
 //! length does not touch the stream.
 //!
-//! An application that takes the raw stream out of an end before the head of the
-//! request is known answers for its datagrams.
+//! An application that takes the raw stream of the request head, which is the
+//! receiving one of a server and the sending one of a client, out of its end
+//! before the head is known answers for the datagrams of the request. Taking the
+//! other stream changes nothing.
 //!
 //! [RFC 9297]: https://www.rfc-editor.org/rfc/rfc9297.html
 //! [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2

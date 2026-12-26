@@ -51,15 +51,19 @@ use crate::{
 /// # use hatate_connection::{
 /// #     ConnectionDriver, Http, LayerChoices, PseudoHeaders, test_support::MemoryLayer,
 /// # };
+/// # use hatate_connection_extended_connect::Headers;
 /// # use iku_semantics::{
 /// #     field::{FieldIndexing, FieldSection, WithIndexing},
 /// #     status::StatusCode,
 /// # };
-/// use hatate_connection::{Headers, HeadersFrame, RequestStreamWriter, SendEnd, Server};
+/// use hatate_connection::{HeadersFrame, RequestStreamWriter, SendEnd, Server};
 /// use hatate_connection_datagram::{HttpDatagramControl as _, Part};
 /// use nitori_codec::EncodeInto as _;
 /// # struct Mine;
-/// # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
+/// # hatate_connection::composition!(
+/// #     impl for Mine: LayerChoices<MemoryLayer>,
+/// #     [Http, hatate_connection_extended_connect::Part, Part]
+/// # );
 /// # type Shared = Rc<RefCell<ConnectionDriver<Mine>>>;
 /// # fn response(status: u16) -> Headers {
 /// #     Headers {
@@ -76,12 +80,17 @@ use crate::{
 ///     // This fails if the application used the datagrams, which it did not.
 ///     let _ = writer.get_ref().forbid_datagrams();
 ///     // This fails with `DatagramWithoutSemantics` if a datagram came.
-///     let _ = HeadersFrame(response(501)).encode_into(&mut writer).await;
+///     if HeadersFrame(response(501)).encode_into(&mut writer).await.is_ok() {
+///         // A writer that is dropped before this resets the response.
+///         let _ = writer.finish();
+///     }
 /// }
 ///
 /// /// The server knows the protocol, and does not allow this request.
 /// async fn forbidden(mut writer: RequestStreamWriter<SendEnd<Shared, Server>>) {
-///     let _ = HeadersFrame(response(403)).encode_into(&mut writer).await;
+///     if HeadersFrame(response(403)).encode_into(&mut writer).await.is_ok() {
+///         let _ = writer.finish();
+///     }
 /// }
 /// ```
 ///
