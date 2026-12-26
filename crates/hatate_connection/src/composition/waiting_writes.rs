@@ -12,7 +12,9 @@
 //! A write takes its waker back as it completes or is dropped. One whose
 //! future is forgotten ([`mem::forget`](core::mem::forget)) does neither: its
 //! waker stays until the sending side closes when a protocol part tracks
-//! request streams, and until the connection ends when none does.
+//! request streams, and until the connection ends when none does. If it polled
+//! the stream last, it keeps the place there: those that waited before it are
+//! woken once another write took the place and is over.
 use alloc::collections::{BTreeMap, btree_map::Entry};
 use core::{ops::RangeInclusive, task::Waker};
 
@@ -148,7 +150,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     ///
     /// Those with the same waker are passed over: the stream has that waker, and a
     /// task that tries a write each time it runs would run again at once. Two
-    /// tasks that both do so still wake each other.
+    /// tasks that both do so still wake each other, and one task with two wakers
+    /// counts as two.
     pub(crate) fn write_waits_no_more(&mut self, key: WaitingWriteKey) {
         // The one that has the place keeps its waker here: only its own end takes
         // those of the others, or an end that wakes them all.

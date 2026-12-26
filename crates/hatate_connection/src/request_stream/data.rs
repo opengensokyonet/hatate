@@ -109,11 +109,23 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         if let Some(ended) = connection_ended(self.connection.shared()) {
             return Err(ended.into());
         }
-        checks::data(self.stage)?;
+        // The request may have been aborted since the first look.
+        checks::data(self.stage).map_err(|failure| self.refused(failure))?;
         Ok(Begun {
             stream: self.id,
             stage: self.stage,
         })
+    }
+
+    /// The same for a payload of `length` octets, with the Length to write.
+    pub(super) fn begin_data_of(
+        &mut self,
+        length: u64,
+    ) -> Result<(Begun, VarInt), WriteErrorOf<S>> {
+        let begun = self.begin_data()?;
+        let length = VarInt::new(length)
+            .map_err(|_| self.refused(WriteRequestStreamError::PayloadTooLong { length }))?;
+        Ok((begun, length))
     }
 
     /// Writing the head of a DATA frame failed with `failure`, before or after
@@ -144,9 +156,8 @@ where
 
     fn encode_on(self, io: &'x mut A) -> Self::EncodingOn {
         async move {
-            let Begun { stream, stage } = with_http(io, |http| http.begin_data::<!, !>()).await?;
-            let length = VarInt::new(self.len)
-                .map_err(|_| WriteRequestStreamError::PayloadTooLong { length: self.len })?;
+            let (Begun { stream, stage }, length) =
+                with_http(io, |http| http.begin_data_of(self.len)).await?;
             let mut operation = Some(WriteHead(length));
             let mut call = pin!(CallSlot::<FrameSink<S>, WriteHead>::new());
             let mut taken = false;

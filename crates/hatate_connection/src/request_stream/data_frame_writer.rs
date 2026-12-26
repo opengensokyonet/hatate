@@ -208,10 +208,7 @@ struct DataFrameProgress {
 impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     /// Checks a DATA frame with a payload of `length` octets.
     fn begin_data_frame(&mut self, length: usize) -> Result<DataFrameProgress, WriteErrorOf<S>> {
-        let begun = self.begin_data::<!, !>()?;
-        let wide = Widen::<u64>::widen(length);
-        let encoded_length = VarInt::new(wide)
-            .map_err(|_| WriteRequestStreamError::PayloadTooLong { length: wide })?;
+        let (begun, encoded_length) = self.begin_data_of(Widen::<u64>::widen(length))?;
         let mut head = [0; 2 * VarInt::MAX_ENCODED_LEN];
         let (r#type, type_len) =
             VarIntField::shortest(VarInt::from(Http3FrameType::Data)).to_encoding();

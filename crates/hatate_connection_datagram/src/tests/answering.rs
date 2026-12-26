@@ -1,7 +1,8 @@
 //! Who answers for a request without datagram semantics: the connection, until
 //! the application or a protocol does.
 use hatate_connection::{
-    Data, error::StreamWriteError, frame::IntoHeaders, test_support::MemoryWriteError,
+    Data, DataFrameHead, error::StreamWriteError, frame::IntoHeaders,
+    test_support::MemoryWriteError,
 };
 use iku_semantics::field::{FieldLine, FieldName, FieldValue};
 use nitori_call::DirectAccess;
@@ -525,5 +526,37 @@ fn an_abort_is_told_before_a_goaway_frame_that_comes_after_it() {
             ),
             "{borrow}: {written:?}"
         );
+    }
+}
+
+/// The same for a DATA frame that may not come, or that is too long.
+#[test]
+fn an_abort_is_told_before_what_is_wrong_with_a_data_frame() {
+    for (head_first, len) in [(false, 1), (true, u64::MAX)] {
+        for comes in [true, false] {
+            let pair = Rc::new(Pair::new());
+            let mut client = pair.open();
+            client.receive.forbid_datagrams().unwrap();
+            if head_first {
+                pair.write(&mut client, get()).unwrap();
+            }
+            if comes {
+                let both = Rc::clone(&pair);
+                let happens = Box::new(move || both.datagram_to_client(0, b"unwanted"));
+                *pair.client.shared.meanwhile.borrow_mut() = Some((0, happens));
+            }
+            let written = poll(pin!(DataFrameHead { len }.encode_into(&mut client.writer)));
+            assert!(pair.client.shared.meanwhile.take().is_none());
+            let Poll::Ready(Err(error)) = written else {
+                panic!("{head_first}, {comes}: the frame is refused");
+            };
+            let told = match &error {
+                WriteRequestStreamError::DatagramWithoutSemantics => comes,
+                WriteRequestStreamError::DataBeforeHead => !comes && !head_first,
+                WriteRequestStreamError::PayloadTooLong { .. } => !comes && head_first,
+                _ => false,
+            };
+            assert!(told, "{head_first}, {comes}: {error:?}");
+        }
     }
 }
