@@ -60,7 +60,9 @@ impl<E: HttpReceiveEnd> DataStreamReader<E> {
     }
 
     /// The reader of the frames, to look at. [`frames`](Self::frames) lends it
-    /// to be used.
+    /// to be used, once a read of the next frame that runs is finished, which
+    /// may wait for the peer. A copy of the datagram component is therefore best
+    /// taken before the reader is put in here.
     pub const fn get_ref(&self) -> &RequestStreamReader<E> {
         &self.reader
     }

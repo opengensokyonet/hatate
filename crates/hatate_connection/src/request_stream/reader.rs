@@ -131,8 +131,9 @@ impl<E> RequestStreamReader<E> {
         &self.end.0
     }
 
-    /// The end, to use what else it has. What is known of the message is in the
-    /// end: it can be used, and put in another reader, between two frames.
+    /// The end, such as to share its datagram component. What is known of the
+    /// message, also inside a frame, is in the end and not here: another reader
+    /// of the end goes on from there.
     pub const fn get_mut(&mut self) -> &mut E {
         &mut self.end.0
     }

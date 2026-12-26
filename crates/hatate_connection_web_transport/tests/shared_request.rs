@@ -5,9 +5,9 @@ use std::mem::swap;
 
 use bytes::Bytes;
 use common::{
-    CLIENT_CONTROL, End, Locals, Request, Wt, bytes, complete, connect, default_pair, from_ends,
-    get, into_ends, read_response, receive, request_streams, reset_code, response, send, settle,
-    stop_code, wire_connect, write_raw, write_response,
+    CLIENT_CONTROL, End, Locals, Request, Wt, bytes, complete, connect, default_pair, get,
+    read_response, receive, request_streams, reset_code, response, send, settle, stop_code,
+    wire_connect, write_raw, write_response,
 };
 use hatate_connection::{
     Data, DataStreamReader, HeadersFrame, RequestStreamFrame, quic::DatagramLayer as _,
@@ -66,27 +66,27 @@ fn unused_copies_keep_the_queue_and_allow_an_immediate_retry() {
             .unwrap()
     };
     // Only the client sender and the server receiver have external users.
-    let mut local = into_ends(streams.client);
-    let mut remote = into_ends(streams.server);
-    let sender = local.send.share_sender();
-    let receiver = remote.receive.share_receiver();
+    let mut local = streams.client;
+    let mut remote = streams.server;
+    let sender = local.send.get_mut().share_sender();
+    let receiver = remote.receive.get_mut().share_receiver();
     queue(b"\x00queued");
     settle(&client, &server);
-    assert!(local.receive.is_exclusive());
-    assert!(!local.send.is_exclusive());
-    assert!(!remote.receive.is_exclusive());
-    assert!(remote.send.is_exclusive());
-    let local = into_ends(shared(from_ends(local)));
-    let remote = into_ends(shared(from_ends(remote)));
+    assert!(local.receive.get_ref().is_exclusive());
+    assert!(!local.send.get_ref().is_exclusive());
+    assert!(!remote.receive.get_ref().is_exclusive());
+    assert!(remote.send.get_ref().is_exclusive());
+    let local = shared(local);
+    let remote = shared(remote);
     queue(b"\x00after");
     settle(&client, &server);
 
     drop(sender);
-    assert!(local.send.is_exclusive());
-    let mut local = Session::declare(from_ends(local)).unwrap();
+    assert!(local.send.get_ref().is_exclusive());
+    let mut local = Session::declare(local).unwrap();
     drop(receiver);
-    assert!(remote.receive.is_exclusive());
-    let mut remote = Session::declare(from_ends(remote)).unwrap();
+    assert!(remote.receive.get_ref().is_exclusive());
+    let mut remote = Session::declare(remote).unwrap();
     write_response(&ends, &mut remote, response(200));
     assert_eq!(read_response(&client, &server, &mut local), 200);
     assert_eq!(remote.state(), SessionState::Established);
@@ -260,23 +260,23 @@ fn a_datagram_denial_is_not_a_final_response() {
     for use_sender in [true, false] {
         let (client, server) = default_pair();
         let req = request_streams(&client, &server, connect("/denied"));
-        let request = into_ends(req.server);
+        let request = req.server;
         if use_sender {
-            request.send.forbid_datagrams().unwrap();
+            request.send.get_ref().forbid_datagrams().unwrap();
         } else {
-            request.receive.forbid_datagrams().unwrap();
+            request.receive.get_ref().forbid_datagrams().unwrap();
         }
-        assert!(request.receive.is_exclusive());
-        assert!(request.send.is_exclusive());
-        let Err(DeclareSessionError::DatagramsDeclined { source, request }) =
-            Session::declare(from_ends(request))
+        assert!(request.receive.get_ref().is_exclusive());
+        assert!(request.send.get_ref().is_exclusive());
+        let Err(DeclareSessionError::DatagramsDeclined {
+            source,
+            mut request,
+        }) = Session::declare(request)
         else {
             panic!("the session should report the datagram decision, not a final response")
         };
         assert_eq!(source, NoDatagramSemanticsError.into());
-        let request = into_ends(request);
-        assert!(request.receive.is_exclusive() && request.send.is_exclusive());
-        let mut request = from_ends(request);
+        assert!(request.receive.get_ref().is_exclusive() && request.send.get_ref().is_exclusive());
         // No data was sent on this request. It can still carry an ordinary response.
         complete(
             &[&client, &server],
@@ -545,8 +545,8 @@ fn an_explicit_stop_rules_out_a_declaration_and_preserves_the_backlog() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let mut req = request_streams(&client, &server, connect("/already-stopped"));
-    let mut request = into_ends(req.server);
-    let old = request.receive.share_receiver();
+    let mut request = req.server;
+    let old = request.receive.get_mut().share_receiver();
     let queue = |payload| {
         client
             .layer
@@ -559,11 +559,11 @@ fn an_explicit_stop_rules_out_a_declaration_and_preserves_the_backlog() {
     queue(b"\x00after");
     settle(&client, &server);
     drop(old);
-    assert!(request.receive.is_exclusive());
+    assert!(request.receive.get_ref().is_exclusive());
 
     // The declaration leaves the backlog and the stop as they are.
-    let mut request = into_ends(already_open(from_ends(request)));
-    let mut receiver = request.receive.share_receiver();
+    let mut request = already_open(request);
+    let mut receiver = request.receive.get_mut().share_receiver();
     assert_eq!(
         complete(&ends, receive(&mut receiver)),
         Ok(Some(Bytes::from_static(b"before")))
@@ -571,7 +571,7 @@ fn an_explicit_stop_rules_out_a_declaration_and_preserves_the_backlog() {
     assert_eq!(complete(&ends, receive(&mut receiver)), Ok(None));
     let mut reverse = req.client.receive.get_mut().share_receiver();
     send(
-        &mut request.send.share_sender(),
+        &mut request.send.get_mut().share_sender(),
         Bytes::from_static(b"reply"),
     )
     .unwrap();
@@ -586,7 +586,7 @@ fn a_drain_rules_out_a_declaration_and_does_not_close_sending() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let mut req = request_streams(&client, &server, connect("/drained"));
-    let request = into_ends(req.server);
+    let request = req.server;
     let queue = |payload| {
         client
             .layer
@@ -595,15 +595,15 @@ fn a_drain_rules_out_a_declaration_and_does_not_close_sending() {
     };
     queue(b"\x00old");
     settle(&client, &server);
-    request.receive.drain().unwrap();
-    let mut request = into_ends(already_open(from_ends(request)));
+    request.receive.get_ref().drain().unwrap();
+    let mut request = already_open(request);
     queue(b"\x00late");
     settle(&client, &server);
-    let mut receiver = request.receive.share_receiver();
+    let mut receiver = request.receive.get_mut().share_receiver();
     assert_eq!(complete(&ends, receive(&mut receiver)), Ok(None));
     let mut reverse = req.client.receive.get_mut().share_receiver();
     send(
-        &mut request.send.share_sender(),
+        &mut request.send.get_mut().share_sender(),
         Bytes::from_static(b"reply"),
     )
     .unwrap();
@@ -622,23 +622,23 @@ fn a_request_that_the_application_answers_for_can_still_be_declared() {
     use hatate_connection_datagram::DatagramControlError;
     use std::{pin::pin, task::Poll};
 
-    type Decision = fn(&common::Ends<Server>) -> Result<(), DatagramControlError>;
+    type Decision = fn(&common::Request<common::Wt, Server>) -> Result<(), DatagramControlError>;
     let decisions: [Decision; 4] = [
-        |ends| ends.receive.move_to_stream_queue(),
-        |ends| ends.send.move_to_stream_queue(),
-        |ends| ends.receive.disable_fallback(),
-        |ends| ends.send.disable_fallback(),
+        |ends| ends.receive.get_ref().move_to_stream_queue(),
+        |ends| ends.send.get_ref().move_to_stream_queue(),
+        |ends| ends.receive.get_ref().disable_fallback(),
+        |ends| ends.send.get_ref().disable_fallback(),
     ];
     for decide in decisions {
         let (client, server) = default_pair();
         let mut req = request_streams(&client, &server, connect("/previous"));
-        let request = into_ends(req.server);
+        let request = req.server;
         let mut sender = req.client.send.get_mut().share_sender();
         send(&mut sender, Bytes::from_static(b"before")).unwrap();
         settle(&client, &server);
         decide(&request).unwrap();
-        assert!(request.receive.is_exclusive());
-        let mut wt = Session::declare(from_ends(request)).unwrap();
+        assert!(request.receive.get_ref().is_exclusive());
+        let mut wt = Session::declare(request).unwrap();
         assert_eq!(wt.state(), SessionState::Declared);
         let mut receiver = wt.datagram_receiver().clone();
         assert!(
@@ -657,10 +657,10 @@ fn a_request_that_the_application_answers_for_can_still_be_declared() {
 fn closed_datagrams_leave_the_stream_but_no_datagrams_for_a_session() {
     let (client, server) = default_pair();
     let req = request_streams(&client, &server, connect("/no-datagrams"));
-    let request = into_ends(req.server);
-    request.send.close_datagrams().unwrap();
-    assert!(request.receive.is_exclusive() && request.send.is_exclusive());
-    let mut request = already_open(from_ends(request));
+    let request = req.server;
+    request.send.get_ref().close_datagrams().unwrap();
+    assert!(request.receive.get_ref().is_exclusive() && request.send.get_ref().is_exclusive());
+    let mut request = already_open(request);
     complete(
         &[&client, &server],
         HeadersFrame(response(403)).encode_into(&mut request.send),
@@ -675,16 +675,18 @@ fn earlier_datagram_decisions_precede_external_copies_but_not_the_final_response
     for closed in [false, true] {
         let (client, server) = default_pair();
         let req = request_streams(&client, &server, connect("/still-shared"));
-        let mut request = into_ends(req.server);
-        let rx = request.receive.share_receiver();
-        let tx = request.send.share_sender();
+        let mut request = req.server;
+        let rx = request.receive.get_mut().share_receiver();
+        let tx = request.send.get_mut().share_sender();
         if closed {
-            request.receive.close_datagrams().unwrap();
+            request.receive.get_ref().close_datagrams().unwrap();
         } else {
-            request.receive.forbid_datagrams().unwrap();
+            request.receive.get_ref().forbid_datagrams().unwrap();
         }
-        let Err(DeclareSessionError::DatagramsDeclined { request, source }) =
-            Session::declare(from_ends(request))
+        let Err(DeclareSessionError::DatagramsDeclined {
+            mut request,
+            source,
+        }) = Session::declare(request)
         else {
             panic!("the other copies cannot reverse this decision")
         };
@@ -693,9 +695,9 @@ fn earlier_datagram_decisions_precede_external_copies_but_not_the_final_response
             (false, DeclareDatagramError::WithoutSemantics { .. })
                 | (true, DeclareDatagramError::AlreadyOpen)
         ));
-        let request = into_ends(request);
-        assert!(!request.receive.is_exclusive() && !request.send.is_exclusive());
-        let mut request = from_ends(request);
+        assert!(
+            !request.receive.get_ref().is_exclusive() && !request.send.get_ref().is_exclusive()
+        );
         complete(
             &[&client, &server],
             HeadersFrame(response(403)).encode_into(&mut request.send),

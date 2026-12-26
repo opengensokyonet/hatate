@@ -19,7 +19,7 @@ use hatate_connection::{
     Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle,
     HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
     RequestPseudoHeaders, RequestSendStream, RequestStreamFrame, RequestStreamReader,
-    RequestStreamRole, RequestStreamWriter, SendEnd, Server, SharedConnection,
+    RequestStreamWriter, SendEnd, Server, SharedConnection,
     error::StreamReadError,
     protocol::PartLocals,
     quic::BidirectionalStream,
@@ -348,25 +348,6 @@ pub fn request_streams_with_head(
         },
         head,
     )
-}
-
-/// The two ends of a request, out of its reader and its writer.
-pub type Ends<R> = BidirectionalStream<ReceiveEnd<Shared<Wt>, R>, SendEnd<Shared<Wt>, R>>;
-
-/// The ends of `request`, which the application uses for its datagrams.
-pub fn into_ends<R: RequestStreamRole>(request: Request<Wt, R>) -> Ends<R> {
-    BidirectionalStream {
-        receive: request.receive.into_inner(),
-        send: request.send.into_inner(),
-    }
-}
-
-/// The request of `ends`, to read and write its frames or to declare a session.
-pub fn from_ends<R: RequestStreamRole>(ends: Ends<R>) -> Request<Wt, R> {
-    BidirectionalStream {
-        receive: RequestStreamReader::new(ends.receive),
-        send: RequestStreamWriter::new(ends.send),
-    }
 }
 
 /// Receives the payload of a datagram of a request or a session.

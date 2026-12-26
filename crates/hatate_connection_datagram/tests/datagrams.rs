@@ -713,18 +713,12 @@ fn a_datagram_of_a_request_waiting_to_be_accepted_waits_for_it() {
     settle(&client, &server);
     write_head(&client, &server, &mut first, request()).unwrap();
     settle(&client, &server);
-    let (mut accepted, _accepted_send) = accept(&client, &server);
-    assert_eq!(
-        RequestStreamReader::new(&mut accepted).id(),
-        RequestStreamWriter::new(&mut second).id()
-    );
+    let (accepted, _accepted_send) = accept(&client, &server);
+    assert_eq!(accepted.id(), second.id());
     send(&mut first.share_sender(), Bytes::from_static(b"waiting")).unwrap();
     settle(&client, &server);
     let (mut accepted, _accepted_send) = accept(&client, &server);
-    assert_eq!(
-        RequestStreamReader::new(&mut accepted).id(),
-        RequestStreamWriter::new(&mut first).id()
-    );
+    assert_eq!(accepted.id(), first.id());
     let mut receiver = accepted.share_receiver();
     let Poll::Ready(Ok(Some(received))) = poll(pin!(receive(&mut receiver))) else {
         panic!("the datagram waited for the stream");

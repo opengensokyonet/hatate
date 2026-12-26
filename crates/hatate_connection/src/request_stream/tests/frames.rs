@@ -93,6 +93,38 @@ fn a_message_is_read_through_the_component_a_borrow_of_it_and_a_composed_end() {
 }
 
 #[test]
+fn another_reader_of_the_end_goes_on_inside_a_frame() {
+    let mut rig = Rig::new();
+    let bytes = [
+        get(),
+        data_frame(b"abc"),
+        data_frame(b"de"),
+        data_frame(b"f"),
+    ]
+    .concat();
+    let (http, _peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
+    let mut reader = RequestStreamReader::new(http);
+    rig.run(next(&mut reader)).unwrap();
+    {
+        let Some(RequestStreamFrame::Data(mut payload)) =
+            rig.run(reader.next_frame::<Headers>()).unwrap()
+        else {
+            panic!("the content");
+        };
+        assert_eq!(rig.run(payload.skip(1_u64)).unwrap(), Some(1));
+    }
+    let mut other = RequestStreamReader::new(reader.get_mut());
+    assert_eq!(
+        rig.run(next(&mut other)).unwrap(),
+        Seen::Data(b"de".to_vec())
+    );
+    assert_eq!(
+        rig.run(next(&mut reader)).unwrap(),
+        Seen::Data(b"f".to_vec())
+    );
+}
+
+#[test]
 fn a_reader_held_by_value_comes_back_with_the_frame_and_at_the_end() {
     let mut rig = Rig::new();
     let bytes = [get(), data_frame(b"abc")].concat();
