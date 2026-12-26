@@ -1,8 +1,11 @@
-//! The writes of request streams that wait, maybe for the application and not
-//! for the stream. An abort of the sending side and the end of the connection
-//! wake them: the stream wakes only those that wait for it. A write is kept
-//! also when the encoding does not say which it waits for, so one that waits
-//! for the stream may be woken twice, by the layer and by the connection.
+//! The writes of request streams that wait, for the application or for the
+//! stream. An abort of the sending side and the end of the connection wake
+//! them. The stream knows nothing of those that wait for the application, and
+//! may keep the waker of the write that polled it last only. So a write may be
+//! woken twice, by the layer and by the connection.
+//!
+//! A write that is over wakes the others of its stream: it may have taken their
+//! place at the stream, which then has nobody to wake once there is room.
 //!
 //! A write takes its waker back as it completes or is dropped. One whose
 //! future is forgotten ([`mem::forget`](core::mem::forget)) does neither: its
@@ -48,10 +51,10 @@ impl WaitingWrites {
 }
 
 impl<T: ConnectionComposition> ConnectionDriver<T> {
-    /// A write of the request stream `stream` waits, maybe for the application
-    /// and not for the stream: an abort of the sending side and the end of the
-    /// connection wake the last `waker` it left. It is `kept` if it waited
-    /// before, and gives what it is kept as.
+    /// A write of the request stream `stream` waits: an abort of the sending
+    /// side, the end of the connection and that of another write of the stream
+    /// wake the last `waker` it left. It is `kept` if it waited before, and
+    /// gives what it is kept as.
     ///
     /// # Errors
     ///
@@ -80,26 +83,27 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     /// The write `key` completed or was dropped: its waker is dropped, if
-    /// there still is one.
+    /// there still is one, and the other writes of its stream are woken.
     pub(crate) fn write_waits_no_more(&mut self, key: WaitingWriteKey) {
         if let Some(waker) = self.writes.wakers.remove(&key) {
             self.released.wakes.discard(waker);
         }
+        self.wake_waiting_writes(key.stream);
     }
 
     /// The sending side of `stream` closed: the wakers of its writes are
-    /// dropped. The stream woke those that wait for it as it was reset. One that
-    /// waits for the application, when the application itself closed the stream
-    /// under it, is not woken, and is interrupted once its payload comes.
+    /// dropped. The stream woke the one that it knows of as it ended. Others,
+    /// when the application itself closed the stream under them, are not
+    /// woken, and are interrupted when they are polled again.
     pub(super) fn discard_waiting_writes(&mut self, stream: StreamId) {
         for waker in self.writes.take_of(stream) {
             self.released.wakes.discard(waker);
         }
     }
 
-    /// The sending side of `stream` is aborted: its writes that wait are
-    /// woken, once nothing borrows the connection and the stream is reset.
-    pub(super) fn wake_aborted_writes(&mut self, stream: StreamId) {
+    /// The writes of `stream` that wait are woken, once nothing borrows the
+    /// connection, and the stream is reset if its sending side is aborted.
+    pub(super) fn wake_waiting_writes(&mut self, stream: StreamId) {
         for waker in self.writes.take_of(stream) {
             self.released.wakes.wake(waker);
         }

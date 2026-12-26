@@ -30,6 +30,7 @@ use super::{
 use crate::{
     RequestStreamRole, SharedConnection, WriteRequestStreamError,
     message::{SendFailure, connection_ended},
+    waiting::WaitingWrite,
 };
 
 impl<E: HttpSendEnd> RequestStreamWriter<E> {
@@ -178,12 +179,13 @@ where
         })
     })
     .await?;
+    let mut waiting = WaitingWrite::new();
     poll_fn(|cx| {
         io.poll_access(cx, |access, cx| {
             let view = access.into_pin();
             let payload = view.as_ref().get_ref().payload();
             let http = &mut *view.get_pin_mut().get_mut().http;
-            http.poll_data_frame(cx, &mut frame, payload)
+            http.poll_data_frame(cx, &mut frame, &mut waiting, payload)
         })
     })
     .await
@@ -233,6 +235,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         &mut self,
         cx: &mut Context<'_>,
         frame: &mut DataFrameProgress,
+        waiting: &mut WaitingWrite<S>,
         payload: &[u8],
     ) -> Poll<Result<(), WriteErrorOf<S>>> {
         let DataFrameProgress {
@@ -251,6 +254,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
             cx,
             *stage,
             taken,
+            waiting,
             |mut view, cx| loop {
                 let (rest, written) = if *head_written < *head_len {
                     (head.get(*head_written..*head_len), &mut *head_written)

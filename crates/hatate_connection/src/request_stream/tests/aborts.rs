@@ -51,8 +51,8 @@ fn abort_wakes<F: Future>(
     output
 }
 
-/// The same for an operation that waits for the stream only, which is woken
-/// once.
+/// The same for an operation of which only the stream has the waker, which is
+/// woken once.
 fn abort_wakes_once<F: Future>(
     driver: &mut crate::SharedConnectionDriver<Connection>,
     shared: &Connection,
@@ -270,7 +270,7 @@ fn an_abort_wakes_the_write_of_a_frame_head_that_waits() {
         )
         .unwrap();
         let write = DataFrameHead { len: 3 }.encode_into(&mut *writer);
-        let written = abort_wakes_once(driver, shared, record, *id, StreamSide::Send, write);
+        let written = abort_wakes(driver, shared, record, *id, StreamSide::Send, write);
         assert!(
             matches!(
                 written,
@@ -339,7 +339,7 @@ fn an_abort_wakes_a_buffered_frame_that_waits() {
         let mut buffer = pin!(UnitWriteBuffer::new(writer.data_frame_writer(), [0; 4]).unwrap());
         run(driver, buffer.as_mut().write_all(&b"abc"[..], ())).unwrap();
         let flush = buffer.as_mut().flush();
-        let written = abort_wakes_once(driver, shared, record, *id, StreamSide::Send, flush);
+        let written = abort_wakes(driver, shared, record, *id, StreamSide::Send, flush);
         assert!(
             matches!(
                 written,

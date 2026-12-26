@@ -54,10 +54,12 @@ impl ConnectionSpecificFieldName {
 /// [`SwitchingProtocols`](Self::SwitchingProtocols),
 /// [`Malformed`](Self::Malformed)) are found before
 /// anything is written: the writer is as it was, and a frame that breaks
-/// no rule may be written in its place. A failure after something was written
-/// ([`PayloadLength`](Self::PayloadLength), [`Payload`](Self::Payload),
-/// [`Interrupted`](Self::Interrupted)) leaves the stream inside a frame, so
-/// the writer is abandoned: it writes no more.
+/// no rule may be written in its place. If the request was aborted or the
+/// connection ended by then, the write fails with that. A failure after
+/// something was written ([`PayloadLength`](Self::PayloadLength),
+/// [`Payload`](Self::Payload)) leaves the stream inside a frame, so the writer
+/// is abandoned: it writes no more, and later writes are
+/// [`Interrupted`](Self::Interrupted).
 ///
 /// [`Data`]: crate::Data
 /// [`DataFrameHead`]: crate::DataFrameHead
@@ -83,7 +85,9 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     },
     /// An earlier write was dropped before it completed, or failed inside a
     /// frame: the writer may have written part of a frame, and writes no
-    /// more.
+    /// more. Or this write had written nothing yet when another one took its
+    /// place, on an [`HttpSend`](crate::HttpSend) that is lent to each poll on
+    /// its own. That does not abandon the writer, and the other write goes on.
     #[snafu(display("an earlier write did not complete"))]
     Interrupted,
     /// This request has no HTTP datagram semantics, but a datagram arrived

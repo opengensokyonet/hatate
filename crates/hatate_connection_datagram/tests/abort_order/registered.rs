@@ -384,10 +384,10 @@ fn forbidding_datagrams_wakes_both_ends_after_a_datagram() {
         .poll(&mut Context::from_waker(&Waker::from(writing.clone())));
     assert!(polled.is_pending());
     datagrams.forbid_datagrams().unwrap();
-    // By the stream that the connection aborted.
-    for wakes in [&reading, &writing] {
-        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-    }
+    // By the stream that the connection aborted, and the write by the
+    // connection too.
+    let woken = [&reading, &writing].map(|wakes| wakes.0.load(Ordering::Relaxed));
+    assert_eq!(woken, [1, 2]);
     assert!(matches!(
         poll(read),
         Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))

@@ -28,6 +28,7 @@ use crate::{
     qpack_table::{self, SectionToken},
     quic::StreamId,
     shared::Operate as _,
+    waiting::WaitingWrite,
 };
 
 /// A HEADERS frame with the head or the trailers `H`, encoded into a
@@ -136,6 +137,9 @@ where
 
     fn encode_on(self, io: &'x mut A) -> Self::EncodingOn {
         async move {
+            // Dropped last: the other writes are woken once the section is
+            // given up.
+            let mut waiting = WaitingWrite::new();
             let Prepared {
                 frame,
                 mut section,
@@ -160,9 +164,10 @@ where
                     && checks::in_tunnel(stage, &http.request)
                 {
                     let refused = WriteRequestStreamError::HeadersInTunnel;
-                    return Poll::Ready(Err(http.write_failed(refused)));
+                    return Poll::Ready(Err(http.refused(refused)));
                 }
-                http.poll_frame::<_, WriteErrorOf<S>>(cx, stage, &mut section.taken, |view, cx| {
+                let taken = &mut section.taken;
+                http.poll_frame::<_, WriteErrorOf<S>>(cx, stage, taken, &mut waiting, |view, cx| {
                     call.as_mut().poll_with(view, cx, |_| operation.take())
                 })
                 .map(|written| {
@@ -216,7 +221,10 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
             },
             fields: fields.into_iter().collect::<FieldSection<_>>(),
         };
-        let next = checks::headers(stage, &headers, R::ROLE, &self.request)?;
+        // The application may have read the request as it gave the lines, which
+        // may have aborted it.
+        let next = checks::headers(stage, &headers, R::ROLE, &self.request)
+            .map_err(|failure| self.refused(failure))?;
         Ok(Checked {
             headers,
             stage,
@@ -284,15 +292,17 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
             }
             Ok(encoded)
         });
-        let (frame, token) = encoded.map_err(|error| match error {
-            EncodeHeadersError::SettingsPending => WriteRequestStreamError::SettingsPending,
-            EncodeHeadersError::ExtendedConnectNotEnabled => {
-                WriteRequestStreamError::ExtendedConnectNotEnabled
-            }
-            EncodeHeadersError::ConnectionEnded(end) => ConnectionEndedError { end }.into(),
-            EncodeHeadersError::PayloadTooLong(length) => {
-                WriteRequestStreamError::PayloadTooLong { length }
-            }
+        let (frame, token) = encoded.map_err(|error| {
+            self.refused(match error {
+                EncodeHeadersError::SettingsPending => WriteRequestStreamError::SettingsPending,
+                EncodeHeadersError::ExtendedConnectNotEnabled => {
+                    WriteRequestStreamError::ExtendedConnectNotEnabled
+                }
+                EncodeHeadersError::ConnectionEnded(end) => ConnectionEndedError { end }.into(),
+                EncodeHeadersError::PayloadTooLong(length) => {
+                    WriteRequestStreamError::PayloadTooLong { length }
+                }
+            })
         })?;
         self.last_section.unwritten = token;
         Ok(Prepared {

@@ -1,7 +1,9 @@
 //! Writes that have the component only while they are polled, so that another
 //! write can begin on it before the stream took an octet of the first.
-use alloc::{boxed::Box, format, sync::Arc};
+use alloc::{boxed::Box, format, rc::Rc, sync::Arc};
 use core::{
+    cell::Cell,
+    fmt::Debug,
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
 };
@@ -12,7 +14,7 @@ use nitori_call::{CallSlot, Operation, Receiver as _, RootOperation};
 use nitori_codec::{EncodeInto as _, host::EncodeOperation};
 
 use super::{
-    tracked::{Counter, REASON, abort_end, attempt, request, run},
+    tracked::{Connection, Counter, REASON, Request, abort_end, attempt, request, run},
     writes::{outstanding, with_table},
     *,
 };
@@ -20,6 +22,7 @@ use crate::{
     Client, ConnectionHandle, Server, SharedConnection, WriteRequestStreamError,
     protocol::StreamSide,
     request_stream::tests::written::{Told, data, get, response, trailers},
+    test_support::MemoryWriteError,
 };
 
 /// Polls the write that runs in `slot`, or is begun with `operation`, on a
@@ -130,13 +133,8 @@ fn a_write_that_waits_for_its_length_is_woken_also_after_another_one() {
     for ends in [Ends::Connection, Ends::Abort] {
         for between in [Next::Written, Next::Dropped] {
             let case = format!("{ends:?}, {between:?}");
-            // The room that the head takes.
-            let mut request = request(Server, &[], Some(5));
-            let head = HeadersFrame(response(200, &[])).encode_into(&mut request.writer);
-            run(&mut request.driver, head).unwrap();
-
-            let counter = Arc::new(Counter::default());
-            let waker = Waker::from(counter.clone());
+            let mut request = responding();
+            let (counter, waker) = counter();
             let payload = Told::<_, usize, !>::silent(data(b"first"));
             let mut slot = pin!(CallSlot::new());
             let mut first = Some(EncodeOperation::new(Data(payload)));
@@ -151,38 +149,19 @@ fn a_write_that_waits_for_its_length_is_woken_also_after_another_one() {
                     run(&mut request.driver, write).unwrap();
                 }
             }
-            assert_eq!(counter.count(), 0, "{case}");
+            // The other write may have woken it, for it to wait again.
+            let http = request.writer.view().http;
+            assert!(poll_write(slot.as_mut(), &mut first, http, &waker).is_pending());
+            let before = counter.count();
 
-            match ends {
-                Ends::Connection => {
-                    ConnectionHandle::new(request.shared.clone())
-                        .close(ErrorCode::H3_NO_ERROR)
-                        .unwrap();
-                    let mut cx = Context::from_waker(Waker::noop());
-                    assert!(Pin::new(&mut request.driver).poll(&mut cx).is_ready());
-                }
-                Ends::Abort => {
-                    let abort = request.record.abort_handle();
-                    abort.abort(StreamSide::Send, REASON);
-                    abort_end(&request.shared, request.id, StreamSide::Send);
-                }
-            }
-            assert_eq!(counter.count(), 1, "{case}");
+            end(&mut request, ends);
+            assert_eq!(counter.count(), before + 1, "{case}");
             let http = request.writer.view().http;
             let written = poll_write(slot.as_mut(), &mut first, http, &waker);
             let Poll::Ready(Err(error)) = written else {
                 panic!("{case}: the write is over");
             };
-            match ends {
-                Ends::Connection => assert!(
-                    matches!(error, WriteRequestStreamError::ConnectionEnded { .. }),
-                    "{case}: {error:?}"
-                ),
-                Ends::Abort => assert!(
-                    matches!(error, WriteRequestStreamError::DatagramWithoutSemantics),
-                    "{case}: {error:?}"
-                ),
-            }
+            assert_ended(&error, ends, &case);
             drop(waker);
             assert_eq!(
                 Arc::strong_count(&counter),
@@ -193,15 +172,199 @@ fn a_write_that_waits_for_its_length_is_woken_also_after_another_one() {
     }
 }
 
+/// Ends the connection of `request`, or aborts the sending side of it.
+fn end(request: &mut Request<Server>, ends: Ends) {
+    match ends {
+        Ends::Connection => {
+            ConnectionHandle::new(request.shared.clone())
+                .close(ErrorCode::H3_NO_ERROR)
+                .unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(Pin::new(&mut request.driver).poll(&mut cx).is_ready());
+        }
+        Ends::Abort => {
+            let abort = request.record.abort_handle();
+            abort.abort(StreamSide::Send, REASON);
+            abort_end(&request.shared, request.id, StreamSide::Send);
+        }
+    }
+}
+
+fn assert_ended<L: Debug, E: Debug>(
+    error: &WriteRequestStreamError<MemoryWriteError, L, E>,
+    ends: Ends,
+    case: &str,
+) {
+    let told = match error {
+        WriteRequestStreamError::ConnectionEnded { .. } => matches!(ends, Ends::Connection),
+        WriteRequestStreamError::DatagramWithoutSemantics => matches!(ends, Ends::Abort),
+        _ => false,
+    };
+    assert!(told, "{case}: {error:?}");
+}
+
+/// A response whose head was written, on a stream without room for more.
+fn responding() -> Request<Server> {
+    let mut request = request(Server, &[], Some(5));
+    let head = HeadersFrame(response(200, &[])).encode_into(&mut request.writer);
+    run(&mut request.driver, head).unwrap();
+    request
+}
+
+fn counter() -> (Arc<Counter>, Waker) {
+    let counter = Arc::new(Counter::default());
+    (counter.clone(), counter.into())
+}
+
+/// The component that the writer of a request has.
+type Component = HttpSendSource<Connection, Server>;
+
+/// What happens to the writes that wait for the first octet of their frames.
+#[derive(Clone, Copy, Debug)]
+enum Then {
+    Ends(Ends),
+    /// There is room, first for the write that waited last.
+    Room,
+    /// The write that waited last is dropped, and then there is room.
+    Dropped,
+}
+
+/// The write `first` waits for its first octet, and then another one does. The
+/// stream may keep the waker of the last one only, and both are woken when
+/// they can go on or are over.
+fn assert_each_is_woken<O, T, L: Debug, E: Debug>(first: impl Fn() -> O)
+where
+    O: RootOperation<Component>
+        + Operation<Component, Output = Result<T, WriteRequestStreamError<MemoryWriteError, L, E>>>,
+{
+    for then in [
+        Then::Ends(Ends::Abort),
+        Then::Ends(Ends::Connection),
+        Then::Room,
+        Then::Dropped,
+    ] {
+        let case = format!("{} {then:?}", core::any::type_name::<O>());
+        let mut request = responding();
+        let [(first_wakes, first_waker), (next_wakes, next_waker)] = [counter(), counter()];
+
+        let mut waits = pin!(CallSlot::new());
+        let mut operation = Some(first());
+        let http = request.writer.view().http;
+        assert!(poll_write(waits.as_mut(), &mut operation, http, &first_waker).is_pending());
+        let mut next = Box::pin(CallSlot::new());
+        let mut frame = Some(EncodeOperation::new(Data(data(b"next"))));
+        assert!(poll_write(next.as_mut(), &mut frame, http, &next_waker).is_pending());
+        assert_eq!((first_wakes.count(), next_wakes.count()), (0, 0), "{case}");
+
+        match then {
+            Then::Ends(ends) => {
+                end(&mut request, ends);
+                assert_ne!(first_wakes.count(), 0, "{case}");
+                assert_ne!(next_wakes.count(), 0, "{case}");
+                let http = request.writer.view().http;
+                let written = poll_write(waits.as_mut(), &mut operation, http, &first_waker);
+                let Poll::Ready(Err(error)) = written else {
+                    panic!("{case}: the write is over");
+                };
+                assert_ended(&error, ends, &case);
+                let written = poll_write(next.as_mut(), &mut frame, http, &next_waker);
+                let Poll::Ready(Err(error)) = written else {
+                    panic!("{case}: the write is over");
+                };
+                assert_ended(&error, ends, &case);
+            }
+            Then::Room | Then::Dropped => {
+                if let Then::Dropped = then {
+                    next.set(CallSlot::new());
+                }
+                request.peer.receive.grant_write(1000);
+                let http = request.writer.view().http;
+                if let Then::Room = then {
+                    let written = poll_write(next.as_mut(), &mut frame, http, &next_waker);
+                    assert!(matches!(written, Poll::Ready(Ok(_))), "{case}");
+                    next.set(CallSlot::new());
+                }
+                assert_ne!(first_wakes.count(), 0, "{case}");
+                let written = poll_write(waits.as_mut(), &mut operation, http, &first_waker);
+                assert!(matches!(written, Poll::Ready(Ok(_))), "{case}");
+            }
+        }
+        waits.set(CallSlot::new());
+        next.set(CallSlot::new());
+        drop([first_waker, next_waker]);
+        for counter in [first_wakes, next_wakes] {
+            assert_eq!(Arc::strong_count(&counter), 1, "{case}: a waker is kept");
+        }
+    }
+}
+
+#[test]
+fn writes_that_wait_for_their_first_octets_are_each_woken() {
+    assert_each_is_woken(|| EncodeOperation::new(HeadersFrame(trailers(&[]))));
+    assert_each_is_woken(|| EncodeOperation::new(Data(data(b"first"))));
+}
+
+/// A write that waits for the length of its payload is not inside a frame.
+/// When it finds that the stream is over, it leaves the frame that another
+/// write is inside to that one, whichever is polled first.
+#[test]
+fn a_write_that_waits_for_its_length_leaves_a_frame_that_was_begun_meanwhile() {
+    #[derive(Clone, Copy, Debug)]
+    enum Length {
+        Silent,
+        Unknown,
+        TooLong,
+    }
+
+    for ends in [Ends::Connection, Ends::Abort] {
+        for length in [Length::Silent, Length::Unknown, Length::TooLong] {
+            for waits_first in [true, false] {
+                let case = format!("{ends:?}, {length:?}, {waits_first}");
+                let mut request = responding();
+                let come = Rc::new(Cell::new(false));
+                let told = match length {
+                    Length::Silent => Told::silent(data(b"first")),
+                    Length::Unknown => Told::after(data(b"first"), come.clone(), Err("unknown")),
+                    Length::TooLong => Told::after(data(b"first"), come.clone(), Ok(u64::MAX)),
+                };
+                let mut waits = pin!(CallSlot::new());
+                let mut first = Some(EncodeOperation::new(Data(told)));
+                let http = request.writer.view().http;
+                assert!(poll_write(waits.as_mut(), &mut first, http, Waker::noop()).is_pending());
+
+                request.peer.receive.grant_write(1);
+                let mut begun = pin!(CallSlot::new());
+                let mut frame = Some(EncodeOperation::new(Data(data(b"next"))));
+                assert!(poll_write(begun.as_mut(), &mut frame, http, Waker::noop()).is_pending());
+
+                end(&mut request, ends);
+                come.set(true);
+                for waits_now in [waits_first, !waits_first] {
+                    let http = request.writer.view().http;
+                    if waits_now {
+                        let written = poll_write(waits.as_mut(), &mut first, http, Waker::noop());
+                        let Poll::Ready(Err(error)) = written else {
+                            panic!("{case}: the write is over");
+                        };
+                        assert_ended(&error, ends, &case);
+                    } else {
+                        let written = poll_write(begun.as_mut(), &mut frame, http, Waker::noop());
+                        let Poll::Ready(Err(error)) = written else {
+                            panic!("{case}: the write is over");
+                        };
+                        assert_ended(&error, ends, &case);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Trailers that wait do not say that they would be in a tunnel, nor touch the
 /// state of the writer, while another write is inside its frame.
 #[test]
 fn trailers_that_wait_leave_a_frame_that_was_begun_meanwhile() {
-    // The room that the head takes.
-    let mut request = request(Server, &[], Some(5));
-    let head = HeadersFrame(response(200, &[])).encode_into(&mut request.writer);
-    run(&mut request.driver, head).unwrap();
-
+    let mut request = responding();
     let mut waits = pin!(CallSlot::new());
     let mut last = Some(EncodeOperation::new(HeadersFrame(trailers(&[]))));
     let http = request.writer.view().http;
@@ -213,12 +376,9 @@ fn trailers_that_wait_leave_a_frame_that_was_begun_meanwhile() {
     assert!(poll_write(begun.as_mut(), &mut frame, http, Waker::noop()).is_pending());
 
     request.record.set(&Method::CONNECT);
-    ConnectionHandle::new(request.shared.clone())
-        .close(ErrorCode::H3_NO_ERROR)
-        .unwrap();
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(Pin::new(&mut request.driver).poll(&mut cx).is_ready());
+    end(&mut request, Ends::Connection);
 
+    let http = request.writer.view().http;
     let written = poll_write(waits.as_mut(), &mut last, http, Waker::noop());
     assert!(
         matches!(

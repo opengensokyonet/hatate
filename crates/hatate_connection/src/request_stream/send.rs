@@ -55,7 +55,10 @@ pub(super) type FrameSink<S> = Noting<SendFamily<S>>;
 /// A holder that lends it to each poll of a write on its own can begin another
 /// write before the stream took an octet of the first. A HEADERS frame is then
 /// given up once another one is encoded, and its write is interrupted: it tells
-/// so when it is polled again, and is not woken for that.
+/// so when it is polled again, and need not be woken for that. An abort of the
+/// request and the end of the connection wake each write that waits. The stream
+/// may wake only the one that polled it last when it has room. Once a write
+/// that waited is over, the others are woken, and wait in its place.
 pub struct HttpSend<S: SharedConnection, R: RequestStreamRole> {
     pub(super) connection: ConnectionHandle<S>,
     pub(super) id: StreamId,
@@ -185,45 +188,64 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
 
     /// The error of a write whose stream or payload failed with `failure`:
     /// that of an abort, or the end of the connection, if one of them came
-    /// since the write looked for it, for it fails both.
+    /// since the write looked for it, for it fails both. The frame that the
+    /// write was inside matters no more then, so that later writes tell the
+    /// end too.
     pub(super) fn write_failed<E>(&mut self, failure: E) -> E
     where
         E: From<ConnectionEndedError> + Interrupted,
     {
-        if let Some(reason) = self.aborted() {
-            return E::aborted(reason);
-        }
-        match connection_ended(self.connection.shared()) {
-            Some(ended) => self.ended_in_write(ended),
+        match self.over() {
+            Some(over) => {
+                self.leave_frame();
+                over
+            }
             None => failure,
         }
     }
 
-    /// The error of a write that finds the connection `ended`. A frame that
-    /// it was inside matters no more, so that later writes tell the end too.
-    fn ended_in_write<E: From<ConnectionEndedError>>(&mut self, ended: ConnectionEndedError) -> E {
+    /// The same for a write that has not begun its frame. The stream may be
+    /// inside the frame of another write, and stays there.
+    pub(super) fn refused<E>(&mut self, failure: E) -> E
+    where
+        E: From<ConnectionEndedError> + Interrupted,
+    {
+        self.over().unwrap_or(failure)
+    }
+
+    /// The error of every write once the request is aborted, or the connection
+    /// ended.
+    fn over<E>(&mut self) -> Option<E>
+    where
+        E: From<ConnectionEndedError> + Interrupted,
+    {
+        if let Some(reason) = self.aborted() {
+            return Some(E::aborted(reason));
+        }
+        connection_ended(self.connection.shared()).map(E::from)
+    }
+
+    const fn leave_frame(&mut self) {
         if let Step::InFrame | Step::InPayload { .. } = self.step {
             self.step = Step::Ready;
         }
-        ended.into()
     }
 
-    /// A write waits, maybe for the application and not for the stream: an
-    /// abort and the end of the connection wake its task. This is the error of
-    /// the write if one of them came before.
-    pub(super) fn payload_waits<E>(
+    /// A write waits: an abort and the end of the connection wake its task.
+    /// Ready with the error of the write if one of them came before.
+    pub(super) fn waits<T, E>(
         &mut self,
         waiting: &mut WaitingWrite<S>,
         cx: &Context<'_>,
-    ) -> Option<E>
+    ) -> Poll<Result<T, E>>
     where
         E: From<ConnectionEndedError> + Interrupted,
     {
         let ended = waiting.on(self.connection.shared(), self.id, cx);
         if let Some(reason) = self.aborted() {
-            return Some(E::aborted(reason));
+            return Poll::Ready(Err(E::aborted(reason)));
         }
-        ended.map(|ended| self.ended_in_write(ended))
+        ended.map_or(Poll::Pending, |ended| Poll::Ready(Err(ended.into())))
     }
 
     /// Polls the operation that writes one frame of a message at `stage`, on
@@ -231,23 +253,38 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     /// of the frame. As long as it did not, the stream stays at the boundary,
     /// where another write may come first: then the frame may not follow.
     ///
+    /// The stream may keep the waker of the write that polled it last only, and
+    /// does not know of a payload that waits. So the connection keeps one in
+    /// `waiting` as well.
+    ///
     /// Once the operation is over, the stream is inside the frame until the
     /// caller, which knows how the operation ended, says otherwise.
-    pub(super) fn poll_frame<T, E: Interrupted>(
+    pub(super) fn poll_frame<T, E>(
         &mut self,
         cx: &mut Context<'_>,
         stage: Stage,
         taken: &mut bool,
+        waiting: &mut WaitingWrite<S>,
         poll: impl FnOnce(
             Pin<&mut <FrameSink<S> as ReceiverFamily>::ReceiverView<'_>>,
             &mut Context<'_>,
         ) -> Poll<T>,
-    ) -> Poll<Result<T, E>> {
+    ) -> Poll<Result<T, E>>
+    where
+        E: From<ConnectionEndedError> + Interrupted,
+    {
         if let Some(reason) = self.aborted() {
             return Poll::Ready(Err(E::aborted(reason)));
         }
         match self.poll_stream(cx, stage, taken, poll) {
-            Some(polled) => polled.map(Ok),
+            Some(Poll::Ready(written)) => Poll::Ready(Ok(written)),
+            Some(Poll::Pending) => {
+                let waits = self.waits(waiting, cx);
+                if waits.is_ready() {
+                    self.leave_frame();
+                }
+                waits
+            }
             None => Poll::Ready(Err(E::interrupted())),
         }
     }

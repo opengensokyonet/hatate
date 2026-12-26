@@ -1,6 +1,9 @@
 //! Who answers for a request without datagram semantics: the connection, until
 //! the application or a protocol does.
-use hatate_connection::{Data, error::StreamWriteError, test_support::MemoryWriteError};
+use hatate_connection::{
+    Data, error::StreamWriteError, frame::IntoHeaders, test_support::MemoryWriteError,
+};
+use iku_semantics::field::{FieldLine, FieldName, FieldValue};
 use nitori_call::DirectAccess;
 
 use super::*;
@@ -415,4 +418,55 @@ fn a_head_of_which_nothing_was_written_does_not_count_after_the_connection_ended
     pair.settle();
     assert!(client.writer.into_send_stream().is_some());
     client.receive.move_to_stream_queue().unwrap();
+}
+
+/// Trailers whose fields come from a function, which may do something first.
+struct Late<F>(F);
+
+impl<F: FnOnce() -> FieldSection> IntoHeaders for Late<F> {
+    type Request = hatate_connection_extended_connect::RequestPseudoHeaders;
+    type Fields = FieldSection;
+
+    fn into_headers(self) -> Headers {
+        Headers {
+            pseudo: PseudoHeaders::Trailers,
+            fields: self.0(),
+        }
+    }
+}
+
+/// The application reads the request while the trailers are taken from it. They
+/// are refused, in a tunnel or for a line of theirs, unless reading the
+/// request aborted it.
+#[test]
+fn an_abort_is_told_before_what_is_wrong_with_trailers() {
+    for early in [true, false] {
+        for (tunnel, head) in [(true, connect()), (false, get())] {
+            let pair = Pair::new();
+            let (_client, mut server) = pair.request(head);
+            if early {
+                pair.datagram_to_server(0, b"early");
+            }
+            pair.write(&mut server, response(200)).unwrap();
+
+            let Ends { reader, writer, .. } = &mut server;
+            let trailers = Late(|| {
+                let read = pair.complete(reader.next_frame::<Headers>());
+                assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
+                let connection = FieldLine::with_default_indexing(
+                    FieldName::from_static("connection").unwrap(),
+                    FieldValue::from_static("close").unwrap(),
+                );
+                [connection].into_iter().collect()
+            });
+            let written = pair.complete(HeadersFrame(trailers).encode_into(writer));
+            let told = match &written {
+                Err(WriteRequestStreamError::DatagramWithoutSemantics) => early,
+                Err(WriteRequestStreamError::HeadersInTunnel) => !early && tunnel,
+                Err(WriteRequestStreamError::ConnectionSpecificField { .. }) => !early && !tunnel,
+                _ => false,
+            };
+            assert!(told, "early: {early}, tunnel: {tunnel}: {written:?}");
+        }
+    }
 }

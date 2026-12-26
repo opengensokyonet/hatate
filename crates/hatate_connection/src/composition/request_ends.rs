@@ -140,7 +140,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if let Some(end) = self.take_request_end(stream, side) {
             self.released.abort(end, reason);
             if side == StreamSide::Send {
-                self.wake_aborted_writes(stream);
+                self.wake_waiting_writes(stream);
             }
         }
     }

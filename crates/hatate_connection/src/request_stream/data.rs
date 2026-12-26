@@ -3,7 +3,7 @@ use core::{
     future::poll_fn,
     num::NonZeroU64,
     pin::{Pin, pin},
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use bytes::Buf;
@@ -149,10 +149,15 @@ where
             let mut operation = Some(WriteHead(length));
             let mut call = pin!(CallSlot::<FrameSink<S>, WriteHead>::new());
             let mut taken = false;
+            let mut waiting = WaitingWrite::new();
             let request = poll_stream(io, stream, |http, cx| {
-                http.poll_frame::<_, WriteErrorOf<S>>(cx, stage, &mut taken, |view, cx| {
-                    call.as_mut().poll_with(view, cx, |_| operation.take())
-                })
+                http.poll_frame::<_, WriteErrorOf<S>>(
+                    cx,
+                    stage,
+                    &mut taken,
+                    &mut waiting,
+                    |view, cx| call.as_mut().poll_with(view, cx, |_| operation.take()),
+                )
                 .map(|written| {
                     // invariant: the first poll starts the operation.
                     written?
@@ -404,46 +409,47 @@ where
                         if http.id != stream {
                             return Poll::Ready(Err(WriteRequestStreamError::Interrupted));
                         }
-                        http.payload_waits(&mut waiting, cx)
-                            .map_or(Poll::Pending, |error| Poll::Ready(Err(error)))
+                        http.waits(&mut waiting, cx)
                     }),
                 })
                 .await?
             };
+            let told = told.map_err(|error| match error {
+                NewFrameError::Length { source } => {
+                    WriteRequestStreamError::PayloadLengthUnknown { source }
+                }
+                NewFrameError::TooLong { length } => {
+                    WriteRequestStreamError::PayloadTooLong { length }
+                }
+                // invariant: DATA is a frame type of HTTP/3.
+                NewFrameError::Http2Type { .. } => unreachable!("DATA is a type of HTTP/3"),
+            });
             let frame = match told {
                 Ok(frame) => frame,
                 // An abort or the end of the connection may be why.
-                Err(NewFrameError::Length { source }) => {
-                    let mut failure =
-                        Some(WriteRequestStreamError::PayloadLengthUnknown { source });
+                Err(failure) => {
+                    let mut failure = Some(failure);
                     return poll_stream(io, stream, |http, _| {
                         // invariant: the poll that takes it is ready.
                         let failure = failure.take().expect("the failure is told once");
-                        Poll::Ready(Err(http.write_failed(failure)))
+                        Poll::Ready(Err(http.refused(failure)))
                     })
                     .await;
                 }
-                Err(NewFrameError::TooLong { length }) => {
-                    return Err(WriteRequestStreamError::PayloadTooLong { length });
-                }
-                // invariant: DATA is a frame type of HTTP/3.
-                Err(NewFrameError::Http2Type { .. }) => unreachable!("DATA is a type of HTTP/3"),
             };
             let mut operation = Some(EncodeOperation::new(frame));
             let mut call = pin!(CallSlot::<FrameSink<S>, _>::new());
             let mut taken = false;
             poll_stream(io, stream, |http, cx| {
-                let polled =
-                    http.poll_frame::<_, Self::Error>(cx, stage, &mut taken, |view, cx| {
-                        call.as_mut().poll_with(view, cx, |_| operation.take())
-                    });
-                let Poll::Ready(written) = polled else {
-                    return http
-                        .payload_waits(&mut waiting, cx)
-                        .map_or(Poll::Pending, |error| Poll::Ready(Err(error)));
-                };
+                let written = ready!(http.poll_frame::<_, Self::Error>(
+                    cx,
+                    stage,
+                    &mut taken,
+                    &mut waiting,
+                    |view, cx| call.as_mut().poll_with(view, cx, |_| operation.take()),
+                ))?;
                 // invariant: the first poll starts the operation.
-                Poll::Ready(match written?.expect("the frame is being written") {
+                Poll::Ready(match written.expect("the frame is being written") {
                     Ok(written) => {
                         http.step = Step::Ready;
                         Ok(written.payload)
