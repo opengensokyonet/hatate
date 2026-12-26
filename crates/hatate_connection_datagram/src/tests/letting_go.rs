@@ -1,5 +1,5 @@
 //! What happens as the components and their copies are dropped.
-use hatate_connection::{LookupBy, protocol::stream_ends::StreamEndPart};
+use hatate_connection::protocol::stream_ends::StreamEndPart;
 use nitori_sync::IsExclusive;
 
 use super::*;
@@ -128,7 +128,7 @@ fn a_complete_end_lets_go_in_one_borrow() {
     let mut client = pair.open();
     pair.write(&mut client, extended()).unwrap();
     let BidirectionalStream { receive, send } = pair.accept_stream();
-    let mut receive = receive.into_end();
+    let mut receive = receive.into_inner();
     let (waiting, waker) = task();
     assert!(receive_once!(receive, &waker).is_pending());
     drop(waker);
@@ -147,9 +147,8 @@ fn a_complete_end_drops_what_waits_unless_a_copy_can_take_it() {
         let pair = Pair::new();
         let mut client = pair.open();
         pair.write(&mut client, extended()).unwrap();
-        let mut receive = pair.accept_stream().receive.into_end();
-        let copy = copied
-            .then(|| LookupBy::<DatagramReceiveTag, _>::get_by_mut(&mut receive).share_receiver());
+        let mut receive = pair.accept_stream().receive.into_inner();
+        let copy = copied.then(|| receive.share_receiver());
         let count = kept_by_server(&pair);
         assert_eq!(pair.server.borrows(|| drop(receive)), 1);
         // The end closed the receiving side, but what came before stays.

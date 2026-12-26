@@ -16,7 +16,9 @@ use common::{
     request_streams, response, send, settle, write_response,
 };
 use hatate_connection::{Data, quic::DatagramLayer as _};
-use hatate_connection_datagram::{SendHttpDatagramError, StopReceivingDatagrams as _};
+use hatate_connection_datagram::{
+    HttpDatagramSendComponent as _, SendHttpDatagramError, StopReceivingDatagrams as _,
+};
 use hatate_connection_web_transport::{Session, SessionState};
 use hatate_wire::error_code::ErrorCode;
 use nitori_codec::EncodeInto as _;
@@ -333,15 +335,14 @@ fn dropping_a_declared_session_disposes_of_the_early_queue() {
 
 #[test]
 fn a_received_close_freezes_the_queue_before_fin_and_releases_the_session_slot() {
-    use common::{close_capsule, complete, establish, share_sender, stays_pending};
+    use common::{close_capsule, complete, establish, stays_pending};
     use hatate_connection_web_transport::SessionEvent;
 
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let mut request = request_streams(&client, &server, connect("/old"));
     // Keep the client's HTTP writer so the capsule and FIN can arrive separately.
-    let mut peer;
-    (peer, request.client.send) = share_sender(request.client.send);
+    let mut peer = request.client.send.get_mut().share_sender();
     let mut session = Session::declare(request.server).unwrap();
     let mut sender = session.datagram_sender().clone();
     let mut receiver = session.datagram_receiver().clone();

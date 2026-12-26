@@ -197,6 +197,11 @@ macro_rules! stream_end {
             pub fn connection_handle(&self) -> &ConnectionHandle<S> {
                 self.parts().connection_handle()
             }
+
+            /// The identifier of the stream.
+            pub fn id(&self) -> StreamId {
+                self.parts().stream_id()
+            }
         }
 
         impl<S: SharedConnection, R: RequestStreamRole, P: HasConnectionPart<S>> StreamIdentity

@@ -420,7 +420,7 @@ fn a_payload_on_the_lent_end_that_waits_fails_when_the_connection_ends() {
         for end in ENDS {
             let case = format!("{waits:?}, {end:?}");
             let (played, _reader, writer) = requesting();
-            let mut send = writer.into_end();
+            let mut send = writer.into_inner();
             let mut data = Some(EncodeOperation::new(Data(Held::new(waits))));
             let mut call = pin!(CallSlot::<HttpSendSource<common::Shared, Client>, _>::new());
             let write = std::future::poll_fn(|cx| {

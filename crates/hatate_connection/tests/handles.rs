@@ -299,8 +299,8 @@ fn a_request_stream_skips_unknown_first_frames_and_rejects_incomplete_ones() {
         });
         assert!(poll_once(&mut pending).is_ready());
         drop(pending);
-        let mut pair = accepted.unwrap();
-        assert_eq!(pair.receive.http().id(), expected_id);
+        let pair = accepted.unwrap();
+        assert_eq!(pair.receive.id(), expected_id);
     }
 
     // The incomplete stream is not given.
@@ -443,8 +443,8 @@ fn several_tasks_accept_requests_and_each_request_goes_to_one() {
     let mut tasks: Vec<Task<'_>> = Vec::new();
     for _ in 0..3 {
         tasks.push(Box::pin(async {
-            let (mut reader, _writer) = accept(&server).await;
-            accepted.borrow_mut().push(reader.http().id());
+            let (reader, _writer) = accept(&server).await;
+            accepted.borrow_mut().push(reader.id());
             // Kept until all are accepted.
             done.set(done.get() + 1);
             while done.get() < 3 {
@@ -626,11 +626,11 @@ fn cancelling_a_woken_accept_leaves_the_request_for_another_waiter() {
     assert!(woken(&first_count) > 0);
     assert!(woken(&second_count) > 0);
     drop(first);
-    let Poll::Ready(Ok(mut request)) = second.as_mut().poll(&mut second_cx) else {
+    let Poll::Ready(Ok(request)) = second.as_mut().poll(&mut second_cx) else {
         panic!("the second waiter gets the pending request");
     };
-    assert_eq!(request.receive.http().id(), raw.send.stream_id());
-    assert_eq!(request.send.http().id(), raw.send.stream_id());
+    assert_eq!(request.receive.id(), raw.send.stream_id());
+    assert_eq!(request.send.id(), raw.send.stream_id());
     assert!(poll_once(&mut pin!(handle.accept_request())).is_pending());
 }
 
@@ -715,8 +715,8 @@ fn a_goaway_frame_may_not_name_a_request_that_waits_to_be_accepted() {
     run(
         &mut [&mut played.driver],
         vec![Box::pin(async {
-            accepted.push(accept(&handle).await.0.http().id());
-            accepted.push(accept(&handle).await.0.http().id());
+            accepted.push(accept(&handle).await.0.id());
+            accepted.push(accept(&handle).await.0.id());
         })],
     );
     assert_eq!(
@@ -747,7 +747,7 @@ fn a_goaway_frame_may_not_name_a_request_the_application_took() {
             opened = Some((reader, writer));
         }),
     ]);
-    let id = taken.as_mut().unwrap().0.http().id();
+    let id = taken.as_mut().unwrap().0.id();
     let zero = goaway_id(0);
     assert_eq!(
         server.send_goaway(zero),

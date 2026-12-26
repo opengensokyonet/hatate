@@ -19,7 +19,8 @@ use crate::{
     send::{DatagramSend, DatagramSender},
 };
 
-/// A component that receives the datagrams of a request.
+/// A component that receives the datagrams of a request, or a complete
+/// [`ReceiveEnd`], which does so through its component.
 pub trait HttpDatagramReceiveComponent:
     Receiver<Family: ReceiveItem<Item = Bytes, Error = NoDatagramSemanticsError>>
     + StopReceivingDatagrams<Error = NoDatagramSemanticsError>
@@ -47,7 +48,8 @@ pub trait HttpDatagramReceiveComponent:
     fn lost_before_accept(&self) -> u64;
 }
 
-/// A component that sends datagrams on a request.
+/// A component that sends datagrams on a request, or a complete [`SendEnd`],
+/// which does so through its component.
 pub trait HttpDatagramSendComponent:
     Receiver<Family: SendItem<Bytes, (), Report = ()>>
     + DatagramLimitsAccess
@@ -184,5 +186,38 @@ where
 
     fn limits(&self) -> Result<Option<DatagramLimits>, Self::Error> {
         self.part_end::<Part>().limits()
+    }
+}
+
+impl<S: DatagramConnection, R: RequestStreamRole> HttpDatagramReceiveComponent for ReceiveEnd<S, R>
+where
+    ProtocolOf<S>: FindPartEnd<S::Composition, Part>,
+    Self: Receiver<
+        Family: ReceiveItem<
+            Item = Bytes,
+            Metadata = <<DatagramReceive<S> as Receiver>::Family as ReceiveItem>::Metadata,
+            Error = NoDatagramSemanticsError,
+        >,
+    >,
+{
+    type ReceiverCopy = DatagramReceiver<S>;
+
+    fn share_receiver(&mut self) -> DatagramReceiver<S> {
+        self.part_end_mut::<Part>().share_receiver()
+    }
+    fn lost_before_accept(&self) -> u64 {
+        self.part_end::<Part>().lost_before_accept()
+    }
+}
+
+impl<S: DatagramConnection, R: RequestStreamRole> HttpDatagramSendComponent for SendEnd<S, R>
+where
+    ProtocolOf<S>: FindPartEnd<S::Composition, Part>,
+    Self: Receiver<Family: SendItem<Bytes, (), Report = ()>>,
+{
+    type SenderCopy = DatagramSender<S>;
+
+    fn share_sender(&mut self) -> DatagramSender<S> {
+        self.part_end_mut::<Part>().share_sender()
     }
 }

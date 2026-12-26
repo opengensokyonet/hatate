@@ -124,7 +124,7 @@ fn a_datagram_wakes_its_receiver_outside_the_connection() {
     let mut case = Case::new(Role::Client);
     let shared = case.shared.clone();
     let (stream, _peer) = case.open_undecided(shared);
-    let mut receive = stream.receive.into_end();
+    let mut receive = stream.receive.into_inner();
     leave(true, async move {
         assert!(receive.receive_item_unpin().await.unwrap().is_some());
     });

@@ -17,7 +17,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use hatate_connection::{
     Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle,
-    HeadersFrame, Http, LayerChoices, LookupBy, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
+    HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
     RequestPseudoHeaders, RequestSendStream, RequestStreamFrame, RequestStreamReader,
     RequestStreamRole, RequestStreamWriter, SendEnd, Server, SharedConnection,
     error::StreamReadError,
@@ -26,9 +26,7 @@ use hatate_connection::{
     test_support::{MemoryLayer, MemoryReadError, MemoryWriteError, memory_layers},
 };
 use hatate_connection_datagram::{
-    Config as DatagramConfig, DatagramReceiveTag, DatagramReceiver, DatagramSendTag,
-    DatagramSender, HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
-    NoDatagramSemanticsError, SendHttpDatagramError,
+    Config as DatagramConfig, NoDatagramSemanticsError, SendHttpDatagramError,
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{Session, Settings};
@@ -358,8 +356,8 @@ pub type Ends<R> = BidirectionalStream<ReceiveEnd<Shared<Wt>, R>, SendEnd<Shared
 /// The ends of `request`, which the application uses for its datagrams.
 pub fn into_ends<R: RequestStreamRole>(request: Request<Wt, R>) -> Ends<R> {
     BidirectionalStream {
-        receive: request.receive.into_end(),
-        send: request.send.into_end(),
+        receive: request.receive.into_inner(),
+        send: request.send.into_inner(),
     }
 }
 
@@ -369,40 +367,6 @@ pub fn from_ends<R: RequestStreamRole>(ends: Ends<R>) -> Request<Wt, R> {
         receive: RequestStreamReader::new(ends.receive),
         send: RequestStreamWriter::new(ends.send),
     }
-}
-
-/// A receiver of the datagrams of `end`.
-pub fn receiver_of<R: RequestStreamRole>(
-    end: &mut ReceiveEnd<Shared<Wt>, R>,
-) -> DatagramReceiver<Shared<Wt>> {
-    LookupBy::<DatagramReceiveTag, _>::get_by_mut(end).share_receiver()
-}
-
-/// A sender of the datagrams of `end`.
-pub fn sender_of<R: RequestStreamRole>(
-    end: &mut SendEnd<Shared<Wt>, R>,
-) -> DatagramSender<Shared<Wt>> {
-    LookupBy::<DatagramSendTag, _>::get_by_mut(end).share_sender()
-}
-
-/// A receiver of the datagrams of the request that `reader` reads, and the
-/// reader.
-pub fn share_receiver<R: RequestStreamRole>(
-    reader: Reader<Wt, R>,
-) -> (DatagramReceiver<Shared<Wt>>, Reader<Wt, R>) {
-    let mut end = reader.into_end();
-    let receiver = receiver_of(&mut end);
-    (receiver, RequestStreamReader::new(end))
-}
-
-/// A sender of the datagrams of the request that `writer` writes, and the
-/// writer.
-pub fn share_sender<R: RequestStreamRole>(
-    writer: Writer<Wt, R>,
-) -> (DatagramSender<Shared<Wt>>, Writer<Wt, R>) {
-    let mut end = writer.into_end();
-    let sender = sender_of(&mut end);
-    (sender, RequestStreamWriter::new(end))
 }
 
 /// Receives the payload of a datagram of a request or a session.

@@ -133,7 +133,7 @@ fn a_request_a_client_opens_is_accepted_by_the_server_and_answered() {
                 panic!("the head of the request");
             };
             assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
-            served = Some((reader.http().id(), head));
+            served = Some((reader.id(), head));
             HeadersFrame(response(200, Some("0")))
                 .encode_into(&mut writer)
                 .await
@@ -155,7 +155,7 @@ fn a_request_a_client_opens_is_accepted_by_the_server_and_answered() {
                 panic!("the head of the response");
             };
             assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
-            answered = Some((reader.http().id(), head));
+            answered = Some((reader.id(), head));
         }),
     ]);
     let (id, head) = served.unwrap();
@@ -172,8 +172,8 @@ fn the_ends_of_a_request_are_a_pair_and_those_of_two_are_none() {
     pair.run(vec![Box::pin(async {
         let first = client.open_request().await.unwrap();
         let second = client.open_request().await.unwrap();
-        let (first_receive, first_send) = (first.receive.into_end(), first.send.into_end());
-        let (second_receive, second_send) = (second.receive.into_end(), second.send.into_end());
+        let (first_receive, first_send) = (first.receive.into_inner(), first.send.into_inner());
+        let (second_receive, second_send) = (second.receive.into_inner(), second.send.into_inner());
         assert!(first_send.is_paired_with(&first_receive));
         assert!(second_send.is_paired_with(&second_receive));
         assert!(!first_send.is_paired_with(&second_receive));

@@ -9,7 +9,8 @@ use hatate_connection::{
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_connection_datagram::{
-    Config, DatagramLimits, DatagramLimitsAccess as _, SendHttpDatagramError,
+    Config, DatagramLimits, DatagramLimitsAccess as _, HttpDatagramReceiveComponent as _,
+    HttpDatagramSendComponent as _, SendHttpDatagramError,
 };
 use hatate_wire::Role;
 use hatate_wire_datagram::H3Datagram;
@@ -19,8 +20,8 @@ use nitori_driver::{
 };
 
 use super::{
-    Datagrams, End, accept, bytes, complete, default_pair, open, poll, receive, receiver_of,
-    request, send, sender_of, settle, write_head,
+    Datagrams, End, accept, bytes, complete, default_pair, open, poll, receive, request, send,
+    settle, write_head,
 };
 
 fn settings_state(end: &End<Datagrams>) -> (bool, Option<Option<H3Datagram>>) {
@@ -70,8 +71,8 @@ fn nothing_is_sent_before_local_settings_are_written() {
     let Poll::Ready(Ok(stream)) = poll(pin!(client.handle.open_request())) else {
         panic!("client opens request stream");
     };
-    let mut client_send = stream.send.into_end();
-    let mut sender = sender_of(&mut client_send);
+    let mut client_send = stream.send.into_inner();
+    let mut sender = client_send.share_sender();
 
     assert_eq!(
         send(&mut sender, Bytes::from_static(b"too-early")),
@@ -106,18 +107,18 @@ fn a_multibyte_quarter_stream_id_reduces_limits_and_is_encoded_on_the_wire() {
             last_stream = Some(open(&client, &server));
         }
         let (mut client_receive, mut client_send) = last_stream.unwrap();
-        let mut writer = RequestStreamWriter::new(&mut client_send);
-        assert_eq!(writer.http().id().get().get(), 256);
+        let writer = RequestStreamWriter::new(&mut client_send);
+        assert_eq!(writer.id().get().get(), 256);
 
         write_head(&client, &server, &mut client_send, request()).unwrap();
         let (mut server_receive, mut server_send) = accept(&client, &server);
-        let mut reader = RequestStreamReader::new(&mut server_receive);
-        assert_eq!(reader.http().id().get().get(), 256);
+        let reader = RequestStreamReader::new(&mut server_receive);
+        assert_eq!(reader.id().get().get(), 256);
 
-        let mut client_sender = sender_of(&mut client_send);
-        let mut client_receiver = receiver_of(&mut client_receive);
-        let mut server_sender = sender_of(&mut server_send);
-        let mut server_receiver = receiver_of(&mut server_receive);
+        let mut client_sender = client_send.share_sender();
+        let mut client_receiver = client_receive.share_receiver();
+        let mut server_sender = server_send.share_sender();
+        let mut server_receiver = server_receive.share_receiver();
 
         let DatagramFrameLimits { guaranteed, peer } =
             client.layer.datagram_frame_limits().unwrap().unwrap();
@@ -161,11 +162,11 @@ fn a_multibyte_quarter_stream_id_reduces_limits_and_is_encoded_on_the_wire() {
             };
             last_stream = Some(stream);
         }
-        let mut stream = last_stream.unwrap();
-        assert_eq!(stream.send.http().id().get().get(), 256);
+        let stream = last_stream.unwrap();
+        assert_eq!(stream.send.id().get().get(), 256);
 
-        let mut client_send = stream.send.into_end();
-        let mut sender = sender_of(&mut client_send);
+        let mut client_send = stream.send.into_inner();
+        let mut sender = client_send.share_sender();
         send(&mut sender, Bytes::from_static(b"wire")).unwrap();
         let Poll::Ready(Ok(raw)) = poll(pin!(peer_layer.receive_datagram())) else {
             panic!("expected raw datagram");

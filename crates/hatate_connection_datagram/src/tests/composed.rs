@@ -136,7 +136,7 @@ fn complete_ends(pair: &Pair) -> (Ends<Client>, ServerEnds) {
     let mut client = pair.open();
     pair.write(&mut client, extended()).unwrap();
     let BidirectionalStream { receive, send } = pair.accept_stream();
-    (client, (receive.into_end(), send.into_end()))
+    (client, (receive.into_inner(), send.into_inner()))
 }
 
 type ServerEnds = (ReceiveEnd<Counted, Server>, SendEnd<Counted, Server>);

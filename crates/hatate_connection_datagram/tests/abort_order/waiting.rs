@@ -433,10 +433,9 @@ impl ProvideAccess for Silent {
 fn a_waiting_end_of_a_request_with_semantics_is_not_disturbed() {
     let mut case = Case::new(Role::Client);
     let (stream, peer) = case.open_undecided(case.shared.clone());
-    let mut receive = stream.receive.into_end();
-    let mut receiver = LookupBy::<DatagramReceiveTag, _>::get_by_mut(&mut receive).share_receiver();
+    let mut reader = stream.receive;
+    let mut receiver = reader.get_mut().share_receiver();
     assert!(poll(receiver.receive_item_unpin()).is_pending());
-    let mut reader = RequestStreamReader::new(receive);
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
     {

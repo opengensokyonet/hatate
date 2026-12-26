@@ -1,12 +1,15 @@
 //! Collect a single response field, including its original representation.
 use crate::common::{
     Request, Wt, complete, connect, default_pair, get, poll, receive, request_streams, response,
-    send, share_receiver, share_sender, stop_code,
+    send, stop_code,
 };
 use bytes::Bytes;
 use hatate_connection::{
     BuildHeaders, Data, HeadersFrame, PseudoHeaders, ReceivedFieldLine, ReleasedReceiveStream,
     RequestStreamFrame, RequestStreamRole, test_support::MemoryReadError,
+};
+use hatate_connection_datagram::{
+    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
 };
 use hatate_connection_extended_connect::{Headers, RequestPseudoHeaders};
 use hatate_connection_web_transport::{
@@ -153,10 +156,10 @@ fn forbidden() -> [(FieldLine, CapsuleMessageFieldError); 2] {
 }
 
 fn returned<R: RequestStreamRole>(
-    mut request: Request<Wt, R>,
+    request: Request<Wt, R>,
     expected: CapsuleMessageFieldError,
 ) -> Request<Wt, R> {
-    let id = request.send.http().id();
+    let id = request.send.id();
     let Err(DeclareSessionError::ForbiddenField {
         mut request,
         source,
@@ -165,7 +168,7 @@ fn returned<R: RequestStreamRole>(
         panic!("expected the request back with a capsule field error")
     };
     assert_eq!(source, expected);
-    assert_eq!(request.send.http().id(), id);
+    assert_eq!(request.send.id(), id);
     assert!(request.send.http().is_paired_with(request.receive.http()));
     request
 }
@@ -241,11 +244,10 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
     let mut request = request_streams(&client, &server, connect("/invalid-response"));
     let mut local = Session::declare(request.client).unwrap();
     let mut receiver = local.datagram_receiver().clone();
-    let mut sender;
-    (sender, request.server.send) = share_sender(request.server.send);
-    let marker = request_streams(&client, &server, connect("/marker"));
-    let (mut marker_tx, _marker_writer) = share_sender(marker.server.send);
-    let (mut marker_rx, _marker_reader) = share_receiver(marker.client.receive);
+    let mut sender = request.server.send.get_mut().share_sender();
+    let mut marker = request_streams(&client, &server, connect("/marker"));
+    let mut marker_tx = marker.server.send.get_mut().share_sender();
+    let mut marker_rx = marker.client.receive.get_mut().share_receiver();
 
     assert_eq!(local.id().get().get(), 0);
     let early = server.layer.open_unidirectional();

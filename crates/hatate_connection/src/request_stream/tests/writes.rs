@@ -230,11 +230,11 @@ fn a_sink_writes_nothing_into_a_frame_of_another_writer() {
 fn an_end_given_back_is_reset_or_stopped_with_the_code_it_is_given() {
     let mut rig = Rig::new();
     let (http, peer) = rig.http_send(Server, &RequestRecord::new());
-    let end = RequestStreamWriter::new(composed_send(http)).into_end();
+    let end = RequestStreamWriter::new(composed_send(http)).into_inner();
     RequestStreamWriter::new(end).reset(ErrorCode::H3_REQUEST_REJECTED);
     assert_eq!(peer.peer.reset_code(), Some(ErrorCode::H3_REQUEST_REJECTED));
     let (http, peer) = rig.http_receive(Server, &data_frame(b"a"), &RequestRecord::new());
-    let end = RequestStreamReader::new(composed_receive(http)).into_end();
+    let end = RequestStreamReader::new(composed_receive(http)).into_inner();
     let mut reader = RequestStreamReader::new(end);
     reader.stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);
     assert_eq!(peer.stopped(), Some(ErrorCode::H3_EXCESSIVE_LOAD));

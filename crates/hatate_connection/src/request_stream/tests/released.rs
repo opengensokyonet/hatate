@@ -434,7 +434,7 @@ fn an_end_is_exclusive_if_all_its_components_are() {
 #[test]
 fn an_end_is_exclusive_though_the_connection_keeps_a_share_of_its_stream() {
     let request = request(Server, &get(), None);
-    let (receive, send) = (request.reader.into_end(), request.writer.into_end());
+    let (receive, send) = (request.reader.into_inner(), request.writer.into_inner());
     let (shared, id, peer) = (&request.shared, request.id, &request.peer);
     assert!(receive.is_exclusive());
     assert!(send.is_exclusive());

@@ -22,6 +22,12 @@ pub trait StreamIdentity {
     fn stream_id(&self) -> StreamId;
 }
 
+impl<E: StreamIdentity + ?Sized> StreamIdentity for &mut E {
+    fn stream_id(&self) -> StreamId {
+        (**self).stream_id()
+    }
+}
+
 /// Ask the peer to stop sending.
 pub trait StopSending {
     /// Stops the peer from sending on the stream with the application error

@@ -6,13 +6,11 @@ use hatate_connection::{
     test_support::{MemoryLayerError, closed_by_peer},
 };
 use hatate_connection_datagram::{
-    DatagramLimits, DatagramLimitsAccess as _, DatagramLimitsError, SendHttpDatagramError,
+    DatagramLimits, DatagramLimitsAccess as _, DatagramLimitsError,
+    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _, SendHttpDatagramError,
 };
 
-use super::{
-    ErrorCode, bytes, complete, default_pair, receive, receiver_of, request_streams, send,
-    sender_of,
-};
+use super::{ErrorCode, bytes, complete, default_pair, receive, request_streams, send};
 
 #[test]
 fn a_payload_larger_than_the_peer_takes_is_not_sent() {
@@ -22,8 +20,8 @@ fn a_payload_larger_than_the_peer_takes_is_not_sent() {
         peer: 20,
     });
     let mut streams = request_streams(&client, &server);
-    let mut sender = sender_of(&mut streams.client_send);
-    let mut receiver = receiver_of(&mut streams.server_receive);
+    let mut sender = streams.client_send.share_sender();
+    let mut receiver = streams.server_receive.share_receiver();
     assert_eq!(
         sender.limits(),
         Ok(Some(DatagramLimits {
@@ -47,7 +45,7 @@ fn a_peer_that_takes_no_datagram_is_reported_by_the_layer_whatever_the_size() {
     let (client, server) = default_pair();
     client.layer.set_datagram_frame_limits(None);
     let mut streams = request_streams(&client, &server);
-    let mut sender = sender_of(&mut streams.client_send);
+    let mut sender = streams.client_send.share_sender();
     assert_eq!(sender.limits(), Ok(None));
     for payload in [&b"x"[..], b""] {
         assert_eq!(
@@ -63,7 +61,7 @@ fn a_peer_that_takes_no_datagram_is_reported_by_the_layer_whatever_the_size() {
 fn the_limits_are_not_told_once_the_layer_or_the_connection_ended() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut sender = sender_of(&mut streams.client_send);
+    let mut sender = streams.client_send.share_sender();
     assert!(matches!(sender.limits(), Ok(Some(_))));
     QuicLayer::close(&server.layer, ErrorCode::H3_NO_ERROR);
     // The driver has not run since.
@@ -83,7 +81,7 @@ fn the_limits_are_not_told_once_the_layer_or_the_connection_ended() {
         })
     );
     client.poll_driver();
-    let late = sender_of(&mut streams.client_send);
+    let late = streams.client_send.share_sender();
     for sender in [sender, late] {
         assert_eq!(
             sender.limits(),
@@ -107,8 +105,8 @@ fn a_payload_that_does_not_fit_with_its_quarter_stream_id_is_too_large() {
         peer: 1,
     });
     let mut streams = request_streams(&client, &server);
-    let mut sender = sender_of(&mut streams.client_send);
-    let mut receiver = receiver_of(&mut streams.server_receive);
+    let mut sender = streams.client_send.share_sender();
+    let mut receiver = streams.server_receive.share_receiver();
     assert_eq!(sender.limits().unwrap().unwrap().peer, 0);
     assert_eq!(
         send(&mut sender, Bytes::from_static(b"x")),

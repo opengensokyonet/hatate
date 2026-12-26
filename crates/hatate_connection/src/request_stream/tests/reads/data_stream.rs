@@ -383,7 +383,7 @@ fn the_receiving_end_is_taken_at_the_frame_the_reader_is_at() {
     let bytes = [get(), data_frame(b"ab"), data_frame(b"cd")].concat();
     let (reader, raw) = rig.http_reader_on(Server, &bytes);
     let mut reader = pin!(DataStreamReader::new(reader));
-    let id = reader.as_mut().http().id();
+    let id = reader.id();
     expect_request(rig.run(next(reader.as_mut())).unwrap());
     {
         let mut stream = reader.as_mut();
@@ -407,7 +407,7 @@ fn the_receiving_end_is_taken_at_the_frame_the_reader_is_at() {
         rig.run(read_stream(reader.as_mut())),
         Err(ReadRequestStreamError::Failed)
     ));
-    assert_eq!(reader.as_mut().http().id(), id);
+    assert_eq!(reader.id(), id);
     assert!(reader.as_mut().take_stream().is_none());
 }
 

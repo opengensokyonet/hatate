@@ -8,7 +8,7 @@ use bytes::Bytes;
 use common::{
     CLIENT_CONTROL, End, Locals, NoWt, Shared, Wt, bytes, complete, connect, connect_with_host,
     connect_with_scheme, default_pair, get, pair, read_response, receive, request_streams,
-    reset_code, response, send, settle, share_receiver, wire_connect, write_response,
+    reset_code, response, send, settle, wire_connect, write_response,
 };
 use hatate_connection::{
     ConnectionComposition, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, LayerChoices,
@@ -17,7 +17,9 @@ use hatate_connection::{
     quic::{DatagramFrameLimits, QuicLayer},
     test_support::{MemoryLayer, MemoryLayerError, memory_layers},
 };
-use hatate_connection_datagram::{Config as DatagramConfig, SendHttpDatagramError};
+use hatate_connection_datagram::{
+    Config as DatagramConfig, HttpDatagramReceiveComponent as _, SendHttpDatagramError,
+};
 use hatate_connection_extended_connect::{ConnectProtocolExt, Headers};
 use hatate_connection_web_transport::{
     ClientRequirement, DeclareSessionError, ServerRequirement, Session, SessionState, Settings,
@@ -196,14 +198,14 @@ fn a_client_declares_one_session_at_a_time() {
     let (client, server) = default_pair();
     let first = request_streams(&client, &server, connect("/first"));
     let first_session = Session::declare(first.client).unwrap();
-    let mut second = request_streams(&client, &server, connect("/second"));
-    let stream = second.client.send.http().id();
-    let Err(DeclareSessionError::AnotherSession { mut request }) = Session::declare(second.client)
+    let second = request_streams(&client, &server, connect("/second"));
+    let stream = second.client.send.id();
+    let Err(DeclareSessionError::AnotherSession { request }) = Session::declare(second.client)
     else {
         panic!("expected another session");
     };
     // The two ends are given back as they were.
-    assert_eq!(request.send.http().id(), stream);
+    assert_eq!(request.send.id(), stream);
     // Once the first session is dropped, the second is declared.
     drop(first_session);
     let session = Session::declare(request).unwrap();
@@ -220,14 +222,14 @@ fn client_finds_missing(
 ) -> ServerRequirement {
     let (client, server) = pair(client, server);
     prepare(&client);
-    let mut streams = request_streams(&client, &server, connect("/session"));
-    let stream = streams.client.send.http().id();
+    let streams = request_streams(&client, &server, connect("/session"));
+    let stream = streams.client.send.id();
     match Session::declare(streams.client) {
         Err(DeclareSessionError::ServerRequirementNotMet {
             requirement,
-            mut request,
+            request,
         }) => {
-            assert_eq!(request.send.http().id(), stream);
+            assert_eq!(request.send.id(), stream);
             requirement
         }
         other => panic!("expected a missing requirement, got {:?}", other.err()),
@@ -570,14 +572,13 @@ fn cancelling_the_connect_head_does_not_allow_a_client_to_declare() {
         }
         assert_eq!(peer.receive.read_available().len(), accepted);
 
-        let id = request.send.http().id();
-        let Err(DeclareSessionError::NotExtendedConnect { mut request }) =
-            Session::declare(request)
+        let id = request.send.id();
+        let Err(DeclareSessionError::NotExtendedConnect { request }) = Session::declare(request)
         else {
             panic!("an incomplete CONNECT cannot start a session");
         };
-        assert_eq!(request.send.http().id(), id);
-        assert_eq!(request.receive.http().id(), id);
+        assert_eq!(request.send.id(), id);
+        assert_eq!(request.receive.id(), id);
         assert_eq!(peer.receive.reset_code(), None);
         assert_eq!(peer.send.stopped(), None);
     }
@@ -619,13 +620,9 @@ fn a_failed_final_response_write_already_rules_out_a_declaration() {
     for already_receiving in [false, true] {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server, connect("/session"));
-        let id = streams.server.send.http().id();
-        let mut _receiver = None;
-        if already_receiving {
-            let (receiver, reader) = share_receiver(streams.server.receive);
-            streams.server.receive = reader;
-            _receiver = Some(receiver);
-        }
+        let id = streams.server.send.id();
+        let _receiver =
+            already_receiving.then(|| streams.server.receive.get_mut().share_receiver());
         // The writer takes the final status before it tries to write the
         // HEADERS frame. STOP_SENDING makes that write fail.
         let code = ErrorCode::H3_REQUEST_CANCELLED;
@@ -638,13 +635,13 @@ fn a_failed_final_response_write_already_rules_out_a_declaration() {
             panic!("expected the peer to stop the response");
         };
         assert_eq!(source.source, MemoryWriteError::Stopped { code });
-        let Err(DeclareSessionError::FinalResponseReached { mut request }) =
+        let Err(DeclareSessionError::FinalResponseReached { request }) =
             Session::declare(streams.server)
         else {
             panic!("the server already took the final response");
         };
-        assert_eq!(request.send.http().id(), id);
-        assert_eq!(request.receive.http().id(), id);
+        assert_eq!(request.send.id(), id);
+        assert_eq!(request.receive.id(), id);
     }
 }
 

@@ -13,13 +13,12 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    Client, ConnectionChoices, ConnectionHandle, Data, HeadersFrame, Http, LookupBy, PseudoHeaders,
+    Client, ConnectionChoices, ConnectionHandle, Data, HeadersFrame, Http, PseudoHeaders,
     ReceiveEnd, RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole,
     RequestStreamWriter, SendEnd, Server, quic::BidirectionalStream, test_support::MemoryLayer,
 };
 use hatate_connection_datagram::{
-    DatagramReceiveTag, DatagramSendTag, HttpDatagramControl as _,
-    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
+    HttpDatagramControl as _, HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
@@ -195,10 +194,9 @@ pub async fn serve(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
 
 /// The application answers for the datagrams of the request, and leaves those
 /// that come for it alone.
-fn answer_for_datagrams<R: RequestStreamRole>(reader: Reader<R>) -> Reader<R> {
-    let end = reader.into_end();
+fn answer_for_datagrams<R: RequestStreamRole>(reader: &Reader<R>) {
+    let end = reader.get_ref();
     end.disable_fallback().expect("the head is not known");
-    RequestStreamReader::new(end)
 }
 
 async fn answer(request: Request<Server>, common: Rc<Common>) {
@@ -209,7 +207,7 @@ async fn answer(request: Request<Server>, common: Rc<Common>) {
     let BidirectionalStream { mut receive, send } = request;
     if choice & 0x08 == 0 {
         // Otherwise a datagram aborts a request that has none.
-        receive = answer_for_datagrams(receive);
+        answer_for_datagrams(&receive);
     }
     if choice & 7 == 2 {
         receive.stop_sending(GIVEN_UP);
@@ -254,9 +252,7 @@ async fn exchange(request: Request<Server>, choice: u8, common: &Common) {
     } = request;
     if choice & 0x08 != 0 {
         // The connection knows it from the head already.
-        let end = send.into_end();
-        let _ = end.forbid_datagrams();
-        send = RequestStreamWriter::new(end);
+        let _ = send.get_ref().forbid_datagrams();
     }
     let whole = choice & 0x10 != 0 || read_to_end(&mut receive, choice).await;
     let head = HeadersFrame(response(200, choice));
@@ -284,27 +280,19 @@ async fn read_to_end<R: RequestStreamRole>(reader: &mut Reader<R>, choice: u8) -
 }
 
 /// Sends back what comes on the stream, and in datagrams.
-async fn tunnel<R: RequestStreamRole>(request: Request<R>, choice: u8, common: &Common)
+async fn tunnel<R: RequestStreamRole>(mut request: Request<R>, choice: u8, common: &Common)
 where
     Request<R>: Respond,
 {
-    let BidirectionalStream { receive, send } = request;
-    let (mut receive, mut send) = (receive.into_end(), send.into_end());
-    let mut receiver = LookupBy::<DatagramReceiveTag, _>::get_by_mut(&mut receive).share_receiver();
-    let mut sender = LookupBy::<DatagramSendTag, _>::get_by_mut(&mut send).share_sender();
-    let queued = receive.move_to_stream_queue();
-    let mut request = BidirectionalStream {
-        receive: RequestStreamReader::new(receive),
-        send: RequestStreamWriter::new(send),
-    };
+    let mut receiver = request.receive.get_mut().share_receiver();
+    let mut sender = request.send.get_mut().share_sender();
+    let queued = request.receive.get_ref().move_to_stream_queue();
     if queued.is_err() || !request.respond(choice).await {
         return;
     }
     if choice & 0x18 == 0x18 {
         // The tunnel goes on without them.
-        let end = request.receive.into_end();
-        let _ = end.close_datagrams();
-        request.receive = RequestStreamReader::new(end);
+        let _ = request.receive.get_ref().close_datagrams();
     }
     // Without a task that takes them, datagrams stay in the queue.
     if choice & 0x20 == 0 {
@@ -409,7 +397,7 @@ pub async fn request(handle: ConnectionHandle<Connection>, kind: Kind, common: R
         return;
     };
     if choice & 0x08 == 0 {
-        request.receive = answer_for_datagrams(request.receive);
+        answer_for_datagrams(&request.receive);
     }
     let head = HeadersFrame(head);
     if head.encode_into(&mut request.send).await.is_err() {

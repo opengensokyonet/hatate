@@ -70,13 +70,13 @@ fn a_client_whose_reader_failed_or_was_stopped_declares_no_session() {
         } else {
             streams.client.receive.stop_sending(code);
         }
-        let id = streams.client.send.http().id();
+        let id = streams.client.send.id();
         let Err(DeclareSessionError::FinalResponseReached { mut request }) =
             Session::declare(streams.client)
         else {
             panic!("the client reads no final response any more");
         };
-        assert_eq!(request.send.http().id(), id);
+        assert_eq!(request.send.id(), id);
         assert!(request.send.http().is_paired_with(request.receive.http()));
 
         // The request took no place of a session.

@@ -39,9 +39,9 @@ fn cross_and_restore<R: hatate_connection::RequestStreamRole>(
 fn equal_ids_and_methods_on_distinct_connections_do_not_pair() {
     let (client, server) = default_pair();
     let (other_client, other_server) = default_pair();
-    let mut a = request_streams(&client, &server, connect("/first"));
-    let mut b = request_streams(&other_client, &other_server, connect("/second"));
-    assert_eq!(a.client.send.http().id(), b.client.receive.http().id());
+    let a = request_streams(&client, &server, connect("/first"));
+    let b = request_streams(&other_client, &other_server, connect("/second"));
+    assert_eq!(a.client.send.id(), b.client.receive.id());
     let (left, right) = cross_and_restore(a.client, b.client);
     let (first, second) = cross_and_restore(a.server, b.server);
     let mut left = Session::declare(left).unwrap();
@@ -59,11 +59,8 @@ fn equal_ids_and_methods_on_distinct_connections_do_not_pair() {
 #[test]
 fn opposite_endpoints_have_the_same_id_but_different_roles() {
     let (client, server) = default_pair();
-    let mut stream = request_streams(&client, &server, connect("/session"));
-    assert_eq!(
-        stream.client.send.http().id(),
-        stream.server.receive.http().id()
-    );
+    let stream = request_streams(&client, &server, connect("/session"));
+    assert_eq!(stream.client.send.id(), stream.server.receive.id());
     let _client: Session<_, hatate_connection::Client> = Session::declare(stream.client).unwrap();
     let _server: Session<_, hatate_connection::Server> = Session::declare(stream.server).unwrap();
 }
@@ -74,9 +71,9 @@ fn a_mismatch_cannot_reset_other_requests_or_displace_the_declared_session() {
     let active = request_streams(&client, &server, connect("/active"));
     let mut local = Session::declare(active.client).unwrap();
     let mut remote = Session::declare(active.server).unwrap();
-    let mut a = request_streams(&client, &server, connect("/a"));
-    let mut b = request_streams(&client, &server, connect("/b"));
-    assert_ne!(a.server.send.http().id(), b.server.receive.http().id());
+    let a = request_streams(&client, &server, connect("/a"));
+    let b = request_streams(&client, &server, connect("/b"));
+    assert_ne!(a.server.send.id(), b.server.receive.id());
     let (mut a, mut b) = cross_and_restore(a.server, b.server);
     let ends = [&client, &server];
     complete(&ends, HeadersFrame(response(404)).encode_into(&mut a.send)).unwrap();

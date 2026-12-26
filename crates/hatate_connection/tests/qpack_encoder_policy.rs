@@ -142,7 +142,7 @@ fn encoder_stream_flow_control_backpressure_degrades_and_resumes() {
                         receive: mut r,
                         send: mut w,
                     } = client.open_request().await.unwrap();
-                    ids.push(w.http().id());
+                    ids.push(w.id());
                     HeadersFrame(req).encode_into(&mut w).await.unwrap();
                     w.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;
@@ -158,7 +158,7 @@ fn encoder_stream_flow_control_backpressure_degrades_and_resumes() {
                     receive: mut r4,
                     send: mut w4,
                 } = client.open_request().await.unwrap();
-                ids.push(w4.http().id());
+                ids.push(w4.id());
                 HeadersFrame(&reqs[4]).encode_into(&mut w4).await.unwrap();
                 w4.finish().unwrap();
                 let _ = read_spy_head(&mut r4).await;
@@ -171,7 +171,7 @@ fn encoder_stream_flow_control_backpressure_degrades_and_resumes() {
                         receive: mut r,
                         send: mut w,
                     } = client.open_request().await.unwrap();
-                    ids.push(w.http().id());
+                    ids.push(w.id());
                     HeadersFrame(req).encode_into(&mut w).await.unwrap();
                     w.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;
@@ -272,7 +272,7 @@ fn zero_configured_capacity_disables_dynamic_table_even_when_peer_allows_4096() 
                         receive: mut r,
                         send: mut w,
                     } = client.open_request().await.unwrap();
-                    ids.push(w.http().id());
+                    ids.push(w.id());
                     HeadersFrame(req).encode_into(&mut w).await.unwrap();
                     w.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;
@@ -376,7 +376,7 @@ fn stateful_policy_inserts_on_second_occurrence_and_hits_on_third() {
                         receive: mut r,
                         send: mut w,
                     } = client.open_request().await.unwrap();
-                    ids.push(w.http().id());
+                    ids.push(w.id());
                     HeadersFrame(req).encode_into(&mut w).await.unwrap();
                     w.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;
@@ -487,7 +487,7 @@ fn a_policy_chosen_by_the_host_declines_references() {
                         receive: mut r,
                         send: mut w,
                     } = client.open_request().await.unwrap();
-                    ids.push(w.http().id());
+                    ids.push(w.id());
                     HeadersFrame(request).encode_into(&mut w).await.unwrap();
                     w.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;

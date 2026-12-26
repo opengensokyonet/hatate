@@ -11,7 +11,7 @@ use crate::{
     Client, Server,
     protocol::{ContentField, StreamSide},
     request_record::{ExtendedConnectFacts, ExtendedConnectMarks, RequestFacts},
-    request_stream::tests::received::{get, response as received},
+    request_stream::tests::received::{data_frame, get, response as received},
     request_stream::tests::written::{self as written, response},
 };
 
@@ -176,7 +176,7 @@ fn the_ends_of_one_request_are_a_pair() {
     let (mut reader, mut writer) = (first.reader, first.writer);
     assert!(writer.http().is_paired_with(reader.http()));
     // The first stream of each connection has the same identifier.
-    assert_eq!(other.reader.http().id(), writer.http().id());
+    assert_eq!(other.reader.id(), writer.id());
     assert!(!writer.http().is_paired_with(other.reader.http()));
     for connection in [
         writer.http().connection_handle(),
@@ -184,6 +184,54 @@ fn the_ends_of_one_request_are_a_pair() {
     ] {
         assert!(alloc::rc::Rc::ptr_eq(connection.shared(), &first.shared));
     }
+}
+
+#[test]
+fn a_reader_gives_access_to_its_end_and_names_the_stream() {
+    let mut rig = Rig::new();
+    let bytes = [get(), data_frame(b"ab")].concat();
+    let (http, peer) = rig.http_unread(Server, &bytes, &RequestRecord::new());
+    let id = http.id();
+    let mut reader = RequestStreamReader::new(http);
+    assert_eq!(reader.id(), id);
+    assert!(!reader.get_ref().past_head());
+    {
+        // What was read through the end is known to the reader.
+        let mut borrowed = RequestStreamReader::new(reader.get_mut());
+        assert_eq!(borrowed.id(), id);
+        rig.run(next(&mut borrowed)).unwrap();
+    }
+    assert!(reader.get_ref().past_head());
+    let reader = DataStreamReader::new(reader);
+    assert_eq!(reader.id(), id);
+    assert_eq!(reader.get_ref().id(), id);
+
+    let (http, _peer) = rig.http_unread(Server, &bytes, &RequestRecord::new());
+    let other = http.id();
+    assert_ne!(other, id);
+    let mut http = RequestStreamReader::new(http).into_inner();
+    http.stop(ErrorCode::H3_REQUEST_REJECTED);
+    let reader = RequestStreamReader::new(http);
+    assert_eq!(reader.id(), other, "also when it reads no more");
+    assert_eq!(peer.stopped(), None);
+}
+
+#[test]
+fn a_writer_gives_access_to_its_end_and_names_the_stream() {
+    let mut rig = Rig::new();
+    let (http, _peer) = rig.http_send(Server, &RequestRecord::new());
+    let id = http.id();
+    let mut writer = RequestStreamWriter::new(http);
+    assert_eq!(writer.id(), id);
+    assert!(!writer.get_ref().past_head());
+    {
+        let mut borrowed = RequestStreamWriter::new(writer.get_mut());
+        assert_eq!(borrowed.id(), id);
+        rig.run(HeadersFrame(response(200, &[])).encode_into(&mut borrowed))
+            .unwrap();
+    }
+    assert!(writer.get_ref().past_head());
+    assert_eq!(writer.into_inner().id(), id);
 }
 
 #[test]

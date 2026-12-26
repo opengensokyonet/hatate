@@ -87,7 +87,7 @@ fn first_insert_then_increment_then_dynamic_hit_and_section_ack() {
                     receive: mut r1,
                     send: mut w1,
                 } = client.open_request().await.unwrap();
-                stream_ids.push(w1.http().id());
+                stream_ids.push(w1.id());
                 HeadersFrame(&req1).encode_into(&mut w1).await.unwrap();
                 w1.finish().unwrap();
                 let _ = read_spy_head(&mut r1).await;
@@ -101,7 +101,7 @@ fn first_insert_then_increment_then_dynamic_hit_and_section_ack() {
                     receive: mut r2,
                     send: mut w2,
                 } = client.open_request().await.unwrap();
-                stream_ids.push(w2.http().id());
+                stream_ids.push(w2.id());
                 HeadersFrame(&req2).encode_into(&mut w2).await.unwrap();
                 w2.finish().unwrap();
                 let _ = read_spy_head(&mut r2).await;
@@ -240,7 +240,7 @@ fn section_acknowledgment_releases_reference_so_subsequent_insert_can_evict() {
                         receive: mut r,
                         send: mut w,
                     } = client.open_request().await.unwrap();
-                    ids.push(w.http().id());
+                    ids.push(w.id());
                     HeadersFrame(req).encode_into(&mut w).await.unwrap();
                     w.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;
@@ -353,7 +353,7 @@ fn zero_blocked_streams_concurrent_requests_never_block_and_later_hit_dynamic_ta
                             receive: mut r,
                             send: mut w,
                         } = c.open_request().await.unwrap();
-                        ids.borrow_mut().push(w.http().id());
+                        ids.borrow_mut().push(w.id());
                         HeadersFrame(&req).encode_into(&mut w).await.unwrap();
                         w.finish().unwrap();
                         let _ = read_spy_head(&mut r).await;
@@ -379,7 +379,7 @@ fn zero_blocked_streams_concurrent_requests_never_block_and_later_hit_dynamic_ta
                             receive: mut r,
                             send: mut w,
                         } = c.open_request().await.unwrap();
-                        ids.borrow_mut().push(w.http().id());
+                        ids.borrow_mut().push(w.id());
                         HeadersFrame(&req).encode_into(&mut w).await.unwrap();
                         w.finish().unwrap();
                         let _ = read_spy_head(&mut r).await;
@@ -508,7 +508,7 @@ fn sensitive_and_custom_never_roundtrip_and_preserve_existing_dynamic_entries() 
                     receive: mut r0,
                     send: mut w0,
                 } = client.open_request().await.unwrap();
-                ids.push(w0.http().id());
+                ids.push(w0.id());
                 HeadersFrame(&req_sensitive)
                     .encode_into(&mut w0)
                     .await
@@ -525,7 +525,7 @@ fn sensitive_and_custom_never_roundtrip_and_preserve_existing_dynamic_entries() 
                         receive: mut r,
                         send: mut w,
                     } = client.open_request().await.unwrap();
-                    ids.push(w.http().id());
+                    ids.push(w.id());
                     HeadersFrame(req).encode_into(&mut w).await.unwrap();
                     w.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;
@@ -640,7 +640,7 @@ fn no_insert_does_not_insert_but_reuses_existing_dynamic_entry() {
                         receive: mut r,
                         send: mut w,
                     } = client.open_request().await.unwrap();
-                    ids.push(w.http().id());
+                    ids.push(w.id());
                     HeadersFrame(req).encode_into(&mut w).await.unwrap();
                     w.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;

@@ -72,17 +72,15 @@ use crate::{
 /// # }
 ///
 /// /// The server does not know the protocol of the request.
-/// async fn not_implemented(send: SendEnd<Shared, Server>) {
+/// async fn not_implemented(mut writer: RequestStreamWriter<SendEnd<Shared, Server>>) {
 ///     // This fails if the application used the datagrams, which it did not.
-///     let _ = send.forbid_datagrams();
-///     let mut writer = RequestStreamWriter::new(send);
+///     let _ = writer.get_ref().forbid_datagrams();
 ///     // This fails with `DatagramWithoutSemantics` if a datagram came.
 ///     let _ = HeadersFrame(response(501)).encode_into(&mut writer).await;
 /// }
 ///
 /// /// The server knows the protocol, and does not allow this request.
-/// async fn forbidden(send: SendEnd<Shared, Server>) {
-///     let mut writer = RequestStreamWriter::new(send);
+/// async fn forbidden(mut writer: RequestStreamWriter<SendEnd<Shared, Server>>) {
 ///     let _ = HeadersFrame(response(403)).encode_into(&mut writer).await;
 /// }
 /// ```

@@ -30,7 +30,7 @@ fn a_get_without_content_is_answered() {
             let (mut reader, mut writer) = accept(&server).await;
             let head = request_of(read_head(&mut reader).await);
             assert_eq!(read_frame(&mut reader).await.unwrap(), Seen::End);
-            served = Some((reader.http().id(), head));
+            served = Some((reader.id(), head));
             HeadersFrame(&response_headers(200, &[("content-length", "0")]))
                 .encode_into(&mut writer)
                 .await
@@ -54,7 +54,7 @@ fn a_get_without_content_is_answered() {
             let Seen::Headers(head) = seen.into_iter().next().unwrap() else {
                 panic!("the head of the response");
             };
-            answered = Some((reader.http().id(), head));
+            answered = Some((reader.id(), head));
         }),
     ]);
     let (id, head) = served.unwrap();

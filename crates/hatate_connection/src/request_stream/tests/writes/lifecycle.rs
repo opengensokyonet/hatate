@@ -129,7 +129,7 @@ fn a_writer_dropped_before_it_finished_resets_the_stream() {
 fn the_sending_end_is_given_up_as_it_is_and_the_connection_checks_no_more() {
     let mut rig = Rig::new();
     let mut open = rig.http_writer(Client);
-    let id = open.writer.http().id();
+    let id = open.writer.id();
     rig.run(HeadersFrame(&get(&[])).encode_into(&mut open.writer))
         .unwrap();
     let before = open.written();

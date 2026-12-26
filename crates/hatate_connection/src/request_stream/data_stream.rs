@@ -17,8 +17,9 @@ use super::{
     receive::{ConnectionOf, HttpReceive, HttpReceiveEnd, ReadErrorOf, RoleOf},
 };
 use crate::{
-    ReadRequestStreamError, RequestStreamRole, SharedConnection, protocol::request_ends::Released,
-    quic::StreamId,
+    ReadRequestStreamError, RequestStreamRole, SharedConnection,
+    protocol::request_ends::Released,
+    quic::{StreamId, StreamIdentity},
 };
 
 pin_project_lite::pin_project! {
@@ -56,6 +57,20 @@ impl<E: HttpReceiveEnd> DataStreamReader<E> {
             reader,
             slot: CallSlot::new(),
         }
+    }
+
+    /// The reader of the frames, to look at. [`frames`](Self::frames) lends it
+    /// to be used.
+    pub const fn get_ref(&self) -> &RequestStreamReader<E> {
+        &self.reader
+    }
+
+    /// The identifier of the stream.
+    pub fn id(&self) -> StreamId
+    where
+        E: StreamIdentity,
+    {
+        self.reader.id()
     }
 
     /// The reader of the frames, once a read of the next frame that runs is

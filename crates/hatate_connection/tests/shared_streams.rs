@@ -109,11 +109,11 @@ fn opening_a_shared_request_fails_only_that_open_and_reports_receive_first() {
         assert_abandoned(&spy, &raw);
         assert_eq!(handle.end(), None);
     }
-    let Poll::Ready(Ok(mut request)) = poll_once(&mut pin!(handle.open_request())) else {
+    let Poll::Ready(Ok(request)) = poll_once(&mut pin!(handle.open_request())) else {
         panic!("the next unshared request should open")
     };
     let raw = peer.accept_bidirectional().unwrap();
-    assert_eq!(request.send.http().id(), raw.send.stream_id());
+    assert_eq!(request.send.id(), raw.send.stream_id());
     assert_eq!(peer.closed(), None);
 }
 
@@ -153,10 +153,10 @@ fn a_shared_arrival_does_not_satisfy_accept_or_block_the_next_request() {
     let next = peer.open_bidirectional();
     next.send.write(&static_get());
     drive(&mut connection);
-    let Poll::Ready(Ok(mut request)) = poll_once(&mut accepting) else {
+    let Poll::Ready(Ok(request)) = poll_once(&mut accepting) else {
         panic!("expected the unshared request")
     };
-    assert_eq!(request.receive.http().id(), next.send.stream_id());
+    assert_eq!(request.receive.id(), next.send.stream_id());
     assert_eq!(peer.closed(), None);
 }
 

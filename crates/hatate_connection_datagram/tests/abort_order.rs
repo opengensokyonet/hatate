@@ -11,7 +11,7 @@ use std::{
 use bytes::Bytes;
 use hatate_connection::{
     Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, DataStreamReader,
-    HeadersFrame, Http, LayerChoices, LookupBy, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
+    HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
     RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole,
     RequestStreamWriter, SendEnd, SharedConnection, SharedConnectionDriver,
     WriteRequestStreamError,
@@ -290,7 +290,7 @@ fn a_release_after_an_abort_leaves_its_code() {
     peer.send.write(OK);
     read_head(&mut client, &mut stream);
     let BidirectionalStream { receive, send } = stream;
-    let receive = receive.into_end();
+    let receive = receive.into_inner();
     receive.forbid_datagrams().unwrap();
     assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));

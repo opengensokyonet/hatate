@@ -6,13 +6,12 @@ use bytes::Bytes;
 use hatate_connection::{DataStreamReader, ReadRequestStreamError, Removed, RequestStreamReader};
 use hatate_connection_datagram::{
     DatagramReceiveTag, HttpDatagramControl as _, HttpDatagramReceiveComponent as _,
+    HttpDatagramSendComponent as _,
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_wire::error_code::ErrorCode;
 
-use super::{
-    complete, default_pair, poll, receive, receiver_of, request_streams, send, sender_of, settle,
-};
+use super::{complete, default_pair, poll, receive, request_streams, send, settle};
 
 #[test]
 fn a_body_only_reader_cannot_displace_other_requests_early_datagrams() {
@@ -28,12 +27,12 @@ fn a_body_only_reader_cannot_displace_other_requests_early_datagrams() {
     let (client, server) = configured_pair(Config::default(), one);
     let mut first = request_streams(&client, &server);
     let mut second = request_streams(&client, &server);
-    let mut rx = receiver_of(&mut first.server_receive);
+    let mut rx = first.server_receive.share_receiver();
     let Removed { value, rest } = second.server_receive.take::<DatagramReceiveTag, _>();
     drop(value);
     let body = DataStreamReader::new(RequestStreamReader::new(rest));
-    let mut a = sender_of(&mut first.client_send);
-    let mut b = sender_of(&mut second.client_send);
+    let mut a = first.client_send.share_sender();
+    let mut b = second.client_send.share_sender();
     send(&mut a, Bytes::from_static(b"A")).unwrap();
     settle(&client, &server);
     send(&mut b, Bytes::from_static(b"B")).unwrap();
@@ -51,7 +50,7 @@ fn a_reader_of_the_body_preserves_a_separate_receivers_backlog() {
         for ended in [false, true] {
             let (client, server) = default_pair();
             let mut streams = request_streams(&client, &server);
-            let mut tx = sender_of(&mut streams.client_send);
+            let mut tx = streams.client_send.share_sender();
             send(&mut tx, Bytes::from_static(b"before")).unwrap();
             settle(&client, &server);
             if ended {
@@ -91,7 +90,7 @@ fn a_reader_of_the_body_still_aborts_for_a_datagram_without_semantics() {
     for early in [true, false] {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server);
-        let mut tx = sender_of(&mut streams.client_send);
+        let mut tx = streams.client_send.share_sender();
         if early {
             send(&mut tx, Bytes::from_static(b"before")).unwrap();
             settle(&client, &server);

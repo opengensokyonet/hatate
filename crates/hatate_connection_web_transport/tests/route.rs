@@ -179,7 +179,7 @@ fn without_wt_a_client_stream_starting_with_0x41_skips_it_as_an_unknown_frame() 
     raw.send.write(&[0x40, 0x41, 2, b'w', b't']);
     raw.send.write(&wire_connect());
     let mut request = complete(&[&s], s.handle.accept_request()).unwrap();
-    assert_eq!(request.receive.http().id(), raw.send.stream_id());
+    assert_eq!(request.receive.id(), raw.send.stream_id());
     assert!(matches!(
         complete(&[&s], request.receive.next_frame::<Headers>()),
         Ok(Some(RequestStreamFrame::Headers(_)))

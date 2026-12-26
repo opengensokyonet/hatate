@@ -369,7 +369,7 @@ fn forbidding_datagrams_wakes_both_ends_after_a_datagram() {
     let Removed {
         value: datagrams,
         rest,
-    } = stream.receive.into_end().take::<DatagramReceiveTag, _>();
+    } = stream.receive.into_inner().take::<DatagramReceiveTag, _>();
     let (mut reader, mut writer) = (RequestStreamReader::new(rest), stream.send);
     case.receive_datagram();
     let (reading, writing) = (Arc::new(Wakes::default()), Arc::new(Wakes::default()));

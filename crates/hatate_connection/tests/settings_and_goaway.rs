@@ -779,7 +779,7 @@ fn encoder_table_storage_chosen_by_the_choices_holds_the_inserted_entries() {
             for request in [&first, &second] {
                 let BidirectionalStream { receive, send } = client.open_request().await.unwrap();
                 let mut send = send;
-                ids.push(send.http().id());
+                ids.push(send.id());
                 readers.push(receive);
                 HeadersFrame(request).encode_into(&mut send).await.unwrap();
                 send.finish().unwrap();

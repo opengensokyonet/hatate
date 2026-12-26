@@ -148,6 +148,7 @@ fn a_complete_end_has_the_component_of_each_part() {
     assert_eq!(end.part_end::<Linking>().mark, Role::Server);
     end.part_end_mut::<Linking>().mark = Role::Client;
     assert_eq!(end.stream_id(), id);
+    assert_eq!(end.id(), id);
     assert!(core::ptr::eq(
         end.connection_handle(),
         end.part_end::<Http>().connection_handle()
@@ -163,6 +164,7 @@ fn a_complete_end_has_the_component_of_each_part() {
     assert_eq!(end.part_end::<Http>().id(), id);
     let () = end.part_end::<Linking>().mark;
     assert_eq!(end.stream_id(), id);
+    assert_eq!(end.id(), id);
     drop(end);
     assert_eq!(connection.borrows.get(), 0);
 }

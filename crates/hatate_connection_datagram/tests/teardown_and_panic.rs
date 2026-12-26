@@ -16,8 +16,8 @@ use std::{
 use bytes::{Buf, Bytes};
 use hatate_connection::{
     Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, LayerChoices,
-    LookupBy, PseudoHeaders, ReceiveEnd, Removed, RequestStreamRole, RequestStreamWriter, SendEnd,
-    Server, SharedConnectionDriver,
+    PseudoHeaders, ReceiveEnd, Removed, RequestStreamWriter, SendEnd, Server,
+    SharedConnectionDriver,
     driver_declarations::LocalSide,
     error::{ConnectionEnd, ConnectionEndedError},
     quic::BidirectionalStream,
@@ -116,7 +116,7 @@ fn open(client: &ConnectionHandle<Shared>) -> (Receive<Client>, Send<Client>) {
         poll(HeadersFrame(connect_request()).encode_into(&mut send)),
         Poll::Ready(Ok(()))
     ));
-    (receive.into_end(), send.into_end())
+    (receive.into_inner(), send.into_inner())
 }
 
 fn accept(server: &ConnectionHandle<Shared>) -> (Receive<Server>, Send<Server>) {
@@ -124,15 +124,7 @@ fn accept(server: &ConnectionHandle<Shared>) -> (Receive<Server>, Send<Server>) 
     else {
         panic!("server accepts request");
     };
-    (receive.into_end(), send.into_end())
-}
-
-fn receiver_of<R: RequestStreamRole>(end: &mut Receive<R>) -> DatagramReceiver<Shared> {
-    LookupBy::<DatagramReceiveTag, _>::get_by_mut(end).share_receiver()
-}
-
-fn sender_of<R: RequestStreamRole>(end: &mut Send<R>) -> DatagramSender<Shared> {
-    LookupBy::<DatagramSendTag, _>::get_by_mut(end).share_sender()
+    (receive.into_inner(), send.into_inner())
 }
 
 fn send(
@@ -216,8 +208,8 @@ fn queued_datagrams_drain_after_clean_close_and_driver_dropped() {
         settle(&client_shared, &server_shared);
         let (_server_receive, mut server_send) = accept(&server);
 
-        let mut receiver = receiver_of(&mut client_receive);
-        let mut sender = sender_of(&mut server_send);
+        let mut receiver = client_receive.share_receiver();
+        let mut sender = server_send.share_sender();
         send(&mut sender, b"first").unwrap();
         send(&mut sender, b"second").unwrap();
         settle(&client_shared, &server_shared);
@@ -263,8 +255,8 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
     let (mut client_receive, mut client_send) = open(&client);
     settle(&client_shared, &server_shared);
 
-    let mut sender = sender_of(&mut client_send);
-    let mut receiver = receiver_of(&mut client_receive);
+    let mut sender = client_send.share_sender();
+    let mut receiver = client_receive.share_receiver();
     let (rx_woken, rx_waker) = counting_waker();
     let mut rx_fut = pin!(receive(&mut receiver));
     assert!(
@@ -299,8 +291,8 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
     );
 
     // Taking new sender/receiver after panic teardown does not panic either.
-    let mut late_sender = sender_of(&mut client_send);
-    let mut late_receiver = receiver_of(&mut client_receive);
+    let mut late_sender = client_send.share_sender();
+    let mut late_receiver = client_receive.share_receiver();
     assert_eq!(
         late_sender.limits(),
         Err(DatagramLimitsError::ConnectionEnded {
@@ -336,7 +328,7 @@ fn receiving_end_held_without_a_receiver_retains_queued_datagrams_after_clean_te
         // The server sends datagrams before the client has a receiver, so at
         // teardown the complete end has the only component that receives them.
         client_send.move_to_stream_queue().unwrap();
-        let mut sender = sender_of(&mut server_send);
+        let mut sender = server_send.share_sender();
         send(&mut sender, b"queued-1").unwrap();
         send(&mut sender, b"queued-2").unwrap();
         settle(&client_shared, &server_shared);
@@ -357,7 +349,7 @@ fn receiving_end_held_without_a_receiver_retains_queued_datagrams_after_clean_te
         }
 
         // A receiver made after teardown still drains the retained queue.
-        let mut receiver = receiver_of(&mut client_receive);
+        let mut receiver = client_receive.share_receiver();
         let Poll::Ready(Ok(Some(one))) = poll(receive(&mut receiver)) else {
             panic!("expected first retained datagram");
         };

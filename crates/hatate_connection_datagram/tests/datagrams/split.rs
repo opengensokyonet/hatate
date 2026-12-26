@@ -18,8 +18,8 @@ use nitori_io::prelude::*;
 use nitori_sync::IsExclusive;
 
 use super::{
-    bytes, complete, default_pair, finish, poll, read_to_end, receive, receiver_of,
-    request_streams, response, send, sender_of, settle, write_head,
+    bytes, complete, default_pair, finish, poll, read_to_end, receive, request_streams, response,
+    send, settle, write_head,
 };
 
 #[test]
@@ -65,10 +65,10 @@ fn the_components_and_the_rest_of_their_ends_go_on_apart() {
 fn a_copy_shares_its_direction_with_the_complete_end() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let sender = sender_of(&mut streams.server_send);
+    let sender = streams.server_send.share_sender();
     assert!(!streams.server_send.is_exclusive());
     assert!(streams.server_receive.is_exclusive());
-    let receiver = receiver_of(&mut streams.server_receive);
+    let receiver = streams.server_receive.share_receiver();
     assert!(!streams.server_receive.is_exclusive());
     assert!(!sender.is_exclusive());
     assert!(!receiver.is_exclusive());
@@ -92,8 +92,8 @@ fn a_copy_shares_its_direction_with_the_complete_end() {
 fn complete_ends_count_only_the_copies_of_their_own_direction_after_teardown() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let receiver = receiver_of(&mut streams.client_receive);
-    let sender = sender_of(&mut streams.client_send);
+    let receiver = streams.client_receive.share_receiver();
+    let sender = streams.client_send.share_sender();
     assert!(!streams.client_receive.is_exclusive());
     assert!(!streams.client_send.is_exclusive());
     assert!(streams.server_receive.is_exclusive());
@@ -119,7 +119,7 @@ fn both_ends_stay_usable_without_datagram_semantics() {
     assert!(streams.server_receive.is_exclusive());
     assert!(streams.server_send.is_exclusive());
     write_head(&client, &server, &mut streams.server_send, response(200)).unwrap();
-    let receiver = receiver_of(&mut streams.server_receive);
+    let receiver = streams.server_receive.share_receiver();
     streams.server_receive.forbid_datagrams().unwrap();
     drop(receiver);
     assert!(streams.server_receive.is_exclusive());
@@ -134,8 +134,8 @@ fn both_ends_stay_usable_without_datagram_semantics() {
 fn the_last_copy_is_exclusive_when_the_original_end_is_released() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut receiver = receiver_of(&mut streams.server_receive);
-    let mut sender = sender_of(&mut streams.client_send);
+    let mut receiver = streams.server_receive.share_receiver();
+    let mut sender = streams.client_send.share_sender();
     send(&mut sender, Bytes::from_static(b"before fin")).unwrap();
     settle(&client, &server);
     finish(streams.client_send);
@@ -159,10 +159,10 @@ fn a_component_keeps_its_queue_across_connection_end() {
         rest: _reading,
     } = streams.client_receive.take::<DatagramReceiveTag, _>();
     let mut receiver = receiving.share_receiver();
-    let mut sender = sender_of(&mut streams.client_send);
+    let mut sender = streams.client_send.share_sender();
     assert_eq!(poll(pin!(receive(&mut receiver))), Poll::Pending);
     send(
-        &mut sender_of(&mut streams.server_send),
+        &mut streams.server_send.share_sender(),
         Bytes::from_static(b"retained"),
     )
     .unwrap();

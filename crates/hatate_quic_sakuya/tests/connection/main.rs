@@ -325,12 +325,12 @@ async fn datagrams(connected: Connected) {
         let Removed {
             value: mut arrived,
             rest,
-        } = receive.into_end().take::<DatagramReceiveTag, _>();
+        } = receive.into_inner().take::<DatagramReceiveTag, _>();
         let mut receive = RequestStreamReader::new(rest);
         let Removed {
             value: mut sender,
             rest,
-        } = send.into_end().take::<DatagramSendTag, _>();
+        } = send.into_inner().take::<DatagramSendTag, _>();
         let mut send = RequestStreamWriter::new(rest);
         HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
         let echo = async {
@@ -351,12 +351,12 @@ async fn datagrams(connected: Connected) {
         let Removed {
             value: mut arrived,
             rest,
-        } = receive.into_end().take::<DatagramReceiveTag, _>();
+        } = receive.into_inner().take::<DatagramReceiveTag, _>();
         let mut receive = RequestStreamReader::new(rest);
         let Removed {
             value: mut sender,
             rest,
-        } = send.into_end().take::<DatagramSendTag, _>();
+        } = send.into_inner().take::<DatagramSendTag, _>();
         let mut send = RequestStreamWriter::new(rest);
         HeadersFrame(connect_with("connect-udp"))
             .encode_into(&mut send)

@@ -229,9 +229,7 @@ fn unclaimed_datagrams_move_when_the_application_says_so_after_accept() {
         panic!("the request is accepted");
     };
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
-    let receive = reader.into_end();
-    assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
-    receive.move_to_stream_queue().unwrap();
+    reader.get_ref().move_to_stream_queue().unwrap();
     assert_eq!(kept(&shared, stream(0)), (Some((1, 5)), vec![]));
 
     client.send_datagram(datagram(0, b"later")).unwrap();
@@ -278,13 +276,6 @@ fn a_malformed_datagram_fails_the_connection_with_h3_datagram_error() {
 type Reader<T = Datagrams> = RequestStreamReader<ReceiveEnd<Shared<T>, Server>>;
 type Writer<T = Datagrams> = RequestStreamWriter<SendEnd<Shared<T>, Server>>;
 
-/// Says that the request of `writer` has no datagram semantics.
-fn forbid(writer: Writer) -> Writer {
-    let end = writer.into_end();
-    end.forbid_datagrams().unwrap();
-    RequestStreamWriter::new(end)
-}
-
 fn final_response() -> Headers {
     Headers {
         pseudo: PseudoHeaders::Response(WithIndexing {
@@ -304,12 +295,12 @@ fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
     let handle = ConnectionHandle::new(shared.clone());
     let Poll::Ready(Ok(BidirectionalStream {
         receive: mut reader,
-        send: writer,
+        send: mut writer,
     })) = poll(pin!(handle.accept_request()))
     else {
         panic!("the request is accepted");
     };
-    let mut writer = forbid(writer);
+    writer.get_ref().forbid_datagrams().unwrap();
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     let written = poll(pin!(
@@ -355,7 +346,7 @@ fn a_datagram_after_the_final_response_aborts_at_once() {
     ));
     assert!(matches!(written, Poll::Ready(Ok(()))));
     // This is still possible after the final response.
-    let mut writer = forbid(writer);
+    writer.get_ref().forbid_datagrams().unwrap();
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
@@ -431,9 +422,7 @@ fn a_client_forbidding_datagrams_after_an_informational_response_aborts_both_end
 
     // This finds the early datagram, and aborts both ends. The
     // next operation of each says why.
-    let receive = reader.into_end();
-    receive.forbid_datagrams().unwrap();
-    let mut reader = RequestStreamReader::new(receive);
+    reader.get_ref().forbid_datagrams().unwrap();
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     opened.send.write(&status_frame(25));
@@ -477,7 +466,7 @@ fn aborted_after_the_response() -> (
     ));
     assert!(matches!(written, Poll::Ready(Ok(()))));
     // This is still possible after the final response.
-    let writer = forbid(writer);
+    writer.get_ref().forbid_datagrams().unwrap();
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));

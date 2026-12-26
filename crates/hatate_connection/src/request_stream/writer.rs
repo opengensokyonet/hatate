@@ -14,6 +14,7 @@ use super::{
         SendRoleOf,
     },
 };
+use crate::quic::{StreamId, StreamIdentity};
 
 /// Writes the frames of the message that this endpoint sends on a request
 /// stream through the end `E` ([RFC 9114 §4.1]).
@@ -162,8 +163,26 @@ impl<E> RequestStreamWriter<E> {
     }
 
     /// The end.
-    pub fn into_end(self) -> E {
+    pub const fn get_ref(&self) -> &E {
+        &self.end.0
+    }
+
+    /// The end, to use what else it has. What is known of the message is in the
+    /// end: it can be used, and put in another writer, between two frames.
+    pub const fn get_mut(&mut self) -> &mut E {
+        &mut self.end.0
+    }
+
+    /// The end by value.
+    pub fn into_inner(self) -> E {
         self.end.0
+    }
+}
+
+impl<E: StreamIdentity> RequestStreamWriter<E> {
+    /// The identifier of the stream.
+    pub fn id(&self) -> StreamId {
+        self.get_ref().stream_id()
     }
 }
 

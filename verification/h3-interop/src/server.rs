@@ -91,7 +91,7 @@ async fn requests(number: u64, http: http3::Connection<Layer>, www: &Rc<Path>) {
         }
         let www = Rc::clone(www);
         answers.spawn_local(async move {
-            let id = stream.send.http().id().get();
+            let id = stream.send.id().get();
             if let Err(error) = request::answer(stream, &www).await {
                 eprintln!(
                     "server: the request on stream {id} of connection {number} failed: {}",

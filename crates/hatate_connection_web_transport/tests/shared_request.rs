@@ -6,16 +6,16 @@ use std::mem::swap;
 use bytes::Bytes;
 use common::{
     CLIENT_CONTROL, End, Locals, Request, Wt, bytes, complete, connect, default_pair, from_ends,
-    get, into_ends, read_response, receive, receiver_of, request_streams, reset_code, response,
-    send, sender_of, settle, share_receiver, share_sender, stop_code, wire_connect, write_raw,
-    write_response,
+    get, into_ends, read_response, receive, request_streams, reset_code, response, send, settle,
+    stop_code, wire_connect, write_raw, write_response,
 };
 use hatate_connection::{
     Data, DataStreamReader, HeadersFrame, RequestStreamFrame, quic::DatagramLayer as _,
     test_support::memory_layers,
 };
 use hatate_connection_datagram::{
-    HttpDatagramControl as _, NoDatagramSemanticsError, StopReceivingDatagrams as _,
+    HttpDatagramControl as _, HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
+    NoDatagramSemanticsError, StopReceivingDatagrams as _,
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
@@ -25,12 +25,12 @@ use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_codec::EncodeInto as _;
 use nitori_sync::IsExclusive as _;
 
-fn shared<R: hatate_connection::RequestStreamRole>(mut request: Request<Wt, R>) -> Request<Wt, R> {
-    let id = request.send.http().id();
+fn shared<R: hatate_connection::RequestStreamRole>(request: Request<Wt, R>) -> Request<Wt, R> {
+    let id = request.send.id();
     let Err(DeclareSessionError::SharedRequest { mut request }) = Session::declare(request) else {
         panic!("expected the shared request back")
     };
-    assert_eq!(request.send.http().id(), id);
+    assert_eq!(request.send.id(), id);
     assert!(request.send.http().is_paired_with(request.receive.http()));
     request
 }
@@ -38,9 +38,9 @@ fn shared<R: hatate_connection::RequestStreamRole>(mut request: Request<Wt, R>) 
 /// Declares a session on `request`, whose datagrams the application used
 /// before, and gives the request back.
 fn already_open<R: hatate_connection::RequestStreamRole>(
-    mut request: Request<Wt, R>,
+    request: Request<Wt, R>,
 ) -> Request<Wt, R> {
-    let id = request.send.http().id();
+    let id = request.send.id();
     let Err(DeclareSessionError::DatagramsDeclined {
         mut request,
         source,
@@ -49,7 +49,7 @@ fn already_open<R: hatate_connection::RequestStreamRole>(
         panic!("expected the request back, whose datagrams were used")
     };
     assert_eq!(source, DeclareDatagramError::AlreadyOpen);
-    assert_eq!(request.send.http().id(), id);
+    assert_eq!(request.send.id(), id);
     assert!(request.send.http().is_paired_with(request.receive.http()));
     request
 }
@@ -68,8 +68,8 @@ fn unused_copies_keep_the_queue_and_allow_an_immediate_retry() {
     // Only the client sender and the server receiver have external users.
     let mut local = into_ends(streams.client);
     let mut remote = into_ends(streams.server);
-    let sender = sender_of(&mut local.send);
-    let receiver = receiver_of(&mut remote.receive);
+    let sender = local.send.share_sender();
+    let receiver = remote.receive.share_receiver();
     queue(b"\x00queued");
     settle(&client, &server);
     assert!(local.receive.is_exclusive());
@@ -102,24 +102,16 @@ fn unused_copies_keep_the_queue_and_allow_an_immediate_retry() {
 fn copies_that_sent_or_received_leave_the_datagrams_to_the_application() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
-    let streams = request_streams(&client, &server, connect("/session"));
-    let (mut sender, writer) = share_sender(streams.client.send);
-    let (mut receiver, reader) = share_receiver(streams.server.receive);
-    let local = Request {
-        receive: streams.client.receive,
-        send: writer,
-    };
-    let remote = Request {
-        receive: reader,
-        send: streams.server.send,
-    };
+    let mut streams = request_streams(&client, &server, connect("/session"));
+    let mut sender = streams.client.send.get_mut().share_sender();
+    let mut receiver = streams.server.receive.get_mut().share_receiver();
     send(&mut sender, Bytes::from_static(b"first")).unwrap();
     let received = complete(&ends, receive(&mut receiver)).unwrap().unwrap();
     assert_eq!(bytes(received), b"first");
 
     // The copies are still there, which is not what stands in the way.
-    let local = already_open(local);
-    let remote = already_open(remote);
+    let local = already_open(streams.client);
+    let remote = already_open(streams.server);
     send(&mut sender, Bytes::from_static(b"second")).unwrap();
     let received = complete(&ends, receive(&mut receiver)).unwrap().unwrap();
     assert_eq!(bytes(received), b"second");
@@ -136,14 +128,11 @@ fn a_receive_that_waited_and_was_dropped_is_a_use() {
     use std::pin::pin;
 
     let (client, server) = default_pair();
-    let streams = request_streams(&client, &server, connect("/session"));
-    let (mut receiver, reader) = share_receiver(streams.server.receive);
+    let mut streams = request_streams(&client, &server, connect("/session"));
+    let mut receiver = streams.server.receive.get_mut().share_receiver();
     assert!(poll(pin!(receive(&mut receiver))).is_pending());
     drop(receiver);
-    already_open(Request {
-        receive: reader,
-        send: streams.server.send,
-    });
+    already_open(streams.server);
 }
 
 #[test]
@@ -160,8 +149,7 @@ fn the_server_does_not_stop_or_reset_a_shared_request_for_missing_settings_or_su
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
 
-    let sender;
-    (sender, request.send) = share_sender(request.send);
+    let sender = request.send.get_mut().share_sender();
     let request = shared(request);
     assert_eq!(raw.send.stopped(), None);
     assert_eq!(raw.receive.reset_code(), None);
@@ -174,8 +162,7 @@ fn the_server_does_not_stop_or_reset_a_shared_request_for_missing_settings_or_su
     let control = peer.open_unidirectional();
     control.write(&CLIENT_CONTROL);
     complete(&[&server], server.handle.peer_settings(|_| ())).unwrap();
-    let sender;
-    (sender, request.send) = share_sender(request.send);
+    let sender = request.send.get_mut().share_sender();
     let request = shared(request);
     assert_eq!(raw.send.stopped(), None);
     assert_eq!(raw.receive.reset_code(), None);
@@ -196,8 +183,7 @@ fn a_shared_request_is_not_reset_for_exceeding_the_session_limit() {
     let first = request_streams(&client, &server, connect("/active"));
     let active = Session::declare(first.server).unwrap();
     let mut second = request_streams(&client, &server, connect("/second"));
-    let receiver;
-    (receiver, second.server.receive) = share_receiver(second.server.receive);
+    let receiver = second.server.receive.get_mut().share_receiver();
     let mut request = shared(second.server);
     let ends = [&client, &server];
     complete(
@@ -223,8 +209,7 @@ fn a_shared_request_is_not_reset_for_exceeding_the_session_limit() {
 fn a_final_response_already_read_takes_precedence_over_a_shared_receiver() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server, connect("/late"));
-    let receiver;
-    (receiver, streams.client.receive) = share_receiver(streams.client.receive);
+    let receiver = streams.client.receive.get_mut().share_receiver();
     let ends = [&client, &server];
     complete(
         &ends,
@@ -247,8 +232,7 @@ fn a_mismatch_connection_end_and_wrong_request_form_all_precede_sharing() {
     let (client, server) = default_pair();
     let mut first = request_streams(&client, &server, get());
     let mut second = request_streams(&client, &server, get());
-    let sender;
-    (sender, first.client.send) = share_sender(first.client.send);
+    let sender = first.client.send.get_mut().share_sender();
     let Err(DeclareSessionError::NotExtendedConnect { request }) = Session::declare(first.client)
     else {
         panic!("expected the wrong request form")
@@ -474,7 +458,7 @@ fn a_waiting_frame_payload_checks_the_abort_before_consuming_new_bytes() {
 
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server, get());
-    assert_eq!(streams.client.send.http().id().get().get(), 0);
+    assert_eq!(streams.client.send.id().get().get(), 0);
     let mut peer = streams.client.send.into_send_stream().unwrap();
     // A DATA header with one byte outstanding.
     write_raw(&mut peer, &[0, 1]);
@@ -526,8 +510,8 @@ fn a_partial_data_header_cannot_delay_a_new_abort_on_either_read_path() {
 
     for resume_as_frames in [false, true] {
         let (client, server) = default_pair();
-        let mut streams = request_streams(&client, &server, get());
-        assert_eq!(streams.client.send.http().id().get().get(), 0);
+        let streams = request_streams(&client, &server, get());
+        assert_eq!(streams.client.send.id().get().get(), 0);
         let mut reader = pin!(DataStreamReader::new(streams.server.receive));
         let mut peer = streams.client.send.into_send_stream().unwrap();
         // DATA, followed by the first byte of a two-byte Length.
@@ -560,9 +544,9 @@ fn a_partial_data_header_cannot_delay_a_new_abort_on_either_read_path() {
 fn an_explicit_stop_rules_out_a_declaration_and_preserves_the_backlog() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
-    let req = request_streams(&client, &server, connect("/already-stopped"));
+    let mut req = request_streams(&client, &server, connect("/already-stopped"));
     let mut request = into_ends(req.server);
-    let old = receiver_of(&mut request.receive);
+    let old = request.receive.share_receiver();
     let queue = |payload| {
         client
             .layer
@@ -579,15 +563,15 @@ fn an_explicit_stop_rules_out_a_declaration_and_preserves_the_backlog() {
 
     // The declaration leaves the backlog and the stop as they are.
     let mut request = into_ends(already_open(from_ends(request)));
-    let mut receiver = receiver_of(&mut request.receive);
+    let mut receiver = request.receive.share_receiver();
     assert_eq!(
         complete(&ends, receive(&mut receiver)),
         Ok(Some(Bytes::from_static(b"before")))
     );
     assert_eq!(complete(&ends, receive(&mut receiver)), Ok(None));
-    let (mut reverse, _reader) = share_receiver(req.client.receive);
+    let mut reverse = req.client.receive.get_mut().share_receiver();
     send(
-        &mut sender_of(&mut request.send),
+        &mut request.send.share_sender(),
         Bytes::from_static(b"reply"),
     )
     .unwrap();
@@ -601,7 +585,7 @@ fn an_explicit_stop_rules_out_a_declaration_and_preserves_the_backlog() {
 fn a_drain_rules_out_a_declaration_and_does_not_close_sending() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
-    let req = request_streams(&client, &server, connect("/drained"));
+    let mut req = request_streams(&client, &server, connect("/drained"));
     let request = into_ends(req.server);
     let queue = |payload| {
         client
@@ -615,11 +599,11 @@ fn a_drain_rules_out_a_declaration_and_does_not_close_sending() {
     let mut request = into_ends(already_open(from_ends(request)));
     queue(b"\x00late");
     settle(&client, &server);
-    let mut receiver = receiver_of(&mut request.receive);
+    let mut receiver = request.receive.share_receiver();
     assert_eq!(complete(&ends, receive(&mut receiver)), Ok(None));
-    let (mut reverse, _reader) = share_receiver(req.client.receive);
+    let mut reverse = req.client.receive.get_mut().share_receiver();
     send(
-        &mut sender_of(&mut request.send),
+        &mut request.send.share_sender(),
         Bytes::from_static(b"reply"),
     )
     .unwrap();
@@ -647,9 +631,9 @@ fn a_request_that_the_application_answers_for_can_still_be_declared() {
     ];
     for decide in decisions {
         let (client, server) = default_pair();
-        let req = request_streams(&client, &server, connect("/previous"));
+        let mut req = request_streams(&client, &server, connect("/previous"));
         let request = into_ends(req.server);
-        let (mut sender, _writer) = share_sender(req.client.send);
+        let mut sender = req.client.send.get_mut().share_sender();
         send(&mut sender, Bytes::from_static(b"before")).unwrap();
         settle(&client, &server);
         decide(&request).unwrap();
@@ -692,8 +676,8 @@ fn earlier_datagram_decisions_precede_external_copies_but_not_the_final_response
         let (client, server) = default_pair();
         let req = request_streams(&client, &server, connect("/still-shared"));
         let mut request = into_ends(req.server);
-        let rx = receiver_of(&mut request.receive);
-        let tx = sender_of(&mut request.send);
+        let rx = request.receive.share_receiver();
+        let tx = request.send.share_sender();
         if closed {
             request.receive.close_datagrams().unwrap();
         } else {

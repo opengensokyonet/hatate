@@ -45,12 +45,12 @@ async fn echo_datagrams(http: &Server, receive: ServerReader, send: ServerWriter
     let Removed {
         value: mut arrived,
         rest,
-    } = receive.into_end().take::<DatagramReceiveTag, _>();
+    } = receive.into_inner().take::<DatagramReceiveTag, _>();
     let mut receive = RequestStreamReader::new(rest);
     let Removed {
         value: mut sender,
         rest,
-    } = send.into_end().take::<DatagramSendTag, _>();
+    } = send.into_inner().take::<DatagramSendTag, _>();
     let mut send = RequestStreamWriter::new(rest);
     HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
     let echo = async {
@@ -327,12 +327,12 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
             let Removed {
                 value: mut arrived,
                 rest,
-            } = receive.into_end().take::<DatagramReceiveTag, _>();
+            } = receive.into_inner().take::<DatagramReceiveTag, _>();
             let mut receive = RequestStreamReader::new(rest);
             let Removed {
                 value: mut sender,
                 rest,
-            } = send.into_end().take::<DatagramSendTag, _>();
+            } = send.into_inner().take::<DatagramSendTag, _>();
             let mut send = RequestStreamWriter::new(rest);
             let payload = |number: u32| -> Bytes {
                 let rest = content(index, length - 4);
@@ -507,12 +507,12 @@ async fn beat(http: &Client, mut done: watch::Receiver<bool>) -> JoinHandle<()> 
     let Removed {
         value: mut arrived,
         rest,
-    } = receive.into_end().take::<DatagramReceiveTag, _>();
+    } = receive.into_inner().take::<DatagramReceiveTag, _>();
     let mut receive = RequestStreamReader::new(rest);
     let Removed {
         value: mut sender,
         rest,
-    } = send.into_end().take::<DatagramSendTag, _>();
+    } = send.into_inner().take::<DatagramSendTag, _>();
     let mut send = RequestStreamWriter::new(rest);
     // they wait for long, and are not to displace those of other requests
     arrived.move_to_stream_queue().unwrap();

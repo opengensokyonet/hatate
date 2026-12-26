@@ -5,14 +5,14 @@ use std::{pin::pin, task::Poll};
 use bytes::Bytes;
 use hatate_connection_datagram::{
     DatagramControlError, DatagramReceiver, DatagramSender, HttpDatagramControl as _,
-    NoDatagramSemanticsError, StopReceivingDatagrams,
+    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _, NoDatagramSemanticsError,
+    StopReceivingDatagrams,
 };
 use hatate_wire::error_code::ErrorCode;
 
 use super::{
     CountingWaker, Datagrams, End, Frame, Shared, Streams, default_pair, finish, poll, poll_with,
-    read_frame, read_to_end, receive, receiver_of, request_streams, response, send, sender_of,
-    settle, write_head,
+    read_frame, read_to_end, receive, request_streams, response, send, settle, write_head,
 };
 
 type Receiver = DatagramReceiver<Shared<Datagrams>>;
@@ -22,8 +22,8 @@ fn queued(
     server: &End<Datagrams>,
     streams: &mut Streams,
 ) -> (Receiver, DatagramSender<Shared<Datagrams>>) {
-    let mut receiver = receiver_of(&mut streams.server_receive);
-    let mut sender = sender_of(&mut streams.client_send);
+    let mut receiver = streams.server_receive.share_receiver();
+    let mut sender = streams.client_send.share_sender();
     {
         let (signal, waker) = CountingWaker::new();
         let mut waiting = pin!(receive(&mut receiver));
@@ -72,8 +72,8 @@ fn stopping_reception_affects_all_copies_but_leaves_sending_and_http_open() {
         let mut streams = request_streams(&client, &server);
         let (mut receiver, mut sender) = queued(&client, &server, &mut streams);
         let mut other = receiver.clone();
-        let mut reply = sender_of(&mut streams.server_send);
-        let mut replies = receiver_of(&mut streams.client_receive);
+        let mut reply = streams.server_send.share_sender();
+        let mut replies = streams.client_receive.share_receiver();
         stop.apply(&other);
 
         send(&mut sender, Bytes::from_static(b"late")).unwrap();
@@ -109,7 +109,7 @@ fn stopping_reception_wakes_waiters_on_all_copies() {
     for stop in [Stop::Keep, Stop::Discard] {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server);
-        let mut receiver = receiver_of(&mut streams.server_receive);
+        let mut receiver = streams.server_receive.share_receiver();
         let mut other = receiver.clone();
         let (one, first_waker) = CountingWaker::new();
         let (two, second_waker) = CountingWaker::new();
@@ -158,8 +158,8 @@ fn unused_incoming(
     server: &End<Datagrams>,
     streams: &mut Streams,
 ) -> Receiver {
-    let mut sender = sender_of(&mut streams.client_send);
-    let receiver = receiver_of(&mut streams.server_receive);
+    let mut sender = streams.client_send.share_sender();
+    let receiver = streams.server_receive.share_receiver();
     send(&mut sender, Bytes::from_static(b"A")).unwrap();
     send(&mut sender, Bytes::from_static(b"B")).unwrap();
     settle(client, server);
@@ -209,7 +209,7 @@ fn a_first_receive_after_losing_both_request_ends_finds_nothing() {
     for close in [true, false] {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server);
-        let mut receiver = receiver_of(&mut streams.server_receive);
+        let mut receiver = streams.server_receive.share_receiver();
         if close {
             server.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
             settle(&client, &server);

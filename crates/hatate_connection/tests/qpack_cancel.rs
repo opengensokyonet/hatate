@@ -68,7 +68,7 @@ fn a_request_reset_before_any_bytes_does_not_block_the_next_request() {
     second.send.end();
 
     let (mut reader, mut writer) = accepted(&mut played).expect("the second request is given");
-    assert_eq!(reader.http().id(), second.send.stream_id());
+    assert_eq!(reader.id(), second.send.stream_id());
     assert!(
         accepted(&mut played).is_none(),
         "only the second request is given"

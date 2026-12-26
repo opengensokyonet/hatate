@@ -423,7 +423,7 @@ fn an_end_tells_once_that_its_side_closed_and_is_released_when_it_is_dropped() {
     let released = [Event::Released(StreamSide::Send)];
     for finish in [true, false] {
         let mut request = request(Server, &[], None);
-        let mut end = request.writer.into_end();
+        let mut end = request.writer.into_inner();
         let mut writer = RequestStreamWriter::new(&mut end);
         run(
             &mut request.driver,
@@ -445,7 +445,7 @@ fn an_end_tells_once_that_its_side_closed_and_is_released_when_it_is_dropped() {
     }
 
     let request = request(Server, &[], None);
-    let mut end = request.reader.into_end();
+    let mut end = request.reader.into_inner();
     let mut reader = RequestStreamReader::new(&mut end);
     reader.stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);
     reader.stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);

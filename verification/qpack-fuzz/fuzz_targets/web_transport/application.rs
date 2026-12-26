@@ -161,7 +161,7 @@ pub async fn server(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
     let Ok(BidirectionalStream { mut receive, send }) = handle.accept_request().await else {
         return;
     };
-    if common.is_arbitrary(receive.http().id().get().get()) {
+    if common.is_arbitrary(receive.id().get().get()) {
         return;
     }
     let head = receive.next_frame::<Headers>().await;

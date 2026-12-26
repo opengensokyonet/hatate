@@ -365,10 +365,10 @@ fuzz_target!(|data: &[u8]| {
             // Client opens a request stream.
             1 => {
                 if client_streams.len() < MAX_STREAMS
-                    && let Poll::Ready(Ok(BidirectionalStream { receive, mut send })) =
+                    && let Poll::Ready(Ok(BidirectionalStream { receive, send })) =
                         pin!(client.handle.open_request()).poll(&mut cx)
                 {
-                    let id = send.http().id();
+                    let id = send.id();
                     expected.entry(id).or_default();
                     client_streams.push(ClientSideStream {
                         id,
@@ -381,10 +381,10 @@ fuzz_target!(|data: &[u8]| {
             // Server accepts a request stream.
             2 => {
                 if server_streams.len() < MAX_STREAMS
-                    && let Poll::Ready(Ok(BidirectionalStream { receive, mut send })) =
+                    && let Poll::Ready(Ok(BidirectionalStream { receive, send })) =
                         pin!(server.handle.accept_request()).poll(&mut cx)
                 {
-                    let id = send.http().id();
+                    let id = send.id();
                     expected.entry(id).or_default();
                     server_streams.push(ServerSideStream {
                         id,

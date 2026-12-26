@@ -136,11 +136,11 @@ impl End {
         let Removed {
             value: receive,
             rest: reading,
-        } = receive.into_end().take::<DatagramReceiveTag, _>();
+        } = receive.into_inner().take::<DatagramReceiveTag, _>();
         let Removed {
             value: send,
             rest: writing,
-        } = send.into_end().take::<DatagramSendTag, _>();
+        } = send.into_inner().take::<DatagramSendTag, _>();
         Ends {
             id: receive.stream(),
             reader: RequestStreamReader::new(reading),

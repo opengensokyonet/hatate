@@ -58,8 +58,8 @@ fn rejected(stream: &MemoryBidirectionalStream, code: ErrorCode) {
 #[test]
 fn server_holds_predeclaration_streams_in_each_arrival_order_until_success() {
     let (c, s) = default_pair();
-    let mut request = request_streams(&c, &s, connect("/early"));
-    let id = request.server.receive.http().id();
+    let request = request_streams(&c, &s, connect("/early"));
+    let id = request.server.receive.id();
     let mut opened = Vec::new();
     for data in [b"first".as_slice(), b"second"] {
         let u = uni(&c, id, data);
@@ -148,7 +148,7 @@ fn rejected_or_undeclared_connect_discards_early_and_late_streams() {
     for declare in [true, false] {
         let (c, s) = default_pair();
         let mut request = request_streams(&c, &s, connect("/not-established"));
-        let id = request.server.receive.http().id();
+        let id = request.server.receive.id();
         let early = bi(&c, id, b"before");
         let u = uni(&c, id, b"queued");
         settle(&c, &s);
@@ -184,7 +184,7 @@ fn connection_limit_counts_both_kinds_across_connect_requests_and_rejects_only_n
     let request = request_streams(&c, &s, connect("/kept"));
     let mut server = Session::declare(request.server).unwrap();
     let streams = server.share();
-    let other_stream = uni(&c, other.server.receive.http().id(), b"other");
+    let other_stream = uni(&c, other.server.receive.id(), b"other");
     let u = uni(&c, server.id(), b"first");
     let first = bi(&c, server.id(), b"second");
     let second = bi(&c, server.id(), b"third");

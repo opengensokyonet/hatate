@@ -9,13 +9,15 @@ use hatate_connection::{
     RequestStreamWriter, Server,
     quic::{AbortReading as _, DatagramLayer as _, FinishSending as _, ResetStream as _},
 };
-use hatate_connection_datagram::{HttpDatagramControl as _, SendHttpDatagramError};
+use hatate_connection_datagram::{
+    HttpDatagramControl as _, HttpDatagramSendComponent as _, SendHttpDatagramError,
+};
 use hatate_wire_datagram::H3_DATAGRAM_ERROR;
 use nitori_io::prelude::*;
 
 use super::{
     Datagrams, End, ErrorCode, Receive, Send, Shared, Streams, complete, default_pair, finish,
-    request_streams, response, semantics, send, sender_of, settle, write_body, write_head,
+    request_streams, response, semantics, send, settle, write_body, write_head,
 };
 
 /// The client sends a datagram for the request on the stream 0, which has no
@@ -145,7 +147,7 @@ fn a_datagram_after_the_application_read_the_stream_to_its_end_aborts_nothing() 
 fn a_sending_end_that_was_given_up_closes_its_side_when_it_is_dropped() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut sender = sender_of(&mut streams.server_send);
+    let mut sender = streams.server_send.share_sender();
     let mut send = |payload: &'static [u8]| send(&mut sender, Bytes::from_static(payload));
     let stream = raw_send(streams.server_send);
     assert_eq!(send(b"the side is open"), Ok(()));
@@ -163,7 +165,7 @@ fn a_sending_end_that_was_given_up_closes_its_side_when_it_ends() {
     for end in ways {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server);
-        let mut sender = sender_of(&mut streams.server_send);
+        let mut sender = streams.server_send.share_sender();
         let mut stream = raw_send(streams.server_send);
         end(&mut stream);
         assert_eq!(

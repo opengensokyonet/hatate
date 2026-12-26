@@ -13,7 +13,7 @@ use super::{
 use crate::{
     ConnectionHandle, KeptOutside, RemainsOfPart, RequestStreamRole, SharedConnection,
     protocol::{ContentField, RequestAbortHandle},
-    quic::StreamId,
+    quic::{StreamId, StreamIdentity},
 };
 
 impl<E: HttpReceiveEnd> RequestStreamReader<E> {
@@ -27,6 +27,18 @@ impl<E: HttpSendEnd> RequestStreamWriter<E> {
     /// The component, to ask what is known of the message and the request.
     pub fn http(&mut self) -> &HttpSend<SendConnectionOf<E>, SendRoleOf<E>> {
         self.view().http
+    }
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> StreamIdentity for HttpReceive<S, R> {
+    fn stream_id(&self) -> StreamId {
+        self.id
+    }
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> StreamIdentity for HttpSend<S, R> {
+    fn stream_id(&self) -> StreamId {
+        self.id
     }
 }
 

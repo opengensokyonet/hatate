@@ -589,8 +589,8 @@ fn close(raw: &mut Raw, reset: bool, common: &Common) {
 type Accepted = Rc<RefCell<Vec<(u64, Reader<Server>, Box<dyn core::any::Any>)>>>;
 
 async fn accept(handle: ConnectionHandle<Connection>, accepted: Accepted) {
-    while let Ok(BidirectionalStream { mut receive, send }) = handle.accept_request().await {
-        let id = receive.http().id().get().get();
+    while let Ok(BidirectionalStream { receive, send }) = handle.accept_request().await {
+        let id = receive.id().get().get();
         accepted.borrow_mut().push((id, receive, Box::new(send)));
     }
 }

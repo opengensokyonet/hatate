@@ -304,7 +304,7 @@ fn a_complete_receiving_end_that_gives_its_stream_leaves_the_datagrams_to_the_ap
     let BidirectionalStream { receive, send } = pair.accept_stream();
     pair.datagram_to_server(0, b"early");
     assert!(receive.into_stream().is_some());
-    assert_eq!(answers(&send.into_end()), Answers::Application);
+    assert_eq!(answers(&send.into_inner()), Answers::Application);
 }
 
 #[test]

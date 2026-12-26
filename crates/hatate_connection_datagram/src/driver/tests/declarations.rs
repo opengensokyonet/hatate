@@ -74,10 +74,10 @@ fn undecided_datagrams_survive_copies_and_a_server_response() {
         poll(pin!(reader.next_frame::<ExtendedHeaders>())),
         Poll::Ready(Ok(Some(_)))
     ));
-    let mut receive = reader.into_end();
-    let mut send = writer.into_end();
-    let rx = LookupBy::<DatagramReceiveTag, _>::get_by_mut(&mut receive).share_receiver();
-    let tx = LookupBy::<DatagramSendTag, _>::get_by_mut(&mut send).share_sender();
+    let mut receive = reader.into_inner();
+    let mut send = writer.into_inner();
+    let rx = receive.share_receiver();
+    let tx = send.share_sender();
     assert!(!receive.is_exclusive());
     assert!(!send.is_exclusive());
     client.send_datagram(datagram(0, b"B")).unwrap();
@@ -164,11 +164,10 @@ fn a_get_and_a_datagram_meet_in_either_order() {
         }
         assert_eq!(settle(&mut shared.borrow_mut()), None);
         let request = accept(&shared);
-        let mut receive = request.receive.into_end();
-        let mut send = request.send.into_end();
-        let mut receiver =
-            LookupBy::<DatagramReceiveTag, _>::get_by_mut(&mut receive).share_receiver();
-        let sender = LookupBy::<DatagramSendTag, _>::get_by_mut(&mut send).share_sender();
+        let mut receive = request.receive.into_inner();
+        let mut send = request.send.into_inner();
+        let mut receiver = receive.share_receiver();
+        let sender = send.share_sender();
         assert_eq!(
             kept(&shared, stream(0)),
             (Some((0, 0)), if early { vec![stream(0)] } else { vec![] })
@@ -181,7 +180,7 @@ fn a_get_and_a_datagram_meet_in_either_order() {
             Poll::Ready(Err(e)) => panic!("head error: {e:?}"),
             Poll::Pending => panic!("head pending"),
         }
-        let receive = reader.into_end();
+        let receive = reader.into_inner();
         assert!(!receive.is_exclusive());
         assert!(!send.is_exclusive());
         if !early {
@@ -240,7 +239,7 @@ fn a_loss_between_dispatch_and_accept_keeps_no_payload_but_still_counts() {
         assert_eq!(settle(&mut shared.borrow_mut()), None);
         assert_eq!(kept(&shared, stream(0)), (None, vec![stream(1)]));
         let request = accept(&shared);
-        let receive = request.receive.into_end();
+        let receive = request.receive.into_inner();
         let component = LookupBy::<DatagramReceiveTag, _>::get_by(&receive);
         assert_eq!(component.lost_before_accept(), 1);
         let mut reader = RequestStreamReader::new(receive);
@@ -274,11 +273,11 @@ fn undecided_a_component_apart_from_its_end_can_forbid_before_the_first_response
         let Removed {
             value: receive,
             rest: reading,
-        } = request.receive.into_end().take::<DatagramReceiveTag, _>();
+        } = request.receive.into_inner().take::<DatagramReceiveTag, _>();
         let Removed {
             value: send,
             rest: writing,
-        } = request.send.into_end().take::<DatagramSendTag, _>();
+        } = request.send.into_inner().take::<DatagramSendTag, _>();
         let mut reader = RequestStreamReader::new(reading);
         let mut writer = RequestStreamWriter::new(writing);
         assert!(matches!(
@@ -321,10 +320,10 @@ fn undecided_a_receive_uses_the_datagrams_and_a_send_that_must_wait_does_not() {
     client.send_datagram(datagram(0, b"retained")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     let request = accept(&shared);
-    let mut receive = request.receive.into_end();
-    let mut send = request.send.into_end();
-    let mut rx = LookupBy::<DatagramReceiveTag, _>::get_by_mut(&mut receive).share_receiver();
-    let mut tx = LookupBy::<DatagramSendTag, _>::get_by_mut(&mut send).share_sender();
+    let mut receive = request.receive.into_inner();
+    let mut send = request.send.into_inner();
+    let mut rx = receive.share_receiver();
+    let mut tx = send.share_sender();
     for _ in 0..2 {
         // The settings of the client have not arrived.
         assert_eq!(
@@ -368,8 +367,8 @@ fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction()
         lower.send.write(&[0x40]);
         let _higher = open_request(&client);
         assert_eq!(settle(&mut shared.borrow_mut()), None);
-        let mut higher = accept(&shared);
-        assert_eq!(higher.receive.http().id(), stream(1));
+        let higher = accept(&shared);
+        assert_eq!(higher.receive.id(), stream(1));
         assert!(poll(pin!(handle.accept_request())).is_pending());
         client.send_datagram(datagram(0, b"a")).unwrap();
         if discard {
@@ -386,12 +385,13 @@ fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction()
         lower.send.write(GET);
         assert_eq!(settle(&mut shared.borrow_mut()), None);
         let mut request = accept(&shared);
-        assert_eq!(request.receive.http().id(), stream(0));
-        let mut receive = request.receive.into_end();
-        let component = LookupBy::<DatagramReceiveTag, _>::get_by_mut(&mut receive);
-        assert_eq!(component.lost_before_accept(), u64::from(discard));
-        let mut rx = component.share_receiver();
-        let mut reader = RequestStreamReader::new(receive);
+        assert_eq!(request.receive.id(), stream(0));
+        let mut reader = request.receive;
+        let lost = u64::from(discard);
+        assert_eq!(reader.get_ref().lost_before_accept(), lost);
+        let component = LookupBy::<DatagramReceiveTag, _>::get_by(reader.get_ref());
+        assert_eq!(component.lost_before_accept(), lost);
+        let mut rx = reader.get_mut().share_receiver();
         assert!(matches!(
             poll(pin!(reader.next_frame::<Headers>())),
             Poll::Ready(Ok(Some(_)))
@@ -474,12 +474,12 @@ fn sharing_datagrams_and_releasing_nonfinal_handles_does_not_enter_the_driver() 
     let _source = open_request(&client);
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     let request = accept(&shared);
-    let mut read = request.receive.into_end();
-    let mut write = request.send.into_end();
+    let mut read = request.receive.into_inner();
+    let mut write = request.send.into_inner();
     let mut receive = {
         let _borrow = shared.borrow_mut();
-        let receiver = LookupBy::<DatagramReceiveTag, _>::get_by_mut(&mut read).share_receiver();
-        let sender = LookupBy::<DatagramSendTag, _>::get_by_mut(&mut write).share_sender();
+        let receiver = read.share_receiver();
+        let sender = write.share_sender();
         let receive = receiver.clone();
         drop(receiver);
         drop(sender.clone());

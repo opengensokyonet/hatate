@@ -65,9 +65,9 @@
 //!         return;
 //!     };
 //!     let Removed { value: mut incoming, rest: _reading } =
-//!         receive.into_end().take::<DatagramReceiveTag, _>();
+//!         receive.into_inner().take::<DatagramReceiveTag, _>();
 //!     let Removed { value: mut outgoing, rest: _writing } =
-//!         send.into_end().take::<DatagramSendTag, _>();
+//!         send.into_inner().take::<DatagramSendTag, _>();
 //!     while let Ok(Some(datagram)) = incoming.receive_item_unpin().await {
 //!         if outgoing.sync_send_unpin(datagram.value, ()).is_err() {
 //!             return;
@@ -79,10 +79,11 @@
 //! To keep an end whole and use its component beside the frames,
 //! [`split_head_and_mut`](hatate_connection::ReceiveEnd::split_head_and_mut)
 //! borrows both apart, and [`LookupBy`](hatate_connection::LookupBy) borrows the
-//! component alone. For other tasks, a component gives out copies:
-//! [`share_receiver`](HttpDatagramReceiveComponent::share_receiver) makes a
-//! [`DatagramReceiver`] and [`share_sender`](HttpDatagramSendComponent::share_sender)
-//! a [`DatagramSender`]. They can be cloned. Each datagram goes to one of the
+//! component alone. For other tasks, a component or a complete end gives out
+//! copies: [`share_receiver`](HttpDatagramReceiveComponent::share_receiver)
+//! makes a [`DatagramReceiver`] and
+//! [`share_sender`](HttpDatagramSendComponent::share_sender) a
+//! [`DatagramSender`]. They can be cloned. Each datagram goes to one of the
 //! receivers of its request.
 //!
 //! ```
@@ -93,16 +94,16 @@
 //! # use hatate_connection_datagram::Part;
 //! # struct Mine;
 //! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
-//! use hatate_connection::LookupBy;
-//! use hatate_connection_datagram::{DatagramReceiveTag, HttpDatagramReceiveComponent as _};
+//! use hatate_connection_datagram::HttpDatagramReceiveComponent as _;
 //! use nitori_sync::IsExclusive;
 //!
 //! async fn share(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {
-//!     let mut receive = handle.accept_request().await.unwrap().receive.into_end();
-//!     let receiver = LookupBy::<DatagramReceiveTag, _>::get_by_mut(&mut receive).share_receiver();
-//!     assert!(!receive.is_exclusive());
+//!     let mut reader = handle.accept_request().await.unwrap().receive;
+//!     let receiver = reader.get_mut().share_receiver();
+//!     assert!(!reader.get_ref().is_exclusive());
 //!     drop(receiver);
-//!     assert!(receive.is_exclusive());
+//!     assert!(reader.get_ref().is_exclusive());
+//!     // The reader still reads the frames of the request.
 //! }
 //! ```
 //!
@@ -175,13 +176,11 @@
 //! # use hatate_connection_datagram::Part;
 //! # struct Mine;
 //! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
-//! use hatate_connection::RequestStreamReader;
 //! use hatate_connection_datagram::HttpDatagramControl as _;
 //!
 //! async fn accept(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {
-//!     let receive = handle.accept_request().await.unwrap().receive.into_end();
-//!     receive.disable_fallback().unwrap();
-//!     let reader = RequestStreamReader::new(receive);
+//!     let reader = handle.accept_request().await.unwrap().receive;
+//!     reader.get_ref().disable_fallback().unwrap();
 //!     // The head of the request is read next.
 //! #   let _ = reader;
 //! }

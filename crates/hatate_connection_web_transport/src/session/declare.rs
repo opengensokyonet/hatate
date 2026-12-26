@@ -148,8 +148,8 @@ struct Ends<S: WebTransportConnection, R: RequestStreamRole> {
 impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R> {
     fn of(BidirectionalStream { receive, send }: Request<S, R>) -> Self {
         Self {
-            receive: receive.into_end(),
-            send: send.into_end(),
+            receive: receive.into_inner(),
+            send: send.into_inner(),
         }
     }
 

@@ -9,15 +9,15 @@ use hatate_connection::{
     test_support::{MemoryReadError, MemoryWriteError},
 };
 use hatate_connection_datagram::{
-    DatagramReceiver, DatagramSender, HttpDatagramControl as _, NoDatagramSemanticsError,
-    SendHttpDatagramError,
+    DatagramReceiver, DatagramSender, HttpDatagramControl as _, HttpDatagramReceiveComponent as _,
+    HttpDatagramSendComponent as _, NoDatagramSemanticsError, SendHttpDatagramError,
 };
 use hatate_wire_datagram::H3_DATAGRAM_ERROR;
 
 use super::{
     Datagrams, End, ErrorCode, Frame, ReadFailure, Receive, Shared, Streams, bytes, complete,
-    default_pair, finish, poll, read_frame, read_to_end, receive, receiver_of, request_streams,
-    response, send, sender_of, settle, write_body, write_head,
+    default_pair, finish, poll, read_frame, read_to_end, receive, request_streams, response, send,
+    settle, write_body, write_head,
 };
 
 /// Reads `end` until a read fails, and gives the code of the reset it
@@ -93,7 +93,7 @@ fn a_server_declining_early_datagrams_aborts_before_writing_the_response() {
         mut server_send,
     } = request_streams(&client, &server);
     send(
-        &mut sender_of(&mut client_send),
+        &mut client_send.share_sender(),
         Bytes::from_static(b"unwanted"),
     )
     .unwrap();
@@ -129,11 +129,7 @@ fn a_datagram_after_the_final_response_and_denial_aborts_the_next_operation() {
     } = request_streams(&client, &server);
     write_head(&client, &server, &mut server_send, response(200)).unwrap();
     server_send.forbid_datagrams().unwrap();
-    send(
-        &mut sender_of(&mut client_send),
-        Bytes::from_static(b"late"),
-    )
-    .unwrap();
+    send(&mut client_send.share_sender(), Bytes::from_static(b"late")).unwrap();
     settle(&client, &server);
     let written = write_body(&client, &server, &mut server_send, b"body");
     assert!(matches!(
@@ -156,7 +152,7 @@ fn the_client_can_read_both_response_heads_before_declining_early_datagrams() {
         mut server_send,
     } = request_streams(&client, &server);
     send(
-        &mut sender_of(&mut server_send),
+        &mut server_send.share_sender(),
         Bytes::from_static(b"unwanted"),
     )
     .unwrap();
@@ -199,15 +195,15 @@ fn the_datagrams_of_a_request_are_not_used_after_it_was_judged_without_semantics
         mut server_send,
     } = request_streams(&client, &server);
     write_head(&client, &server, &mut server_send, response(200)).unwrap();
-    let mut sender = sender_of(&mut server_send);
-    let mut receiver = receiver_of(&mut server_receive);
+    let mut sender = server_send.share_sender();
+    let mut receiver = server_receive.share_receiver();
     server_receive.forbid_datagrams().unwrap();
     assert_none(&client, &server, &mut sender, &mut receiver);
     assert_none(
         &client,
         &server,
-        &mut sender_of(&mut server_send),
-        &mut receiver_of(&mut server_receive),
+        &mut server_send.share_sender(),
+        &mut server_receive.share_receiver(),
     );
 }
 
@@ -220,8 +216,8 @@ fn a_request_whose_datagrams_are_used_is_not_aborted() {
         mut server_receive,
         mut server_send,
     } = request_streams(&client, &server);
-    let mut receiver = receiver_of(&mut server_receive);
-    let mut sender = sender_of(&mut client_send);
+    let mut receiver = server_receive.share_receiver();
+    let mut sender = client_send.share_sender();
     assert!(poll(pin!(receive(&mut receiver))).is_pending());
     send(&mut sender, Bytes::from_static(b"before")).unwrap();
     settle(&client, &server);
@@ -241,8 +237,8 @@ fn a_request_whose_datagrams_are_used_is_not_aborted() {
 fn a_server_can_use_queued_datagrams_after_its_final_response() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut sender = sender_of(&mut streams.client_send);
-    let mut receiver = receiver_of(&mut streams.server_receive);
+    let mut sender = streams.client_send.share_sender();
+    let mut receiver = streams.server_receive.share_receiver();
     send(&mut sender, Bytes::from_static(b"before")).unwrap();
     settle(&client, &server);
     write_head(&client, &server, &mut streams.server_send, response(200)).unwrap();
@@ -266,7 +262,7 @@ fn a_judged_request_sends_and_receives_nothing_while_its_ends_are_held() {
         mut server_send,
     } = request_streams(&client, &server);
     send(
-        &mut sender_of(&mut client_send),
+        &mut client_send.share_sender(),
         Bytes::from_static(b"unwanted"),
     )
     .unwrap();
@@ -284,8 +280,8 @@ fn a_judged_request_sends_and_receives_nothing_while_its_ends_are_held() {
     assert_none(
         &client,
         &server,
-        &mut sender_of(&mut server_send),
-        &mut receiver_of(&mut server_receive),
+        &mut server_send.share_sender(),
+        &mut server_receive.share_receiver(),
     );
 }
 
@@ -307,7 +303,7 @@ fn a_server_that_finished_its_response_receives_nothing_while_its_receiving_end_
         complete(
             &client,
             &server,
-            receive(&mut receiver_of(&mut server_receive))
+            receive(&mut server_receive.share_receiver())
         ),
         Err(NoDatagramSemanticsError)
     );
@@ -331,7 +327,7 @@ fn a_client_that_read_its_response_receives_nothing_while_its_receiving_end_is_h
         complete(
             &client,
             &server,
-            receive(&mut receiver_of(&mut client_receive))
+            receive(&mut client_receive.share_receiver())
         ),
         Err(NoDatagramSemanticsError)
     );
