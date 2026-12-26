@@ -8,7 +8,7 @@ use core::{
 };
 
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf as _};
-use iku_semantics::status::StatusCode;
+use iku_semantics::{method::Method, status::StatusCode};
 use nitori_call::ReceiverAccess;
 use nitori_codec::{EncodeInto as _, EncodeOn};
 use nitori_io::{
@@ -24,10 +24,11 @@ use super::{
     *,
 };
 use crate::{
-    FinishRequestStreamError, ReadRequestStreamError, Server, WriteRequestStreamError,
+    ConnectionHandle, FinishRequestStreamError, ReadRequestStreamError, Server,
+    WriteRequestStreamError,
     protocol::StreamSide,
     request_stream::tests::received::{data_frame, get, headers_frame, trailers},
-    request_stream::tests::written::{Told, data, response},
+    request_stream::tests::written::{self as written, Told, data, response},
 };
 
 /// A HEADERS frame whose section requires an insertion that never comes.
@@ -213,6 +214,41 @@ fn an_abort_wakes_a_write_that_waits() {
             );
         }
         assert_eq!(request.peer.receive.reset_code(), Some(REASON.code()));
+    }
+}
+
+/// Trailers that wait while the request turns out to be a CONNECT request are
+/// refused, unless the stream is over anyway.
+#[test]
+fn an_abort_or_the_end_is_told_before_the_tunnel_that_trailers_would_be_in() {
+    for aborts in [true, false] {
+        let mut request = request(Server, &[], Some(HEAD));
+        let head = HeadersFrame(response(200, &[])).encode_into(&mut request.writer);
+        run(&mut request.driver, head).unwrap();
+        let trailers = HeadersFrame(written::trailers(&[]));
+        let mut write = Box::pin(trailers.encode_into(&mut request.writer));
+        assert!(attempt(&mut request.driver, &mut write).is_pending());
+        request.record.set(&Method::CONNECT);
+        let mut cx = Context::from_waker(Waker::noop());
+        if aborts {
+            let abort = request.record.abort_handle();
+            abort.abort(StreamSide::Send, REASON);
+            abort_end(&request.shared, request.id, StreamSide::Send);
+        } else {
+            ConnectionHandle::new(request.shared.clone())
+                .close(ErrorCode::H3_NO_ERROR)
+                .unwrap();
+            assert!(pin!(&mut request.driver).poll(&mut cx).is_ready());
+        }
+        let Poll::Ready(Err(error)) = write.as_mut().poll(&mut cx) else {
+            panic!("the write is over");
+        };
+        let told = match error {
+            WriteRequestStreamError::DatagramWithoutSemantics => aborts,
+            WriteRequestStreamError::ConnectionEnded { .. } => !aborts,
+            _ => false,
+        };
+        assert!(told, "{aborts} {error:?}");
     }
 }
 

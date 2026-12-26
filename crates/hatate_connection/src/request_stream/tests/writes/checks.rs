@@ -229,6 +229,73 @@ fn trailers_that_wait_are_not_written_into_the_tunnel_of_a_connect() {
     }
 }
 
+/// The peer has some of the frame, and could not read on after a part of it.
+#[test]
+fn trailers_that_the_stream_took_some_of_are_written_to_their_end() {
+    let Opening {
+        shared,
+        stream,
+        peer,
+        script,
+    } = opening(Script::ALL);
+    let record = RequestRecord::new();
+    let http = HttpSend::<_, Server>::new(shared, stream, record.clone());
+    let mut writer = RequestStreamWriter::new(http);
+    ready(HeadersFrame(&response(200, &[])).encode_into(&mut writer)).unwrap();
+    peer.read_available();
+    script.set(Script {
+        waits: true,
+        step: 1,
+        ..Script::ALL
+    });
+    {
+        let trailers = trailers(&[]);
+        let mut write = pin!(HeadersFrame(&trailers).encode_into(&mut writer));
+        let mut cx = Context::from_waker(Waker::noop());
+        for written in [&[][..], &[0x01]] {
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(peer.read_available(), written);
+        }
+        record.set(&Method::CONNECT);
+        ready(write).unwrap();
+    }
+    assert_ne!(peer.read_available(), []);
+    writer.finish().unwrap();
+}
+
+#[test]
+fn trailers_that_are_refused_as_they_wait_give_their_references_back() {
+    let mut rig = Rig::new();
+    let [_control, decoder] = with_table(&mut rig);
+    let line = [("server", "x")];
+    // This puts the line into the table, which the peer acknowledges.
+    let mut other = rig.http_writer(Server);
+    rig.run(HeadersFrame(&response(200, &line)).encode_into(&mut other.writer))
+        .unwrap();
+    decoder.write(&[0x01]);
+    rig.settle();
+    let before = outstanding(&rig);
+    let record = RequestRecord::new();
+    // The room that the head takes.
+    rig.own.limit_next_write(5);
+    let mut open = rig.http_writer_sharing(Server, record.clone());
+    rig.run(HeadersFrame(&response(200, &[])).encode_into(&mut open.writer))
+        .unwrap();
+    {
+        let trailers = trailers(&line);
+        let mut write = Box::pin(HeadersFrame(&trailers).encode_into(&mut open.writer));
+        assert!(rig.waits(&mut write));
+        assert_eq!(outstanding(&rig), before + 1);
+        record.set(&Method::CONNECT);
+        let error = rig.run(write).unwrap_err();
+        assert!(
+            matches!(error, WriteRequestStreamError::HeadersInTunnel),
+            "{error:?}"
+        );
+    }
+    assert_eq!(outstanding(&rig), before);
+}
+
 #[test]
 fn pseudo_header_fields_must_be_those_of_the_position() {
     let mut rig = Rig::new();
