@@ -140,11 +140,12 @@ pub trait HttpDatagramControl {
     /// wait and those that still come. The stream itself goes on, and no datagram
     /// aborts it. This is for a request that has datagram semantics and goes on
     /// without datagrams; for one that has none, call
-    /// [`forbid_datagrams`](Self::forbid_datagrams). A refusal needs neither.
+    /// [`forbid_datagrams`](Self::forbid_datagrams). To refuse a request whose
+    /// protocol the application knows, neither is needed.
     ///
-    /// This is a use of the datagrams: before
-    /// the head of the request is known, the application takes it on itself that
-    /// the request has datagram semantics. To leave that to the connection, call
+    /// This is a use of the datagrams: before the head of the request is known,
+    /// the application takes it on itself that the request has datagram
+    /// semantics. To leave that to the connection, call
     /// [`move_to_stream_queue`](Self::move_to_stream_queue) instead.
     ///
     /// # Errors

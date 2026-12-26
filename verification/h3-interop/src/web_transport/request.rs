@@ -8,6 +8,7 @@ use hatate_connection::{
     RequestStreamFrame, RequestStreamReader, RequestStreamWriter, SendEnd, Server,
     error::ConnectionEndedError, quic::BidirectionalStream,
 };
+use hatate_connection_datagram::HttpDatagramControl as _;
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{ResponseHeaders, Session, SessionState};
 use hatate_wire_web_transport::{WT_ALPN_ERROR, WtEnabled};
@@ -224,6 +225,13 @@ pub(super) async fn read(mut stream: ServerStream) -> Result<Request, AnswerErro
         return Ok(Request::Other(stream, status(404)));
     };
     if connect.protocol.value.as_bytes() != PROTOCOL.as_bytes() {
+        // nor are its datagrams known here (RFC 9297 §2)
+        stream
+            .send
+            .get_ref()
+            .forbid_datagrams()
+            .map_err(AnyError::from)
+            .context(WriteAnswerSnafu)?;
         return Ok(Request::Other(stream, status(501)));
     }
     let Ok(endpoint) = endpoint(connect.path.value.path()) else {
