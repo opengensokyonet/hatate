@@ -92,6 +92,10 @@ pub struct Common {
     pub responses: RefCell<Responses>,
     pub events: RefCell<Vec<Event>>,
     pub outcome: Cell<Option<Outcome>>,
+    /// The driver of the session runs.
+    pub driving: Cell<bool>,
+    /// The application closed or finished the session.
+    pub closed: Cell<bool>,
     pub writer: RefCell<Option<Writer>>,
     /// The session, once it is declared.
     pub session: RefCell<Option<SharedSession<Connection>>>,
@@ -229,8 +233,11 @@ async fn settled<R: RequestStreamRole>(
         writer: end,
     } = session.start::<Sync>().expect("the session is established");
     *common.writer.borrow_mut() = Some(writer(end));
-    common.spawner.spawn(async {
+    common.driving.set(true);
+    let shared = common.clone();
+    common.spawner.spawn(async move {
         driver.await;
+        shared.driving.set(false);
     });
     let outcome = read_capsules(reader, &common).await;
     common.outcome.set(Some(outcome));
@@ -403,15 +410,20 @@ async fn read_stream(
 pub async fn command<R: RequestStreamRole>(
     mut writer: SessionWriter<Connection, R, Sync>,
     kind: u8,
+    common: &Common,
 ) -> SessionWriter<Connection, R, Sync> {
     // It fails when the session is over.
     match kind {
         0 => {
             let message = ApplicationErrorMessage::new("bye".to_owned()).unwrap();
-            let _ = writer.close(&CloseSession::new(7, message)).await;
+            if writer.close(&CloseSession::new(7, message)).await.is_ok() {
+                common.closed.set(true);
+            }
         }
         1 => {
-            let _ = writer.finish();
+            if writer.finish().is_ok() {
+                common.closed.set(true);
+            }
         }
         2 => {
             let _ = writer.abort(ErrorCode::H3_REQUEST_CANCELLED);

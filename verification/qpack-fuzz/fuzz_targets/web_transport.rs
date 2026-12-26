@@ -220,7 +220,15 @@ impl Peer {
             );
         }
         if outcome.is_some() {
-            assert_eq!(endpoint.waiting(), 0, "the end wakes every task");
+            // After a close of this endpoint the driver, and nothing else, waits
+            // for the peer to end the stream (draft §6).
+            let waits = self.common.closed.get() && self.common.end.get().is_none();
+            assert_eq!(self.common.driving.get(), waits, "whether the driver waits");
+            assert_eq!(
+                endpoint.waiting(),
+                usize::from(waits),
+                "the end wakes every other task"
+            );
         }
         for stream in &self.streams {
             self.check_stream(stream);
@@ -376,6 +384,8 @@ fuzz_target!(|data: &[u8]| {
         responses: RefCell::default(),
         events: RefCell::default(),
         outcome: Cell::new(None),
+        driving: Cell::new(false),
+        closed: Cell::new(false),
         writer: RefCell::new(None),
         session: RefCell::new(None),
         streams: RefCell::default(),
@@ -614,8 +624,12 @@ fuzz_target!(|data: &[u8]| {
                 let shared = common.clone();
                 endpoint.spawn(async move {
                     let writer = match writer {
-                        Writer::Server(writer) => Writer::Server(command(writer, kind).await),
-                        Writer::Client(writer) => Writer::Client(command(writer, kind).await),
+                        Writer::Server(writer) => {
+                            Writer::Server(command(writer, kind, &shared).await)
+                        }
+                        Writer::Client(writer) => {
+                            Writer::Client(command(writer, kind, &shared).await)
+                        }
                     };
                     *shared.writer.borrow_mut() = Some(writer);
                 });
