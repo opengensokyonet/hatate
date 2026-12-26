@@ -2,7 +2,10 @@
 use core::task::Context;
 
 use crate::{
-    SharedConnection, composition::WaitingWriteKey, error::ConnectionEndedError, quic::StreamId,
+    SharedConnection,
+    composition::{WaitingWriteKey, WriteWaitsFor},
+    error::ConnectionEndedError,
+    quic::StreamId,
     shared::Operate as _,
 };
 
@@ -15,9 +18,10 @@ use crate::{
 /// write. So a write leaves its waker with the connection, whatever protocol
 /// parts that has. It holds one of these while it runs, and takes the waker
 /// back once it is over, completed or dropped, so that the connection does not
-/// keep the memory of a task that does not wait. That wakes the writes of other
-/// tasks on the stream. The connection is borrowed for this only when the write
-/// waits, and then once more when it is over.
+/// keep the memory of a task that does not wait. If it polled the stream last,
+/// that wakes the writes of other tasks on the stream. The connection is
+/// borrowed for this only when the write waits, and then once more when it is
+/// over.
 pub(crate) struct WaitingWrite<S: SharedConnection>(Option<(S, WaitingWriteKey)>);
 
 impl<S: SharedConnection> WaitingWrite<S> {
@@ -26,8 +30,8 @@ impl<S: SharedConnection> WaitingWrite<S> {
         Self(None)
     }
 
-    /// The write of `stream` waits: the connection wakes its task when the
-    /// connection ends, and when the sending side is aborted or the application
+    /// The write of `stream` waits for `what`: the connection wakes its task when
+    /// the connection ends, and when the sending side is aborted or the application
     /// ends it, if a protocol part tracks request streams. The write looks for an
     /// abort after this, not only before: one that came before the connection had
     /// the waker woke nothing. Gives the end of the connection if it ended before,
@@ -36,10 +40,11 @@ impl<S: SharedConnection> WaitingWrite<S> {
         &mut self,
         shared: &S,
         stream: StreamId,
+        what: WriteWaitsFor,
         cx: &Context<'_>,
     ) -> Option<ConnectionEndedError> {
         let kept = self.0.as_ref().map(|(_, key)| *key);
-        match shared.operate(|driver| driver.write_waits(stream, kept, cx.waker())) {
+        match shared.operate(|driver| driver.write_waits(stream, kept, what, cx.waker())) {
             Ok(key) => {
                 if self.0.is_none() {
                     self.0 = Some((shared.clone(), key));

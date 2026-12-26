@@ -1,6 +1,6 @@
-//! When the connection has the waker of a write that waits for its payload:
-//! from before the write looks for an abort a last time, until it does not wait
-//! any more. The other operations wait on the stream alone.
+//! When the connection has the waker of a write that waits: from before the write
+//! looks for an abort a last time, until it does not wait any more. Reads wait on
+//! the stream alone.
 use std::cell::Cell;
 
 use super::*;

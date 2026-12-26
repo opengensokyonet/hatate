@@ -70,8 +70,8 @@ pub(crate) mod tests;
 pub(crate) use qpack::EncodeHeadersError;
 pub(crate) use teardown::EndedOutside;
 use teardown::{Kept, Tree};
-pub(crate) use waiting_writes::WaitingWriteKey;
 use waiting_writes::WaitingWrites;
+pub(crate) use waiting_writes::{WaitingWriteKey, WriteWaitsFor};
 
 /// What a task of the application waits for on a handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

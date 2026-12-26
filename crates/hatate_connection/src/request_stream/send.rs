@@ -20,6 +20,7 @@ use super::{
 use crate::{
     ConnectionDriver, ConnectionHandle, FinishRequestStreamError, LayerOf, RequestStreamRole,
     SharedConnection, WriteRequestStreamError,
+    composition::WriteWaitsFor,
     error::{ConnectionEndedError, StreamWriteError},
     message::{
         CloseSideOnDrop, Interrupted, SendFailure, SendFamily, SendStreamOf, connection_ended,
@@ -59,13 +60,14 @@ pub(super) type FrameSink<S> = Noting<SendFamily<S>>;
 /// request and the end of the connection wake each write that waits. When the
 /// holder itself resets or finishes the component, only some of them may be
 /// woken, so it polls each once more or drops it. One that waits for the length
-/// of its payload then still waits for that before it tells that it is
-/// interrupted.
+/// of its payload then still waits for that, and tells that it is interrupted
+/// if the length is valid.
 ///
 /// The stream may wake only the write that polled it last when it has room. Once
-/// a write that waited is over, those of other tasks are woken, and wait in its
-/// place. Tasks that each try and drop a write whenever they run while others
-/// wait keep each other running.
+/// that one is over, those of other tasks are woken, and wait in its place. If it
+/// completes, this is before its poll gives the component back: a waker that runs
+/// its task at once finds the component still lent. Tasks that each try and drop
+/// a write whenever they run while others wait keep each other running.
 pub struct HttpSend<S: SharedConnection, R: RequestStreamRole> {
     pub(super) connection: ConnectionHandle<S>,
     pub(super) id: StreamId,
@@ -238,18 +240,19 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         }
     }
 
-    /// A write waits: its task is woken as [`WaitingWrite::on`] says. Ready with
-    /// the error of the write if the request was aborted or the connection ended
-    /// before.
+    /// A write waits for `what`: its task is woken as [`WaitingWrite::on`] says.
+    /// Ready with the error of the write if the request was aborted or the
+    /// connection ended before.
     pub(super) fn waits<T, E>(
         &mut self,
+        what: WriteWaitsFor,
         waiting: &mut WaitingWrite<S>,
         cx: &Context<'_>,
     ) -> Poll<Result<T, E>>
     where
         E: From<ConnectionEndedError> + Interrupted,
     {
-        let ended = waiting.on(self.connection.shared(), self.id, cx);
+        let ended = waiting.on(self.connection.shared(), self.id, what, cx);
         if let Some(reason) = self.aborted() {
             return Poll::Ready(Err(E::aborted(reason)));
         }
@@ -287,7 +290,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         match self.poll_stream(cx, stage, taken, poll) {
             Some(Poll::Ready(written)) => Poll::Ready(Ok(written)),
             Some(Poll::Pending) => {
-                let waits = self.waits(waiting, cx);
+                let waits = self.waits(WriteWaitsFor::Stream, waiting, cx);
                 if waits.is_ready() {
                     self.leave_frame();
                 }

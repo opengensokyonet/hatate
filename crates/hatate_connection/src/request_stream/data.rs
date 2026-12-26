@@ -38,6 +38,7 @@ use super::{
 };
 use crate::{
     RequestStreamRole, SharedConnection, WriteRequestStreamError,
+    composition::WriteWaitsFor,
     message::{Interrupted as _, SendFailure, SendFamily, connection_ended},
     quic::StreamId,
     request_record::RequestRecord,
@@ -409,7 +410,7 @@ where
                         if http.id != stream {
                             return Poll::Ready(Err(WriteRequestStreamError::Interrupted));
                         }
-                        http.waits(&mut waiting, cx)
+                        http.waits(WriteWaitsFor::Length, &mut waiting, cx)
                     }),
                 })
                 .await?

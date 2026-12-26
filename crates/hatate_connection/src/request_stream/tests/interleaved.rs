@@ -349,11 +349,10 @@ fn a_write_that_is_tried_and_dropped_does_not_wake_its_own_task() {
     assert!(matches!(written, Poll::Ready(Ok(()))), "{written:?}");
 }
 
-/// Of three writes two are of one task. The one that was tried and dropped does
-/// not wake its own task, for which the write of the other task, which it does
-/// wake, has the place at the stream. So that one wakes it once it is over.
+/// Of three writes two are of one task. The one of the other task polled the
+/// stream last, so only that one wakes the others once it is over.
 #[test]
-fn a_write_passed_over_for_its_task_is_woken_by_the_next_one_that_is_over() {
+fn a_write_that_a_later_one_took_the_place_of_is_woken_once_that_is_over() {
     for next_is_dropped in [false, true] {
         let mut request = responding();
         let (counter, waker) = counter();
@@ -371,7 +370,7 @@ fn a_write_passed_over_for_its_task_is_woken_by_the_next_one_that_is_over() {
         assert!(poll_write(next.as_mut(), &mut next_frame, http, &next_waker).is_pending());
         drop(tried);
         assert_eq!(counter.count(), 0, "{next_is_dropped}");
-        assert_ne!(next_counter.count(), 0, "{next_is_dropped}");
+        assert_eq!(next_counter.count(), 0, "{next_is_dropped}");
         if next_is_dropped {
             drop(next);
             request.peer.receive.grant_write(1000);
@@ -387,6 +386,59 @@ fn a_write_passed_over_for_its_task_is_woken_by_the_next_one_that_is_over() {
         let written = poll_write(waits.as_mut(), &mut first, http, &waker);
         assert!(matches!(written, Poll::Ready(Ok(()))), "{written:?}");
     }
+}
+
+/// A task may begin its next write before it drops the one that waits. The next
+/// one has the place at the stream then, and nobody is to be woken, also when the
+/// write that is dropped was woken before.
+#[test]
+fn a_write_that_is_replaced_by_the_next_one_does_not_wake_its_own_task() {
+    let mut request = responding();
+    let (counter, waker) = counter();
+    let (_, other_waker) = self::counter();
+    let begin = |http: &mut _, waker: &Waker| {
+        let mut slot = Box::pin(CallSlot::new());
+        let mut frame = Some(EncodeOperation::new(Data(data(b"x"))));
+        assert!(poll_write(slot.as_mut(), &mut frame, http, waker).is_pending());
+        slot
+    };
+    let http = request.writer.view().http;
+    let mut kept = begin(http, &waker);
+    drop(begin(http, &other_waker));
+    let woken = counter.count();
+    assert_ne!(woken, 0);
+    for _ in 0..3 {
+        kept = begin(http, &waker);
+        assert_eq!(counter.count(), woken);
+    }
+    request.peer.receive.grant_write(1000);
+    assert_ne!(counter.count(), woken);
+    let http = request.writer.view().http;
+    let written = poll_write(kept.as_mut(), &mut None, http, &waker);
+    assert!(matches!(written, Poll::Ready(Ok(_))), "{written:?}");
+}
+
+/// A write that waits for the length of its payload leaves no waker with the
+/// stream. Those that wait there are woken by the end of the last of them.
+#[test]
+fn a_write_that_waits_for_its_length_does_not_take_the_place_at_the_stream() {
+    let mut request = responding();
+    let (counter, waker) = counter();
+    let (_, other_waker) = self::counter();
+    let mut waits = pin!(CallSlot::new());
+    let mut first = Some(EncodeOperation::new(Data(data(b"first"))));
+    let mut next = Box::pin(CallSlot::new());
+    let mut frame = Some(EncodeOperation::new(Data(data(b"next"))));
+    let mut silent = pin!(CallSlot::new());
+    let mut length = Some(EncodeOperation::new(Data(Told::<_, u64, &str>::silent(
+        data(b"x"),
+    ))));
+    let http = request.writer.view().http;
+    assert!(poll_write(waits.as_mut(), &mut first, http, &waker).is_pending());
+    assert!(poll_write(next.as_mut(), &mut frame, http, &other_waker).is_pending());
+    assert!(poll_write(silent.as_mut(), &mut length, http, &other_waker).is_pending());
+    drop(next);
+    assert_ne!(counter.count(), 0);
 }
 
 /// A task that is woken as a head is encoded panics, after the encoder counted
