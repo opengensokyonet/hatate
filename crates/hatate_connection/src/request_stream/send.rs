@@ -66,16 +66,19 @@ pub(super) type FrameSink<S> = Noting<SendFamily<S>>;
 ///
 /// When there is room, the stream may wake only the last write to wait on it.
 /// Of the writes that polled the stream, the last to wait wakes the others
-/// when it completes or is dropped. It skips those with the same waker, except
-/// that a write that waited inside a frame wakes every write still waiting for
-/// its first octet. It may have waited for the payload alone, leaving no waker
-/// with the stream.
+/// when it completes or is dropped. It skips a write if
+/// [`will_wake`](core::task::Waker::will_wake) says both wakers wake the same
+/// task. A write that waited inside a frame wakes every write still waiting
+/// for its first octet, even on the same task. It may have waited for the
+/// payload alone, leaving no waker with the stream. If polling the stream or
+/// registering the wait unwinds, the other writes waiting for their first
+/// octet are woken too.
 ///
-/// A completing write wakes the others before it gives the component back.
-/// A waker that runs its task at once finds the component still lent. Tasks
-/// that each try and drop a write whenever they run while others wait keep
-/// each other running. So does one task that polls its writes with different
-/// wakers.
+/// A completing write schedules the wakes before it gives the component back.
+/// Unless deferred, a waker may run its task while the component is still
+/// lent. Tasks that each try and drop a write whenever they run while others
+/// wait keep each other running. Even one task can keep itself running if
+/// `will_wake` does not recognize it.
 pub struct HttpSend<S: SharedConnection, R: RequestStreamRole> {
     pub(super) connection: ConnectionHandle<S>,
     pub(super) id: StreamId,
@@ -113,6 +116,20 @@ pub(super) enum Step {
 
 /// Nothing of it is pinned structurally.
 impl<S: SharedConnection, R: RequestStreamRole> Unpin for HttpSend<S, R> {}
+
+/// The stream can replace another write's waker before this write registers
+/// its wait. If the poll unwinds in between, wake those writes here.
+struct PollingFrame<'a, S: SharedConnection, R: RequestStreamRole> {
+    http: &'a mut HttpSend<S, R>,
+    waiting: &'a mut WaitingWrite<S>,
+}
+
+impl<S: SharedConnection, R: RequestStreamRole> Drop for PollingFrame<'_, S, R> {
+    fn drop(&mut self) {
+        self.waiting
+            .unwound(self.http.connection.shared(), self.http.id);
+    }
+}
 
 impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     /// The component that takes the stream of `start`.
@@ -295,7 +312,11 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         if let Some(reason) = self.aborted() {
             return Poll::Ready(Err(E::aborted(reason)));
         }
-        match self.poll_stream(cx, stage, taken, poll) {
+        let guard = PollingFrame {
+            http: self,
+            waiting,
+        };
+        let result = match guard.http.poll_stream(cx, stage, taken, poll) {
             Some(Poll::Ready(written)) => Poll::Ready(Ok(written)),
             Some(Poll::Pending) => {
                 // Once the frame has begun, the payload alone may have kept
@@ -305,14 +326,17 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
                 } else {
                     WriteWaitsFor::FirstOctet
                 };
-                let waits = self.waits(what, waiting, cx);
+                let waits = guard.http.waits(what, guard.waiting, cx);
                 if waits.is_ready() {
-                    self.leave_frame();
+                    guard.http.leave_frame();
                 }
                 waits
             }
             None => Poll::Ready(Err(E::interrupted())),
-        }
+        };
+        // Only an unwind needs the guard. A pending write now owns its key.
+        core::mem::forget(guard);
+        result
     }
 
     /// The same without looking for an abort, which takes the connection:

@@ -173,6 +173,15 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.released.wakes.discard(write.waker);
     }
 
+    /// A poll unwound. The stream may no longer have the waker of any of
+    /// these writes, even one with the same waker as the poll.
+    pub(crate) fn wake_first_octet_writes(&mut self, stream: StreamId) {
+        let writes = self
+            .writes
+            .take_of(stream, |write| write.what == WriteWaitsFor::FirstOctet);
+        self.released.wakes.wake_all(writes);
+    }
+
     /// The writes of `stream` that wait are woken, once nothing borrows the
     /// connection: its sending side closed, or is aborted once the borrow is
     /// over.

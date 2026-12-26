@@ -213,6 +213,10 @@ pub(super) struct Opening {
 }
 
 pub(super) fn opening(script: Script) -> Opening {
+    opening_with_limit(script, None)
+}
+
+pub(super) fn opening_with_limit(script: Script, limit: Option<usize>) -> Opening {
     let (own, peer) = memory_layers();
     let shared = Rc::new(RefCell::new(
         ConnectionDriver::<LayerChoices<ScriptedLayer>>::new(
@@ -220,6 +224,9 @@ pub(super) fn opening(script: Script) -> Opening {
             Role::Server,
         ),
     ));
+    if let Some(limit) = limit {
+        own.limit_next_write(limit);
+    }
     let stream = own.open_bidirectional();
     let raw = peer.accept_bidirectional().expect("the stream is opened");
     let script = Rc::new(Cell::new(script));

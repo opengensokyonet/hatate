@@ -22,7 +22,7 @@ use crate::{
 /// polling the stream wakes the other tasks, and if it waited inside a frame,
 /// even its own task when it still waits for a first octet. The connection is
 /// borrowed for this only when the write waits, and then once more when it is
-/// over.
+/// over, unless a poll of the stream unwinds before the write can wait.
 pub(crate) struct WaitingWrite<S: SharedConnection>(Option<(S, WaitingWriteKey)>);
 
 impl<S: SharedConnection> WaitingWrite<S> {
@@ -45,19 +45,33 @@ impl<S: SharedConnection> WaitingWrite<S> {
         cx: &Context<'_>,
     ) -> Option<ConnectionEndedError> {
         let kept = self.0.as_ref().map(|(_, key)| *key);
-        match shared.operate(|driver| driver.write_waits(stream, kept, what, cx.waker())) {
-            Ok(key) => {
-                if self.0.is_none() {
-                    self.0 = Some((shared.clone(), key));
-                }
-                None
+        // Cloning the wrapper may panic, as may giving the borrow back.
+        // Take the key between the two, as soon as the driver has the waker.
+        let mut owner = kept.is_none().then(|| shared.clone());
+        let registered = shared.operate(|driver| {
+            let key = driver.write_waits(stream, kept, what, cx.waker())?;
+            if let Some(owner) = owner.take() {
+                self.0 = Some((owner, key));
             }
-            Err(end) => {
-                // The end took the waker.
-                self.0 = None;
-                Some(ConnectionEndedError { end })
+            Ok(())
+        });
+        registered.err().map(|end| {
+            // The end took the waker.
+            self.0 = None;
+            ConnectionEndedError { end }
+        })
+    }
+
+    /// The stream may have replaced another write's waker before this write
+    /// could take responsibility for waking it. Withdraw our own waker first.
+    pub(crate) fn unwound(&mut self, shared: &S, stream: StreamId) {
+        let kept = self.0.take();
+        shared.operate(|driver| {
+            if let Some((_, key)) = &kept {
+                driver.write_waits_no_more(*key);
             }
-        }
+            driver.wake_first_octet_writes(stream);
+        });
     }
 }
 
