@@ -166,6 +166,10 @@ impl OpenSides {
         send: true,
     };
 
+    pub(crate) const fn both(self) -> bool {
+        self.receive && self.send
+    }
+
     /// `side` closes. Whether it was open.
     pub(crate) const fn close(&mut self, side: StreamSide) -> bool {
         let open = match side {

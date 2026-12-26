@@ -12,14 +12,17 @@ use std::{
 
 use bytes::Bytes;
 use common::{
-    End, Wt, WtSession, bytes, connect, default_pair, poll, read_response, receive,
+    End, Wt, WtSession, bytes, complete, connect, default_pair, poll, read_response, receive,
     request_streams, response, send, settle, write_response,
 };
-use hatate_connection::{Data, quic::DatagramLayer as _};
+use hatate_connection::{
+    Data, HeadersFrame, RequestStreamWriter, WriteRequestStreamError, quic::DatagramLayer as _,
+};
 use hatate_connection_datagram::{
     HttpDatagramSendComponent as _, SendHttpDatagramError, StopReceivingDatagrams as _,
 };
-use hatate_connection_web_transport::{Session, SessionState};
+use hatate_connection_extended_connect::Headers;
+use hatate_connection_web_transport::{DeclareSessionError, Session, SessionState};
 use hatate_wire::error_code::ErrorCode;
 use nitori_codec::EncodeInto as _;
 
@@ -457,6 +460,66 @@ fn early_receivers_can_stop_and_discard_before_the_handshake_ends() {
                 poll(pin!(receive(&mut receiver.clone()))),
                 Poll::Ready(Ok(None))
             );
+        }
+    }
+}
+
+/// What a session that is declared too late to be answered gives its holders.
+fn assert_never_established<R: hatate_connection::RequestStreamRole>(session: &WtSession<R>) {
+    assert_eq!(session.state(), SessionState::Declared);
+    let received = poll(pin!(receive(&mut session.datagram_receiver().clone())));
+    assert!(matches!(received, Poll::Ready(Ok(None))), "{received:?}");
+    let sent = send(&mut session.datagram_sender().clone(), Bytes::new());
+    assert!(matches!(sent, Err(SendHttpDatagramError::SendSideClosed)));
+}
+
+#[test]
+fn a_side_that_closed_before_the_declaration_ends_the_datagrams() {
+    let (client, server) = default_pair();
+    let ends = [&client, &server];
+    let mut request = request_streams(&client, &server, connect("/early"));
+    client
+        .layer
+        .send_datagram(Bytes::from_static(b"\x00early"))
+        .unwrap();
+    RequestStreamWriter::new(request.client.send.get_mut())
+        .finish()
+        .unwrap();
+    let ended = complete(&ends, request.server.receive.next_frame::<Headers>()).unwrap();
+    assert!(ended.is_none());
+    settle(&client, &server);
+    assert_never_established(&Session::declare(request.server).unwrap());
+    assert_never_established(&Session::declare(request.client).unwrap());
+}
+
+#[test]
+fn a_response_that_failed_before_the_declaration_ends_the_datagrams() {
+    for status in [103, 200] {
+        let (client, server) = default_pair();
+        let ends = [&client, &server];
+        let mut request = request_streams(&client, &server, connect("/early"));
+        request
+            .client
+            .receive
+            .stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
+        let head = HeadersFrame(response(status));
+        let written = complete(&ends, head.encode_into(&mut request.server.send));
+        assert!(matches!(
+            written,
+            Err(WriteRequestStreamError::Stream { .. })
+        ));
+        match Session::declare(request.server) {
+            Ok(session) => {
+                assert_eq!(status, 103);
+                assert_never_established(&session);
+            }
+            Err(error) => {
+                assert_eq!(status, 200);
+                assert!(matches!(
+                    error,
+                    DeclareSessionError::FinalResponseReached { .. }
+                ));
+            }
         }
     }
 }

@@ -249,6 +249,11 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R> {
                     .declare(stream, abort)
                     .map_err(|AnotherSession| Refusal::AnotherSession(R::ROLE))?;
                 datagrams.take_over();
+                if !sessions.streams.open_sides(stream).both() {
+                    // As if the side closed now: the session is never
+                    // established.
+                    datagrams.close_datagrams_for_protocol(true);
+                }
                 Ok(())
             },
         )
