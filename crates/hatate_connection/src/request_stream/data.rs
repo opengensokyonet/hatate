@@ -40,6 +40,7 @@ use crate::{
     RequestStreamRole, SharedConnection, WriteRequestStreamError,
     message::{Interrupted as _, SendFailure, SendFamily, connection_ended},
     quic::StreamId,
+    request_record::RequestRecord,
     waiting::WaitingWrite,
 };
 
@@ -148,7 +149,7 @@ where
             let mut operation = Some(WriteHead(length));
             let mut call = pin!(CallSlot::<FrameSink<S>, WriteHead>::new());
             let mut taken = false;
-            poll_stream(io, stream, |http, cx| {
+            let request = poll_stream(io, stream, |http, cx| {
                 http.poll_frame::<_, WriteErrorOf<S>>(cx, stage, &mut taken, |view, cx| {
                     call.as_mut().poll_with(view, cx, |_| operation.take())
                 })
@@ -161,14 +162,14 @@ where
                         })?;
                     http.step = NonZeroU64::new(length.get())
                         .map_or(Step::Ready, |remaining| Step::InPayload { remaining });
-                    Ok::<_, WriteErrorOf<S>>(())
+                    Ok::<_, WriteErrorOf<S>>(http.request.clone())
                 })
             })
             .await?;
             Ok(KeepsIo::new(|io| DataPayloadSink {
                 io,
                 missing: MissingPayload {
-                    stream,
+                    request,
                     octets: length.get(),
                 },
             }))
@@ -194,8 +195,8 @@ pub struct DataPayloadSink<W> {
 /// What is missing of the payload of a DATA frame.
 #[derive(Debug)]
 struct MissingPayload {
-    /// The stream of the frame.
-    stream: StreamId,
+    /// The request of the frame, which no other stream has.
+    request: RequestRecord,
     octets: u64,
 }
 
@@ -324,7 +325,7 @@ impl<S: SharedConnection, R: RequestStreamRole> Write<()> for DataPayloadSource<
         Self: 'v,
     {
         let DataPayloadView { http, missing } = view.get_mut();
-        if http.id != missing.stream {
+        if !http.request.same_request(&missing.request) {
             return Poll::Ready(Err(WriteDataPayloadError::NotInFrame));
         }
         if let Some(reason) = http.aborted() {

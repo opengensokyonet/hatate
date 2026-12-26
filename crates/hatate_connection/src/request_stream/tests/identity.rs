@@ -219,3 +219,38 @@ fn the_sinks_of_two_frames_of_the_same_length_cannot_be_exchanged() {
     assert_eq!(peer_of_one.take(), b"one");
     assert_eq!(peer_of_other.take(), b"two");
 }
+
+#[test]
+fn the_sinks_of_streams_with_the_same_identifier_cannot_be_exchanged() {
+    // Of two connections.
+    let mut rigs = [Rig::new(), Rig::new()];
+    let sinks = rigs.each_mut().map(|rig| {
+        let (http, peer) = rig.http_send(Server, &RequestRecord::new());
+        let id = http.id();
+        let mut writer = RequestStreamWriter::new(http);
+        rig.run(HeadersFrame(response(200, &[])).encode_into(&mut writer))
+            .unwrap();
+        let sink = rig
+            .run(DataFrameHead { len: 3 }.encode_into(writer))
+            .unwrap();
+        peer.take();
+        (id, sink, peer)
+    });
+    let [(id, one, peer), (other_id, other, _other_peer)] = sinks;
+    assert_eq!(id, other_id);
+    let mut writer = None;
+    let _other = one.map_io(|one| writer = Some(one));
+    let mut mixed = other.map_io(|_| writer.expect("the writer was taken"));
+    let error = rigs[0].run(mixed.write_all(&b"abc"[..], ())).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WriteAllError::Receiver {
+                source: WriteDataPayloadError::NotInFrame,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(peer.take(), []);
+}
