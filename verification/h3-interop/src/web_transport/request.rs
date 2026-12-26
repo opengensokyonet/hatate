@@ -36,6 +36,11 @@ use crate::{AnyError, http3::allow};
 /// The `:protocol` of a session (draft-ietf-webtrans-http3-17 §3.2).
 const PROTOCOL: &str = "webtransport-h3";
 
+fn protocol() -> Protocol {
+    // invariant: the name has only characters of a token
+    Protocol::from_static(PROTOCOL).expect("a protocol")
+}
+
 /// How long the end of a session that failed has to reach the server until the
 /// client closes the connection, which drops what the server has not read yet.
 pub(super) const ENDING: Duration = Duration::from_millis(100);
@@ -110,8 +115,7 @@ pub(super) async fn open(
     let head = Headers {
         pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
-            // invariant: the name has only characters of a token
-            protocol: allow(Protocol::from_static(PROTOCOL).expect("a protocol")),
+            protocol: allow(protocol()),
             scheme: allow(Scheme::HTTPS),
             authority: Some(allow(authority)),
             path: allow(path),
@@ -224,7 +228,7 @@ pub(super) async fn read(mut stream: ServerStream) -> Result<Request, AnswerErro
     let PseudoHeaders::Request(Sum2::V1(connect)) = &head.pseudo else {
         return Ok(Request::Other(stream, status(404)));
     };
-    if connect.protocol.value.as_bytes() != PROTOCOL.as_bytes() {
+    if connect.protocol.value != protocol() {
         // nor are its datagrams known here (RFC 9297 §2)
         stream
             .send
@@ -320,6 +324,19 @@ fn status(code: u16) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_protocol_of_a_session_is_known_in_any_case() {
+        for (name, known) in [
+            ("webtransport-h3", true),
+            ("WebTransport-H3", true),
+            ("webtransport", false),
+            ("webtransport-h3/1", false),
+        ] {
+            let requested = Protocol::from_static(name).unwrap();
+            assert_eq!(requested == protocol(), known, "{name}");
+        }
+    }
 
     #[test]
     fn the_first_component_of_a_path_is_the_endpoint() {
