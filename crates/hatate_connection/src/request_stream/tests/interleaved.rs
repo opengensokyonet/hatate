@@ -344,6 +344,46 @@ fn a_write_that_is_tried_and_dropped_does_not_wake_its_own_task() {
     assert!(matches!(written, Poll::Ready(Ok(()))), "{written:?}");
 }
 
+/// Of three writes two are of one task. The one that was tried and dropped does
+/// not wake its own task, for which the write of the other task, which it does
+/// wake, has the place at the stream. So that one wakes it once it is over.
+#[test]
+fn a_write_passed_over_for_its_task_is_woken_by_the_next_one_that_is_over() {
+    for next_is_dropped in [false, true] {
+        let mut request = responding();
+        let (counter, waker) = counter();
+        let (next_counter, next_waker) = self::counter();
+        let mut waits = pin!(CallSlot::new());
+        let mut first = Some(EncodeOperation::new(HeadersFrame(trailers(&[]))));
+        let mut tried = Box::pin(CallSlot::new());
+        let mut frame = Some(EncodeOperation::new(Data(data(b"tried"))));
+        let mut next = Box::pin(CallSlot::new());
+        let mut next_frame = Some(EncodeOperation::new(Data(data(b"next"))));
+
+        let http = request.writer.view().http;
+        assert!(poll_write(waits.as_mut(), &mut first, http, &waker).is_pending());
+        assert!(poll_write(tried.as_mut(), &mut frame, http, &waker).is_pending());
+        assert!(poll_write(next.as_mut(), &mut next_frame, http, &next_waker).is_pending());
+        drop(tried);
+        assert_eq!(counter.count(), 0, "{next_is_dropped}");
+        assert_ne!(next_counter.count(), 0, "{next_is_dropped}");
+        if next_is_dropped {
+            drop(next);
+            request.peer.receive.grant_write(1000);
+        } else {
+            request.peer.receive.grant_write(1000);
+            let http = request.writer.view().http;
+            let written = poll_write(next.as_mut(), &mut next_frame, http, &next_waker);
+            assert!(matches!(written, Poll::Ready(Ok(()))), "{written:?}");
+            drop(next);
+        }
+        assert_ne!(counter.count(), 0, "{next_is_dropped}");
+        let http = request.writer.view().http;
+        let written = poll_write(waits.as_mut(), &mut first, http, &waker);
+        assert!(matches!(written, Poll::Ready(Ok(()))), "{written:?}");
+    }
+}
+
 /// A write that waits for the length of its payload is not inside a frame.
 /// When it finds that the stream is over, it leaves the frame that another
 /// write is inside to that one, whichever is polled first.

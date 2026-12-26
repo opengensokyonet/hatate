@@ -1,11 +1,13 @@
 //! The writes of request streams that wait, for the application or for the
-//! stream. The end of the sending side and that of the connection wake them.
-//! The stream knows nothing of those that wait for the application, and
-//! may keep the waker of the write that polled it last only. So a write may be
-//! woken twice, by the layer and by the connection.
+//! stream. The end of the connection wakes them, and that of the sending side
+//! when a protocol part tracks request streams. The stream knows nothing of
+//! those that wait for the application, and may keep the waker of the write that
+//! polled it last only. So a write may be woken twice, by the layer and by the
+//! connection.
 //!
-//! A write that is over wakes the others of its stream: it may have taken their
-//! place at the stream, which then has nobody to wake once there is room.
+//! A write that is over wakes those of other tasks on its stream: it may have
+//! taken their place at the stream, which then has nobody to wake once there is
+//! room.
 //!
 //! A write takes its waker back as it completes or is dropped. One whose
 //! future is forgotten ([`mem::forget`](core::mem::forget)) does neither: its
@@ -55,9 +57,8 @@ impl WaitingWrites {
 }
 
 impl<T: ConnectionComposition> ConnectionDriver<T> {
-    /// A write of the request stream `stream` waits: the end of the sending
-    /// side, that of the connection and that of another write of the stream
-    /// wake the last `waker` it left. It is `kept` if it waited before, and
+    /// A write of the request stream `stream` waits: what the module tells of
+    /// wakes the last `waker` it left. It is `kept` if it waited before, and
     /// gives what it is kept as.
     ///
     /// # Errors
@@ -87,19 +88,21 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     /// The write `key` completed or was dropped: its waker is dropped, if
-    /// there still is one, and the other writes of its stream are woken. Those of
-    /// its own task are not: the stream has nothing but the waker of that task,
-    /// if it has the one of this write. A task that tries a write each time it
-    /// runs would run again at once.
+    /// there still is one, and the other writes of its stream are woken.
+    ///
+    /// Those with the same waker are passed over: a task that tries a write each
+    /// time it runs would run again at once. If the stream has the waker of this
+    /// write, it wakes them as well. If it has that of another write, that one
+    /// wakes them once it is over, also when it was woken before and its waker is
+    /// no longer here. Two tasks that both try writes so still wake each other.
     pub(crate) fn write_waits_no_more(&mut self, key: WaitingWriteKey) {
-        let Some(waker) = self.writes.wakers.remove(&key) else {
-            return;
-        };
-        self.released.wakes.wake_all(
-            self.writes
-                .take_of(key.stream, |other| !other.will_wake(&waker)),
-        );
-        self.released.wakes.discard(waker);
+        let waker = self.writes.wakers.remove(&key);
+        let own_task = |other: &Waker| waker.as_ref().is_some_and(|own| other.will_wake(own));
+        let others = self.writes.take_of(key.stream, |other| !own_task(other));
+        self.released.wakes.wake_all(others);
+        if let Some(waker) = waker {
+            self.released.wakes.discard(waker);
+        }
     }
 
     /// The writes of `stream` that wait are woken, once nothing borrows the
