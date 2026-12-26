@@ -17,6 +17,7 @@ use nitori_call::Receiver as _;
 use nitori_codec::EncodeInto as _;
 use nitori_driver::id::{False, True};
 use nitori_io::{ReadChunkHostExt as _, Write as _};
+use sakuya_var_int::VarInt;
 
 use super::{
     scripted::ready,
@@ -24,11 +25,12 @@ use super::{
     *,
 };
 use crate::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, Server, SharedConnection,
+    ConnectionComposition, ConnectionDriver, ConnectionHandle, ReleasedReceiveStream,
+    RequestSendStream, Server, SharedConnection,
     composition::DriverComposition,
     frame::IntoHeaders,
     protocol::{Selected, SendRequest, StreamSide},
-    quic::StreamId,
+    quic::{AbortReading as _, FinishSending as _, ResetStream as _, ResetStreamAt as _, StreamId},
     request_stream::tests::received::get,
     request_stream::tests::written::response,
     state::KeptRequestEnds,
@@ -354,31 +356,105 @@ impl Wake for Panics {
     }
 }
 
-/// The stream wakes the tasks that wait for it from the call that gives it up.
-#[test]
-fn a_side_closes_though_giving_its_stream_up_unwinds() {
-    let mut case = Case::<Tracked>::new();
-    let waker = Waker::from(Arc::new(Panics));
-    let mut cx = Context::from_waker(&waker);
-    let write = MemorySendStream::poll_write(
-        pin!(Pin::new(&mut case.peer.send).view()),
-        &mut cx,
-        &mut &b"x"[..],
-        &(),
-    );
-    assert!(write.is_pending());
-    {
-        let mut read = pin!(case.peer.receive.read_chunk_unpin(most()));
-        assert!(read.as_mut().poll(&mut cx).is_pending());
+impl Case<Tracked> {
+    /// The head of a response is written, and at the peer a task that panics
+    /// as it is woken waits for the direction of `side`. The stream wakes it
+    /// from the call that ends the direction.
+    fn with_a_waiter_that_panics(side: StreamSide) -> Self {
+        let mut case = Self::new();
+        let mut writer = RequestStreamWriter::new(&mut case.send);
+        ready(HeadersFrame(response(200, &[])).encode_into(&mut writer)).unwrap();
+        case.peer.receive.read_available();
+        let waker = Waker::from(Arc::new(Panics));
+        let mut cx = Context::from_waker(&waker);
+        match side {
+            StreamSide::Receive => {
+                let write = MemorySendStream::poll_write(
+                    pin!(Pin::new(&mut case.peer.send).view()),
+                    &mut cx,
+                    &mut &b"x"[..],
+                    &(),
+                );
+                assert!(write.is_pending());
+            }
+            StreamSide::Send => {
+                let mut read = pin!(case.peer.receive.read_chunk_unpin(most()));
+                assert!(read.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        events();
+        case
     }
-    let mut stop = || case.receive.stop(ErrorCode::H3_NO_ERROR);
-    let panic = catch_unwind(AssertUnwindSafe(&mut stop)).unwrap_err();
+}
+
+/// Has `ends` end the `side` of a stream, which wakes a task that panics, and
+/// checks that the part is told of it nevertheless.
+fn assert_closed_with_panic(side: StreamSide, ends: impl FnOnce()) {
+    let panic = catch_unwind(AssertUnwindSafe(ends)).unwrap_err();
     assert_eq!(panic.downcast_ref(), Some(&"woken"));
-    assert_eq!(events(), [Event::SideClosed(StreamSide::Receive)]);
-    let mut reset = || case.send.reset(ErrorCode::H3_REQUEST_CANCELLED);
-    let panic = catch_unwind(AssertUnwindSafe(&mut reset)).unwrap_err();
-    assert_eq!(panic.downcast_ref(), Some(&"woken"));
-    assert_eq!(events(), [Event::SideClosed(StreamSide::Send)]);
+    assert_eq!(events(), [Event::SideClosed(side)]);
+}
+
+#[test]
+fn a_side_closes_though_ending_its_stream_unwinds() {
+    let receives: [fn(&mut Receives<Tracked>); 2] = [
+        |receive| receive.stop(ErrorCode::H3_NO_ERROR),
+        |receive| drop(receive.interrupted()),
+    ];
+    for ends in receives {
+        let mut case = Case::with_a_waiter_that_panics(StreamSide::Receive);
+        assert_closed_with_panic(StreamSide::Receive, || ends(&mut case.receive));
+    }
+    let sends: [fn(&mut Sends<Tracked>); 2] = [
+        |send| send.reset(ErrorCode::H3_REQUEST_CANCELLED),
+        |send| drop(send.finish()),
+    ];
+    for (ends, code) in sends
+        .into_iter()
+        .zip([Some(ErrorCode::H3_REQUEST_CANCELLED), None])
+    {
+        let mut case = Case::with_a_waiter_that_panics(StreamSide::Send);
+        assert_closed_with_panic(StreamSide::Send, || ends(&mut case.send));
+        // A message that ended is not reset any more.
+        drop(case.send);
+        assert_eq!(case.peer.receive.reset_code(), code);
+        assert_eq!(events(), [Event::Released(StreamSide::Send)]);
+    }
+}
+
+#[test]
+fn a_side_closes_though_ending_a_stream_that_was_handed_out_unwinds() {
+    let case = Case::with_a_waiter_that_panics(StreamSide::Receive);
+    let Some(ReleasedReceiveStream::Unread(mut stream)) =
+        RequestStreamReader::new(case.receive).into_stream()
+    else {
+        panic!("nothing was read of the stream");
+    };
+    events();
+    assert_closed_with_panic(StreamSide::Receive, || {
+        stream.abort_reading(ErrorCode::H3_NO_ERROR);
+    });
+    drop(stream);
+    assert_eq!(events(), [Event::Released(StreamSide::Receive)]);
+
+    let sends: [fn(&mut RequestSendStream<Counted<Tracked>>); 3] = [
+        |stream| stream.reset(ErrorCode::H3_REQUEST_CANCELLED),
+        |stream| stream.finish().unwrap(),
+        |stream| {
+            stream
+                .reset_stream_at(ErrorCode::H3_REQUEST_CANCELLED, VarInt::ZERO)
+                .unwrap();
+        },
+    ];
+    for ends in sends {
+        let case = Case::with_a_waiter_that_panics(StreamSide::Send);
+        let mut stream = RequestStreamWriter::new(case.send)
+            .into_send_stream()
+            .unwrap();
+        assert_closed_with_panic(StreamSide::Send, || ends(&mut stream));
+        drop(stream);
+        assert_eq!(events(), [Event::Released(StreamSide::Send)]);
+    }
 }
 
 /// What the panic of dropping `end` says.

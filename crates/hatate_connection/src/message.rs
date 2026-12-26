@@ -17,6 +17,7 @@ use crate::{
     quic::StreamId,
     shared::Operate as _,
     state::RequestSendEnd,
+    unwinding::Steps,
 };
 
 /// Why writing to a sending end failed: `W` is the failure of the layer's
@@ -143,6 +144,20 @@ impl<S: SharedConnection> CloseSideOnDrop<S> {
     /// Whether dropping this tells the connection anything.
     pub(crate) fn tells(&self) -> bool {
         self.shared.is_some() && self.told != Told::Released
+    }
+
+    /// Has `end` end the stream, and closes the side unless that failed. This
+    /// wakes the tasks that wait on the stream: if one of them unwinds, the
+    /// side closes before the panic goes on.
+    pub(crate) fn close_after<E>(&mut self, end: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        let mut failed = None;
+        let mut steps = Steps::new();
+        steps.run(|| failed = end().err());
+        if failed.is_none() {
+            steps.run(|| self.close());
+        }
+        steps.finish();
+        failed.map_or(Ok(()), Err)
     }
 
     /// The application lets go of the end: what is to be told, for a caller

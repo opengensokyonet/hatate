@@ -32,7 +32,6 @@ use crate::{
     quic::{FinishSending as _, ResetStream as _, SendError, StreamId, StreamIdentity as _},
     request_record::RequestRecord,
     shared::Operate as _,
-    unwinding::Steps,
     waiting::WaitingWrite,
 };
 
@@ -151,15 +150,12 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     /// Resets the stream with `code`, which leaves it at `step`.
     fn close(&mut self, step: Step, code: ErrorCode) {
         self.step = step;
-        let mut steps = Steps::new();
-        // This wakes the tasks that wait on the stream.
-        steps.run(|| {
+        let Ok(()) = self.side.close_after(|| {
             if let Some(stream) = &mut self.stream {
                 stream.reset(code);
             }
+            Ok::<_, !>(())
         });
-        steps.run(|| self.side.close());
-        steps.finish();
     }
 
     /// Whether a frame may begin.
@@ -318,14 +314,13 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         let Some(stream) = &mut self.stream else {
             return Err(FinishRequestStreamError::Interrupted);
         };
-        match stream.finish() {
-            Ok(()) => {
-                self.step = Step::Ended;
-                self.side.close();
-                Ok(())
-            }
-            Err(source) => Err(self.failed(SendFailure::Stream(source))),
-        }
+        // This is what stays if a task that the stream wakes unwinds: the
+        // stream may have ended by then, and is not reset after that.
+        self.step = Step::Ended;
+        self.side.close_after(|| stream.finish()).map_err(|source| {
+            self.step = Step::Ready;
+            self.failed(SendFailure::Stream(source))
+        })
     }
 
     /// Resets the stream with `code`, unless it has ended.

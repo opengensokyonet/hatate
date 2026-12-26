@@ -87,8 +87,10 @@ impl<S: SharedConnection> StopSending for RequestReceiveStream<S> {
 
 impl<S: SharedConnection> AbortReading for RequestReceiveStream<S> {
     fn abort_reading(&mut self, code: ErrorCode) {
-        self.stream.abort_reading(code);
-        self.side.close();
+        let Ok(()) = self.side.close_after(|| {
+            self.stream.abort_reading(code);
+            Ok::<_, !>(())
+        });
     }
 
     fn reading_ended(&self) -> bool {
@@ -171,16 +173,16 @@ impl<S: SharedConnection> FinishSending for RequestSendStream<S> {
     type Error = <RequestSendEnd<S::Composition> as FinishSending>::Error;
 
     fn finish(&mut self) -> Result<(), Self::Error> {
-        self.stream.finish()?;
-        self.side.close();
-        Ok(())
+        self.side.close_after(|| self.stream.finish())
     }
 }
 
 impl<S: SharedConnection> ResetStream for RequestSendStream<S> {
     fn reset(&mut self, code: ErrorCode) {
-        self.stream.reset(code);
-        self.side.close();
+        let Ok(()) = self.side.close_after(|| {
+            self.stream.reset(code);
+            Ok::<_, !>(())
+        });
     }
 }
 
@@ -195,9 +197,8 @@ where
         code: ErrorCode,
         reliable_size: VarInt,
     ) -> Result<(), Self::ResetError> {
-        self.stream.reset_stream_at(code, reliable_size)?;
-        self.side.close();
-        Ok(())
+        self.side
+            .close_after(|| self.stream.reset_stream_at(code, reliable_size))
     }
 }
 
