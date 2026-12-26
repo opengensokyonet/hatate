@@ -10,8 +10,8 @@ use common::{
     wire_connect, write_raw, write_response,
 };
 use hatate_connection::{
-    Data, DataStreamReader, HeadersFrame, RequestStreamFrame, quic::DatagramLayer as _,
-    test_support::memory_layers,
+    Data, DataStreamReader, HeadersFrame, RequestStreamFrame, RequestStreamReader,
+    RequestStreamWriter, quic::DatagramLayer as _, test_support::memory_layers,
 };
 use hatate_connection_datagram::{
     HttpDatagramControl as _, HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
@@ -709,4 +709,44 @@ fn earlier_datagram_decisions_precede_external_copies_but_not_the_final_response
         ));
         drop((tx, rx));
     }
+}
+
+/// The application has the stream, and can still use it.
+#[test]
+fn a_request_whose_stream_was_taken_is_shared() {
+    let (client, server) = default_pair();
+    let ends = [&client, &server];
+
+    let mut streams = request_streams(&client, &server, connect("/a"));
+    let taken = RequestStreamReader::new(streams.server.receive.get_mut()).into_stream();
+    assert!(taken.is_some());
+    assert!(!streams.server.receive.get_ref().is_exclusive());
+    assert!(streams.server.send.get_ref().is_exclusive());
+    let mut remote = shared(streams.server);
+    // The other end was left as it was.
+    complete(
+        &ends,
+        HeadersFrame(response(404)).encode_into(&mut remote.send),
+    )
+    .unwrap();
+
+    let mut streams = request_streams(&client, &server, connect("/b"));
+    let taken = RequestStreamWriter::new(streams.client.send.get_mut()).into_send_stream();
+    assert!(taken.is_some());
+    let taken = RequestStreamWriter::new(streams.server.send.get_mut()).into_send_stream();
+    assert!(taken.is_some());
+    assert!(!streams.client.send.get_ref().is_exclusive());
+    assert!(!streams.server.send.get_ref().is_exclusive());
+    shared(streams.client);
+    shared(streams.server);
+
+    // A client that gave the stream of the response away reads none.
+    let mut streams = request_streams(&client, &server, connect("/c"));
+    let taken = RequestStreamReader::new(streams.client.receive.get_mut()).into_stream();
+    assert!(taken.is_some());
+    assert!(!streams.client.receive.get_ref().is_exclusive());
+    assert!(matches!(
+        Session::declare(streams.client),
+        Err(DeclareSessionError::FinalResponseReached { .. })
+    ));
 }

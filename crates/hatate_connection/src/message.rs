@@ -354,6 +354,11 @@ impl<S: SharedConnection> CancelOnDrop<S> {
         }
     }
 
+    /// Whether the reader did not give its stream up to the application.
+    pub(crate) const fn holds(&self) -> bool {
+        self.holds
+    }
+
     /// Whether dropping this tells the connection anything.
     pub(crate) const fn tells(&self) -> bool {
         self.armed || (self.holds && ConnectionDriver::<S::Composition>::TRACKS)

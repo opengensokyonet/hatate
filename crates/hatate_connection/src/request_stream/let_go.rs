@@ -81,17 +81,17 @@ impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpReceive
         Some(self.id)
     }
 
-    /// Always, and without asking the stream. HTTP/3 took over only a stream
-    /// of which it had the only end, and this component cannot be copied. What
-    /// can have a copy of its own on the stream is another component, which
-    /// answers for itself.
+    /// Until the stream is handed out, and without asking the stream. HTTP/3
+    /// took over only a stream of which it had the only end, and this component
+    /// cannot be copied. What can have a copy of its own on the stream is
+    /// another component, which answers for itself.
     ///
     /// Where a protocol part aborts requests, the connection keeps a share of
     /// the stream for that. The end of the QUIC layer then says that it is
     /// shared for as long as the side is open, though nothing but this
     /// component reads or writes the stream.
     fn is_exclusive(&self) -> bool {
-        true
+        self.cancellation.holds()
     }
 
     fn needs_driver(&mut self) -> bool {
@@ -167,9 +167,9 @@ impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpSend<S,
         Some(self.id)
     }
 
-    /// Always, as an [`HttpReceive`] is.
+    /// Until the stream is handed out, as an [`HttpReceive`] is.
     fn is_exclusive(&self) -> bool {
-        true
+        self.stream.is_some()
     }
 
     fn needs_driver(&mut self) -> bool {
