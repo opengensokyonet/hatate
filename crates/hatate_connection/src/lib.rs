@@ -451,7 +451,7 @@ pub mod driver_declarations {
             RequestStream, WakePriority,
         },
         unwinding::{Panic, Steps, catch},
-        wakes::Wakes,
+        wakes::{ConnectionIdentity, Wakes},
     };
 
     #[nitori_driver::reexport_declarations(part)]

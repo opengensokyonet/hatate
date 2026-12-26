@@ -7,7 +7,7 @@ use core::{
 use bytes::Bytes;
 use hatate_connection::{
     ConnectionDriver, ConnectionHandle, ConnectionLoan,
-    driver_declarations::Steps,
+    driver_declarations::{ConnectionIdentity, Steps},
     error::ConnectionEndedError,
     protocol::{
         StreamSide,
@@ -60,6 +60,7 @@ use crate::{
 /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
 pub struct DatagramSend<S: DatagramConnection> {
     pub(crate) connection: ConnectionHandle<S>,
+    identity: ConnectionIdentity,
     quarter_stream_id: VarIntField<QuarterStreamId>,
     share: Share,
 }
@@ -73,10 +74,16 @@ pub struct DatagramSender<S: DatagramConnection> {
 }
 
 impl<S: DatagramConnection> DatagramSend<S> {
-    /// The component of the request stream `stream`, which has one.
-    pub(crate) fn new(connection: ConnectionHandle<S>, stream: StreamId) -> Self {
+    /// The component of the request stream `stream` of the `connection`,
+    /// which is that of `identity`.
+    pub(crate) fn new(
+        connection: ConnectionHandle<S>,
+        identity: ConnectionIdentity,
+        stream: StreamId,
+    ) -> Self {
         Self {
             connection,
+            identity,
             quarter_stream_id: quarter_stream_id(stream),
             share: Share::Sole,
         }
@@ -142,6 +149,9 @@ impl<S: DatagramConnection> StreamEndPart<S> for DatagramSend<S> {
     }
     fn stream_id(&self) -> Option<StreamId> {
         Some(self.stream())
+    }
+    fn connection_identity(&self) -> Option<ConnectionIdentity> {
+        Some(self.identity)
     }
     fn is_exclusive(&self) -> bool {
         self.share.is_exclusive()

@@ -55,7 +55,7 @@ use crate::{
         PeerHandler, PeerUnidirectional, RequestHandler, RequestStream, WakePriority,
     },
     waiters::{WaiterKey, Waiters},
-    wakes::Wakes,
+    wakes::{ConnectionIdentity, Wakes},
 };
 
 pub(crate) mod host;
@@ -465,6 +465,18 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             unwound: false,
             completed: false,
         }
+    }
+
+    /// Which connection this drives, for a component of a request stream that
+    /// may be one of another connection. Not stable.
+    #[doc(hidden)]
+    pub fn identity(&self) -> ConnectionIdentity {
+        // invariant: the driver makes this for its connection, and takes only
+        // the wakers out of it.
+        self.released
+            .wakes
+            .identity()
+            .expect("the wakers of a driver belong to a connection")
     }
 
     /// The settings the protocol parts put in this endpoint's SETTINGS, as

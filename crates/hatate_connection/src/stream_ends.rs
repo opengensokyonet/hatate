@@ -43,7 +43,8 @@ use crate::{
 /// It is made of the components `P`, one for each protocol part of the
 /// connection. A component can be [taken out](Self::take), which leaves an end
 /// with the others. Dropping an end lets go of all its components, for which
-/// it borrows the connection at most once.
+/// it borrows the connection at most once. A component that was exchanged for
+/// one of another connection borrows that one.
 ///
 /// An end whose components were all taken out has no connection:
 ///

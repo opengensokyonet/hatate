@@ -33,6 +33,7 @@ use crate::{
     shared::Operate as _,
     state::{AcceptedRequest, KeptRequestEnds},
     waiters::Wait,
+    wakes::ConnectionIdentity,
 };
 
 /// The error codes that the protocol parts of the connection `S` define.
@@ -202,7 +203,10 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         >,
         AcceptRequestError,
     > {
-        if self.shared.operate(|driver| driver.role()) != Role::Server {
+        let (role, connection) = self
+            .shared
+            .operate(|driver| (driver.role(), driver.identity()));
+        if role != Role::Server {
             return Err(AcceptRequestError::NotServer);
         }
         let mut wait = Wait::new(&self.shared, WaitsFor::Request);
@@ -214,7 +218,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         } = poll_fn(|cx| wait.poll(|driver, key| driver.poll_request(key, cx)))
             .await
             .map_err(|end| ConnectionEndedError { end })?;
-        Ok(self.request_ends(id, StartedStream::Frames(frames), send, request))
+        Ok(self.request_ends(connection, id, StartedStream::Frames(frames), send, request))
     }
 
     /// Opens a request stream ([RFC 9114 §4.1]), waiting while the server
@@ -273,7 +277,10 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         >,
         OpenRequestError,
     > {
-        if self.shared.operate(|driver| driver.role()) != Role::Client {
+        let (role, connection) = self
+            .shared
+            .operate(|driver| (driver.role(), driver.identity()));
+        if role != Role::Client {
             return Err(OpenRequestError::NotClient);
         }
         let to_error = |error| match error {
@@ -316,13 +323,20 @@ impl<S: SharedConnection> ConnectionHandle<S> {
                 return Err(to_error(error));
             }
         };
-        Ok(self.request_ends(id, StartedStream::Unread(receive), send, request))
+        Ok(self.request_ends(
+            connection,
+            id,
+            StartedStream::Unread(receive),
+            send,
+            request,
+        ))
     }
 
-    /// The two ends of the stream `id`, with the components of the protocol
-    /// parts, which share `request`.
+    /// The two ends of the stream `id` of this `connection`, with the
+    /// components of the protocol parts, which share `request`.
     fn request_ends<R: RequestStreamRole>(
         &self,
+        connection: ConnectionIdentity,
         id: StreamId,
         receive: StartedStream<S>,
         send: SendStreamOf<S>,
@@ -330,11 +344,12 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ) -> RequestEndsOf<S, R> {
         let receive = ReceiveEnd::new(&mut ReceiveStart::new(
             self.clone(),
+            connection,
             id,
             receive,
             request.clone(),
         ));
-        let send = SendEnd::new(&mut SendStart::new(self.clone(), send, request));
+        let send = SendEnd::new(&mut SendStart::new(self.clone(), connection, send, request));
         BidirectionalStream {
             receive: RequestStreamReader::new(receive),
             send: RequestStreamWriter::new(send),
@@ -646,6 +661,12 @@ impl<S: SharedConnection> ConnectionHandle<S> {
                 kept: crate::entry::get_kept_mut(outside),
             }))
         })
+    }
+
+    /// Which connection this is a handle on. Not stable.
+    #[doc(hidden)]
+    pub fn identity(&self) -> ConnectionIdentity {
+        self.shared.operate(|driver| driver.identity())
     }
 
     /// Inspects the immutable settings filled by this endpoint's protocol

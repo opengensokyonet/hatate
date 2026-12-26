@@ -278,14 +278,22 @@ where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole,
     {
-        DatagramReceive::new(start.connection().clone(), start.stream_id())
+        DatagramReceive::new(
+            start.connection().clone(),
+            start.connection_identity(),
+            start.stream_id(),
+        )
     }
     fn send<S, R>(start: &mut SendStart<S>) -> DatagramSend<S>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole,
     {
-        DatagramSend::new(start.connection().clone(), start.stream_id())
+        DatagramSend::new(
+            start.connection().clone(),
+            start.connection_identity(),
+            start.stream_id(),
+        )
     }
 }
 

@@ -5,7 +5,8 @@ use common::{
     Request, Wt, complete, connect, default_pair, read_response, request_streams, response, settle,
     write_response,
 };
-use hatate_connection::HeadersFrame;
+use hatate_connection::{HeadersFrame, Http, RequestStreamRole};
+use hatate_connection_datagram::Part as DatagramPart;
 use hatate_connection_web_transport::{DeclareSessionError, Session, SessionState};
 use hatate_wire::error_code::ErrorCode;
 use nitori_codec::EncodeInto as _;
@@ -33,6 +34,94 @@ fn cross_and_restore<R: hatate_connection::RequestStreamRole>(
     assert!(a.send.http().is_paired_with(a.receive.http()));
     assert!(b.send.http().is_paired_with(b.receive.http()));
     (a, b)
+}
+
+/// Exchanges only the components for the datagrams of one direction.
+type Exchange<R> = fn(&mut Request<Wt, R>, &mut Request<Wt, R>);
+
+fn datagram_exchanges<R: RequestStreamRole>() -> [Exchange<R>; 2] {
+    [
+        |a, b| {
+            swap(
+                a.receive.get_mut().part_end_mut::<DatagramPart>(),
+                b.receive.get_mut().part_end_mut::<DatagramPart>(),
+            );
+        },
+        |a, b| {
+            swap(
+                a.send.get_mut().part_end_mut::<DatagramPart>(),
+                b.send.get_mut().part_end_mut::<DatagramPart>(),
+            );
+        },
+    ]
+}
+
+/// Exchanges the datagrams of `a` and `b`, which are declared then, and gives
+/// both back as they were.
+fn cross_datagrams<R: RequestStreamRole>(
+    mut a: Request<Wt, R>,
+    mut b: Request<Wt, R>,
+) -> [Request<Wt, R>; 2] {
+    for exchange in datagram_exchanges() {
+        exchange(&mut a, &mut b);
+        let mut returned = [a, b].map(|request| {
+            assert!(
+                request
+                    .send
+                    .get_ref()
+                    .part_end::<Http>()
+                    .is_paired_with(request.receive.get_ref().part_end::<Http>())
+            );
+            let Err(DeclareSessionError::MismatchedRequest { request }) = Session::declare(request)
+            else {
+                panic!("expected a request with the datagrams of another one")
+            };
+            request
+        });
+        let [one, other] = &mut returned;
+        exchange(one, other);
+        [a, b] = returned;
+    }
+    [a, b]
+}
+
+#[test]
+fn the_datagrams_of_another_request_do_not_pair() {
+    // Of the same connection, and of another one, where the stream has the
+    // same identifier.
+    let (client, server) = default_pair();
+    let (other_client, other_server) = default_pair();
+    let ends = [&client, &server];
+    let a = request_streams(&client, &server, connect("/a"));
+    let b = request_streams(&client, &server, connect("/b"));
+    let other = request_streams(&other_client, &other_server, connect("/a"));
+    assert_ne!(a.server.send.id(), b.server.send.id());
+    assert_eq!(a.server.send.id(), other.server.send.id());
+    let [remote, _b] = cross_datagrams(a.server, b.server);
+    let [remote, _other] = cross_datagrams(remote, other.server);
+    let [local, _b] = cross_datagrams(a.client, b.client);
+    let [local, _other] = cross_datagrams(local, other.client);
+
+    // Nothing was taken of the requests.
+    let mut local = Session::declare(local).unwrap();
+    let mut remote = Session::declare(remote).unwrap();
+    write_response(&ends, &mut remote, response(200));
+    assert_eq!(read_response(&client, &server, &mut local), 200);
+}
+
+#[test]
+fn the_datagrams_of_another_request_take_precedence_over_connection_end() {
+    let (client, server) = default_pair();
+    let a = request_streams(&client, &server, connect("/a"));
+    let b = request_streams(&client, &server, connect("/b"));
+    client.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
+    settle(&client, &server);
+    for request in cross_datagrams(a.client, b.client) {
+        assert!(matches!(
+            Session::declare(request),
+            Err(DeclareSessionError::ConnectionEnded { .. })
+        ));
+    }
 }
 
 #[test]

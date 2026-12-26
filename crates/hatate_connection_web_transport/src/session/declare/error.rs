@@ -98,7 +98,8 @@ pub enum DeclareDatagramError {
 #[snafu(module(declare_session_error), visibility(pub(in crate::session)))]
 pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
     /// The reader and writer did not come from opening or accepting the
-    /// same request. Neither end has been reset or stopped by this call.
+    /// same request, or one has the component for datagrams of another request.
+    /// Neither end has been reset or stopped by this call.
     #[snafu(display("the reader and writer do not belong to the same request"))]
     MismatchedRequest {
         /// The two ends as supplied, which can be paired again with their

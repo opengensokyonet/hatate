@@ -1,9 +1,14 @@
 //! What happens as the components and their copies are dropped.
+use core::mem::swap;
+
 use hatate_connection::protocol::stream_ends::StreamEndPart;
 use nitori_sync::IsExclusive;
+use sakuya_var_int::VarInt;
 
 use super::*;
-use crate::{HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _};
+use crate::{
+    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _, connection::with_store,
+};
 
 /// The payload of a datagram that tells when it is dropped, whose first byte is
 /// the Quarter Stream ID 0.
@@ -171,4 +176,74 @@ fn a_component_that_waits_withdraws_that_though_it_has_copies() {
     assert_eq!(Arc::strong_count(&waiting), 1);
     pair.datagram_to_server(0, b"one");
     assert_eq!(payload(receive_once!(copy)), item(b"one"));
+}
+
+/// A complete stream that the server was given.
+fn accepted(pair: &Pair) -> (Ends<Client>, Stream<Server>) {
+    let mut client = pair.open();
+    pair.write(&mut client, extended()).unwrap();
+    (client, pair.accept_stream())
+}
+
+/// Exchanges the components for datagrams of two streams.
+fn exchange_datagrams(one: &mut Stream<Server>, other: &mut Stream<Server>) {
+    swap(
+        one.receive.get_mut().part_end_mut::<crate::Part>(),
+        other.receive.get_mut().part_end_mut::<crate::Part>(),
+    );
+    swap(
+        one.send.get_mut().part_end_mut::<crate::Part>(),
+        other.send.get_mut().part_end_mut::<crate::Part>(),
+    );
+}
+
+#[test]
+fn each_component_of_a_mixed_end_lets_go_on_its_own_connection() {
+    let (one, other) = (Pair::new(), Pair::new());
+    let (_client, mut mixed) = accepted(&one);
+    let (_other_client, mut other_mixed) = accepted(&other);
+    assert_eq!(mixed.receive.id(), other_mixed.receive.id());
+    exchange_datagrams(&mut mixed, &mut other_mixed);
+    let counts = [kept_by_server(&one), kept_by_server(&other)];
+    let kept = || counts.each_ref().map(|count| Arc::strong_count(count) == 2);
+    let borrows = |op: &mut dyn FnMut()| {
+        let mut at_other = 0;
+        let at_one = one
+            .server
+            .borrows(|| at_other = other.server.borrows(&mut *op));
+        (at_one, at_other)
+    };
+
+    // Its stream is of the first connection, and its datagrams of the other.
+    let mut receive = Some(mixed.receive);
+    assert_eq!(borrows(&mut || drop(receive.take())), (1, 1));
+    assert_eq!(kept(), [true, false]);
+    let mut send = Some(mixed.send);
+    assert_eq!(borrows(&mut || drop(send.take())), (1, 1));
+    // The datagrams of the first connection are still there to receive.
+    let datagrams = other_mixed.receive.get_mut().part_end_mut::<crate::Part>();
+    assert_eq!(payload(receive_once!(datagrams)), item(b"kept"));
+    assert_eq!(kept(), [false, false]);
+    drop(other_mixed);
+    for pair in [&one, &other] {
+        pair.settle();
+        let left = with_store(&pair.server.handle, |store, _| {
+            store.queued(StreamId::new(VarInt::from_u32(0)))
+        });
+        assert_eq!(left, None);
+    }
+}
+
+#[test]
+fn an_end_mixed_of_two_streams_of_a_connection_lets_go_in_one_borrow() {
+    let pair = Pair::new();
+    let (_client, mut one) = accepted(&pair);
+    let (_other_client, mut other) = accepted(&pair);
+    exchange_datagrams(&mut one, &mut other);
+    let count = kept_by_server(&pair);
+    assert_eq!(pair.server.borrows(|| drop(one.receive)), 1);
+    assert_eq!(Arc::strong_count(&count), 2);
+    // This has the datagrams of the first stream.
+    assert_eq!(pair.server.borrows(|| drop(other.receive)), 1);
+    assert_eq!(Arc::strong_count(&count), 1);
 }

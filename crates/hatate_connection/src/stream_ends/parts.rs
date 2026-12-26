@@ -21,6 +21,7 @@ use crate::{
     quic::StreamId,
     shared::Operate as _,
     unwinding::Steps,
+    wakes::ConnectionIdentity,
 };
 
 /// What a component gives, as [`True`](nitori_driver::id::True) or
@@ -61,6 +62,16 @@ pub trait StreamEndPart<S: SharedConnection>: StreamEndCapabilities {
 
     /// The request stream, also after the component let go of it.
     fn stream_id(&self) -> Option<StreamId>;
+
+    /// Which connection that is, for a component that the application can
+    /// exchange for the one of another end. An end lets go of its components
+    /// with the connection of the first one that has it. It leaves a component
+    /// that says that it is of another connection to its own destructor, which
+    /// borrows that one. Not stable.
+    #[doc(hidden)]
+    fn connection_identity(&self) -> Option<ConnectionIdentity> {
+        None
+    }
 
     /// Whether nobody else can use what the component holds
     /// ([`IsExclusive`](nitori_sync::IsExclusive)), which does not borrow the
@@ -128,8 +139,9 @@ pub trait StreamEndParts<S: SharedConnection>: List {
     /// Whether any component has something to tell the connection.
     fn needs_driver(&mut self) -> bool;
 
-    /// [`StreamEndPart::prepare_in_driver`] of every component. With the
-    /// `std` feature, a panic in one of them goes on after the others.
+    /// [`StreamEndPart::prepare_in_driver`] of every component of the
+    /// connection of `driver`. With the `std` feature, a panic in one of them
+    /// goes on after the others.
     fn prepare_all_in_driver(
         &mut self,
         driver: Option<&mut ConnectionDriver<S::Composition>>,
@@ -161,6 +173,18 @@ impl<S: SharedConnection> StreamEndParts<S> for List0 {
     fn finish_all_outside_driver((): (), _: &mut Steps) {}
 }
 
+/// Whether `part` lets go with `driver`, or without one, and not with its own
+/// connection when it is dropped.
+fn belongs_to<S: SharedConnection, P: StreamEndPart<S>>(
+    part: &P,
+    driver: Option<&ConnectionDriver<S::Composition>>,
+) -> bool {
+    match (part.connection_identity(), driver) {
+        (Some(own), Some(driver)) => own == driver.identity(),
+        _ => true,
+    }
+}
+
 macro_rules! stream_end_parts {
     ($shape:ident $length:tt [$($ty:ident)+] [$(($item:ident $at:tt))+]) => {
         impl<S: SharedConnection, $($ty: StreamEndPart<S>,)+ R: FullList + StreamEndParts<S>>
@@ -187,7 +211,9 @@ macro_rules! stream_end_parts {
             ) {
                 let mut steps = Steps::new();
                 $(steps.run(|| {
-                    self.$at.prepare_in_driver(driver.as_deref_mut(), &mut locals.$at);
+                    if belongs_to(&self.$at, driver.as_deref()) {
+                        self.$at.prepare_in_driver(driver.as_deref_mut(), &mut locals.$at);
+                    }
                 });)+
                 steps.run(|| self.$length.prepare_all_in_driver(driver, &mut locals.$length));
                 steps.finish();
@@ -239,7 +265,9 @@ where
 
 /// Lets go of all of `parts`: borrows the connection once if any of them has
 /// something to tell it, and not at all otherwise. They hold nothing after
-/// this, so that dropping them does nothing more.
+/// this, so that dropping them does nothing more, except for those of another
+/// connection
+/// ([`connection_identity`](StreamEndPart::connection_identity)).
 pub(crate) fn finish_parts<S: SharedConnection, P: StreamEndParts<S>>(parts: &mut P) {
     let connection = if parts.needs_driver() {
         parts.connection().cloned()

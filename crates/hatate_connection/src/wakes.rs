@@ -2,6 +2,8 @@
 //! borrowed: tasks to wake, and wakers to drop.
 use alloc::{sync::Arc, vec::Vec};
 use core::{
+    num::NonZeroUsize,
+    ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::Waker,
 };
@@ -43,6 +45,12 @@ struct Marks {
     unwinds: AtomicUsize,
 }
 
+/// Tells the connections that live at the same time apart. It stays with the
+/// driver of a connection, also when that moves and after the connection ended.
+/// Not stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionIdentity(NonZeroUsize);
+
 impl Wakes {
     /// For the first component of a connection, or for other state that an
     /// operation borrows and whose wakers it takes with
@@ -58,6 +66,14 @@ impl Wakes {
             woken: Vec::new(),
             dropped: Vec::new(),
         }
+    }
+
+    /// The connection, unless this belongs to none.
+    pub(crate) fn identity(&self) -> Option<ConnectionIdentity> {
+        // What the components share has an address of its own.
+        self.connection
+            .as_ref()
+            .map(|marks| ConnectionIdentity(NonNull::from(&**marks).addr()))
     }
 
     /// For another component of the same connection.

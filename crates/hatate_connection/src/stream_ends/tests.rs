@@ -95,15 +95,17 @@ where
     let stream = own.open_bidirectional();
     let id = stream.receive.stream_id();
     let request = RequestRecord::new();
+    let identity = connection.driver.borrow().identity();
     let (receive, send, _) = KeptRequestEnds::<T>::share(stream.receive, stream.send);
     (
         ReceiveStart::new(
             handle(connection),
+            identity,
             id,
             StartedStream::Unread(receive),
             request.clone(),
         ),
-        SendStart::new(handle(connection), send, request),
+        SendStart::new(handle(connection), identity, send, request),
     )
 }
 

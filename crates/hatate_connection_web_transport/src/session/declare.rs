@@ -8,6 +8,7 @@ use hatate_connection::{
     ConnectionEnded, Http, HttpReceive, HttpSend, LayerOf, ReceiveEnd, RequestStreamReader,
     RequestStreamRole, RequestStreamWriter, SendEnd, SharedConnection,
     error::ConnectionEndedError,
+    protocol::stream_ends::StreamEndPart as _,
     quic::{BidirectionalStream, DatagramLayer as _, QuicLayer, ResetStreamAtLayer as _},
 };
 use hatate_connection_datagram::{
@@ -69,7 +70,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     ///
     /// Checks follow the order of the [`DeclareSessionError`] variants,
     /// skipping those of the other role. The first check is whether the
-    /// reader and writer belong to the same request at this endpoint.
+    /// reader and writer belong to the same request at this endpoint, and
+    /// whether each has its own component for the datagrams of that request.
     /// A mismatch returns both unchanged, even if the connection has ended,
     /// before taking a session slot or the datagrams.
     ///
@@ -176,6 +178,14 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R> {
             return Err(Refusal::MismatchedRequest);
         }
         let stream = send.id();
+        let own = (Some(send.connection_handle().identity()), Some(stream));
+        let receiver = self.receive.part_end::<DatagramPart>();
+        let sender = self.send.part_end::<DatagramPart>();
+        if (receiver.connection_identity(), receiver.stream_id()) != own
+            || (sender.connection_identity(), sender.stream_id()) != own
+        {
+            return Err(Refusal::MismatchedRequest);
+        }
         let abort = send
             .request_abort_handle::<WebTransportSessionsRemains>(WebTransportAuthority::grant());
         // Once nobody else holds the ends, neither can be shared again unless
@@ -185,65 +195,63 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R> {
         let sent_wt_enabled = send
             .connection_handle()
             .with_local_settings(|sent| sent.find::<WtEnabled>().is_some_and(|s| s.enabled()));
-        self.receive
-            .part_end::<DatagramPart>()
-            .with_protocol::<SessionsOf<S::Composition>, WebTransportSessionsRemains, _>(
-                WebTransportAuthority::grant(),
-                WebTransportAuthority::grant(),
-                |loan| {
-                    let ProtocolLoan {
-                        owner: sessions,
-                        mut datagrams,
-                        peer,
-                        ..
-                    } = match loan {
-                        Ok(loan) => loan,
-                        Err(ConnectionEnded { end, .. }) => {
-                            return Err(Refusal::ConnectionEnded(ConnectionEndedError { end }));
-                        }
-                    };
-                    self.check_request()?;
-                    match datagrams.takeover() {
-                        Takeover::Available => {}
-                        Takeover::WithoutSemantics(source) => {
-                            return Err(Refusal::DatagramsDeclined(source.into()));
-                        }
-                        Takeover::AlreadyOpen => {
-                            return Err(Refusal::DatagramsDeclined(
-                                DeclareDatagramError::AlreadyOpen,
-                            ));
-                        }
+        receiver.with_protocol::<SessionsOf<S::Composition>, WebTransportSessionsRemains, _>(
+            WebTransportAuthority::grant(),
+            WebTransportAuthority::grant(),
+            |loan| {
+                let ProtocolLoan {
+                    owner: sessions,
+                    mut datagrams,
+                    peer,
+                    ..
+                } = match loan {
+                    Ok(loan) => loan,
+                    Err(ConnectionEnded { end, .. }) => {
+                        return Err(Refusal::ConnectionEnded(ConnectionEndedError { end }));
                     }
-                    if !exclusive {
-                        return Err(Refusal::SharedRequest);
+                };
+                self.check_request()?;
+                match datagrams.takeover() {
+                    Takeover::Available => {}
+                    Takeover::WithoutSemantics(source) => {
+                        return Err(Refusal::DatagramsDeclined(source.into()));
                     }
-                    let peer = peer.settings().ok_or(Refusal::SettingsPending)?;
-                    Requirements {
-                        sent_wt_enabled,
-                        sent_h3_datagram: datagrams.sent_h3_datagram(),
-                        wt_enabled: peer.find::<WtEnabled>().is_some_and(|s| s.enabled()),
-                        enable_connect_protocol: peer
-                            .find::<EnableConnectProtocol>()
-                            .is_some_and(|s| s.enabled()),
-                        h3_datagram: peer.find::<H3Datagram>().is_some_and(|s| s.enabled()),
-                        max_datagram_frame_size: sessions
-                            .layer
-                            .datagram_frame_limits()
-                            .map_err(Refusal::LayerEnded)?
-                            .is_some(),
-                        reset_stream_at: sessions
-                            .layer
-                            .peer_advertises_reset_stream_at()
-                            .map_err(Refusal::LayerEnded)?,
+                    Takeover::AlreadyOpen => {
+                        return Err(Refusal::DatagramsDeclined(
+                            DeclareDatagramError::AlreadyOpen,
+                        ));
                     }
-                    .check(R::ROLE)?;
-                    sessions
-                        .declare(stream, abort)
-                        .map_err(|AnotherSession| Refusal::AnotherSession(R::ROLE))?;
-                    datagrams.take_over();
-                    Ok(())
-                },
-            )
+                }
+                if !exclusive {
+                    return Err(Refusal::SharedRequest);
+                }
+                let peer = peer.settings().ok_or(Refusal::SettingsPending)?;
+                Requirements {
+                    sent_wt_enabled,
+                    sent_h3_datagram: datagrams.sent_h3_datagram(),
+                    wt_enabled: peer.find::<WtEnabled>().is_some_and(|s| s.enabled()),
+                    enable_connect_protocol: peer
+                        .find::<EnableConnectProtocol>()
+                        .is_some_and(|s| s.enabled()),
+                    h3_datagram: peer.find::<H3Datagram>().is_some_and(|s| s.enabled()),
+                    max_datagram_frame_size: sessions
+                        .layer
+                        .datagram_frame_limits()
+                        .map_err(Refusal::LayerEnded)?
+                        .is_some(),
+                    reset_stream_at: sessions
+                        .layer
+                        .peer_advertises_reset_stream_at()
+                        .map_err(Refusal::LayerEnded)?,
+                }
+                .check(R::ROLE)?;
+                sessions
+                    .declare(stream, abort)
+                    .map_err(|AnotherSession| Refusal::AnotherSession(R::ROLE))?;
+                datagrams.take_over();
+                Ok(())
+            },
+        )
     }
 
     /// Whether the head of the request makes it one of WebTransport, and its

@@ -24,6 +24,7 @@ use crate::{
     request_record::RequestRecord,
     request_stream::HttpStreamEnds,
     state::{RequestFrames, RequestReceiveEnd},
+    wakes::ConnectionIdentity,
 };
 
 /// What a protocol part puts in the two ends of a request stream. A part that
@@ -112,6 +113,7 @@ pub(crate) enum StartedStream<S: SharedConnection> {
 /// What the components of a receiving end are made from.
 pub struct ReceiveStart<S: SharedConnection> {
     connection: ConnectionHandle<S>,
+    identity: ConnectionIdentity,
     id: StreamId,
     request: RequestRecord,
     /// The stream, until the component of HTTP/3 takes it.
@@ -121,12 +123,14 @@ pub struct ReceiveStart<S: SharedConnection> {
 impl<S: SharedConnection> ReceiveStart<S> {
     pub(crate) const fn new(
         connection: ConnectionHandle<S>,
+        identity: ConnectionIdentity,
         id: StreamId,
         stream: StartedStream<S>,
         request: RequestRecord,
     ) -> Self {
         Self {
             connection,
+            identity,
             id,
             request,
             stream: Some(stream),
@@ -136,6 +140,13 @@ impl<S: SharedConnection> ReceiveStart<S> {
     /// The connection of the stream.
     pub const fn connection(&self) -> &ConnectionHandle<S> {
         &self.connection
+    }
+
+    /// Which connection that is, for
+    /// [`StreamEndPart::connection_identity`]. Not stable.
+    #[doc(hidden)]
+    pub const fn connection_identity(&self) -> ConnectionIdentity {
+        self.identity
     }
 
     /// The request stream.
@@ -155,6 +166,7 @@ impl<S: SharedConnection> ReceiveStart<S> {
 /// What the components of a sending end are made from.
 pub struct SendStart<S: SharedConnection> {
     connection: ConnectionHandle<S>,
+    identity: ConnectionIdentity,
     id: StreamId,
     request: RequestRecord,
     /// The stream, until the component of HTTP/3 takes it.
@@ -164,11 +176,13 @@ pub struct SendStart<S: SharedConnection> {
 impl<S: SharedConnection> SendStart<S> {
     pub(crate) fn new(
         connection: ConnectionHandle<S>,
+        identity: ConnectionIdentity,
         stream: SendStreamOf<S>,
         request: RequestRecord,
     ) -> Self {
         Self {
             connection,
+            identity,
             id: stream.stream_id(),
             request,
             stream: Some(stream),
@@ -178,6 +192,13 @@ impl<S: SharedConnection> SendStart<S> {
     /// The connection of the stream.
     pub const fn connection(&self) -> &ConnectionHandle<S> {
         &self.connection
+    }
+
+    /// Which connection that is, for
+    /// [`StreamEndPart::connection_identity`]. Not stable.
+    #[doc(hidden)]
+    pub const fn connection_identity(&self) -> ConnectionIdentity {
+        self.identity
     }
 
     /// The request stream.
