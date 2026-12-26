@@ -31,12 +31,11 @@ pin_project_lite::pin_project! {
     /// head of the next one, and that read is held here: a read of bytes that
     /// is dropped meanwhile loses nothing, and the next one goes on.
     ///
-    /// Before the head of the message was read there are no bytes, and a read
-    /// of them is at the end at once. It fails if the request was aborted, as
-    /// after the trailers, unless the connection has ended by then and no read
-    /// told of the abort. Once a read of that head was
-    /// dropped inside it, it fails with
-    /// [`ReadRequestStreamError::Interrupted`].
+    /// Before the head of the message was read and after the trailers there are
+    /// no bytes, and a read of them is at the end at once. If the request was
+    /// aborted, the read fails instead, unless the connection ended before any
+    /// read told of the abort. Once a read of the head was dropped inside it, a
+    /// read of bytes fails with [`ReadRequestStreamError::Interrupted`].
     ///
     /// [`frames`](Self::frames) and [`next_frame`](Self::next_frame) first
     /// finish such a read. The frame it finds was not given yet, DATA

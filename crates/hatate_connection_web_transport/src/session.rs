@@ -91,7 +91,9 @@ pin_project_lite::pin_project! {
     /// tasks, including while this session is performing the handshake.
     /// All senders may send from declaration. All receivers wait until local
     /// establishment, then share one queue in arrival order. Rejection or
-    /// termination before establishment discards early datagrams.
+    /// termination before establishment discards early datagrams. If a side of
+    /// the CONNECT stream closed before the declaration, the session has no
+    /// datagrams at all ([`Self::declare`]).
     ///
     /// Termination stops new datagrams in both directions, even while a
     /// closing capsule is still being written or the reader awaits FIN.

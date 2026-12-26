@@ -93,7 +93,8 @@ where
 {
     /// Checks a head of the response for a protocol part that owns the
     /// exchange, which can then settle it in the same borrow of the connection
-    /// as the last write.
+    /// as the last write. Trailers are for [`HeadersFrame`](super::HeadersFrame),
+    /// which looks at the request again while they wait.
     ///
     /// `validate` sees the status and the fields of a final response that
     /// follows the rules of HTTP, before it is taken for writing: if it fails,

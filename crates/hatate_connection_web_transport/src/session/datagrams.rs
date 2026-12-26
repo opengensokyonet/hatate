@@ -37,7 +37,8 @@ type LayerErrorOf<S> = <LayerOf<<S as SharedConnection>::Choices> as QuicLayer>:
 /// Those that came early wait until this endpoint established the session. If
 /// the session ends before that, they are dropped, and `None` is given. A
 /// session that was established gives what waited when it ended, and then
-/// `None`.
+/// `None`. If a side of the CONNECT stream closed before the declaration, it
+/// gives `None` from the start ([`Session::declare`](crate::Session::declare)).
 ///
 /// It stops receiving ([`StopReceivingDatagrams`]), also before the session is
 /// established: [`drain`](StopReceivingDatagrams::drain) has a receiver that
@@ -69,7 +70,9 @@ pub struct WtDatagramReceiver<S: WebTransportConnection>(DatagramReceiver<S>);
 ///
 /// All clones send as soon as the session is declared. Once it was rejected or
 /// ended, also while its closing capsule is still being written, they fail with
-/// [`SendHttpDatagramError::SendSideClosed`]. It tells how large a datagram may
+/// [`SendHttpDatagramError::SendSideClosed`]. So they do from the start if a
+/// side of the CONNECT stream closed before the declaration
+/// ([`Session::declare`](crate::Session::declare)). It tells how large a datagram may
 /// be ([`DatagramLimitsAccess`]). It does not decide who answers for the
 /// datagrams of the request, which the session does:
 ///

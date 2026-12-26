@@ -158,7 +158,8 @@ impl<E: HttpSendEnd> RequestStreamWriter<E> {
     /// protocol part aborted the request. A client that hands the stream out
     /// before an octet of the head of the request was written does not tell the
     /// connection what the request is: the head of a write that was dropped
-    /// before that counts no more. The other components of the end are dropped, unless
+    /// before that counts no more, though an abort that it led to stays. The
+    /// other components of the end are dropped, unless
     /// the writer has a borrow of the end: then they stay, and the writes
     /// through it fail.
     ///
