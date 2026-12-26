@@ -67,7 +67,8 @@ pub trait StreamEndPart<S: SharedConnection>: StreamEndCapabilities {
     /// exchange for the one of another end. An end lets go of its components
     /// with the connection of the first one that has it. It leaves a component
     /// that says that it is of another connection to its own destructor, which
-    /// borrows that one. Not stable.
+    /// borrows that one, and so every component that says this if the
+    /// connection cannot be borrowed. Not stable.
     #[doc(hidden)]
     fn connection_identity(&self) -> Option<ConnectionIdentity> {
         None
@@ -174,14 +175,17 @@ impl<S: SharedConnection> StreamEndParts<S> for List0 {
 }
 
 /// Whether `part` lets go with `driver`, or without one, and not with its own
-/// connection when it is dropped.
+/// connection when it is dropped. That is what one does that knows its
+/// connection where there is no driver, for it may be one of another
+/// connection than the one that could not be borrowed.
 fn belongs_to<S: SharedConnection, P: StreamEndPart<S>>(
     part: &P,
     driver: Option<&ConnectionDriver<S::Composition>>,
 ) -> bool {
     match (part.connection_identity(), driver) {
         (Some(own), Some(driver)) => own == driver.identity(),
-        _ => true,
+        (Some(_), None) => false,
+        (None, _) => true,
     }
 }
 
@@ -265,9 +269,9 @@ where
 
 /// Lets go of all of `parts`: borrows the connection once if any of them has
 /// something to tell it, and not at all otherwise. They hold nothing after
-/// this, so that dropping them does nothing more, except for those of another
-/// connection
-/// ([`connection_identity`](StreamEndPart::connection_identity)).
+/// this, so that dropping them does nothing more, except for those that know
+/// their connection ([`connection_identity`](StreamEndPart::connection_identity))
+/// and it was not borrowed.
 pub(crate) fn finish_parts<S: SharedConnection, P: StreamEndParts<S>>(parts: &mut P) {
     let connection = if parts.needs_driver() {
         parts.connection().cloned()

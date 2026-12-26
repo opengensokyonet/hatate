@@ -23,6 +23,7 @@ use crate::{
     quic::{ResetStream as _, StopSending as _, StreamId, StreamIdentity as _},
     test_support::{MemoryLayer, MemoryReceiveStream, MemorySendStream},
     unwinding::Steps,
+    wakes::ConnectionIdentity,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +120,8 @@ enum Telling {
 struct Holds {
     name: &'static str,
     connection: ConnectionHandle<Counted>,
+    /// That of the connection, of a component that tells it.
+    identity: Option<ConnectionIdentity>,
     stream: StreamId,
     held: Option<Held>,
     share: Share,
@@ -149,6 +152,9 @@ impl StreamEndPart<Counted> for Holds {
     }
     fn stream_id(&self) -> Option<StreamId> {
         Some(self.stream)
+    }
+    fn connection_identity(&self) -> Option<ConnectionIdentity> {
+        self.identity
     }
     fn is_exclusive(&self) -> bool {
         matches!(self.share, Share::Sole)
@@ -254,6 +260,7 @@ impl Case {
         Holds {
             name,
             connection: handle(&self.connection),
+            identity: None,
             stream: id,
             held: Some(Held {
                 name,
@@ -551,6 +558,40 @@ fn a_connection_that_cannot_be_borrowed_does_not_keep_the_streams() {
         ]
     );
     assert_eq!(first_peer.stopped(), Some(USUAL));
+}
+
+#[test]
+fn a_connection_that_cannot_be_borrowed_does_not_keep_those_of_another_from_theirs() {
+    let (case, other) = (Case::new(), Case::new());
+    let (first, first_peer) = case.holds("first", Telling::Plain);
+    let (mut own, own_peer) = case.holds("own", Telling::Plain);
+    let (mut foreign, foreign_peer) = other.holds("foreign", Telling::Plain);
+    own.identity = Some(case.connection.driver.borrow().identity());
+    foreign.identity = Some(other.connection.driver.borrow().identity());
+    case.connection.refuses.set(true);
+    let whole = end(list![first, own, foreign]);
+    assert_eq!(panic_of(|| drop(whole)), "refused");
+    assert_eq!(
+        case.done(),
+        [
+            Stopped("first"),
+            dropped("first"),
+            Stopped("own"),
+            dropped("own"),
+        ]
+    );
+    assert_eq!(
+        other.done(),
+        [told("foreign"), Stopped("foreign"), dropped("foreign")]
+    );
+    assert_eq!(other.borrows(), 1);
+    for (peer, code) in [
+        (first_peer, USUAL),
+        (own_peer, USUAL),
+        (foreign_peer, ALIVE),
+    ] {
+        assert_eq!(peer.stopped(), Some(code));
+    }
 }
 
 #[test]
