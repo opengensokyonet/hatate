@@ -44,7 +44,7 @@ impl DuplicateSettingError {
 /// the list of setting types interprets them ([`Settings::insert`]).
 ///
 /// Read the parameters of a SETTINGS frame one at a time with
-/// [`FramePayload::decode`](crate::frame::payload::FramePayload::decode)
+/// `decode` on the [`FramePayload`](crate::frame::payload::FramePayload)
 /// until nothing of the payload is left, and insert each into a new
 /// [`Settings`] for the frame. A parameter of an identifier of HTTP/2 is
 /// rejected as it is read.
@@ -61,7 +61,7 @@ pub struct SettingParameter<M = ()> {
 impl<'x, S, M> DecodeOn<&'x mut S> for SettingParameter<M>
 where
     S: ReceiverAccess<Family: Read<Metadata = M>>,
-    M: Combine + Unpin,
+    M: Combine,
 {
     type Error = DecodeSettingParameterError<<S::Family as Read>::Error>;
 

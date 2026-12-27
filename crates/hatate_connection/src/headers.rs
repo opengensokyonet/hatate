@@ -401,8 +401,6 @@ pub(crate) struct FlattenedField<N = Bytes, V = Bytes> {
 pub(crate) fn flatten_pseudo(
     pseudo: PseudoHeaders<impl Into<crate::protocol::WireRequest>>,
 ) -> Vec<FlattenedField> {
-    use bytes::BytesMut;
-    use nitori_codec::host::EncodeHostExt as _;
     let mut out = Vec::with_capacity(4);
     let mut push = |name: &'static [u8], value: Bytes, indexing| {
         out.push(FlattenedField {
@@ -470,11 +468,7 @@ pub(crate) fn flatten_pseudo(
                 },
             };
             if let Some(scheme) = scheme {
-                let mut bytes = BytesMut::new();
-                bytes
-                    .sync_encode_unpin(scheme.value)
-                    .expect("BytesMut accepts every scheme");
-                push(b":scheme", bytes.freeze(), scheme.indexing);
+                push(b":scheme", scheme.value.to_bytes(), scheme.indexing);
             }
             if let Some(a) = authority {
                 push(b":authority", a.value.to_bytes(), a.indexing);

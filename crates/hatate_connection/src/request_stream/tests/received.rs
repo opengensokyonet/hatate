@@ -7,8 +7,9 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
+use nitori_codec::Poisonable;
 
-use hatate_wire::{Role, error_code::ErrorCode, poisonable::Poisonable, stream::FrameStreamParts};
+use hatate_wire::{Role, error_code::ErrorCode, stream::FrameStreamParts};
 use iku_semantics::{
     field::{FieldIndexing, WithIndexing},
     method::Method,

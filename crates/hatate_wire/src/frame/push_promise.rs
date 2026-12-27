@@ -2,10 +2,7 @@
 //! section, on a request stream.
 //!
 //! [RFC 9114 §7.2.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.5
-use super::{
-    Frame, PushId, PushPromiseFrameType,
-    payload::{PayloadError, PayloadSource},
-};
+use super::{Frame, PushId, PushPromiseFrameType, payload::PayloadError};
 use crate::error_code::{ErrorCode, ErrorCodeOf};
 use core::{
     marker::PhantomData,
@@ -22,7 +19,7 @@ use nitori_codec::{
 };
 use nitori_io::{AtEnd, Combine, ExactLen, KnownLen, Read, Value, Write};
 use sakuya_var_int::{
-    VarIntField,
+    VarInt, VarIntField,
     stream::{ReadVarIntError, WriteVarIntError},
 };
 use snafu::{ResultExt, Snafu};
@@ -36,9 +33,9 @@ pub type PushPromiseFrame<P, M = ()> = Frame<PushPromiseFrameType, PushPromisePa
 /// which takes the rest of the payload.
 ///
 /// Decoded from a [`FramePayload`](super::payload::FramePayload), it reads
-/// the Push ID as a [`Whole`] value and keeps the rest of the payload as the
+/// the Push ID as a `Whole` value and keeps the rest of the payload as the
 /// section. Written, it is a value that encodes the section, such as a
-/// [`Chunks`](nitori_codec::payload::Chunks) of a source of its bytes.
+/// `nitori_codec::payload::Chunks` of a source of its bytes.
 ///
 /// [RFC 9114 §7.2.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.5
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, MapIo)]
@@ -53,11 +50,11 @@ pub struct PushPromisePayload<P, M = ()> {
 /// Reads the Push ID and gives the rest of the frame payload as the section.
 impl<'x, S, F, M> DecodeOn<&'x mut S> for PushPromisePayload<S, M>
 where
-    S: ReceiverAccess<Family = PayloadSource<F>>,
+    S: ReceiverAccess<Family = nitori_codec::payload::PayloadSource<F, VarInt>>,
     F: Read<Metadata = M>,
-    M: Combine + Unpin,
+    M: Combine,
 {
-    type Error = DecodePushPromisePayloadError<ReadVarIntError<PayloadError<F::Error>>>;
+    type Error = DecodePushPromisePayloadError<ReadVarIntError<PayloadError<F::Error, VarInt>>>;
     type Decoded = KeepsIo<Self>;
 
     type DecodingOn = impl Future<Output = Result<Self::Decoded, Self::Error>>;
@@ -112,7 +109,7 @@ impl<P: KnownLen<Length: Widen<u64>>, M> KnownLen for PushPromisePayload<P, M> {
 /// The access to the length of the payload: the length of the section's
 /// access with the length of the Push ID added ([`PrefixedMeasurable`]),
 /// which [`Frame::new_async`] asks for a section that is a source, such as a
-/// [`Chunks`](nitori_codec::payload::Chunks) of its bytes. It reads nothing,
+/// `nitori_codec::payload::Chunks` of its bytes. It reads nothing,
 /// so the payload is not a source.
 impl<P: ReceiverAccess, M> ProvideAccess for PushPromisePayload<P, M> {
     type AccessFamily = PrefixedMeasurable<P::Family>;

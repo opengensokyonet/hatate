@@ -5,11 +5,9 @@ use core::{
     pin::Pin,
     task::{Context, Poll},
 };
+use nitori_codec::Poisonable;
 
-use hatate_wire::{
-    poisonable::Poisonable,
-    stream::{LendFrameStream, kind::RequestStreamKind},
-};
+use hatate_wire::stream::{LendFrameStream, kind::RequestStreamKind};
 use nitori_call::{
     AccessPlan, Lent, ProvideAccess, ReceiverAccess, ReceiverFamily, ViewLoan, ViewProjection,
     project_access,

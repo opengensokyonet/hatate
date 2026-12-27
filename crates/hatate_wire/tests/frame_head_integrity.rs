@@ -9,20 +9,24 @@ use core::{
 };
 use hatate_wire::{
     Part, Role,
+    error_code::{ErrorCode, ErrorCodeOf},
     frame::{
-        FrameType,
-        codec::{ReadFrameError, ReadFrameHeadError, UnexpectedFrameTypeError},
-        payload::PayloadError,
+        FrameHeader, FrameType,
+        codec::{
+            DecodeFrameError, ReadFrameError, ReadFrameHeadError, ReadHeaderError,
+            UnexpectedFrameTypeError,
+        },
+        payload::{FramePayload, PayloadError},
     },
-    poisonable::Poisonable,
     stream::{
         FrameStream, FrameStreamParts, FrameStreamState, NextFrameError, ReadFirstFrameError,
         kind::RequestStreamKind,
     },
     test_support::{PacedSlice, PacedSliceError},
 };
+use hatate_wire_qpack::stream::{CriticalStream, CriticalStreamError};
 use nitori_call::OnReceiver;
-use nitori_codec::PoisonError;
+use nitori_codec::{PoisonError, Poisonable, PoisonableError, Whole, host::DecodeHostExt as _};
 use nitori_hetero::List;
 use nitori_io::Value;
 use sakuya_var_int::{VarInt, VarIntField, stream::ReadVarIntError};
@@ -82,12 +86,76 @@ fn refusal(error: &ReadFirstFrameError<PacedSliceError>) -> PoisonError {
 }
 
 #[test]
+fn only_host_failures_carry_codes_through_a_poisonable_header_or_payload() {
+    type Head = FrameHeader<VarInt>;
+    let closed = Poisonable::new(CriticalStream::new(PacedSlice::new(&[])));
+    let mut midway = Poisonable::new(CriticalStream::new(PacedSlice::dribbling(&[1, 0], 1)));
+    drop_after(midway.decode_unpin::<Whole<Head>>(), 2);
+    let mut interrupted = Poisonable::new(CriticalStream::new(PacedSlice::new(&[1])));
+    let Err(initial) = complete(interrupted.decode_unpin::<Whole<Head>>()) else {
+        panic!("expected the stream to close during the Length")
+    };
+    assert_eq!(
+        initial.error_code(),
+        Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM)
+    );
+
+    for (mut source, refusal) in [
+        (closed, None),
+        (midway, Some(PoisonError::Midway)),
+        (interrupted, Some(PoisonError::Interrupted)),
+    ] {
+        let expected = refusal
+            .is_none()
+            .then_some(ErrorCode::H3_CLOSED_CRITICAL_STREAM);
+        let error = complete(source.decode_unpin::<Head>()).unwrap_err();
+        assert_eq!(error.error_code(), expected);
+        let DecodeFrameError::Header {
+            source:
+                ReadHeaderError::Type {
+                    source:
+                        ReadVarIntError::Receiver {
+                            source: header_error,
+                            ..
+                        },
+                },
+        } = error
+        else {
+            panic!("expected a failure reading the Type: {error:?}")
+        };
+
+        let mut payload = FramePayload::new(&mut source, VarInt::from_u32(1));
+        let error = complete(payload.decode::<VarInt, OnReceiver>()).unwrap_err();
+        assert_eq!(error.error_code(), expected);
+        let ReadVarIntError::Receiver {
+            source: PayloadError::Host {
+                source: payload_error,
+            },
+            ..
+        } = error
+        else {
+            panic!("expected a failure reading the payload: {error:?}")
+        };
+        for error in [header_error, payload_error] {
+            assert_eq!(error.error_code(), expected);
+            match error {
+                PoisonableError::Host {
+                    source: CriticalStreamError::Closed,
+                } => assert_eq!(refusal, None),
+                PoisonableError::Refused { source } => assert_eq!(Some(source), refusal),
+                other => panic!("unexpected host failure: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn a_first_head_dropped_before_its_first_byte_leaves_the_source_as_it_was() {
     // An empty HEADERS frame, and a source that answers `Pending` before each
     // read.
     let mut source = Poisonable::new(PacedSlice::dribbling(&[0x01, 0x00], 1));
     drop_after(open(&mut source), 1);
-    assert_eq!(source.io_mut().rest(), [0x01, 0x00]);
+    assert_eq!(source.get_mut().rest(), [0x01, 0x00]);
     let state = complete(open(&mut source)).unwrap().expect("a first frame");
     let stream = FrameStream::from_parts(FrameStreamParts { io: source, state });
     assert_eq!(stream.role(), Role::Server);
@@ -98,11 +166,11 @@ fn a_first_head_dropped_after_a_byte_is_refused_as_midway() {
     let mut source = Poisonable::new(PacedSlice::dribbling(&[0x01, 0x00], 1));
     // The Type of a HEADERS frame is read, and the Length is waited for.
     drop_after(open(&mut source), 2);
-    assert_eq!(source.io_mut().rest(), [0x00]);
+    assert_eq!(source.get_mut().rest(), [0x00]);
     let error = complete(open(&mut source)).expect_err("a refusal");
     assert_eq!(refusal(&error), PoisonError::Midway);
     // The byte that is left does not make the head whole again.
-    assert_eq!(source.io_mut().rest(), [0x00]);
+    assert_eq!(source.get_mut().rest(), [0x00]);
     let error = complete(open(&mut source)).expect_err("a refusal");
     assert_eq!(refusal(&error), PoisonError::Midway);
 }
@@ -274,7 +342,7 @@ fn a_head_whose_type_is_rejected_is_read_whole_and_abandons_the_stream() {
     // The poison state did not refuse: what is left is read by whoever takes the IO.
     let FrameStreamParts { mut io, .. } = frames.into_parts();
     assert!(io.check().is_ok());
-    assert_eq!(io.io_mut().rest(), [0x00, 0x00]);
+    assert_eq!(io.get_mut().rest(), [0x00, 0x00]);
 }
 
 fn assert_send<T: Send>(_: &T) {}

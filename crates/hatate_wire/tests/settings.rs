@@ -15,7 +15,8 @@ use hatate_wire::{
     Part, Role,
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{
-        Frame, FrameWidths, Http3FrameType, SettingsFrameType, codec::EncodeFrameError,
+        Frame, FrameWidths, Http3FrameType, SettingsFrameType,
+        codec::{EncodePayloadError, EncodeTlvError},
         payload::PayloadError,
     },
     parts::PartsError,
@@ -44,8 +45,10 @@ use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 type Parts = List![Part];
 type HttpSettings = <Parts as SettingsOf>::Settings;
 type Item = Setting<<HttpSettings as SettingList>::Setting>;
-type Error =
-    ReadSettingError<PayloadError<PacedSliceError>, <HttpSettings as SettingList>::ValueErrors>;
+type Error = ReadSettingError<
+    PayloadError<PacedSliceError, VarInt>,
+    <HttpSettings as SettingList>::ValueErrors,
+>;
 
 /// The failures of reading a parameter of a SETTINGS frame and of inserting
 /// it into the settings.
@@ -80,7 +83,9 @@ impl<E, V> From<InsertSettingError<V>> for ReadSettingError<E, V> {
     }
 }
 
-impl<E: ErrorCodeOf<ErrorCode>, V> ErrorCodeOf<ErrorCode> for ReadSettingError<PayloadError<E>, V> {
+impl<E: ErrorCodeOf<ErrorCode>, V> ErrorCodeOf<ErrorCode>
+    for ReadSettingError<PayloadError<E, VarInt>, V>
+{
     fn error_code(&self) -> Option<ErrorCode> {
         match self {
             Self::Identifier { source } | Self::Value { source } => source.error_code(),
@@ -97,7 +102,10 @@ impl<E: ErrorCodeOf<ErrorCode>, V> ErrorCodeOf<ErrorCode> for ReadSettingError<P
 async fn read_settings<L: SettingList, F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
     settings: &mut Settings<L>,
-) -> Result<Vec<Setting<L::Setting>>, ReadSettingError<PayloadError<F::Error>, L::ValueErrors>> {
+) -> Result<
+    Vec<Setting<L::Setting>>,
+    ReadSettingError<PayloadError<F::Error, VarInt>, L::ValueErrors>,
+> {
     let Ok(Some(mut stream)) =
         BorrowedFrames::<Parts, ControlStreamKind>::read(&mut *io, Role::Server).await
     else {
@@ -107,7 +115,7 @@ async fn read_settings<L: SettingList, F: Read<Metadata = ()>, A: ReceiverAccess
     assert_eq!(frame.frame_type().value(), Http3FrameType::Settings.value());
     let mut payload = frame.into_payload();
     let mut read = Vec::new();
-    while payload.remaining() > 0 {
+    while payload.remaining().get() > 0 {
         let parameter = payload
             .decode::<SettingParameter, _>()
             .await
@@ -115,7 +123,7 @@ async fn read_settings<L: SettingList, F: Read<Metadata = ()>, A: ReceiverAccess
         read.push(settings.insert(parameter)?);
     }
     assert_eq!(
-        stream.frame().into_payload().remaining(),
+        stream.frame().into_payload().remaining().get(),
         0,
         "the payload was read to its end"
     );
@@ -770,11 +778,17 @@ fn a_sink_that_fails_inside_a_setting_names_the_setting() {
         };
         let error = sink.sync_encode_unpin(framed(payload.clone())).unwrap_err();
         match error {
-            EncodeFrameError::Payload {
-                source: EncodeSettingsError::Identifier { index: found, .. },
+            EncodeTlvError::Payload {
+                source:
+                    EncodePayloadError::Value {
+                        source: EncodeSettingsError::Identifier { index: found, .. },
+                    },
             } if in_identifier => assert_eq!(found, index),
-            EncodeFrameError::Payload {
-                source: EncodeSettingsError::Value { index: found, .. },
+            EncodeTlvError::Payload {
+                source:
+                    EncodePayloadError::Value {
+                        source: EncodeSettingsError::Value { index: found, .. },
+                    },
             } if !in_identifier => assert_eq!(found, index),
             error => panic!("room {room}: {error:?}"),
         }

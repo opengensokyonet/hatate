@@ -319,7 +319,9 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
                 }
                 EncodeHeadersError::ConnectionEnded(end) => ConnectionEndedError { end }.into(),
                 EncodeHeadersError::PayloadTooLong(length) => {
-                    WriteRequestStreamError::PayloadTooLong { length }
+                    WriteRequestStreamError::PayloadTooLong {
+                        length: length.into(),
+                    }
                 }
             })
         })?;

@@ -93,8 +93,8 @@ fn origins_continue_after_push_rejects_the_first_ordinary_field() {
         else {
             panic!("expected DATA after the locally rejected head")
         };
-        assert_eq!(payload.header().r#type.metadata.0, [0]);
-        assert_eq!(payload.header().length.metadata.0, [1]);
+        assert_eq!(payload.header().type_metadata().0, [0]);
+        assert_eq!(payload.header().length_metadata().0, [1]);
         let part = payload
             .read_chunk(NonZeroUsize::MIN)
             .await

@@ -4,7 +4,9 @@ use core::pin::Pin;
 use nitori_call::{Direct, DirectAccess};
 
 use super::*;
-use crate::stream::{FrameStreamParts, LendFrameStream, read_first_frame_lent};
+use crate::stream::{
+    FrameStreamParts, LendFrameStream, next_known_frame_lent, read_first_frame_lent,
+};
 
 type Slice = PacedSlice<'static>;
 type Frames = FrameStream<Parts, RequestStreamKind, Slice, ()>;
@@ -81,6 +83,10 @@ fn the_first_head_makes_the_frame_stream_with_the_stream_it_was_read_from() {
     let Holder::Read(frames) = &holder.0 else {
         panic!("the frames");
     };
+    assert_eq!(
+        frames.frame_type().value(),
+        crate::frame::Http3FrameType::Headers.value()
+    );
     assert_eq!(frames.payload_remaining(), 1);
     // Past its first frame, there is no unread stream to lend.
     assert!(finish(read_first_frame_lent(&mut holder, Role::Server)).is_none());
@@ -109,4 +115,40 @@ fn a_stream_that_ends_before_its_first_octet_has_no_frame() {
     let mut holder = DirectAccess(Holder::Unread(Poisonable::new(PacedSlice::new(&[]))));
     let read = finish(read_first_frame_lent(&mut holder, Role::Server));
     assert!(matches!(read, Some(Ok(None))));
+}
+
+#[test]
+fn the_lent_first_and_next_heads_share_one_cursor() {
+    // DATA with one byte, a reserved frame, an unknown frame, then HEADERS.
+    let mut holder = DirectAccess(Holder::Unread(Poisonable::new(PacedSlice::dribbling(
+        &[0, 1, 42, 0x21, 1, 43, 0x1e, 1, 44, 1, 1, 45],
+        1,
+    ))));
+    let state = finish(read_first_frame_lent(&mut holder, Role::Client))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Holder::Unread(io) = core::mem::replace(&mut holder.0, Holder::Given) else {
+        panic!("the stream was lent");
+    };
+    holder.0 = Holder::Read(Frames::from_parts(FrameStreamParts { io, state }));
+    let Holder::Read(first) = &holder.0 else {
+        panic!("the first frame")
+    };
+    assert_eq!(first.frame_type().value(), VarInt::ZERO);
+    assert_eq!(first.payload_remaining(), 1);
+    assert!(matches!(
+        finish(next_known_frame_lent(&mut holder)),
+        Some(Ok(true))
+    ));
+    let Holder::Read(next) = &mut holder.0 else {
+        panic!("the next frame")
+    };
+    assert_eq!(next.frame_type().value(), VarInt::from_u32(1));
+    assert_eq!(next.payload_remaining(), 1);
+    assert_eq!(next.io_mut().rest(), [45]);
+    assert!(matches!(
+        finish(next_known_frame_lent(&mut holder)),
+        Some(Ok(false))
+    ));
 }

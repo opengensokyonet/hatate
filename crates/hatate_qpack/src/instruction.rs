@@ -221,7 +221,7 @@ impl TrackProgress for InstructionProgress {
 
 /// The sink an instruction is written into: the stream's access, held to the
 /// octets of the instruction not written yet.
-pub(crate) type Sink<'a, A> = WriteLimit<&'a mut A, &'a mut usize>;
+pub(crate) type Sink<'a, A> = WriteLimit<&'a mut A, usize, &'a mut usize>;
 
 /// Writes `bytes` whole into the stream's access, counting them off
 /// `unwritten`.

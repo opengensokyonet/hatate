@@ -11,6 +11,7 @@ use hatate_wire::{
     stream::{NextFrameError, ReadFirstFrameError},
 };
 use nitori_io::calls::ReadArrayError;
+use sakuya_var_int::VarInt;
 use sakuya_var_int::stream::ReadVarIntError;
 
 use super::ReadRequestStreamError;
@@ -112,8 +113,8 @@ impl<H> From<Breach> for Fault<H> {
 }
 
 /// A stream that ends inside a payload is a frame cut short.
-impl<H> From<PayloadError<H>> for Fault<H> {
-    fn from(error: PayloadError<H>) -> Self {
+impl<H> From<PayloadError<H, VarInt>> for Fault<H> {
+    fn from(error: PayloadError<H, VarInt>) -> Self {
         match error {
             PayloadError::Truncated { .. } => Self::Breach(Breach::Truncated),
             PayloadError::Host { source } => Self::Stream(source),

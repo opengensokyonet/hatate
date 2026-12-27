@@ -70,7 +70,12 @@ where
     let frame = stream.frame();
     let (length, widths) = (frame.length(), frame.widths());
     let r#type = VarIntField::new(frame.frame_type().value(), widths.type_width()).unwrap();
-    (r#type, length, widths, frame.into_payload().remaining())
+    (
+        r#type,
+        length,
+        widths,
+        frame.into_payload().remaining().get(),
+    )
 }
 
 #[test]

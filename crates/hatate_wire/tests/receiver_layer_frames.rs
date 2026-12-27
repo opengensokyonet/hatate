@@ -20,7 +20,6 @@ use hatate_wire::{
     Part, Role,
     error_code::ErrorCodeOf,
     frame::set::FrameSetOn,
-    poisonable::Poisonable,
     stream::{
         FrameStream, FrameStreamParts,
         kind::{ControlStreamKind, PushStreamKind, RequestStreamKind, StreamKind},
@@ -28,6 +27,7 @@ use hatate_wire::{
     test_support::{PacedSlice, PacedSliceError},
 };
 use nitori_call::{Receiver, ReceiverAccess, call};
+use nitori_codec::Poisonable;
 use nitori_hetero::List;
 use nitori_io::{Read, Skip};
 
@@ -246,7 +246,7 @@ macro_rules! dropped_log {
                 break;
             }
         }
-        let left = stream.frame().into_payload().remaining();
+        let left = stream.frame().into_payload().remaining().get();
         log.push(format!("completed {completed}, payload left {left}"));
         let step = if completed {
             format!("reached {:?}", ty(stream.frame().frame_type()))

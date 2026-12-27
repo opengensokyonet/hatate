@@ -5,7 +5,10 @@
 mod common;
 
 use common::{Liar, Quota, run};
-use hatate_wire::frame::{DataFrameType, Frame, codec::EncodeFrameError};
+use hatate_wire::frame::{
+    DataFrameType, Frame,
+    codec::{EncodePayloadError, EncodeTlvError, WriteHeaderError},
+};
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{
     payload::{Buffered, Fill},
@@ -15,7 +18,10 @@ use nitori_io::{
     ExactLen, Read, Value, Write, WriteLent,
     calls::{CopyBufferedError, CopyIntoLentError},
 };
-use sakuya_var_int::{VarInt, VarIntField};
+use sakuya_var_int::{VarInt, VarIntField, stream::WriteVarIntError};
+
+type WriteError<P> =
+    EncodeTlvError<WriteHeaderError<WriteVarIntError<!>, WriteVarIntError<!>>, P, VarInt>;
 
 #[call(sync)]
 async fn write_buffered<
@@ -24,7 +30,7 @@ async fn write_buffered<
 >(
     source: &mut impl ReceiverAccess<Family = R>,
     sink: &mut impl ReceiverAccess<Family = W>,
-) -> Result<(), EncodeFrameError<!, CopyBufferedError<!, !>>> {
+) -> Result<(), WriteError<CopyBufferedError<!, !>>> {
     let frame = Frame::new_async(
         DataFrameType,
         Buffered {
@@ -41,17 +47,23 @@ fn write(
     data: &[u8],
     claimed: usize,
     sink: &mut Vec<u8>,
-) -> Result<(), EncodeFrameError<!, CopyBufferedError<!, !>>> {
+) -> Result<(), WriteError<CopyBufferedError<!, !>>> {
     (&mut Liar::new(data, claimed), sink).sync_write_buffered_unpin()
 }
 
 #[test]
 fn a_source_shorter_than_its_length_fails_the_frame() {
     let mut out = Vec::new();
-    let Err(EncodeFrameError::ShortPayload { source }) = write(b"ab", 3, &mut out) else {
+    let Err(EncodeTlvError::Payload {
+        source: EncodePayloadError::ShortPayload { source },
+    }) = write(b"ab", 3, &mut out)
+    else {
         panic!("expected a short payload");
     };
-    assert_eq!((source.length(), source.missing().get()), (3, 1));
+    assert_eq!(
+        (source.length().get(), source.missing().get().get()),
+        (3, 1)
+    );
     assert_eq!(out, b"\x00\x03ab");
 }
 
@@ -60,7 +72,11 @@ fn a_source_longer_than_its_length_stops_at_it() {
     let mut out = Vec::new();
     assert!(matches!(
         write(b"abc", 2, &mut out),
-        Err(EncodeFrameError::Payload { .. })
+        Err(EncodeTlvError::Payload {
+            source: EncodePayloadError::Value {
+                source: CopyBufferedError::WriteZero { source },
+            },
+        }) if source.completed == 2
     ));
     // Nothing beyond the Length reaches the sink.
     assert_eq!(out, b"\x00\x02ab");
@@ -80,7 +96,11 @@ fn a_payload_swapped_for_a_longer_one_stops_at_the_length() {
     let mut out = Vec::new();
     assert!(matches!(
         out.sync_encode_unpin(longer),
-        Err(EncodeFrameError::Payload { .. })
+        Err(EncodeTlvError::Payload {
+            source: EncodePayloadError::Value {
+                source: WriteVarIntError::WriteZero { source },
+            },
+        }) if source.completed == 1
     ));
     // 300 takes two bytes; the Length of 1 holds the first.
     assert_eq!(out, b"\x00\x01\x41");
@@ -100,7 +120,7 @@ async fn write_fill<
 >(
     source: &mut impl ReceiverAccess<Family = R>,
     sink: &mut impl ReceiverAccess<Family = W>,
-) -> Result<(), EncodeFrameError<!, CopyIntoLentError<!, !, !>>> {
+) -> Result<(), WriteError<CopyIntoLentError<!, !, !>>> {
     let frame = Frame::new_async(
         DataFrameType,
         Fill {
@@ -131,8 +151,11 @@ fn a_filled_source_longer_than_its_length_fails_without_panicking() {
     let mut source = Liar::new(b"abcd", 3);
     let mut sink = Quota::new(100);
     let (result, _) = run((&mut source, &mut sink).write_fill_unpin());
-    let Err(EncodeFrameError::Payload {
-        source: CopyIntoLentError::WriteZero { .. },
+    let Err(EncodeTlvError::Payload {
+        source:
+            EncodePayloadError::Value {
+                source: CopyIntoLentError::WriteZero { .. },
+            },
     }) = result
     else {
         panic!("expected a WriteZero payload error");

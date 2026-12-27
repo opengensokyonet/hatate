@@ -1,9 +1,7 @@
 //! A reader that has read nothing of its stream, as the client's is.
 
-use hatate_wire::{
-    poisonable::Poisonable,
-    stream::{FrameStream, FrameStreamParts, kind::RequestStreamKind},
-};
+use hatate_wire::stream::{FrameStream, FrameStreamParts, kind::RequestStreamKind};
+use nitori_codec::Poisonable;
 
 use super::*;
 use crate::protocol::WireParts;

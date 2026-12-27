@@ -186,11 +186,11 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
         let frame = match Frame::new(Http3FrameType::Headers, payload) {
             Ok(frame) => frame,
             Err(NewFrameError::Length { source }) => match source {},
-            Err(NewFrameError::TooLong { length }) => {
+            Err(NewFrameError::TooLong { source }) => {
                 for abs_idx in referenced {
                     self.encoder.release_entry(abs_idx);
                 }
-                return Err(length);
+                return Err(source.value());
             }
             // invariant: HEADERS is a type of HTTP/3, not of HTTP/2.
             Err(NewFrameError::Http2Type { .. }) => {

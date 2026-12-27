@@ -218,7 +218,7 @@ fn a_read_or_a_skip_that_waits_in_a_payload_is_woken() {
         ));
         assert_both_aborted(&peer);
         // The payload still says what it read.
-        assert_eq!(payload.header().length.value.get().get(), 5);
+        assert_eq!(payload.header().length().get().get(), 5);
         assert!(matches!(poll(payload.remaining_len()), Poll::Ready(Ok(4))));
     }
 }

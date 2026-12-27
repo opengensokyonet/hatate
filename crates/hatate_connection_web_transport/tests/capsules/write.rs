@@ -7,7 +7,7 @@ use hatate_connection::{
 };
 use hatate_connection_web_transport::{FinishCapsule as _, WriteCapsuleError};
 use hatate_wire_web_transport::WT_SESSION_GONE;
-use iku_capsule::{Capsule, CapsuleHeader, CapsuleOutput, EncodeCapsuleError};
+use iku_capsule::{Capsule, CapsuleHeader, EncodePayloadError, EncodeTlvError, TlvOutput};
 use iku_web_transport::WebTransportCapsuleType as WtType;
 use nitori_call::DirectAccess;
 use nitori_codec::payload::Buffered;
@@ -66,7 +66,7 @@ fn a_typed_capsule_keeps_its_widths_and_returns_the_payload_output() {
     .unwrap();
     assert_eq!(
         output,
-        CapsuleOutput {
+        TlvOutput {
             header: (),
             payload: CopyTotal {
                 count: 3,
@@ -170,7 +170,7 @@ fn preflight_rejects_session_codes_and_oversized_data_but_allows_padding() {
     else {
         panic!("expected the complete capsule to exceed the DATA limit")
     };
-    assert_eq!(source.value(), VarInt::MAX.get() + 9);
+    assert_eq!(source.value(), u128::from(VarInt::MAX.get()) + 9);
     assert_eq!(Rc::strong_count(&owner), 1);
 
     let padding = Capsule {
@@ -212,14 +212,22 @@ fn a_wrong_payload_length_returns_the_encoder_failure_and_ends_the_session() {
             panic!("expected a capsule encoding failure")
         };
         match (declared, source) {
-            (4, EncodeCapsuleError::ShortPayload { source }) => {
+            (
+                4,
+                EncodeTlvError::Payload {
+                    source: EncodePayloadError::ShortPayload { source },
+                },
+            ) => {
                 assert_eq!(source.length().get(), 4);
-                assert_eq!(source.missing().get(), 1);
+                assert_eq!(source.missing().get().get(), 1);
             }
             (
                 2,
-                EncodeCapsuleError::Payload {
-                    source: CopyBufferedError::WriteZero { source },
+                EncodeTlvError::Payload {
+                    source:
+                        EncodePayloadError::Value {
+                            source: CopyBufferedError::WriteZero { source },
+                        },
                 },
             ) => assert_eq!(source.completed, 2),
             (_, other) => panic!("unexpected failure {other:?}"),

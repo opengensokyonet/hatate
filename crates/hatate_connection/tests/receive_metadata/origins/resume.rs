@@ -76,8 +76,8 @@ fn resume(cuts: Range<usize>) {
         let trailers = built(reader.as_mut().next_frame::<Full<Source>>().await.unwrap());
         let start = trailers.start;
         assert!(matches!(start.pseudo, PseudoHeaders::Trailers));
-        assert_eq!(start.header.r#type.metadata.0, TRAILER_TYPE);
-        assert_eq!(start.header.length.metadata.0, TRAILER_LENGTH);
+        assert_eq!(start.header.type_metadata().0, TRAILER_TYPE);
+        assert_eq!(start.header.length_metadata().0, TRAILER_LENGTH);
         assert_eq!(start.prefix.metadata.0, [5, 0]);
         let [indexed, named] = trailers.lines.as_slice() else {
             panic!("expected two trailer fields")

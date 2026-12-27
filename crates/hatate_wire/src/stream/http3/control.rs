@@ -4,12 +4,9 @@ use crate::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{
-        Frame, FrameType, Http3FrameType,
-        codec::ReadFrameHeadError,
-        payload::{FramePayload, PayloadLimit},
+        Frame, FrameType, Http3FrameType, codec::ReadFrameHeadError, payload::FramePayload,
         set::FrameSetOn,
     },
-    poisonable::{Poisonable, PoisonableSource},
     registry::ClaimedValue,
     stream::{
         FrameStreamState, NextFrame, NextFrameError, NextKnownFrame, ReadFirstFrameError,
@@ -20,6 +17,7 @@ use crate::{
 use core::{fmt, marker::PhantomData};
 use hatate_wire_qpack::stream::{CriticalStream, CriticalStreamError};
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
+use nitori_codec::poisonable::{Poisonable, PoisonableSource};
 use nitori_codec::staged::MapIo;
 use nitori_io::{Combine, Infinite, Min, Read, Skip};
 use sakuya_var_int::VarInt;
@@ -185,7 +183,7 @@ where
 /// gives.
 pub type ControlFrame<'s, L, I, M = ()> = Frame<
     FrameType<<L as FrameSetOn<ControlStreamKind>>::FrameType>,
-    FramePayload<&'s mut CriticalStream<I>, &'s mut PayloadLimit>,
+    FramePayload<&'s mut CriticalStream<I>, &'s mut nitori_codec::payload::PayloadLimit<VarInt>>,
     M,
 >;
 
@@ -248,9 +246,13 @@ impl<L, A, G, M, E> AccessOperation<A> for NextControlFrame<'_, L, M>
 where
     L: FrameSetOn<ControlStreamKind>,
     A: ReceiverAccess<Family = PoisonableSource<G>>,
-    G: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M, Error = CriticalStreamError<E>>,
-    M: Combine + Unpin,
-    u64: Min<G::Count, Output = G::Count>,
+    G: Skip<
+            Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>,
+            Metadata = M,
+            Error = CriticalStreamError<E>,
+        >,
+    M: Combine,
+    VarInt: Min<G::Count, Output = G::Count>,
     Infinite: Min<G::Count, Output = G::Count>,
 {
     type Output = Result<(), ControlStreamError<CriticalStreamError<E>>>;
@@ -278,9 +280,13 @@ impl<L, A, G, M, E> AccessOperation<A> for NextKnownControlFrame<'_, L, M>
 where
     L: FrameSetOn<ControlStreamKind>,
     A: ReceiverAccess<Family = PoisonableSource<G>>,
-    G: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M, Error = CriticalStreamError<E>>,
-    M: Combine + Unpin,
-    u64: Min<G::Count, Output = G::Count>,
+    G: Skip<
+            Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>,
+            Metadata = M,
+            Error = CriticalStreamError<E>,
+        >,
+    M: Combine,
+    VarInt: Min<G::Count, Output = G::Count>,
     Infinite: Min<G::Count, Output = G::Count>,
 {
     type Output = Result<(), ControlStreamError<CriticalStreamError<E>>>;

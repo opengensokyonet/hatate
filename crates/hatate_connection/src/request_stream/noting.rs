@@ -8,7 +8,7 @@ use core::{
 
 use bytes::Buf;
 use hatate_qpack::section::EncodeFieldSectionError;
-use hatate_wire::frame::codec::EncodeFrameError;
+use hatate_wire::frame::codec::{EncodePayloadError, EncodeTlvError, WriteHeaderError};
 use nitori_call::ReceiverFamily;
 use nitori_io::{Write, WriteResult, calls::WriteAllError};
 use sakuya_var_int::stream::WriteVarIntError;
@@ -66,16 +66,23 @@ impl<F: Write<()>> Write<()> for Noting<F> {
 /// Why encoding a HEADERS frame failed, as a failure of writing to the sending end: the failure of the
 /// layer is kept.
 pub(super) fn send_failure<W>(
-    error: EncodeFrameError<W, EncodeFieldSectionError<W>>,
+    error: EncodeTlvError<
+        WriteHeaderError<WriteVarIntError<W>, WriteVarIntError<W>>,
+        EncodeFieldSectionError<W>,
+        sakuya_var_int::VarInt,
+    >,
 ) -> SendFailure<W> {
     match error {
-        EncodeFrameError::Type { source } | EncodeFrameError::Length { source } => {
-            var_int_failure(source)
-        }
-        EncodeFrameError::Payload {
+        EncodeTlvError::Header {
+            source: WriteHeaderError::Type { source } | WriteHeaderError::Length { source },
+        } => var_int_failure(source),
+        EncodeTlvError::Payload {
             source:
-                EncodeFieldSectionError::Prefix { source }
-                | EncodeFieldSectionError::Line { source, .. },
+                EncodePayloadError::Value {
+                    source:
+                        EncodeFieldSectionError::Prefix { source }
+                        | EncodeFieldSectionError::Line { source, .. },
+                },
         } => match source {
             WriteAllError::Receiver { source, .. } => SendFailure::Stream(source),
             // The sending end accepted nothing from a nonempty remainder, which a
@@ -84,7 +91,9 @@ pub(super) fn send_failure<W>(
             WriteAllError::WriteZero { .. } => SendFailure::Abandoned,
         },
         // invariant: the field section writes as many bytes as the length it told.
-        EncodeFrameError::ShortPayload { .. } => {
+        EncodeTlvError::Payload {
+            source: EncodePayloadError::ShortPayload { .. },
+        } => {
             unreachable!("a field section writes as many bytes as it is long")
         }
     }

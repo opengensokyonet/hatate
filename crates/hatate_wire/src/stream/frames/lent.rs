@@ -3,8 +3,7 @@
 use super::{FrameStream, FrameStreamState, NextFrameError, ReadFirstFrameError, read_head};
 use crate::{
     Role,
-    frame::{FrameType, payload::PayloadSource, set::FrameSetOn},
-    poisonable::{Poisonable, PoisonableError, PoisonableSource},
+    frame::{FrameType, set::FrameSetOn},
     stream::kind::StreamKind,
 };
 use bytes::BufMut;
@@ -18,8 +17,10 @@ use nitori_call::{
     AccessPlan, Lent, ProvideAccess, Receiver, ReceiverAccess, ReceiverFamily, ViewLoan,
     ViewProjection, project_access,
 };
+use nitori_codec::poisonable::{Poisonable, PoisonableError, PoisonableSource};
 use nitori_codec::{Poison, PoisonState};
 use nitori_io::{Combine, Infinite, Min, Read, ReadResult, Skip};
+use sakuya_var_int::VarInt;
 
 /// A receiver family whose views lend a [`FrameStream`] that lives in a
 /// larger value, such as the reader of a request stream, or find that the
@@ -110,7 +111,7 @@ where
     A: ReceiverAccess<Family = F>,
     F: LendFrameStream<Metadata = M>,
     IoFamily<F>: Read<Metadata = M>,
-    M: Combine + Unpin,
+    M: Combine,
 {
     if !lends_unread(io).await {
         return None;
@@ -155,7 +156,7 @@ async fn lends_unread<A: ReceiverAccess<Family: LendFrameStream>>(io: &mut A) ->
 /// It is `None` when a view lent no frame stream: the read stops there, and
 /// what it read of a head is lost with the frame stream.
 ///
-/// Each head is read as a [`Whole`](nitori_codec::Whole) value on the
+/// Each head is read as a `nitori_codec::Whole` value on the
 /// poison state of the frame stream, as [`FrameStream::next_frame`] reads
 /// it, so the read can be dropped as that one can: dropped before the first
 /// byte of a head, it leaves the frame stream as it was; dropped after it,
@@ -171,10 +172,10 @@ pub async fn next_known_frame_lent<A, F, M>(
 where
     A: ReceiverAccess<Family = F>,
     F: LendFrameStream<Metadata = M>,
-    IoFamily<F>: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>,
-    u64: Min<<IoFamily<F> as Skip>::Count, Output = <IoFamily<F> as Skip>::Count>,
+    IoFamily<F>: Skip<Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>, Metadata = M>,
+    VarInt: Min<<IoFamily<F> as Skip>::Count, Output = <IoFamily<F> as Skip>::Count>,
     Infinite: Min<<IoFamily<F> as Skip>::Count, Output = <IoFamily<F> as Skip>::Count>,
-    M: Combine + Unpin + Clone,
+    M: Combine + Clone,
 {
     // The poison state of the heads while no frame stream is lent, so that
     // a head begun on the frame stream that was given up ends on a state
@@ -241,8 +242,8 @@ impl<L, K, I, M> FrameStream<L, K, I, M>
 where
     L: FrameSetOn<K>,
     K: StreamKind,
-    I: Receiver<Family: Skip<Count: Clone + Min<u64, Output = u64>>> + Unpin,
-    u64: Min<<I::Family as Skip>::Count, Output = <I::Family as Skip>::Count>,
+    I: Receiver<Family: Skip<Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>>> + Unpin,
+    VarInt: Min<<I::Family as Skip>::Count, Output = <I::Family as Skip>::Count>,
     Infinite: Min<<I::Family as Skip>::Count, Output = <I::Family as Skip>::Count>,
 {
     /// Answers when no head is to be read, as
@@ -256,16 +257,17 @@ where
         if let Some(answer) = self.state.before_head() {
             return Poll::Ready(answer.map(BeforeHead::Answer));
         }
-        if self.state.limit.remaining() != 0 {
+        if self.state.limit.remaining() != VarInt::ZERO {
             // Only this poll reaches the limit now.
             self.state.limit.forget_values();
         }
-        while self.state.limit.remaining() != 0 {
+        while self.state.limit.remaining() != VarInt::ZERO {
             let mut payload = super::FramePayload::borrowing(&mut self.io, &mut self.state.limit);
             let view = pin!(Pin::new(&mut payload).view());
-            let skipped = ready!(
-                <PayloadSource<PoisonableSource<I::Family>> as Skip>::poll_skip(view, cx, Infinite)
-            );
+            let skipped = ready!(<nitori_codec::payload::PayloadSource<
+                PoisonableSource<I::Family>,
+                VarInt,
+            > as Skip>::poll_skip(view, cx, Infinite));
             if let Err(source) = skipped {
                 return Poll::Ready(Err(match source.into_host() {
                     Ok(source) => NextFrameError::Skip { source },

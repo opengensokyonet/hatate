@@ -339,7 +339,7 @@ async fn control_failure<
         let mut settings = Settings::<<Parts as SettingsOf>::Settings>::new();
         let mut frame = control.frame();
         loop {
-            assert!(frame.payload().remaining() > 0, "the settings ended");
+            assert!(frame.payload().remaining().get() > 0, "the settings ended");
             let parameter = match frame.payload().decode::<SettingParameter, _>().await {
                 Ok(parameter) => parameter,
                 Err(error) => return error.error_code(),

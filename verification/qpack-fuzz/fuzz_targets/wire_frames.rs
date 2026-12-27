@@ -112,7 +112,7 @@ macro_rules! walk {
                 Some(Http3FrameType::Settings) => {
                     let mut slots = Settings::<<Parts as SettingsOf>::Settings>::new();
                     let mut settings = Vec::new();
-                    while frame.payload().remaining() > 0 {
+                    while frame.payload().remaining().get() > 0 {
                         let Ok(parameter) = frame.payload().decode::<SettingParameter, _>().await
                         else {
                             return;
@@ -250,7 +250,7 @@ macro_rules! walk {
             if whole {
                 // The frame was written from what was read: the payload was
                 // read to its end, or the frame is not the bytes it was.
-                if frame.into_payload().remaining() == 0 {
+                if frame.into_payload().remaining().get() == 0 {
                     $expected.extend_from_slice(&wire[start..end]);
                 } else {
                     return;

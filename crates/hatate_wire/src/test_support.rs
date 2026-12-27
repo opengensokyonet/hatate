@@ -2,16 +2,13 @@
 //! the reading of the first frame of a stream that a test borrows.
 //!
 //! [`PacedSlice`] gives its bytes whole or a few at a time, as the test needs,
-//! and can fail once. It is not poisonable by the [`Whole`] values read from
-//! it: the frame stream keeps its own poison state ([`Poisonable`]). [`BorrowedFrames`] reads the
+//! and can fail once. It is not poisonable by the `Whole` values read from
+//! it: the frame stream keeps its own poison state (`Poisonable`). [`BorrowedFrames`] reads the
 //! first frame of a stream that a test borrows from its source.
-//!
-//! [`Whole`]: nitori_codec::Whole
 use crate::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{codec::ReadFrameHeadError, set::FrameSetOn},
-    poisonable::Poisonable,
     stream::{
         FrameStream, FrameStreamState, ReadFirstFrameError, ReadFrameStream, kind::StreamKind,
     },
@@ -24,16 +21,9 @@ use core::{
     task::{Context, Poll},
 };
 use nitori_call::{AccessMode, AccessOperation};
+use nitori_codec::Poisonable;
 use nitori_io::{AtEnd, ChunkSegment, ExactLen, Min, Read, ReadChunk, ReadSegment, Skip};
 use snafu::Snafu;
-
-impl<I> Poisonable<I> {
-    /// The IO, for a test to look at what is left of it without the poison
-    /// state: a read through it is not refused while a value is midway.
-    pub const fn io_mut(&mut self) -> &mut I {
-        self.get_mut()
-    }
-}
 
 /// Why a read of a [`PacedSlice`] failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
@@ -303,7 +293,7 @@ pub struct BorrowedFrames<L, K>(PhantomData<fn() -> (L, K)>);
 
 impl<L: FrameSetOn<K>, K: StreamKind> BorrowedFrames<L, K> {
     /// Reads the first frame of the stream `io` at an endpoint of role
-    /// `role` ([`FrameStream::read`]) on a [`Poisonable`] of its own, and
+    /// `role` ([`FrameStream::read`]) on a `Poisonable` of its own, and
     /// gives the stream at it, which borrows `io`. Returns `None` if the stream ends before the first byte.
     ///
     /// # Errors

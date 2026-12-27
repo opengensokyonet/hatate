@@ -235,7 +235,7 @@ async fn read<R: RequestStreamRole>(
                     }
                     Some(Ok(Some(RequestStreamFrame::Data(mut payload)))) => {
                         let reading_now = reading();
-                        let length = payload.header().length.value.get().get();
+                        let length = payload.header().length().get().get();
                         stream.borrow_mut().given(length, &reading_now, streamed);
                         // Some of it, and the rest is skipped, or read by the
                         // data stream.

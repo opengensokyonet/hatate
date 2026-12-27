@@ -29,7 +29,7 @@ use hatate_wire::{
     frame::{
         GoawayId, Http3FrameType,
         codec::DecodeToEndError,
-        payload::{FramePayload, PayloadError, PayloadLimit},
+        payload::{FramePayload, PayloadError},
     },
     settings::{
         Setting,
@@ -82,13 +82,13 @@ fn remaining<
 where
     Parts: hatate_wire::frame::set::FrameSetOn<K>,
 {
-    stream.frame().into_payload().remaining()
+    stream.frame().into_payload().remaining().get()
 }
 
 /// The integer of a GOAWAY frame, which must take all the payload.
 async fn read_goaway<S: ReceiverAccess<Family: Read<Error = PacedSliceError, Metadata = ()>>>(
-    payload: &mut FramePayload<S, &mut PayloadLimit>,
-) -> Result<u64, DecodeToEndError<ReadVarIntError<PayloadError<PacedSliceError>>>> {
+    payload: &mut FramePayload<S, &mut nitori_codec::payload::PayloadLimit<VarInt>>,
+) -> Result<u64, DecodeToEndError<ReadVarIntError<PayloadError<PacedSliceError, VarInt>>, VarInt>> {
     let id = payload.decode_to_end::<VarIntField<GoawayId>, _>().await?;
     Ok(id.get().get().get())
 }
@@ -182,10 +182,10 @@ fn a_goaway_dropped_in_the_middle_keeps_the_count_exact() {
 /// Reads one setting from the payload of the current frame, through
 /// `FramePayload::decode`.
 async fn one_setting<S: ReceiverAccess<Family: Read<Error = PacedSliceError, Metadata = ()>>>(
-    payload: &mut FramePayload<S, &mut PayloadLimit>,
+    payload: &mut FramePayload<S, &mut nitori_codec::payload::PayloadLimit<VarInt>>,
     settings: &mut Settings<<Parts as SettingsOf>::Settings>,
 ) -> String {
-    if payload.remaining() == 0 {
+    if payload.remaining().get() == 0 {
         return "end".to_string();
     }
     let parameter = match payload.decode::<SettingParameter, _>().await {
@@ -390,9 +390,10 @@ async fn drop_next<
         Step::Frame(ty(stream.frame().frame_type()), left)
     } else {
         match stream.next_frame().await {
-            Ok(Some(frame)) => {
-                Step::Frame(ty(frame.frame_type()), frame.into_payload().remaining())
-            }
+            Ok(Some(frame)) => Step::Frame(
+                ty(frame.frame_type()),
+                frame.into_payload().remaining().get(),
+            ),
             Ok(None) => Step::End,
             Err(NextFrameError::Rejected) => Step::Interrupted,
             Err(error) => match refusal(&error) {

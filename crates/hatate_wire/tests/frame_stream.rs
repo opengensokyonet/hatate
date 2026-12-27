@@ -458,7 +458,7 @@ where
     let mut last = stream.frame();
     let last_ty = ty(last.frame_type());
     let payload = read_some(last.payload(), 8).await.unwrap();
-    let remaining = last.into_payload().remaining();
+    let remaining = last.into_payload().remaining().get();
     (
         first,
         known,
@@ -596,7 +596,7 @@ async fn settings_and_goaway<
     assert_eq!(ty(frame.frame_type()), h3(Http3FrameType::Settings));
     let mut settings = Settings::<<Parts as SettingsOf>::Settings>::new();
     let mut count = 0;
-    while frame.payload().remaining() > 0 {
+    while frame.payload().remaining().get() > 0 {
         let parameter = frame
             .payload()
             .decode::<SettingParameter, _>()
@@ -739,7 +739,7 @@ where
         });
         output.encode(frame).await.unwrap();
         // The frame's payload was copied to its end.
-        assert_eq!(stream.frame().into_payload().remaining(), 0);
+        assert_eq!(stream.frame().into_payload().remaining().get(), 0);
         if stream.next_frame().await.unwrap().is_none() {
             return types;
         }

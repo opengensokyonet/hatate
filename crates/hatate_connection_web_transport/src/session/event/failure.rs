@@ -1,7 +1,9 @@
 use hatate_connection::ReadRequestStreamError;
-use iku_capsule::{ReadCapsuleHeaderError, SkipCapsuleValueError};
+use iku_capsule::{PayloadError, ReadHeaderError, TypeFieldError};
 use iku_web_transport::ReadCloseSessionError;
+use nitori_codec::PoisonableError;
 use nitori_io::calls::ReadBeError;
+use sakuya_var_int::VarInt;
 use sakuya_var_int::stream::ReadVarIntError;
 
 use super::NextEventError;
@@ -21,36 +23,46 @@ impl<E> Failure<E> {
     }
 }
 
-impl<E> From<ReadVarIntError<ReadRequestStreamError<E>>> for Failure<E> {
-    fn from(error: ReadVarIntError<ReadRequestStreamError<E>>) -> Self {
-        match error {
+type FieldError<E> = ReadVarIntError<PoisonableError<ReadRequestStreamError<E>>>;
+type HeaderError<E, H> = ReadHeaderError<FieldError<E>, FieldError<E>, TypeFieldError<!>, H>;
+
+impl<E, H> From<HeaderError<E, H>> for Failure<E> {
+    fn from(error: HeaderError<E, H>) -> Self {
+        let source = match error {
+            ReadHeaderError::Type { source } | ReadHeaderError::Length { source } => source,
+            ReadHeaderError::InvalidType { .. } => {
+                unreachable!("CapsuleType preserves every VarInt")
+            }
+        };
+        match source {
             ReadVarIntError::Incomplete { .. } => Self::truncated(),
-            ReadVarIntError::Receiver { source, .. } => Self::Read(source),
+            ReadVarIntError::Receiver {
+                source: PoisonableError::Host { source },
+                ..
+            } => Self::Read(source),
+            ReadVarIntError::Receiver {
+                source: PoisonableError::Refused { .. },
+                ..
+            } => unreachable!("the event reader never retries an interrupted header"),
         }
     }
 }
 
-impl<E> From<ReadCapsuleHeaderError<ReadRequestStreamError<E>>> for Failure<E> {
-    fn from(error: ReadCapsuleHeaderError<ReadRequestStreamError<E>>) -> Self {
+type ValueError<E> = PayloadError<ReadRequestStreamError<E>, VarInt>;
+impl<E> From<ValueError<E>> for Failure<E> {
+    fn from(error: ValueError<E>) -> Self {
         match error {
-            ReadCapsuleHeaderError::Type { source } | ReadCapsuleHeaderError::Length { source } => {
-                source.into()
+            PayloadError::Truncated { .. } => Self::truncated(),
+            PayloadError::Host { source } => Self::Read(source),
+            PayloadError::Failed | PayloadError::Interrupted { .. } => {
+                unreachable!("a fresh capsule payload is consumed once")
             }
         }
     }
 }
 
-impl<E> From<SkipCapsuleValueError<ReadRequestStreamError<E>>> for Failure<E> {
-    fn from(error: SkipCapsuleValueError<ReadRequestStreamError<E>>) -> Self {
-        match error {
-            SkipCapsuleValueError::Incomplete { .. } => Self::truncated(),
-            SkipCapsuleValueError::Receiver { source, .. } => Self::Read(source),
-        }
-    }
-}
-
-impl<E> From<ReadCloseSessionError<ReadRequestStreamError<E>>> for Failure<E> {
-    fn from(error: ReadCloseSessionError<ReadRequestStreamError<E>>) -> Self {
+impl<E> From<ReadCloseSessionError<ValueError<E>>> for Failure<E> {
+    fn from(error: ReadCloseSessionError<ValueError<E>>) -> Self {
         match error {
             ReadCloseSessionError::Code {
                 source: ReadBeError::Incomplete { .. },
@@ -59,7 +71,7 @@ impl<E> From<ReadCloseSessionError<ReadRequestStreamError<E>>> for Failure<E> {
             ReadCloseSessionError::Code {
                 source: ReadBeError::Receiver { source, .. },
             }
-            | ReadCloseSessionError::MessageReceiver { source, .. } => Self::Read(source),
+            | ReadCloseSessionError::MessageReceiver { source, .. } => source.into(),
             ReadCloseSessionError::MessageNotUtf8 { source } => {
                 Self::Malformed(NextEventError::CloseMessageNotUtf8 { source })
             }

@@ -270,11 +270,11 @@ fn separate_header_fields_and_payload_segments() {
             else {
                 panic!("missing empty DATA")
             };
-            assert_eq!(payload.header().length.value.get().get(), 0);
-            assert_eq!(payload.header().r#type.metadata.0, [0x40, 0]);
-            assert_eq!(payload.header().r#type.value.width(), VarIntWidth::Two);
-            assert_eq!(payload.header().length.metadata.0, [0x80, 0, 0, 0]);
-            assert_eq!(payload.header().length.value.width(), VarIntWidth::Four);
+            assert_eq!(payload.header().length().get().get(), 0);
+            assert_eq!(payload.header().type_metadata().0, [0x40, 0]);
+            assert_eq!(payload.header().r#type().width(), VarIntWidth::Two);
+            assert_eq!(payload.header().length_metadata().0, [0x80, 0, 0, 0]);
+            assert_eq!(payload.header().length().width(), VarIntWidth::Four);
         }
         // Only the header has arrived. The payload must not be read yet.
         send.write(&[0x40, 0, 0x40, 2]);
@@ -284,8 +284,8 @@ fn separate_header_fields_and_payload_segments() {
             else {
                 panic!("missing DATA")
             };
-            assert_eq!(payload.header().length.value.get().get(), 2);
-            assert_eq!(payload.header().length.metadata.0, [0x40, 2]);
+            assert_eq!(payload.header().length().get().get(), 2);
+            assert_eq!(payload.header().length_metadata().0, [0x40, 2]);
             send.write(b"ax");
             let first = payload
                 .read_chunk(NonZeroUsize::MIN)
@@ -295,7 +295,7 @@ fn separate_header_fields_and_payload_segments() {
             assert_eq!(&first.chunk[..], b"a");
             assert_eq!(first.metadata.0, b"a");
             assert_eq!(payload.remaining_len().await.unwrap(), 1);
-            assert_eq!(payload.header().length.value.get().get(), 2);
+            assert_eq!(payload.header().length().get().get(), 2);
         }
         // Continue the first payload, skip unknown, reserved and empty frames.
         send.write(&[0x2a, 1, b'y', 0x21, 0, 0, 0, 0, 2, b'b', b'c', 0, 1, b'd']);
@@ -351,8 +351,8 @@ fn next_frame_finishes_a_cancelled_data_stream_header() {
         else {
             panic!("missing resumed DATA")
         };
-        assert_eq!(payload.header().r#type.metadata.0, [0x40, 0]);
-        assert_eq!(payload.header().length.metadata.0, [0x40, 1]);
+        assert_eq!(payload.header().type_metadata().0, [0x40, 0]);
+        assert_eq!(payload.header().length_metadata().0, [0x40, 1]);
         let byte = payload
             .read_chunk(NonZeroUsize::MIN)
             .await
@@ -408,8 +408,8 @@ fn advancing_to_data_clones_only_the_two_fields_the_payload_owns() {
         else {
             panic!("missing DATA")
         };
-        assert_eq!(payload.header().r#type.metadata.0, [0x40, 0]);
-        assert_eq!(payload.header().length.metadata.0, [0x40, 1]);
+        assert_eq!(payload.header().type_metadata().0, [0x40, 0]);
+        assert_eq!(payload.header().length_metadata().0, [0x40, 1]);
         assert_eq!(CLONES.get(), 2);
     });
 }

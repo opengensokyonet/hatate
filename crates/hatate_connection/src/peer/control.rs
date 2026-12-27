@@ -4,8 +4,7 @@
 use hatate_wire::{
     Role,
     frame::{
-        Frame, GoawayFrameType, GoawayId, Http3FrameType, MaxPushIdFrameType, PushId,
-        SettingsFrameType,
+        GoawayFrameType, GoawayId, Http3FrameType, MaxPushIdFrameType, PushId, SettingsFrameType,
     },
     settings::{
         Setting,
@@ -25,7 +24,7 @@ use sakuya_var_int::{VarInt, VarIntField};
 
 use super::{PeerStream, code_or_closed};
 use crate::{
-    ConnectionComposition, FrameHeader, LayerOf, ReceivedControlId, ReceivedSettings,
+    ConnectionComposition, LayerOf, ReceivedControlId, ReceivedSettings,
     codeless::CodelessReceiveStream,
     error::ConnectionError,
     protocol::{SettingList, streams::Wires},
@@ -33,22 +32,6 @@ use crate::{
     state::AcceptedSettings,
     structure::{PeerUnidirectional, WakePriority},
 };
-
-fn header<T: Copy + Into<VarInt> + TryFrom<VarInt>, F: Copy, P, M: Clone>(
-    frame: &Frame<F, P, M>,
-    kind: T,
-) -> FrameHeader<T, M> {
-    FrameHeader {
-        r#type: Value {
-            value: VarIntField::new(kind, frame.r#type().width()).expect("same frame type"),
-            metadata: frame.type_metadata().clone(),
-        },
-        length: Value {
-            value: frame.length(),
-            metadata: frame.length_metadata().clone(),
-        },
-    }
-}
 
 type PeerControlStream<T, Y> = UnreadControlStream<
     Wires<T>,
@@ -91,11 +74,15 @@ where
     {
         let mut frame = stream.frame();
         original = ReceivedSettings {
-            header: header(&frame, SettingsFrameType),
+            header: frame
+                .header()
+                .clone()
+                .try_into_type::<SettingsFrameType>()
+                .expect("the control stream checked the frame type"),
             parameters: alloc::vec::Vec::new(),
         };
         let payload = frame.payload();
-        while payload.remaining() > 0 {
+        while payload.remaining() != VarInt::ZERO {
             let parameter = payload
                 .decode::<SettingParameter<_>, OnReceiver>()
                 .await
@@ -172,7 +159,11 @@ where
                     }
                     _ => {
                         peer.received.after_settings().goaway = Some(ReceivedControlId {
-                            header: header(&frame, GoawayFrameType),
+                            header: frame
+                                .header()
+                                .clone()
+                                .try_into_type::<GoawayFrameType>()
+                                .expect("the control stream checked the frame type"),
                             id,
                         });
                         Ok(())
@@ -195,7 +186,11 @@ where
                     }
                     _ => {
                         peer.received.after_settings().max_push_id = Some(ReceivedControlId {
-                            header: header(&frame, MaxPushIdFrameType),
+                            header: frame
+                                .header()
+                                .clone()
+                                .try_into_type::<MaxPushIdFrameType>()
+                                .expect("the control stream checked the frame type"),
                             id,
                         });
                         Ok(())

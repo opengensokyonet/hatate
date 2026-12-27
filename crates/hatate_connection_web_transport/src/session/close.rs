@@ -12,7 +12,7 @@ use hatate_connection::{
     RequestStreamWriter, WriteRequestStreamError,
 };
 use hatate_wire_web_transport::WT_SESSION_GONE;
-use iku_capsule::{CapsuleHeader, WriteCapsuleHeaderError, WriteCapsuleHeaderExt as _};
+use iku_capsule::{CapsuleHeader, WriteHeaderError, WriteVarIntError};
 use iku_web_transport::{
     CloseSession, DrainSession, WriteCloseSessionValueError, WriteCloseSessionValueExt as _,
 };
@@ -31,6 +31,8 @@ use super::{
 };
 use crate::connection::WebTransportConnection;
 use hatate_wire::error_code::ErrorCode;
+
+type HeaderError<E> = WriteHeaderError<WriteVarIntError<E>, WriteVarIntError<E>>;
 
 /// A WT_CLOSE_SESSION capsule, written whole as the payload of one DATA
 /// frame.
@@ -86,8 +88,11 @@ where
     type EncodingOn = impl Future<Output = Result<Self::Output, Self::Error>>;
     fn encode_on(self, io: &'x mut A) -> Self::EncodingOn {
         async move {
-            let header = io
-                .write_capsule_header(self.0.header().capsule_header())
+            let header = self
+                .0
+                .header()
+                .capsule_header()
+                .encode_into(&mut *io)
                 .await
                 .context(write_close_session_capsule_error::HeaderSnafu)?;
             let value = io
@@ -105,11 +110,11 @@ where
     A: ReceiverAccess<Family: Write<(), Report: Combine>>,
 {
     type Output = <A::Family as Write<()>>::Report;
-    type Error = WriteCapsuleHeaderError<<A::Family as Write<()>>::Error>;
+    type Error = HeaderError<<A::Family as Write<()>>::Error>;
 
     type EncodingOn = impl Future<Output = Result<Self::Output, Self::Error>>;
     fn encode_on(self, io: &'x mut A) -> Self::EncodingOn {
-        async move { io.write_capsule_header(DrainSession::header()).await }
+        async move { DrainSession::header().encode_into(io).await }
     }
 }
 
@@ -122,7 +127,7 @@ pub enum WriteCloseSessionCapsuleError<E> {
     #[snafu(display("could not write the header of the WT_CLOSE_SESSION capsule"))]
     Header {
         /// Why.
-        source: WriteCapsuleHeaderError<E>,
+        source: HeaderError<E>,
     },
     /// The value, the code and the message, could not be written.
     #[snafu(display("could not write the value of the WT_CLOSE_SESSION capsule"))]
@@ -185,7 +190,7 @@ pub enum RequestDrainError<W> {
     #[snafu(display("could not write the WT_DRAIN_SESSION capsule"))]
     Write {
         /// Why.
-        source: WriteRequestStreamError<W, !, WriteCapsuleHeaderError<W>>,
+        source: WriteRequestStreamError<W, !, HeaderError<W>>,
     },
 }
 

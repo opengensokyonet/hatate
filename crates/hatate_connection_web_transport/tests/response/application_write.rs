@@ -374,7 +374,7 @@ fn writing_a_reply_keeps_the_read_error_that_ended_the_session() {
     use hatate_connection::{WriteRequestStreamError, quic::ResetStream as _};
     use hatate_connection_web_transport::ReadCapsuleValueError;
     use hatate_wire::error_code::ErrorCode;
-    use iku_capsule::EncodeCapsuleError;
+    use iku_capsule::{EncodePayloadError, EncodeTlvError};
 
     let mut rig = ready();
     let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
@@ -410,8 +410,11 @@ fn writing_a_reply_keeps_the_read_error_that_ended_the_session() {
         source:
             WriteRequestStreamError::Payload {
                 source:
-                    EncodeCapsuleError::Payload {
-                        source: ReadCapsuleValueError::Read { source },
+                    EncodeTlvError::Payload {
+                        source:
+                            EncodePayloadError::Value {
+                                source: ReadCapsuleValueError::Read { source },
+                            },
                     },
             },
     })) = result

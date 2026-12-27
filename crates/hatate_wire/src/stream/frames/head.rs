@@ -2,17 +2,17 @@ use super::{Head, ReadFirstFrameError, StreamKind};
 use crate::{
     Role,
     frame::{
-        Frame,
+        FrameHeader,
         codec::{
             ReadFrameError, ReadFrameHeadError, UnexpectedFrameTypeError, check_frame_type,
             read_length, read_type,
         },
         set::{FrameSet, FrameSetOn, is_stream_signal},
     },
-    poisonable::PoisonableError,
 };
 use core::marker::PhantomData;
 use nitori_call::ReceiverAccess;
+use nitori_codec::PoisonableError;
 use nitori_codec::{DecodeFrom, DecodeOn, Poison, Whole};
 use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField};
@@ -23,7 +23,7 @@ pub(super) async fn read_after_type<
     L: FrameSetOn<K>,
     K: StreamKind,
     I: ReceiverAccess<Family: Read<Metadata = M>>,
-    M: Combine + Unpin,
+    M: Combine,
 >(
     io: &mut I,
     role: Role,
@@ -37,17 +37,16 @@ pub(super) async fn read_after_type<
     // invariant: the frame type is the value that was read at this width.
     let value =
         VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");
-    Ok(Frame::from_parts(
+    Ok(FrameHeader::from_parts(
         Value {
             value,
             metadata: r#type.metadata,
         },
         length,
-        (),
     ))
 }
 
-/// The bytes to read as a [`Whole`]. The list selects the syntax. A
+/// The bytes to read as a `Whole`. The list selects the syntax. A
 /// stream signal is complete at the end of its Type. The position and
 /// role checks follow the complete read, so a rejection leaves the
 /// poison state clean.
@@ -63,7 +62,7 @@ enum NextHeadBytes<L, M> {
 impl<'x, S, L: FrameSet, M> DecodeOn<&'x mut S> for NextHeadBytes<L, M>
 where
     S: ReceiverAccess<Family: Read<Metadata = M>>,
-    M: Combine + Unpin,
+    M: Combine,
 {
     type Error = ReadFrameError<<S::Family as Read>::Error>;
 
@@ -83,7 +82,7 @@ where
     }
 }
 
-/// Reads the head of the next frame as a [`Whole`] value on the poisonable IO
+/// Reads the head of the next frame as a `Whole` value on the poisonable IO
 /// that `io` reaches, and checks its type, or `None` at the end of the stream
 /// before the first byte.
 ///
@@ -92,7 +91,7 @@ where
 ///
 /// The family of `io` is that of a poisonable IO, or one that reaches such
 /// an IO and its poison state (`lent`): its reads fail as the poisonable's
-/// do ([`PoisonableError`]).
+/// do (`PoisonableError`).
 pub(super) async fn read_head<L, K, A, E, M>(
     io: &mut A,
     role: Role,
@@ -101,7 +100,7 @@ where
     L: FrameSetOn<K>,
     K: StreamKind,
     A: ReceiverAccess<Family: Read<Error = PoisonableError<E>, Metadata = M> + Poison>,
-    M: Combine + Unpin,
+    M: Combine,
 {
     let Whole(bytes) = match Whole::<NextHeadBytes<L, M>>::decode_from(&mut *io).await {
         Ok(whole) => whole,
@@ -130,12 +129,11 @@ where
     // invariant: the frame type is the value that was read at this width.
     let value =
         VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");
-    Ok(Some(Frame::from_parts(
+    Ok(Some(FrameHeader::from_parts(
         Value {
             value,
             metadata: r#type.metadata,
         },
         length,
-        (),
     )))
 }

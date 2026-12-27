@@ -15,7 +15,6 @@ use hatate_wire::{
         Frame, GoawayFrameType, Http3FrameType, SettingsFrameType, control::GoawayFrame,
         payload::FramePayload,
     },
-    poisonable::Poisonable,
     settings::{
         Setting, UnknownSetting,
         codec::{SettingParameter, SettingsPayload},
@@ -30,6 +29,7 @@ use hatate_wire::{
     },
 };
 use nitori_call::{OnReceiver, ReceiverAccess, call, family_receiver};
+use nitori_codec::Poisonable;
 use nitori_codec::{DecodeOn, prelude::*};
 use nitori_hetero::{List, sum::Sum1};
 use nitori_io::{
@@ -81,8 +81,9 @@ type GoawayError = hatate_wire::frame::codec::DecodeWholeFrameError<
     PacedSliceError,
     hatate_wire::frame::FrameTypeMismatchError,
     sakuya_var_int::stream::ReadVarIntError<
-        hatate_wire::frame::payload::PayloadError<PacedSliceError>,
+        hatate_wire::frame::payload::PayloadError<PacedSliceError, VarInt>,
     >,
+    Early,
 >;
 
 #[call(sync)]
@@ -430,7 +431,7 @@ fn a_written_settings_frame_reports_what_all_of_it_took() {
     .unwrap();
     let mut sink = Tally::default();
     let output = sink.sync_encode_unpin(frame).unwrap();
-    let report = output.head.combine(output.payload);
+    let report = output.header.combine(output.payload);
     // Type, Length, identifier and value: four bytes, a write each.
     assert_eq!(sink.bytes, [0x04, 0x02, 0x21, 0x01]);
     assert_eq!(report, Writes(4));

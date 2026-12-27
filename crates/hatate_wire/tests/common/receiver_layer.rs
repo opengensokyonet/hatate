@@ -10,12 +10,13 @@ use core::{
 };
 use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
-    frame::payload::{DecodePayloadValue, FramePayload, PayloadLimit},
+    frame::payload::FramePayload,
     test_support::{PacedSlice, PacedSliceError},
 };
 use nitori_call::{AccessMode, AccessOperation, BorrowedReceiver, Receiver, ReceiverAccess};
 use nitori_codec::DecodeOn;
 use nitori_io::{AtEnd, ExactLen, Read, ReadChunk, Skip, prelude::*};
+use sakuya_var_int::VarInt;
 
 /// A receiver that is not Unpin: at most three bytes per read or skip. It
 /// wraps a [`PacedSlice`], so it keeps the poison state of the values read from
@@ -224,8 +225,8 @@ pub async fn read_payload<S, B, How: AccessMode, E>(
     take: usize,
 ) -> Result<Vec<u8>, E>
 where
-    B: BorrowMut<PayloadLimit>,
-    for<'a> DecodePayloadValue<'a, PayloadOctet>:
+    B: BorrowMut<nitori_codec::payload::PayloadLimit<VarInt>>,
+    for<'a> nitori_codec::payload::DecodePayloadValue<'a, PayloadOctet, VarInt>:
         AccessOperation<&'a mut S, How, Output = Result<PayloadOctet, E>>,
 {
     let mut bytes = Vec::new();

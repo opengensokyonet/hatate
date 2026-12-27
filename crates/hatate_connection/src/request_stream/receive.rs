@@ -1,20 +1,18 @@
 //! The receiving component of a request stream, and the capability of an end
 //! to lend it.
 use core::{marker::PhantomData, pin::Pin};
+use nitori_codec::Poisonable;
 
 use hatate_wire::{
     Role,
     error_code::ErrorCode,
-    frame::{DataFrameType, FrameType, RequestFrameType},
-    poisonable::Poisonable,
+    frame::{DataFrameType, FrameHeader, FrameType, RequestFrameType},
     stream::{
         FrameStream, FrameStreamParts, FrameStreamState, NextFrameError, ReadFirstFrameError,
         kind::RequestStreamKind,
     },
 };
 use nitori_call::{Receiver, ReceiverFamily};
-use nitori_io::Value;
-use sakuya_var_int::VarIntField;
 
 use super::{
     Marker,
@@ -25,8 +23,8 @@ use super::{
     let_go::stop_on_drop,
 };
 use crate::{
-    ConnectionComposition, ConnectionHandle, FrameHeader, HeadersKind, LayerOf,
-    ReadRequestStreamError, RequestStreamRole, SharedConnection,
+    ConnectionComposition, ConnectionHandle, HeadersKind, LayerOf, ReadRequestStreamError,
+    RequestStreamRole, SharedConnection,
     codeless::{CodelessReceiveStream, StoppedOnDrop},
     error::{FrameOrderError, StreamReadError},
     head::MalformedMessageError,
@@ -417,21 +415,11 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
                     return Err(self.no_stream());
                 };
                 let frame = frames.frame_ref();
-                Ok(Seen::Data(
-                    FrameHeader {
-                        r#type: Value {
-                            // invariant: DATA has type zero and fits every width.
-                            value: VarIntField::new(DataFrameType, frame.r#type().width())
-                                .expect("DATA fits every width"),
-                            metadata: *frame.type_metadata(),
-                        },
-                        length: Value {
-                            value: frame.length(),
-                            metadata: *frame.length_metadata(),
-                        },
-                    }
-                    .cloned(),
-                ))
+                // The stream dispatch selected DATA before giving this frame.
+                let header = (*frame.header())
+                    .try_into_type::<DataFrameType>()
+                    .expect("the current frame is DATA");
+                Ok(Seen::Data(header.cloned()))
             }
             Head::Headers => {
                 let kind = self.headers_kind()?;

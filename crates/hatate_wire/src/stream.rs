@@ -25,12 +25,10 @@
 //! splits the stream into its IO and its [`FrameStreamState`], to change the
 //! IO without losing the place in the frames.
 //!
-//! The head of each frame is read as a [`Whole`](nitori_codec::Whole) value
-//! on an IO that can be poisoned
-//! ([`Poisonable`](crate::poisonable::Poisonable)), which the stream keeps
-//! with its own, so the IO itself is any receiver or access: a read of a head that is dropped before its first byte
-//! loses nothing, and one dropped or failing after it leaves the stream
-//! refusing every read ([`NextFrameError::Refused`]).
+//! The stream wraps its IO in `nitori_codec::Poisonable` and reads each
+//! header as a `nitori_codec::Whole` value. Dropping the read before the
+//! first byte leaves the IO untouched. Dropping it or failing after that
+//! byte makes subsequent reads fail with [`NextFrameError::Refused`].
 //!
 //! [RFC 9114 §6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};

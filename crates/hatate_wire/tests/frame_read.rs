@@ -69,7 +69,7 @@ where
         type_field: VarIntField::new(frame.frame_type().value(), type_field.width()).unwrap(),
         length: frame.length(),
         widths: frame.widths(),
-        remaining: frame.into_payload().remaining(),
+        remaining: frame.into_payload().remaining().get(),
     };
     Ok(Some(Received { ty, head }))
 }

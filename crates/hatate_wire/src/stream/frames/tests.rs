@@ -2,8 +2,7 @@
 //! midway.
 use super::*;
 use crate::{
-    Part, frame::payload::FramePayload, poisonable::Poisonable, poisonable::PoisonableError,
-    stream::kind::RequestStreamKind, test_support::PacedSlice,
+    Part, frame::payload::FramePayload, stream::kind::RequestStreamKind, test_support::PacedSlice,
 };
 use core::{
     future::Future,
@@ -11,7 +10,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use nitori_call::OnReceiver;
-use nitori_codec::PoisonError;
+use nitori_codec::{PoisonError, Poisonable, PoisonableError};
 use nitori_hetero::List;
 use sakuya_var_int::stream::ReadVarIntError;
 
@@ -43,7 +42,7 @@ fn a_head_midway_on_the_poison_state_refuses_a_payload_read_over_it() {
         assert!(poll_once(&mut read).is_pending());
         assert!(poll_once(&mut read).is_pending());
     }
-    let mut payload = FramePayload::new(&mut source, 4);
+    let mut payload = FramePayload::new(&mut source, VarInt::from_u32(4));
     let read = payload.decode::<Integer, OnReceiver>();
     let mut read = pin!(read);
     let Poll::Ready(Err(error)) = (loop {
@@ -53,6 +52,7 @@ fn a_head_midway_on_the_poison_state_refuses_a_payload_read_over_it() {
     }) else {
         panic!("the source refuses the read");
     };
+    assert_eq!(error.error_code(), None);
     let ReadVarIntError::Receiver {
         source:
             PayloadError::Host {

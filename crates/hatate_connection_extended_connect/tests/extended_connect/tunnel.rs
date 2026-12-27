@@ -153,7 +153,7 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
             else {
                 panic!("expected DATA from client");
             };
-            assert_eq!(data.header().length.value.get().get(), c2s.len() as u64);
+            assert_eq!(data.header().length().get().get(), c2s.len() as u64);
         });
 
         drive(
@@ -167,7 +167,7 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
             else {
                 panic!("expected DATA from server");
             };
-            assert_eq!(data.header().length.value.get().get(), s2c.len() as u64);
+            assert_eq!(data.header().length().get().get(), s2c.len() as u64);
         });
 
         let client_trailer = drive(
@@ -243,7 +243,7 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
             else {
                 panic!("expected DATA from raw client");
             };
-            assert_eq!(data.header().length.value.get().get(), c2s.len() as u64);
+            assert_eq!(data.header().length().get().get(), c2s.len() as u64);
         });
 
         raw.send.write(&wire_headers(&[(b"x-trailer", b"v")]));
@@ -323,7 +323,7 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
             else {
                 panic!("expected DATA from raw server");
             };
-            assert_eq!(data.header().length.value.get().get(), s2c.len() as u64);
+            assert_eq!(data.header().length().get().get(), s2c.len() as u64);
             let err = c_reader.next_frame::<Headers>().await;
             assert!(
                 matches!(
@@ -432,7 +432,7 @@ fn a_rejected_extended_connect_carries_content_length_data_and_trailers() {
         else {
             panic!("expected DATA body on 501 response");
         };
-        assert_eq!(data.header().length.value.get().get(), body.len() as u64);
+        assert_eq!(data.header().length().get().get(), body.len() as u64);
 
         let Some(RequestStreamFrame::Headers(ReceivedHeaders {
             headers: Ok(tail), ..

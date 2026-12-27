@@ -88,7 +88,7 @@ pub trait StreamEndPart<S: SharedConnection>: StreamEndCapabilities {
     /// Moves what the component holds into `local`, and then tells the
     /// connection, in this order: telling it may panic, and what the component
     /// still held then would be dropped while the connection is borrowed.
-    /// Without a `driver`, only moves it. [`needs_driver`](Self::needs_driver)
+    /// Without a `driver`, only moves it. `needs_driver`
     /// may not have been called before.
     fn prepare_in_driver(
         &mut self,

@@ -11,6 +11,7 @@
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 use core::ops::RangeInclusive;
 use nitori_hetero::sum::{FullSum, Sum0, for_sum_shapes};
+use nitori_tlv::ClaimedValues as Values;
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
@@ -86,58 +87,39 @@ impl UnclaimedValueError {
 /// The values a part claims in one registry: ranges of values, or for a
 /// list of parts those of the parts it holds.
 #[derive(Debug)]
-pub struct ClaimedValues(Values);
-
-#[derive(Debug)]
-enum Values {
-    Ranges(&'static [RangeInclusive<VarInt>]),
-    Join(&'static ClaimedValues, &'static ClaimedValues),
-}
+pub struct ClaimedValues(Values<VarInt>);
 
 impl ClaimedValues {
-    /// The values in `ranges`; an empty range claims no value.
+    /// The values in the inclusive ranges.
     pub const fn new(ranges: &'static [RangeInclusive<VarInt>]) -> Self {
-        Self(Values::Ranges(ranges))
+        Self(Values::new(ranges))
     }
 
     /// No value.
-    pub const NONE: Self = Self::new(&[]);
+    pub const NONE: Self = Self(Values::NONE);
 
-    /// The values of `first` and those of `rest`.
     pub(crate) const fn join(first: &'static Self, rest: &'static Self) -> Self {
-        Self(Values::Join(first, rest))
+        Self(Values::join(&first.0, &rest.0))
     }
 
-    /// Whether no value is in both `self` and `other`.
+    /// Whether the two sets have no common value.
     pub const fn is_disjoint(&self, other: &Self) -> bool {
-        match self.0 {
-            Values::Ranges(ranges) => {
-                let mut index = 0;
-                while index < ranges.len() {
-                    if !other.excludes(&ranges[index]) {
-                        return false;
-                    }
-                    index += 1;
-                }
-                true
-            }
-            Values::Join(first, rest) => first.is_disjoint(other) && rest.is_disjoint(other),
-        }
+        self.0.is_disjoint(&other.0)
     }
 
-    /// Whether `value` is in `self`.
+    /// Whether this registry claims the value.
     pub const fn contains(&self, value: VarInt) -> bool {
-        !self.excludes(&RangeInclusive::new(value, value))
+        self.0.contains(value)
     }
 
     /// Empty parts and reversed ranges claim no values.
     pub(crate) const fn is_empty(&self) -> bool {
-        self.excludes(&(VarInt::ZERO..=VarInt::MAX))
+        self.0.excludes(&(VarInt::ZERO..=VarInt::MAX))
     }
 
     /// A single point declared as one range, for a direct comparison.
     pub(crate) const fn single_point(&self) -> Option<VarInt> {
-        match self.0 {
+        match &self.0 {
             Values::Ranges([range]) if range.start().get() == range.end().get() => {
                 Some(*range.start())
             }
@@ -147,7 +129,11 @@ impl ClaimedValues {
 
     /// Whether no value of `self` is reserved ([`is_reserved`]).
     pub const fn avoids_reserved(&self) -> bool {
-        match self.0 {
+        Self::unreserved(&self.0)
+    }
+
+    const fn unreserved(values: &Values<VarInt>) -> bool {
+        match values {
             Values::Ranges(ranges) => {
                 let mut index = 0;
                 while index < ranges.len() {
@@ -159,31 +145,7 @@ impl ClaimedValues {
                 }
                 true
             }
-            Values::Join(first, rest) => first.avoids_reserved() && rest.avoids_reserved(),
-        }
-    }
-
-    /// Whether no value of `range` is in `self`.
-    const fn excludes(&self, range: &RangeInclusive<VarInt>) -> bool {
-        match self.0 {
-            Values::Ranges(ranges) => {
-                let (start, end) = (range.start().get(), range.end().get());
-                let mut index = 0;
-                while index < ranges.len() {
-                    let (other_start, other_end) =
-                        (ranges[index].start().get(), ranges[index].end().get());
-                    if start <= end
-                        && other_start <= other_end
-                        && start <= other_end
-                        && other_start <= end
-                    {
-                        return false;
-                    }
-                    index += 1;
-                }
-                true
-            }
-            Values::Join(first, rest) => first.excludes(range) && rest.excludes(range),
+            Values::Join(first, rest) => Self::unreserved(first) && Self::unreserved(rest),
         }
     }
 }

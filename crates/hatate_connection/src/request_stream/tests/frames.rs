@@ -171,7 +171,7 @@ fn a_reader_held_by_value_comes_back_with_the_frame_and_at_the_end() {
     else {
         panic!("the content");
     };
-    assert_eq!(payload.header().length.value.get().get(), 3);
+    assert_eq!(payload.header().length().get().get(), 3);
     assert_eq!(rig.run(payload.skip(2_u64)).unwrap(), Some(2));
     // The octet that is left is skipped.
     let NextFrame::Ended(reader) = rig.run(Next::decode_from(payload.into_reader())).unwrap()

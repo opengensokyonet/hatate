@@ -13,7 +13,7 @@ use core::task::{Context, Poll, Waker};
 use hatate_wire::{
     Role,
     error_code::ErrorCode,
-    frame::{GoawayId, PushId},
+    frame::{FrameHeader, GoawayId, PushId, SettingsFrameType},
     settings::set::Settings,
     stream::{FrameStream, kind::RequestStreamKind},
 };
@@ -281,7 +281,7 @@ pub struct PeerControl<'a, M> {
 /// The accepted SETTINGS frame, excluding ignored parameters.
 pub struct ReceivedSettings<M> {
     /// The original frame header.
-    pub header: crate::FrameHeader<hatate_wire::frame::SettingsFrameType, M>,
+    pub header: FrameHeader<SettingsFrameType, M>,
     /// Only recognized settings, in arrival order.
     pub parameters: Vec<hatate_wire::settings::codec::SettingParameter<M>>,
 }
@@ -289,7 +289,7 @@ pub struct ReceivedSettings<M> {
 /// One identifier carried in a control frame.
 pub struct ReceivedControlId<T, I, M> {
     /// The original frame header.
-    pub header: crate::FrameHeader<T, M>,
+    pub header: FrameHeader<T, M>,
     /// The identifier with its original encoding width and metadata.
     pub id: nitori_io::Value<sakuya_var_int::VarIntField<I>, M>,
 }

@@ -4,12 +4,12 @@ use alloc::vec::Vec;
 
 use bytes::Bytes;
 use hatate_qpack::{field_line::FieldLine as WireFieldLine, section::SectionPrefix};
-use hatate_wire::frame::HeadersFrameType;
+use hatate_wire::frame::{FrameHeader, HeadersFrameType};
 use iku_semantics::field::FieldLine;
 use nitori_io::Value;
 
 use crate::{
-    FrameHeader, PseudoHeaders,
+    PseudoHeaders,
     origins::{LineOf, Meta},
 };
 

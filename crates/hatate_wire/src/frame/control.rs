@@ -5,8 +5,8 @@
 //! Each is a [`Frame`] of its frame type whose payload is the integer with the
 //! metadata of its bytes. Read one whole from a source (`DecodeFrom`), or read
 //! the payload of a frame of a [`FrameStream`](crate::stream::FrameStream)
-//! with [`FramePayload::decode_to_end`](super::payload::FramePayload::decode_to_end);
-//! either fails when the payload is longer or shorter than the integer. Build
+//! by calling `decode_to_end` on its [`FramePayload`](super::payload::FramePayload).
+//! Both fail if the length differs from the integer's encoded size. Build
 //! one to write with [`Frame::new`], whose Length is the width of the integer.
 //!
 //! [RFC 9114 §7.2.3, §7.2.6, §7.2.7]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.3

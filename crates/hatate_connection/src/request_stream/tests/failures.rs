@@ -1,5 +1,6 @@
 //! The errors of reading and writing, as errors that have a source.
 use hatate_wire::error_code::ErrorCode;
+use sakuya_var_int::VarInt;
 
 use super::received::ReadError;
 use crate::test_support::MemoryReadError;
@@ -23,7 +24,7 @@ fn the_failures_of_the_streams_are_errors_that_have_the_failure_of_the_layer_as_
     }
 
     is_error::<ReadError>();
-    is_error::<PayloadError<ReadError>>();
+    is_error::<PayloadError<ReadError, VarInt>>();
     is_error::<WriteRequestStreamError<MemoryWriteError>>();
     is_error::<FinishRequestStreamError<MemoryWriteError>>();
 
@@ -32,7 +33,7 @@ fn the_failures_of_the_streams_are_errors_that_have_the_failure_of_the_layer_as_
     };
     let error = ReadError::from(StreamReadError { source: reset });
     assert!(chain(&error).any(|error| error.downcast_ref::<MemoryReadError>() == Some(&reset)));
-    let failure = PayloadError::Host {
+    let failure = PayloadError::<_, VarInt>::Host {
         source: ReadError::from(StreamReadError { source: reset }),
     };
     assert!(chain(&failure).any(|error| error.downcast_ref::<MemoryReadError>() == Some(&reset)));

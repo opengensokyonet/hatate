@@ -2,7 +2,6 @@
 use hatate_wire::{
     Part as Http, Role,
     error_code::{ErrorCode, ErrorCodeOf},
-    poisonable::Poisonable,
     stream::{
         FrameStream, ReceivedStream,
         class::{
@@ -18,6 +17,7 @@ use hatate_wire_web_transport::{
     Part as Wt, SessionId, StreamHeader, StreamStart, WriteStreamHeaderError,
 };
 use nitori_call::OnReceiver;
+use nitori_codec::Poisonable;
 use nitori_codec::{DecodeFrom, host::EncodeHostExt as _};
 use nitori_hetero::{List, sum::Sum2};
 use nitori_io::{
@@ -374,7 +374,7 @@ fn no_read_beyond_the_signal_and_no_change_without_it() {
     ));
     let mut parts = frames.into_parts();
     assert!(parts.io.check().is_ok());
-    assert_eq!(parts.io.io_mut().rest(), &contents[4..]);
+    assert_eq!(parts.io.get_mut().rest(), &contents[4..]);
     let mut without = Poisonable::new(source(&contents[2..4]));
     let Err(error) = run(FrameStream::<Plain, ControlStreamKind, _, Marks>::read::<
         OnReceiver,
@@ -406,7 +406,7 @@ fn signal_obeys_whole_and_never_touches_failing_length() {
         assert!(f.as_mut().poll(&mut cx).is_pending());
     }
     assert!(input.check().is_ok());
-    assert_eq!(input.io_mut().rest(), contents);
+    assert_eq!(input.get_mut().rest(), contents);
     let mut input = Poisonable::new(source(&contents));
     {
         let mut f = pin!(Reader::read::<OnReceiver, _>(&mut input, Role::Server));
@@ -418,14 +418,14 @@ fn signal_obeys_whole_and_never_touches_failing_length() {
         run(Reader::read::<OnReceiver, _>(&mut input, Role::Server)),
         Err(ReadFirstFrameError::Refused { .. })
     ));
-    assert_eq!(input.io_mut().rest(), &contents[1..]);
+    assert_eq!(input.get_mut().rest(), &contents[1..]);
     let mut input = Poisonable::new(source(&contents).failing_at(2));
     let Err(error) = run(Reader::read::<OnReceiver, _>(&mut input, Role::Server)) else {
         panic!("not rejected")
     };
     assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_UNEXPECTED));
     assert!(input.check().is_ok());
-    assert_eq!(input.io_mut().rest(), &contents[2..]);
+    assert_eq!(input.get_mut().rest(), &contents[2..]);
 }
 
 #[test]

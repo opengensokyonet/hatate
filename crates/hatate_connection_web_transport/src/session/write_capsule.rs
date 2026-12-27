@@ -5,7 +5,7 @@ use super::{
     WebTransportConnection,
 };
 use hatate_connection::{Data, HttpSendSource, WriteRequestStreamError};
-use iku_capsule::{Capsule, CapsuleHeader, CapsuleOutput, CapsuleType};
+use iku_capsule::{Capsule, CapsuleHeader, CapsuleType, TlvOutput};
 use nitori_call::ReceiverSlot;
 use nitori_codec::EncodeInto;
 use nitori_io::{KnownLen, Value};
@@ -40,7 +40,7 @@ pub enum WriteCapsuleError<W, E> {
     #[snafu(display("capsule does not fit in a DATA frame"))]
     TooLong {
         /// The total length that did not fit.
-        source: OutOfRangeError,
+        source: OutOfRangeError<u128>,
     },
     /// The writer took the capsule but could not complete its DATA frame.
     #[snafu(display("could not write the application capsule"))]
@@ -79,12 +79,12 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     pub async fn write_capsule<T, P, M, H, O, E>(
         &mut self,
         capsule: Capsule<T, P, M>,
-    ) -> Result<CapsuleOutput<H, O>, WriteCapsuleError<SendErrorOf<S>, E>>
+    ) -> Result<TlvOutput<H, O>, WriteCapsuleError<SendErrorOf<S>, E>>
     where
         T: Copy + Into<VarInt>,
         Data<Capsule<CapsuleType, P, M>>: for<'s> EncodeInto<
                 ReceiverSlot<'s, HttpSendSource<S, R>>,
-                Output = CapsuleOutput<H, O>,
+                Output = TlvOutput<H, O>,
                 Error = WriteRequestStreamError<SendErrorOf<S>, !, E>,
             >,
     {
@@ -106,7 +106,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             },
             payload: capsule.payload,
         };
-        VarInt::new(raw.known_len()).context(write_capsule_error::TooLongSnafu)?;
+        VarInt::try_from(raw.known_len()).context(write_capsule_error::TooLongSnafu)?;
         self.send(
             raw,
             false,

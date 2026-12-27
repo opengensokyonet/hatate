@@ -5,13 +5,11 @@ use core::{
     pin::{Pin, pin},
     task::{Context, Poll},
 };
+use sakuya_var_int::VarInt;
 
 use bytes::BufMut;
 use hatate_qpack::section::{PrefixError, SectionPrefix};
-use hatate_wire::frame::{
-    HeadersFrameType,
-    payload::{PayloadError, PayloadSource},
-};
+use hatate_wire::frame::{HeadersFrameType, payload::PayloadError};
 use iku_semantics::status::{StatusClass, StatusCode};
 use nitori_call::{
     AccessPlan, Lent, ProvideAccess, Receiver, ReceiverAccess, ReceiverFamily, ViewLoan,
@@ -19,7 +17,6 @@ use nitori_call::{
 };
 use nitori_codec::DecodeFrom as _;
 use nitori_io::{Read, ReadResult, Value};
-use sakuya_var_int::VarIntField;
 
 use super::{
     CollectHeaders, Marker,
@@ -32,8 +29,8 @@ use super::{
     },
 };
 use crate::{
-    BuildHeaders, ConnectionDriver, FrameHeader, HeadersKind, ReadRequestStreamError,
-    RequestStreamRole, SharedConnection,
+    BuildHeaders, ConnectionDriver, HeadersKind, ReadRequestStreamError, RequestStreamRole,
+    SharedConnection,
     codeless::Codeless,
     error::FieldSectionDecompressionError,
     head::{self, DecodeHeadError, Decoded, ReceivedSection},
@@ -195,18 +192,10 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
                     .as_ref()
                     .map(|prefix| prefix.value.encoded_insert_count().value());
                 let received = ReceivedSection {
-                    header: FrameHeader {
-                        r#type: Value {
-                            // invariant: HEADERS has type one and fits every width.
-                            value: VarIntField::new(HeadersFrameType, frame.r#type().width())
-                                .expect("HEADERS fits every width"),
-                            metadata: *frame.type_metadata(),
-                        },
-                        length: Value {
-                            value: frame.length(),
-                            metadata: *frame.length_metadata(),
-                        },
-                    },
+                    // The field section is read only after dispatching HEADERS.
+                    header: (*frame.header())
+                        .try_into_type::<HeadersFrameType>()
+                        .expect("the current frame is HEADERS"),
                     stream: id,
                     prefix,
                     position,
@@ -336,7 +325,7 @@ impl<F: HasHttpReceive, A: ReceiverAccess<Family = F>> ProvideAccess for Payload
 }
 
 impl<S: SharedConnection, R: RequestStreamRole> Read for SectionSource<S, R> {
-    type Error = PayloadError<StreamErrorOf<S>>;
+    type Error = PayloadError<StreamErrorOf<S>, VarInt>;
     type Metadata = MetaOf<S>;
 
     fn poll_read<'v, D: BufMut + ?Sized>(
@@ -359,7 +348,7 @@ impl<S: SharedConnection, R: RequestStreamRole> Read for SectionSource<S, R> {
             return Poll::Ready(Err(PayloadError::Failed));
         };
         let mut payload = frames.frame_ref().into_payload();
-        <PayloadSource<StreamFamily<S>> as Read>::poll_read(
+        <nitori_codec::payload::PayloadSource<StreamFamily<S>, VarInt> as Read>::poll_read(
             pin!(Pin::new(&mut payload).view()),
             cx,
             destination,

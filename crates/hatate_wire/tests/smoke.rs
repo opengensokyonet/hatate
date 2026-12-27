@@ -39,7 +39,7 @@ where
     assert_eq!(ty(frame.frame_type()), known(Http3FrameType::Settings));
     let mut count = 0;
     let mut settings = Settings::<<Parts as SettingsOf>::Settings>::new();
-    while frame.payload().remaining() > 0 {
+    while frame.payload().remaining().get() > 0 {
         let parameter = frame
             .payload()
             .decode::<SettingParameter, _>()

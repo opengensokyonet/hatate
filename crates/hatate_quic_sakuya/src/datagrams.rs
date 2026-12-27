@@ -2,7 +2,7 @@
 use core::{
     future::Future,
     pin::{Pin, pin},
-    task::{Context, Poll, Waker, ready},
+    task::{Context, Poll, ready},
 };
 
 use bytes::Bytes;
@@ -12,7 +12,6 @@ use nitori_io::{
     ReceiveItem, Value,
     calls::{SendError, SendHostExt as _},
 };
-use sakuya_connection::prelude::EstablishedLayerEnded;
 use sakuya_connection_datagram::application::{self as sakuya, DatagramWriter, Datagrams};
 use sakuya_stream_v1::connection::LayerEndedError;
 
@@ -59,7 +58,7 @@ impl<L: Datagrams> LayerAdapter<L, DatagramHandles<L>> {
 impl<L, C> DatagramLayer for LayerAdapter<L, DatagramHandles<L>>
 where
     Self: QuicLayer<Error = LayerEndedError<C>>,
-    L: Datagrams<CloseCause = C> + EstablishedLayerEnded,
+    L: Datagrams<CloseCause = C>,
     DatagramWriter<L::SendCapability>: Clone,
 {
     /// What the side reads of a datagram: a server, whether it came in 0-RTT.
@@ -69,21 +68,17 @@ where
     where
         Self: 'a;
 
-    /// The layer is asked whether it ended, as the writer tells of that in its
-    /// limits at most: they may be 0 then, as for a peer that takes no datagrams,
-    /// or stay as they were. A peer whose limit leaves no room for a payload is
-    /// taken for one without datagrams.
+    /// Preserve support for datagrams even when the advertised frame
+    /// size leaves no room for a positive payload.
     fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, Self::Error> {
-        // before the question, as the layer may end between the two
-        let limits = self.datagrams.writer.datagram_limits();
-        let ended = pin!(self.layer.ended()).poll(&mut Context::from_waker(Waker::noop()));
-        if let Poll::Ready(end) = ended {
-            return Err(LayerEndedError::new(end));
-        }
-        Ok((limits.peer != 0).then_some(DatagramFrameLimits {
-            guaranteed: limits.guaranteed,
-            peer: limits.peer,
-        }))
+        Ok(self
+            .datagrams
+            .writer
+            .datagram_limits()?
+            .map(|limits| DatagramFrameLimits {
+                guaranteed: limits.guaranteed,
+                peer: limits.peer,
+            }))
     }
 
     fn send_datagram(&self, payload: Bytes) -> Result<(), SendDatagramError<Self::Error>> {

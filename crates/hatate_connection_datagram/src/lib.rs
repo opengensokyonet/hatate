@@ -287,7 +287,7 @@ pub use streams::{DatagramAuthority, StreamDatagramsRemains};
 /// part.
 ///
 /// External callers cannot forge [`DatagramAuthority`] to borrow
-/// [`StreamDatagrams`](driver_declarations::StreamDatagrams) or
+/// `driver_declarations::StreamDatagrams` or
 /// [`StreamDatagramsRemains`] mutably via
 /// [`ConnectionHandle::lend_connection_with`](hatate_connection::ConnectionHandle::lend_connection_with):
 ///

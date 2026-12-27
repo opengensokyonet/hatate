@@ -25,16 +25,24 @@ use crate::{
     Role,
     registry::{ClaimedValue, ClaimedValues, UnclaimedValueError, is_reserved},
 };
-use nitori_call::ProvideAccess;
-use nitori_codec::{Widen, staged::MapIo};
-use nitori_io::{AtEnd, ExactLen, ExactLenExt as _, KnownLen, Value};
-use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
+use nitori_call::{DirectAccess, IntoReceiverAccess, ProvideAccess};
+use nitori_codec::staged::MapIo;
+use nitori_io::{AtEnd, ExactLen, KnownLen, Value};
+use nitori_tlv::{ChangeTypeError, NewTlvError, Tlv, TlvHeader};
+use sakuya_var_int::{OutOfRangeError, TypeFieldError, VarInt, VarIntField, VarIntWidth};
 use set::FrameKind;
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 
 pub mod codec;
 pub mod control;
-pub mod payload;
+/// The bounded source of a frame and its read errors.
+pub mod payload {
+    pub use nitori_codec::payload::PayloadError;
+    use sakuya_var_int::VarInt;
+    /// A frame payload that owns its source or borrows the stream's current limit.
+    pub type FramePayload<S, B = nitori_codec::payload::PayloadLimit<VarInt>> =
+        nitori_codec::BoundedPayload<S, VarInt, B>;
+}
 pub mod push_promise;
 pub mod set;
 
@@ -441,6 +449,144 @@ impl<T: ClaimedValue> From<FrameType<T>> for VarInt {
     }
 }
 
+type Length = VarIntField<VarInt>;
+type Header<T, M> = TlvHeader<VarIntField<T>, Length, M>;
+type Envelope<T, P, M = ()> = Tlv<VarIntField<T>, Length, P, M>;
+
+/// The Type and Length of an ordinary HTTP/3 frame, with their encoded
+/// widths and metadata. Decode both fields before interpreting the type.
+/// Stream signals without a Length are handled by `hatate_wire::stream::FrameStream`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FrameHeader<T, M = ()>(Header<T, M>);
+
+impl<T: Copy + Into<VarInt> + TryFrom<VarInt>> FrameHeader<T> {
+    /// Construct a header with the shortest widths. HTTP/2 types are rejected.
+    pub fn new(r#type: T, length: VarInt) -> Result<Self, Http2FrameTypeError> {
+        check_type(r#type.into())?;
+        Ok(Self::from_parts(
+            Value {
+                value: VarIntField::shortest(r#type),
+                metadata: (),
+            },
+            Value {
+                value: VarIntField::shortest(length),
+                metadata: (),
+            },
+        ))
+    }
+}
+
+impl<T, M> FrameHeader<T, M> {
+    pub(crate) const fn from_parts(
+        r#type: Value<VarIntField<T>, M>,
+        length: Value<Length, M>,
+    ) -> Self {
+        Self(TlvHeader { r#type, length })
+    }
+
+    /// The Type field with its metadata or write options.
+    pub const fn type_field(&self) -> &Value<VarIntField<T>, M> {
+        &self.0.r#type
+    }
+    /// The Length field with its metadata or write options.
+    pub const fn length_field(&self) -> &Value<Length, M> {
+        &self.0.length
+    }
+
+    /// The declared payload length and its width.
+    pub const fn length(&self) -> Length {
+        self.0.length.value
+    }
+    /// Metadata of the Type field.
+    pub const fn type_metadata(&self) -> &M {
+        &self.0.r#type.metadata
+    }
+    /// Metadata of the Length field.
+    pub const fn length_metadata(&self) -> &M {
+        &self.0.length.metadata
+    }
+    /// The original encoding widths.
+    pub const fn widths(&self) -> FrameWidths {
+        FrameWidths::new(self.0.r#type.value.width(), self.length().width())
+    }
+    /// Discard the metadata, keeping both widths.
+    pub fn without_metadata(self) -> FrameHeader<T> {
+        FrameHeader(self.0.without_metadata())
+    }
+    /// Attach a payload. Encoding checks it against the declared length.
+    pub const fn with_payload<P>(self, payload: P) -> Frame<T, P, M> {
+        Frame {
+            header: self,
+            payload,
+        }
+    }
+
+    /// Reinterpret the Type, keeping the original header on failure.
+    #[expect(
+        clippy::type_complexity,
+        reason = "expose the original header and typed rejection"
+    )]
+    pub fn try_into_type<U>(
+        self,
+    ) -> Result<FrameHeader<U, M>, ChangeTypeError<Self, TypeFieldError<U::Error>>>
+    where
+        T: Copy + Into<VarInt> + TryFrom<VarInt>,
+        U: Copy + Into<VarInt> + TryFrom<VarInt>,
+    {
+        self.0
+            .try_into_type()
+            .map(FrameHeader)
+            .map_err(|e| ChangeTypeError {
+                original: Self(e.original),
+                source: e.source,
+            })
+    }
+}
+
+impl<T, M: Clone> FrameHeader<T, &M> {
+    /// Keep a borrowed header beyond the current poll by cloning the metadata.
+    pub fn cloned(self) -> FrameHeader<T, M> {
+        FrameHeader::from_parts(
+            Value {
+                value: self.0.r#type.value,
+                metadata: self.0.r#type.metadata.clone(),
+            },
+            Value {
+                value: self.0.length.value,
+                metadata: self.0.length.metadata.clone(),
+            },
+        )
+    }
+}
+
+impl<T: Copy, M> FrameHeader<T, M> {
+    /// The Type field, including its width.
+    pub const fn r#type(&self) -> VarIntField<T> {
+        self.0.r#type.value
+    }
+    /// The interpreted frame type.
+    pub const fn frame_type(&self) -> T {
+        self.r#type().get()
+    }
+}
+
+impl<T, M> KnownLen for FrameHeader<T, M> {
+    type Length = u64;
+    fn known_len(&self) -> u64 {
+        self.type_field().value.encoded_len() as u64 + self.length().encoded_len() as u64
+    }
+}
+
+impl<T, M> IntoReceiverAccess for FrameHeader<T, M>
+where
+    Self: Unpin,
+{
+    type Access = DirectAccess<Self>;
+    fn into_receiver_access(self) -> Self::Access {
+        DirectAccess(self)
+    }
+}
+
 /// A frame ([RFC 9114 §7.1]): its Type, its Length, and its payload `P`,
 /// the Type and Length each with the metadata `M` of their bytes.
 ///
@@ -457,201 +603,210 @@ impl<T: ClaimedValue> From<FrameType<T>> for VarInt {
 /// Read from a stream, the payload is a [`FramePayload`](payload::FramePayload),
 /// which ends at the end of the payload, or a value read from it whole.
 /// Written, the payload is a value that encodes itself, such as a
-/// [`Chunks`](nitori_codec::payload::Chunks) of a source of its bytes.
+/// `nitori_codec::payload::Chunks` of a source of its bytes.
 /// `M` is `()` for a frame built to be written and for one read from a
 /// stream without metadata.
 ///
 /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Frame<T, P, M = ()> {
-    r#type: Value<VarIntField<T>, M>,
-    length: Value<VarIntField<VarInt>, M>,
+    header: FrameHeader<T, M>,
     payload: P,
 }
 
-impl<T, P: MapIo, M> MapIo for Frame<T, P, M> {
-    type Io = P::Io;
-    type With<U> = Frame<T, P::With<U>, M>;
-
-    fn map_io<U>(self, f: impl FnOnce(Self::Io) -> U) -> Self::With<U> {
-        self.map_payload(|payload| payload.map_io(f))
-    }
-}
-
-impl<T, P> Frame<T, P>
-where
-    T: Copy + Into<VarInt> + TryFrom<VarInt>,
-    P: KnownLen<Length: Widen<u64>>,
-{
-    /// The frame of type `r#type` with the payload `payload`, whose Length
-    /// is the encoded length of the payload.
-    ///
-    /// The Type and the Length are written at the shortest width.
-    ///
-    /// # Errors
-    ///
-    /// [`NewFrameError`]: the type is one of HTTP/2, or the length exceeds
-    /// 2^62 - 1.
-    pub fn new(r#type: T, payload: P) -> Result<Self, NewFrameError<!>> {
-        check_send_type(r#type)?;
-        let length = payload.known_len().widen();
-        Self::with_measured_payload(r#type, payload, length)
-    }
-}
-
-impl<T, P> Frame<T, P>
-where
-    T: Copy + Into<VarInt> + TryFrom<VarInt>,
-    P: ProvideAccess<AccessFamily: ExactLen<Length: Widen<u64>>>,
-{
-    /// The frame of type `r#type` with the payload `payload`, which may
-    /// wait to learn its length: the exact remaining length of the access
-    /// the payload provides ([`ExactLen`]).
-    ///
-    /// The Type and the Length are written at the shortest width.
-    ///
-    /// # Errors
-    ///
-    /// [`NewFrameError`]: the type is one of HTTP/2, the access cannot tell
-    /// the length, or the length exceeds 2^62 - 1.
-    pub async fn new_async(
-        r#type: T,
-        mut payload: P,
-    ) -> Result<Self, NewFrameError<<P::AccessFamily as AtEnd>::RemainderError>> {
-        check_send_type(r#type)?;
-        let length = payload
-            .remaining_len()
-            .await
-            .map_err(|source| NewFrameError::Length { source })?
-            .widen();
-        Self::with_measured_payload(r#type, payload, length)
-    }
-}
-
-impl<T, P> Frame<T, P>
-where
-    T: Copy + Into<VarInt> + TryFrom<VarInt>,
-{
-    fn with_measured_payload<E>(
-        r#type: T,
-        payload: P,
-        length: u64,
-    ) -> Result<Self, NewFrameError<E>> {
-        let length = VarInt::new(length).map_err(|_| NewFrameError::TooLong { length })?;
-        Ok(Self {
-            r#type: Value {
-                value: VarIntField::shortest(r#type),
-                metadata: (),
-            },
-            length: Value {
-                value: VarIntField::shortest(length),
-                metadata: (),
-            },
-            payload,
-        })
-    }
-}
-
-fn check_send_type<T: Into<VarInt>, E>(r#type: T) -> Result<(), NewFrameError<E>> {
-    if let Some(frame_type) = Http2FrameType::of(r#type.into()) {
-        return Err(NewFrameError::Http2Type {
-            source: Http2FrameTypeError::new(frame_type),
-        });
-    }
-    Ok(())
-}
-
-/// Failures of [`Frame::new`] and [`Frame::new_async`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
-#[snafu(module)]
-pub enum NewFrameError<E> {
-    /// The type is one HTTP/2 defines and HTTP/3 does not, which must not be
-    /// sent.
-    #[snafu(display("cannot send a frame type of HTTP/2"))]
-    Http2Type {
-        /// The type given.
-        source: Http2FrameTypeError,
-    },
-    /// The payload cannot tell its length.
-    #[snafu(display("frame payload cannot tell its length"))]
-    Length {
-        /// Why it cannot.
-        source: E,
-    },
-    /// The payload is longer than a variable-length integer can state.
-    #[snafu(display("frame payload length {length} exceeds 2^62 - 1"))]
-    TooLong {
-        /// The length of the payload.
-        length: u64,
-    },
-}
-
 impl<T, P, M> Frame<T, P, M> {
-    /// The frame of the Type and Length read from the wire, with `payload`.
-    pub(crate) const fn from_parts(
-        r#type: Value<VarIntField<T>, M>,
-        length: Value<VarIntField<VarInt>, M>,
-        payload: P,
-    ) -> Self {
-        Self {
-            r#type,
-            length,
-            payload,
+    fn into_tlv(self) -> Envelope<T, P, M> {
+        Tlv {
+            header: self.header.0,
+            payload: self.payload,
         }
     }
 
-    /// The Length field: the length of the payload in bytes.
-    pub const fn length(&self) -> VarIntField<VarInt> {
-        self.length.value
+    fn from_tlv(value: Envelope<T, P, M>) -> Self {
+        FrameHeader(value.header).with_payload(value.payload)
     }
 
-    /// The metadata of the bytes of the Type.
+    /// The complete header, including the metadata on each field.
+    pub const fn header(&self) -> &FrameHeader<T, M> {
+        &self.header
+    }
+    /// The Length field.
+    pub const fn length(&self) -> Length {
+        self.header.length()
+    }
+    /// Metadata of the Type field.
     pub const fn type_metadata(&self) -> &M {
-        &self.r#type.metadata
+        self.header.type_metadata()
     }
-
-    /// The metadata of the bytes of the Length.
+    /// Metadata of the Length field.
     pub const fn length_metadata(&self) -> &M {
-        &self.length.metadata
+        self.header.length_metadata()
     }
-
-    /// The payload.
+    /// The original encoding widths.
+    pub const fn widths(&self) -> FrameWidths {
+        self.header.widths()
+    }
+    /// Borrow the payload.
     pub fn payload(&mut self) -> &mut P {
         &mut self.payload
     }
-
-    /// The payload, giving up the rest of the frame.
+    /// Take the payload.
     pub fn into_payload(self) -> P {
         self.payload
     }
-
-    /// The frame with the payload `map` makes of this one's, which must
-    /// encode to as many bytes for the Length to stay true: such as the
-    /// payload of a frame read from a stream, wrapped to be written as it
-    /// was read ([`Chunks`](nitori_codec::payload::Chunks)).
+    /// Discard header metadata, retaining the payload and field widths.
+    pub fn without_metadata(self) -> Frame<T, P> {
+        Frame::from_tlv(self.into_tlv().without_metadata())
+    }
+    /// Replace the payload without changing the declared length.
     pub fn map_payload<Q>(self, map: impl FnOnce(P) -> Q) -> Frame<T, Q, M> {
-        Frame {
-            r#type: self.r#type,
-            length: self.length,
-            payload: map(self.payload),
-        }
+        Frame::from_tlv(self.into_tlv().map_payload(map))
+    }
+
+    /// Reinterpret the Type without touching the payload. On failure
+    /// [`ChangeTypeError::original`] retains the frame and its source.
+    #[expect(
+        clippy::type_complexity,
+        reason = "expose the original frame and typed rejection"
+    )]
+    pub fn try_into_type<U>(
+        self,
+    ) -> Result<Frame<U, P, M>, ChangeTypeError<Self, TypeFieldError<U::Error>>>
+    where
+        T: Copy + Into<VarInt> + TryFrom<VarInt>,
+        U: Copy + Into<VarInt> + TryFrom<VarInt>,
+    {
+        self.into_tlv()
+            .try_into_type()
+            .map(Frame::from_tlv)
+            .map_err(|e| ChangeTypeError {
+                original: Self::from_tlv(e.original),
+                source: e.source,
+            })
     }
 }
 
 impl<T: Copy, P, M> Frame<T, P, M> {
     /// The Type field.
     pub const fn r#type(&self) -> VarIntField<T> {
-        self.r#type.value
+        self.header.r#type()
     }
-
-    /// The type.
+    /// The interpreted frame type.
     pub const fn frame_type(&self) -> T {
-        self.r#type.value.get()
+        self.header.frame_type()
+    }
+}
+
+impl<T, P: MapIo, M> MapIo for Frame<T, P, M> {
+    type Io = P::Io;
+    type With<U> = Frame<T, P::With<U>, M>;
+    fn map_io<U>(self, map: impl FnOnce(P::Io) -> U) -> Self::With<U> {
+        Frame::from_tlv(self.into_tlv().map_io(map))
+    }
+}
+
+impl<T, P, M> KnownLen for Frame<T, P, M> {
+    type Length = u64;
+    fn known_len(&self) -> u64 {
+        // Two fields of at most eight bytes plus at most 2^62 - 1 bytes.
+        self.header.known_len() + self.length().get().get()
+    }
+}
+
+impl<T, P, M> IntoReceiverAccess for Frame<T, P, M>
+where
+    Self: Unpin,
+{
+    type Access = DirectAccess<Self>;
+    fn into_receiver_access(self) -> Self::Access {
+        DirectAccess(self)
+    }
+}
+
+impl<T: Copy + Into<VarInt> + TryFrom<VarInt>, P> Frame<T, P> {
+    // The identity TryFrom conversion preserves a measured field's width.
+    // Only fresh frames choose a new width. Forwarded headers retain theirs.
+    fn from_measured(mut value: Envelope<T, P>) -> Self {
+        let length = &mut value.header.length.value;
+        *length = VarIntField::shortest(length.get());
+        Self::from_tlv(value)
     }
 
-    /// The widths of the Type and Length.
-    pub const fn widths(&self) -> FrameWidths {
-        FrameWidths::new(self.r#type.value.width(), self.length.value.width())
+    /// Measure the payload and use the shortest widths for both fields.
+    pub fn new(
+        r#type: T,
+        payload: P,
+    ) -> Result<Self, NewFrameError<!, <Length as TryFrom<P::Length>>::Error>>
+    where
+        P: KnownLen,
+        Length: TryFrom<P::Length>,
+    {
+        check_type(r#type.into()).context(new_frame_error::Http2TypeSnafu)?;
+        Envelope::new(VarIntField::shortest(r#type), payload)
+            .map(Self::from_measured)
+            .map_err(Into::into)
+    }
+
+    /// Query the exact remaining length and use the shortest widths.
+    pub async fn new_async(
+        r#type: T,
+        payload: P,
+    ) -> Result<
+        Self,
+        NewFrameError<
+            <P::AccessFamily as AtEnd>::RemainderError,
+            <Length as TryFrom<<P::AccessFamily as ExactLen>::Length>>::Error,
+        >,
+    >
+    where
+        P: ProvideAccess<AccessFamily: ExactLen>,
+        Length: TryFrom<<P::AccessFamily as ExactLen>::Length>,
+    {
+        check_type(r#type.into()).context(new_frame_error::Http2TypeSnafu)?;
+        Envelope::new_async(VarIntField::shortest(r#type), payload)
+            .await
+            .map(Self::from_measured)
+            .map_err(Into::into)
+    }
+}
+
+fn check_type(value: VarInt) -> Result<(), Http2FrameTypeError> {
+    match Http2FrameType::of(value) {
+        Some(t) => Err(Http2FrameTypeError::new(t)),
+        None => Ok(()),
+    }
+}
+
+/// Failure to construct a frame before writing any bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum NewFrameError<E, C = OutOfRangeError> {
+    /// HTTP/2 legacy types cannot be sent on an HTTP/3 stream.
+    #[snafu(display("cannot send a frame type of HTTP/2"))]
+    Http2Type {
+        /// The forbidden code point.
+        source: Http2FrameTypeError,
+    },
+    /// The payload did not report its length.
+    #[snafu(display("frame payload cannot tell its length"))]
+    Length {
+        /// The measurement error.
+        source: E,
+    },
+    /// The declared length exceeds the variable-length integer range.
+    #[snafu(display("frame payload length exceeds 2^62 - 1"))]
+    TooLong {
+        /// The length conversion error.
+        source: C,
+    },
+}
+
+impl<E, C> From<NewTlvError<E, C>> for NewFrameError<E, C> {
+    fn from(error: NewTlvError<E, C>) -> Self {
+        match error {
+            NewTlvError::Measure { source } => Self::Length { source },
+            NewTlvError::Length { source } => Self::TooLong { source },
+        }
     }
 }
 

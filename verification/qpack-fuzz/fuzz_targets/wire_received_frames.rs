@@ -27,8 +27,12 @@ use core::{
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
-    frame::codec::{
-        EncodeFrameError, ReadFrameError, ReadFrameHeadError, UnexpectedFrameTypeError,
+    frame::{
+        codec::{
+            EncodePayloadError, EncodeTlvError, ReadFrameError, ReadFrameHeadError,
+            UnexpectedFrameTypeError,
+        },
+        payload::PayloadError,
     },
     stream::{
         NextFrameError,
@@ -40,7 +44,7 @@ use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{payload::Buffered, prelude::*};
 use nitori_hetero::List;
-use nitori_io::{Read, Skip, Write, adapters::ReadSkip, prelude::*};
+use nitori_io::{Read, Skip, Write, adapters::ReadSkip, calls::CopyBufferedError, prelude::*};
 
 type Parts = List![
     hatate_wire::Part,
@@ -165,7 +169,16 @@ macro_rules! walk {
                 });
                 match $out.encode(frame).await {
                     Ok(_) => seen.push((frame_type, Vec::new())),
-                    Err(EncodeFrameError::Payload { .. }) => return (seen, Some(Failure::Payload)),
+                    Err(EncodeTlvError::Payload {
+                        source:
+                            EncodePayloadError::Value {
+                                source:
+                                    CopyBufferedError::Read {
+                                        source: PayloadError::Truncated { .. },
+                                        ..
+                                    },
+                            },
+                    }) => return (seen, Some(Failure::Payload)),
                     Err(error) => panic!("a frame that was read was not written: {error}"),
                 }
             } else {

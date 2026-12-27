@@ -3,7 +3,7 @@
 use core::fmt;
 
 use hatate_wire::{
-    frame::DataFrameType,
+    frame::{DataFrameType, FrameHeader},
     stream::{next_known_frame_lent, read_first_frame_lent},
 };
 use nitori_call::{ProvideAccess, ReceiverAccess};
@@ -11,8 +11,6 @@ use nitori_codec::{
     DecodeFrom, DecodeOn,
     staged::{KeepsIo, MapIo},
 };
-use nitori_io::Value;
-use sakuya_var_int::{VarInt, VarIntField};
 
 use super::{
     CollectHeaders, RequestStreamReader,
@@ -38,32 +36,6 @@ pub enum RequestStreamFrame<P, D> {
     Headers(P),
     /// Content.
     Data(D),
-}
-
-/// The two fields of a received frame header, each with its original
-/// encoding width and the combined metadata of its own bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FrameHeader<T, M = ()> {
-    /// The type of the frame.
-    pub r#type: Value<VarIntField<T>, M>,
-    /// The length of its payload in bytes.
-    pub length: Value<VarIntField<VarInt>, M>,
-}
-
-impl<T, M: Clone> FrameHeader<T, &M> {
-    /// Keep the header beyond the borrow of the frame stream.
-    pub(super) fn cloned(self) -> FrameHeader<T, M> {
-        FrameHeader {
-            r#type: Value {
-                value: self.r#type.value,
-                metadata: self.r#type.metadata.clone(),
-            },
-            length: Value {
-                value: self.length.value,
-                metadata: self.length.metadata.clone(),
-            },
-        }
-    }
 }
 
 /// A HEADERS frame that was read, with the reader `R` it was read from.

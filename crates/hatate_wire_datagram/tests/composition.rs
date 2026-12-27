@@ -88,7 +88,9 @@ impl<E, V> From<InsertSettingError<V>> for ReadSettingError<E, V> {
     }
 }
 
-impl<E: ErrorCodeOf<ErrorCode>, V> ErrorCodeOf<ErrorCode> for ReadSettingError<PayloadError<E>, V> {
+impl<E: ErrorCodeOf<ErrorCode>, V> ErrorCodeOf<ErrorCode>
+    for ReadSettingError<PayloadError<E, VarInt>, V>
+{
     fn error_code(&self) -> Option<ErrorCode> {
         match self {
             Self::Identifier { source } | Self::Value { source } => source.error_code(),
@@ -114,7 +116,10 @@ async fn read_settings<
 >(
     io: &mut A,
     settings: &mut Settings<L>,
-) -> Result<Vec<Setting<L::Setting>>, ReadSettingError<PayloadError<F::Error>, L::ValueErrors>>
+) -> Result<
+    Vec<Setting<L::Setting>>,
+    ReadSettingError<PayloadError<F::Error, VarInt>, L::ValueErrors>,
+>
 where
     <F as Read>::Error:
         core::fmt::Debug + hatate_wire::error_code::ErrorCodeOf<hatate_wire::error_code::ErrorCode>,
@@ -127,7 +132,7 @@ where
     let mut frame = stream.frame();
     assert_eq!(frame.frame_type().value().get(), 0x04);
     let mut read = Vec::new();
-    while frame.payload().remaining() > 0 {
+    while frame.payload().remaining().get() > 0 {
         let parameter = frame
             .payload()
             .decode::<SettingParameter, _>()
@@ -136,7 +141,11 @@ where
         read.push(settings.insert(parameter)?);
     }
     let payload = frame.into_payload();
-    assert_eq!(payload.remaining(), 0, "the payload was read to its end");
+    assert_eq!(
+        payload.remaining().get(),
+        0,
+        "the payload was read to its end"
+    );
     Ok(read)
 }
 
@@ -147,7 +156,7 @@ fn frame(payload: &[u8]) -> Vec<u8> {
 
 type AllResult = Result<
     Vec<Setting<AllSetting>>,
-    ReadSettingError<PayloadError<PacedSliceError>, AllValueErrors>,
+    ReadSettingError<PayloadError<PacedSliceError, VarInt>, AllValueErrors>,
 >;
 
 fn read_all_into(payload: &[u8], settings: &mut Settings<AllList>) -> AllResult {
@@ -161,7 +170,10 @@ fn read_all(payload: &[u8]) -> AllResult {
 
 type Http3Result = Result<
     Vec<Setting<<Http3List as SettingList>::Setting>>,
-    ReadSettingError<PayloadError<PacedSliceError>, <Http3List as SettingList>::ValueErrors>,
+    ReadSettingError<
+        PayloadError<PacedSliceError, VarInt>,
+        <Http3List as SettingList>::ValueErrors,
+    >,
 >;
 
 fn read_http3(payload: &[u8]) -> Http3Result {

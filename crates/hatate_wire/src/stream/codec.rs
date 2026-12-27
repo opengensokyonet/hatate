@@ -323,9 +323,11 @@ impl<'x, L, C, A, M> DecodeOn<&'x mut A> for ReceivedBidirectionalStream<L, C, A
 where
     C: BidirectionalClass,
     L: StreamSet<C, L>,
-    A: ReceiverAccess<Family: Skip<Count: Clone + Min<u64, Output = u64>, Metadata = M>>,
+    A: ReceiverAccess<
+        Family: Skip<Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>, Metadata = M>,
+    >,
     M: Combine + Unpin + Clone,
-    u64: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
+    VarInt: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
     Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
 {
     type Error = BidirectionalError<L, C, <A::Family as Read>::Error>;
@@ -372,7 +374,7 @@ where
                 let length = read_length(&mut *io)
                     .await
                     .context(read_bidirectional_stream_error::HeadSnafu)?;
-                FramePayload::new(&mut *io, length.value.get().get())
+                FramePayload::new(&mut *io, length.value.get())
                     .finish::<OnAccess, _>()
                     .await
                     .context(read_bidirectional_stream_error::SkippedPayloadSnafu)?;
@@ -414,7 +416,7 @@ pub enum ReadBidirectionalStreamError<E, P, R> {
     #[snafu(display("could not skip a frame at the start of the stream"))]
     SkippedPayload {
         /// The failure of skipping it.
-        source: PayloadError<E>,
+        source: PayloadError<E, VarInt>,
     },
     /// The part the value belongs to rejects a stream of this class that
     /// starts with it, or no part claims a stream of this class that HTTP/3

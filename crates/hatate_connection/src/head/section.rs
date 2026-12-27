@@ -8,7 +8,7 @@ use super::{
     request::{AuthorityNeed, check_host},
 };
 use crate::{
-    BuildHeaders, ConnectionChoices, DecoderOrigins, DecoderOriginsOf, FrameHeader, HeadersKind,
+    BuildHeaders, ConnectionChoices, DecoderOrigins, DecoderOriginsOf, HeadersKind,
     PseudoHeaderSource, PseudoHeaders, ReceivedFieldLine, ReceivedStart,
     origins::{
         CounterOf, DecodedField, EntryOf, FieldRead, Line, LineOf, Meta, ReadFields,
@@ -46,7 +46,7 @@ use hatate_qpack::{
     static_table::{ENTRIES, Index},
     string_literal::StringLiteral,
 };
-use hatate_wire::frame::HeadersFrameType;
+use hatate_wire::frame::{FrameHeader, HeadersFrameType};
 use iku_semantics::connection::is_connection_specific;
 use iku_semantics::field::{FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldValue};
 use nitori_io::Value;

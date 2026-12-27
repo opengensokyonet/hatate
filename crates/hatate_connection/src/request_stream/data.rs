@@ -8,11 +8,8 @@ use core::{
 
 use bytes::Buf;
 use hatate_wire::frame::{
-    Frame, Http3FrameType, NewFrameError,
-    codec::{
-        EncodeFrameError,
-        length_check::{FramePayloadSink, PayloadWriteLimit},
-    },
+    DataFrameType, Frame, FrameHeader, Http3FrameType, NewFrameError,
+    codec::{EncodePayloadError, EncodeTlvError, WriteHeaderError},
 };
 use nitori_call::{
     AccessPlan, CallSlot, Emitter, IntoReceiverAccess, Lent, Operation, ProvideAccess, Receiver,
@@ -24,7 +21,7 @@ use nitori_codec::{
     staged::{KeepsIo, MapIo},
 };
 use nitori_io::{AtEnd, Combine, ExactLen, Write, WriteResult};
-use sakuya_var_int::{VarInt, stream::WriteVarIntError};
+use sakuya_var_int::{OutOfRangeError, VarInt, VarIntField, stream::WriteVarIntError};
 use snafu::Snafu;
 
 use super::{
@@ -68,8 +65,8 @@ pub struct Data<P>(pub P);
 
 /// What the payload of a [`Data`] is written to: the stream, up to the length
 /// of the frame.
-pub type WholeDataSink<'s, 'a, S> =
-    FramePayloadSink<&'a mut ReceiverSlot<'s, FrameSink<S>>, &'a mut PayloadWriteLimit>;
+pub type WholeDataSink<'s, 'a, 'b, S> =
+    nitori_io::adapters::WriteLimit<&'a mut ReceiverSlot<'s, FrameSink<S>>, VarInt, &'b mut VarInt>;
 
 /// The failure of `P` telling its length.
 type LengthErrorOf<P> = <<P as ReceiverAccess>::Family as AtEnd>::RemainderError;
@@ -85,10 +82,19 @@ impl<F: Write<(), Report: Combine>> Operation<F> for WriteHead {
 impl<'s, F: Write<(), Report: Combine>> Start<'s, ReceiverSlot<'s, F>> for WriteHead {
     type Fut = impl Future<Output = Result<(), WriteVarIntError<F::Error>>>;
 
-    fn start(self, mut io: ReceiverSlot<'s, F>, _: Emitter<'s, !>) -> Self::Fut {
+    fn start(self, io: ReceiverSlot<'s, F>, _: Emitter<'s, !>) -> Self::Fut {
         async move {
-            Http3FrameType::Data.value().encode_into(&mut io).await?;
-            self.0.encode_into(&mut io).await.map(drop)
+            // DATA has type zero, outside the HTTP/2 legacy set.
+            FrameHeader::new(DataFrameType, self.0)
+                .expect("DATA is an HTTP/3 frame")
+                .encode_into(io)
+                .await
+                .map(drop)
+                .map_err(|error| match error {
+                    WriteHeaderError::Type { source } | WriteHeaderError::Length { source } => {
+                        source
+                    }
+                })
         }
     }
 }
@@ -121,8 +127,11 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         length: u64,
     ) -> Result<(Begun<S>, VarInt), WriteErrorOf<S>> {
         let begun = self.begin_data()?;
-        let length = VarInt::new(length)
-            .map_err(|_| self.refused(WriteRequestStreamError::PayloadTooLong { length }))?;
+        let length = VarInt::new(length).map_err(|_| {
+            self.refused(WriteRequestStreamError::PayloadTooLong {
+                length: length.into(),
+            })
+        })?;
         Ok((begun, length))
     }
 
@@ -385,14 +394,34 @@ impl<S: SharedConnection, R: RequestStreamRole> Write<()> for DataPayloadSource<
     }
 }
 
+// Exact lengths can use a small integer (infallible), usize, u64 or u128.
+// Keep the rejected count intact, including the total size of a capsule.
+trait RejectedLength {
+    fn rejected_length(self) -> u128;
+}
+
+impl RejectedLength for ! {
+    fn rejected_length(self) -> u128 {
+        self
+    }
+}
+
+impl<N: Copy + Widen<u128>> RejectedLength for OutOfRangeError<N> {
+    fn rejected_length(self) -> u128 {
+        self.value().widen()
+    }
+}
+
 impl<'x, A, S, R, P, O, E> EncodeOn<&'x mut A> for Data<P>
 where
     S: SharedConnection,
     R: RequestStreamRole,
     A: ReceiverAccess<Family = HttpSendSource<S, R>>,
     P: IntoReceiverAccess,
-    P::Access: ReceiverAccess<Family: ExactLen<Length: Widen<u64>>>,
-    for<'s, 'a> P::Access: EncodeInto<WholeDataSink<'s, 'a, S>, Output = O, Error = E>,
+    P::Access: ReceiverAccess<Family: ExactLen>,
+    VarIntField<VarInt>:
+        TryFrom<<<P::Access as ReceiverAccess>::Family as ExactLen>::Length, Error: RejectedLength>,
+    for<'s, 'a, 'b> P::Access: EncodeInto<WholeDataSink<'s, 'a, 'b, S>, Output = O, Error = E>,
 {
     type Output = O;
     type Error = WriteErrorOf<S, LengthErrorOf<P::Access>, E>;
@@ -422,9 +451,9 @@ where
                 NewFrameError::Length { source } => {
                     WriteRequestStreamError::PayloadLengthUnknown { source }
                 }
-                NewFrameError::TooLong { length } => {
-                    WriteRequestStreamError::PayloadTooLong { length }
-                }
+                NewFrameError::TooLong { source } => WriteRequestStreamError::PayloadTooLong {
+                    length: source.rejected_length(),
+                },
                 // invariant: DATA is a frame type of HTTP/3.
                 NewFrameError::Http2Type { .. } => unreachable!("DATA is a type of HTTP/3"),
             });
@@ -458,15 +487,16 @@ where
                         http.step = Step::Ready;
                         Ok(written.payload)
                     }
-                    Err(
-                        EncodeFrameError::Type { source } | EncodeFrameError::Length { source },
-                    ) => Err(http.head_failed(var_int_failure(source), taken)),
-                    Err(EncodeFrameError::ShortPayload { source }) => {
-                        Err(http.write_failed(WriteRequestStreamError::PayloadLength { source }))
-                    }
-                    Err(EncodeFrameError::Payload { source }) => {
-                        Err(http.write_failed(WriteRequestStreamError::Payload { source }))
-                    }
+                    Err(EncodeTlvError::Header {
+                        source:
+                            WriteHeaderError::Type { source } | WriteHeaderError::Length { source },
+                    }) => Err(http.head_failed(var_int_failure(source), taken)),
+                    Err(EncodeTlvError::Payload {
+                        source: EncodePayloadError::ShortPayload { source },
+                    }) => Err(http.write_failed(WriteRequestStreamError::PayloadLength { source })),
+                    Err(EncodeTlvError::Payload {
+                        source: EncodePayloadError::Value { source },
+                    }) => Err(http.write_failed(WriteRequestStreamError::Payload { source })),
                 })
             })
             .await

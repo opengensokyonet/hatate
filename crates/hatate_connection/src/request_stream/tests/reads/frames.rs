@@ -110,7 +110,7 @@ fn what_is_left_of_a_payload_is_skipped_by_the_next_frame() {
         else {
             panic!("a DATA frame");
         };
-        assert_eq!(payload.header().length.value.get().get(), 6);
+        assert_eq!(payload.header().length().get().get(), 6);
         let segment = payload
             .read_chunk(NonZeroUsize::new(2).unwrap())
             .await

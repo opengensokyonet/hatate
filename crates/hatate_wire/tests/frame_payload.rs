@@ -60,7 +60,7 @@ enum Step {
 #[derive(Debug)]
 struct Taken<E> {
     start: u64,
-    steps: Vec<Result<Vec<u8>, PayloadError<E>>>,
+    steps: Vec<Result<Vec<u8>, PayloadError<E, VarInt>>>,
     after: Vec<u64>,
     exact: Vec<u64>,
 }
@@ -76,7 +76,7 @@ where
 {
     let mut payload = open(io).await;
     let mut script = Taken {
-        start: payload.remaining(),
+        start: payload.remaining().get(),
         steps: Vec::new(),
         after: Vec::new(),
         exact: Vec::new(),
@@ -104,15 +104,15 @@ where
             Step::Skip => payload.skip_to_end().await.map(|()| Vec::new()),
         };
         script.steps.push(result);
-        script.after.push(payload.remaining());
+        script.after.push(payload.remaining().get());
         let length = payload.remaining_len().await.unwrap();
-        script.exact.push(length);
+        script.exact.push(length.get());
     }
     script
 }
 
 /// What reading the payload in chunks gave each time, and what was left.
-type Chunked<E> = (Vec<Result<Vec<Vec<u8>>, PayloadError<E>>>, u64);
+type Chunked<E> = (Vec<Result<Vec<Vec<u8>>, PayloadError<E, VarInt>>>, u64);
 
 /// Reads the payload to its end in chunks of at most `maximum` bytes, `times`
 /// times.
@@ -143,7 +143,7 @@ where
         };
         all.push(result);
     }
-    (all, payload.remaining())
+    (all, payload.remaining().get())
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn a_stream_that_ends_inside_the_payload_is_truncated_and_then_failed() {
     assert_eq!(steps.next().unwrap().unwrap(), [1, 2]);
     let error = steps.next().unwrap().unwrap_err();
     assert!(
-        matches!(error, PayloadError::Truncated { missing } if missing.get() == 3),
+        matches!(error, PayloadError::Truncated { missing } if missing.get().get() == 3),
         "{error:?}"
     );
     let error = steps.next().unwrap().unwrap_err();
@@ -244,7 +244,7 @@ fn truncation_is_reported_for_chunks_with_the_missing_count() {
     let mut results = results.into_iter();
     let error = results.next().unwrap().unwrap_err();
     assert!(
-        matches!(error, PayloadError::Truncated { missing } if missing.get() == 3),
+        matches!(error, PayloadError::Truncated { missing } if missing.get().get() == 3),
         "{error:?}"
     );
     let error = results.next().unwrap().unwrap_err();
@@ -258,7 +258,7 @@ fn a_stream_that_ends_at_the_start_of_a_payload_is_truncated() {
     let script = input.sync_script_unpin(&[Step::All]);
     let error = script.steps.into_iter().next().unwrap().unwrap_err();
     assert!(
-        matches!(error, PayloadError::Truncated { missing } if missing.get() == 1),
+        matches!(error, PayloadError::Truncated { missing } if missing.get().get() == 1),
         "{error:?}"
     );
 }
@@ -296,7 +296,7 @@ fn skipping_drops_the_rest_of_the_payload_only() {
     let script = input.sync_script_unpin(&[Step::Skip]);
     let error = script.steps.into_iter().next().unwrap().unwrap_err();
     assert!(
-        matches!(error, PayloadError::Truncated { missing } if missing.get() == 3),
+        matches!(error, PayloadError::Truncated { missing } if missing.get().get() == 3),
         "{error:?}"
     );
     assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_ERROR));
@@ -328,7 +328,7 @@ fn a_pending_between_every_byte_changes_nothing() {
     let (script, _) = run(host.script_unpin(&[Step::All]));
     assert!(matches!(
         script.steps.into_iter().next().unwrap(),
-        Err(PayloadError::Truncated { missing }) if missing.get() == 2
+        Err(PayloadError::Truncated { missing }) if missing.get().get() == 2
     ));
 }
 
@@ -381,7 +381,7 @@ fn skipping_says_whether_the_payload_failed() {
     let _ = steps.next().unwrap();
     let error = steps.next().unwrap().unwrap_err();
     assert!(matches!(error, PayloadError::Failed), "{error:?}");
-    assert_eq!(error.to_string(), "frame payload has already failed");
+    assert_eq!(error.to_string(), "payload has already failed");
     assert_eq!(script.after, [4, 4]);
 
     // A failure of the stream met by the skip itself is the stream's to
@@ -462,7 +462,7 @@ impl Skip for Overskip<'_> {
 /// does; the payload does not silently cut the count.
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "skipped more than the rest of the payload")]
+#[should_panic(expected = "skip exceeded the requested maximum")]
 fn a_skip_that_passes_the_rest_of_the_payload_is_caught() {
     let mut host = Overskip::new(&[0x00, 4]);
     let _ = run(host.script_unpin(&[Step::Skip]));
@@ -485,7 +485,10 @@ async fn drop_a_value<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
     polls: usize,
 ) -> (
-    Result<VarIntField<VarInt>, sakuya_var_int::stream::ReadVarIntError<PayloadError<F::Error>>>,
+    Result<
+        VarIntField<VarInt>,
+        sakuya_var_int::stream::ReadVarIntError<PayloadError<F::Error, VarInt>>,
+    >,
     u64,
 )
 where
@@ -494,7 +497,7 @@ where
     let mut payload = open(io).await;
     drop_after(payload.decode::<VarIntField<VarInt>, _>(), polls);
     let result = payload.decode::<VarIntField<VarInt>, _>().await;
-    (result, payload.remaining())
+    (result, payload.remaining().get())
 }
 
 #[test]
@@ -591,7 +594,7 @@ where
     let one = match payload.into_source() {
         Ok(_) => (true, 0),
         Err(payload) => {
-            let remaining = payload.remaining();
+            let remaining = payload.remaining().get();
             payload.finish().await.unwrap();
             (false, remaining)
         }
@@ -601,14 +604,14 @@ where
     payload.read_array::<2>().await.unwrap();
     let two = match payload.into_source() {
         Ok(_) => (true, 0),
-        Err(payload) => (false, payload.remaining()),
+        Err(payload) => (false, payload.remaining().get()),
     };
     // The third: read to its end.
     let mut payload = open(io).await;
     payload.read_array::<1>().await.unwrap();
     let three = match payload.into_source() {
         Ok(_) => (true, 0),
-        Err(payload) => (false, payload.remaining()),
+        Err(payload) => (false, payload.remaining().get()),
     };
     [one, two, three]
 }
@@ -647,7 +650,15 @@ fn a_frame_in_stages_is_of_its_type() {
     let error = PacedSlice::new(&[0x00, 0x00])
         .sync_staged_unpin()
         .unwrap_err();
-    assert!(matches!(error, DecodeFrameError::Type { .. }), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            DecodeFrameError::Header {
+                source: nitori_tlv::ReadHeaderError::InvalidType { .. }
+            }
+        ),
+        "{error:?}"
+    );
     assert_eq!(error.error_code(), None);
     let error = PacedSlice::new(&[0x06, 0x00])
         .sync_staged_unpin()
@@ -663,7 +674,15 @@ fn a_frame_in_stages_is_of_its_type() {
 fn a_stream_that_ends_at_a_frame_boundary_is_no_frame_error() {
     // Ended before the first byte of the Type: at a frame boundary.
     let error = PacedSlice::new(&[]).sync_staged_unpin().unwrap_err();
-    assert!(matches!(error, DecodeFrameError::Head { .. }), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            DecodeFrameError::Header {
+                source: nitori_tlv::ReadHeaderError::Type { .. }
+            }
+        ),
+        "{error:?}"
+    );
     assert_eq!(error.error_code(), None);
     // Ended inside the Type or after it, inside the head of a frame.
     let error = PacedSlice::new(&[0x40]).sync_staged_unpin().unwrap_err();
@@ -699,7 +718,7 @@ where
 async fn drop_a_pair<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
     polls: usize,
-) -> Result<Pair, sakuya_var_int::stream::ReadVarIntError<PayloadError<F::Error>>>
+) -> Result<Pair, sakuya_var_int::stream::ReadVarIntError<PayloadError<F::Error, VarInt>>>
 where
     <F as Read>::Error: core::fmt::Debug,
 {
@@ -764,7 +783,10 @@ async fn refuse_then_read<F: Skip<Count = usize, Metadata = ()>, A: ReceiverAcce
     io: &mut A,
 ) -> (
     bool,
-    Result<VarIntField<VarInt>, sakuya_var_int::stream::ReadVarIntError<PayloadError<F::Error>>>,
+    Result<
+        VarIntField<VarInt>,
+        sakuya_var_int::stream::ReadVarIntError<PayloadError<F::Error, VarInt>>,
+    >,
     u8,
 )
 where

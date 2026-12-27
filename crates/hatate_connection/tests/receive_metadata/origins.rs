@@ -223,8 +223,8 @@ impl From<ReceivedStart<RequestPseudoHeaders, Marks, Source, &Marks>> for Traile
     fn from(start: ReceivedStart<RequestPseudoHeaders, Marks, Source, &Marks>) -> Self {
         assert!(matches!(start.pseudo, PseudoHeaders::Trailers));
         assert!(start.lines.is_empty());
-        assert_eq!(start.header.r#type.metadata.0, [1]);
-        assert_eq!(start.header.length.metadata.0, [3]);
+        assert_eq!(start.header.type_metadata().0, [1]);
+        assert_eq!(start.header.length_metadata().0, [3]);
         Self
     }
 }
@@ -276,10 +276,10 @@ fn built<B: BuildHeaders<Error: std::fmt::Debug>, R, D>(
 
 fn check_start<O>(start: &ReceivedStart<RequestPseudoHeaders, Marks, O>) {
     assert!(matches!(start.pseudo, PseudoHeaders::Request(_)));
-    assert_eq!(start.header.r#type.metadata.0, [0x40, 1]);
-    assert_eq!(start.header.length.metadata.0, [0x80, 0, 0, 11]);
-    assert_eq!(start.header.r#type.value.width(), VarIntWidth::Two);
-    assert_eq!(start.header.length.value.width(), VarIntWidth::Four);
+    assert_eq!(start.header.type_metadata().0, [0x40, 1]);
+    assert_eq!(start.header.length_metadata().0, [0x80, 0, 0, 11]);
+    assert_eq!(start.header.r#type().width(), VarIntWidth::Two);
+    assert_eq!(start.header.length().width(), VarIntWidth::Four);
     assert_eq!(start.prefix.metadata.0, [5, 0]);
 }
 
@@ -692,8 +692,8 @@ fn informational_and_final_responses_each_begin_with_their_own_status_source() {
             };
             assert_eq!(response.value.get(), status);
             assert_eq!(request.receive.http().past_head(), status == 200);
-            assert_eq!(start.header.r#type.metadata.0, ty);
-            assert_eq!(start.header.length.metadata.0, length);
+            assert_eq!(start.header.type_metadata().0, ty);
+            assert_eq!(start.header.length_metadata().0, length);
             assert_eq!(start.prefix.metadata.0, [0, 0]);
             let [line] = start.lines.as_slice() else {
                 panic!("expected only :status")

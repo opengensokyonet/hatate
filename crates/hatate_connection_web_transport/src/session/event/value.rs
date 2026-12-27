@@ -23,6 +23,7 @@ use nitori_io::{
     adapters::{Limited, ReadLimit},
 };
 use nitori_sync::Synchronization;
+use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
 /// Why the reader could not advance the current capsule value.
@@ -57,7 +58,7 @@ pub struct CapsuleValue<
     owner: Option<&'a mut SessionReader<S, R, Y>>,
 }
 
-type Source<S, R> = Limited<ContentSource<S, R>, u64>;
+type Source<S, R> = Limited<ContentSource<S, R>, VarInt>;
 type Payload<'a, S, R> = <Source<S, R> as ReceiverFamily>::ReceiverView<'a>;
 
 impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
@@ -87,7 +88,7 @@ impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchroni
 struct Reading<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> {
     owner: &'a SessionReader<S, R, Y>,
     input: Option<HttpReceive<S, R>>,
-    unread: u64,
+    unread: VarInt,
 }
 
 impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
@@ -142,7 +143,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                     unreachable!("an application value holds the read turn")
                 };
                 let mut content = work.reader.content();
-                if work.unread != 0
+                if work.unread != VarInt::ZERO
                     && (work.waits.waits(Task::NextFrame)
                         || ContentSource::<S, R>::next_segment(Pin::new(&mut content).as_ref())
                             .is_some())
@@ -308,7 +309,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         M: Min<Self::Count, Output = Self::Count> + Clone,
     {
         view.get_mut().with_payload(cx, |value, cx| {
-            if **value.quota() == 0 {
+            if **value.quota() == VarInt::ZERO {
                 return Poll::Ready(Ok(None));
             }
             // Evaluate a caller-defined bound before borrowing the transport.

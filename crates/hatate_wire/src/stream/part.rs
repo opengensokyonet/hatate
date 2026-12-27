@@ -86,8 +86,8 @@ pub trait StreamPart<C: StreamClass, L> {
     /// metadata of its bytes, from `io`, and gives the stream of this part.
     ///
     /// A stream that carries frames reads their heads as
-    /// [`Whole`](nitori_codec::Whole) values on a poison state of its own
-    /// ([`Poisonable`](crate::poisonable::Poisonable)), which `io` need not keep.
+    /// `nitori_codec::Whole` values on a poison state of its own
+    /// (`nitori_codec::Poisonable`), which `io` need not keep.
     #[allow(clippy::type_complexity)] // The part's stream and failure on `I`.
     fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Self::Claimed,

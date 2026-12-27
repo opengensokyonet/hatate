@@ -265,7 +265,10 @@ fn a_payload_that_ends_short_or_fails_leaves_the_frame_cut_and_the_writer_abando
     let WriteRequestStreamError::PayloadLength { source } = error else {
         panic!("{error:?}");
     };
-    assert_eq!((source.length(), source.missing().get()), (10, 7));
+    assert_eq!(
+        (source.length().get(), source.missing().get().get()),
+        (10, 7)
+    );
     assert_eq!(open.written(), [0x00, 10, b'a', b'b', b'c']);
     let error = rig
         .run(Data(data(b"x")).encode_into(&mut open.writer))

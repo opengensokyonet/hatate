@@ -17,8 +17,9 @@ use hatate_connection::{
 };
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
-use iku_capsule::CapsuleHeader;
+use iku_capsule::{CapsuleHeader, CapsuleType};
 use nitori_sync::{SharedState as _, Synchronization};
+use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
 mod closing;
@@ -151,7 +152,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
             _sender: self.datagram_sender,
             life: Life::Live,
             read: ReadTurn::Driver,
-            unread: 0,
+            unread: VarInt::ZERO,
             waits: Waits::new(),
             driven: true,
         };
@@ -180,7 +181,7 @@ pub(super) struct Work<S: WebTransportConnection, R: RequestStreamRole> {
     _sender: WtDatagramSender<S>,
     pub(super) life: Life<S>,
     pub(super) read: ReadTurn<MetadataOf<S>>,
-    pub(super) unread: u64,
+    pub(super) unread: VarInt,
     pub(super) waits: Waits,
     /// The driver is there, to wait for the peer after a close.
     driven: bool,
@@ -264,8 +265,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> BodyReader<S, R> {
 
 pub(super) enum ReadTurn<M> {
     Driver,
-    Offered(CapsuleHeader<M>),
-    Drain(CapsuleHeader<M>),
+    Offered(CapsuleHeader<CapsuleType, M>),
+    Drain(CapsuleHeader<CapsuleType, M>),
     // A blocked application read can ask the resident for the next frame
     // ([`Task::NextFrame`]).
     Taken,

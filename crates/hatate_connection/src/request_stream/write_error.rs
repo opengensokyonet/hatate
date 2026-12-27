@@ -1,7 +1,8 @@
 //! Why a frame could not be written to a request stream, and why the message
 //! could not be finished.
-use hatate_wire::frame::{GoawayId, codec::length_check::ShortPayloadError};
+use hatate_wire::frame::{GoawayId, codec::ShortPayloadError};
 use iku_semantics::field::FieldName;
+use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
 use crate::{
@@ -223,7 +224,7 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     #[snafu(display("the payload of a DATA frame is {length} bytes long, which is too long"))]
     PayloadTooLong {
         /// The length it told.
-        length: u64,
+        length: u128,
     },
     /// The payload of a DATA frame wrote fewer bytes than the length it
     /// told, which the frame stated: the frame is cut short, and the writer
@@ -231,7 +232,7 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     #[snafu(display("the payload of a DATA frame wrote fewer bytes than its length"))]
     PayloadLength {
         /// The length it told, and the bytes it did not write.
-        source: ShortPayloadError,
+        source: ShortPayloadError<VarInt>,
     },
     /// The payload of a DATA frame failed to write: it is cut short, and the
     /// writer is abandoned.

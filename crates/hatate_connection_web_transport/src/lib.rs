@@ -220,7 +220,7 @@ pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};
 /// the session. It adds no request form, and follows extended CONNECT.
 ///
 /// External callers cannot forge [`WebTransportAuthority`] to borrow
-/// [`WebTransportSessions`](driver_declarations::WebTransportSessions) mutably
+/// `driver_declarations::WebTransportSessions` mutably
 /// via
 /// [`ConnectionHandle::lend_connection_with`](hatate_connection::ConnectionHandle::lend_connection_with):
 ///

@@ -4,12 +4,12 @@ use crate::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{PushId, codec::ReadFrameHeadError, set::FrameSetOn},
-    poisonable::Poisonable,
     stream::{FrameStreamState, ReadFirstFrameError, ReadFrameStream, kind::PushStreamKind},
     stream_type::Http3StreamType,
 };
 use core::{fmt, marker::PhantomData};
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
+use nitori_codec::Poisonable;
 use nitori_codec::{DecodeFrom, staged::MapIo};
 use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField, stream::ReadVarIntError};

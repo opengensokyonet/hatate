@@ -14,9 +14,7 @@ use hatate_connection::DataStreamReader;
 use hatate_connection::{ContentSource, NextDataFrame, ReadRequestStreamError, RequestStreamRole};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
-use iku_capsule::{
-    Capsule, CapsuleHeader, CapsuleType, ReadCapsuleHeaderExt as _, SkipCapsuleValueExt as _,
-};
+use iku_capsule::{Capsule, CapsuleHeader, CapsulePayload, CapsuleType};
 use iku_web_transport::{
     ApplicationErrorMessageTooLongError, CloseSessionHeader, CloseSessionHeaderError, DrainSession,
     ReadCloseSessionExt as _,
@@ -25,12 +23,14 @@ use nitori_call::{
     CallSlot, Direct, DirectView, Emitter, LentAccess as _, LentCall, LentSlot, Operation,
     Segmented, Start,
 };
+use nitori_codec::{DecodeFrom, Poisonable, Whole};
 #[cfg(doc)]
 use nitori_io::prelude::*;
 use nitori_io::{
     AtEnd as _, AtEndExt as _,
     adapters::{Joined, SegmentJoin},
 };
+use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
 use super::{
@@ -89,7 +89,7 @@ pub enum SessionEvent<
     ///
     /// [draft §4.7]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4.7
     #[doc(alias = "WT_DRAIN_SESSION")]
-    DrainRequested(CapsuleHeader<MetadataOf<S>>),
+    DrainRequested(CapsuleHeader<CapsuleType, MetadataOf<S>>),
     /// A capsule outside this session's vocabulary. Its type can still be
     /// known to the application or another version of HTTP. Interpret its
     /// original header and read its bounded payload as needed, then call
@@ -110,7 +110,7 @@ pub enum SessionEvent<
 
 /// An application capsule with both original fields and the right to
 /// read just this value from the session. Change the type representation
-/// with [`Capsule::try_into_type`] without giving up that right.
+/// with `Capsule::try_into_type` without giving up that right.
 pub type UninterpretedCapsule<'a, S, R, Y> =
     Capsule<CapsuleType, CapsuleValue<'a, S, R, Y>, MetadataOf<S>>;
 
@@ -230,7 +230,7 @@ pub enum NextEventError<E> {
 }
 
 type Body<S, R> = Joined<ContentSource<S, R>>;
-type Sources<S, R> = (Body<S, R>, Direct<u64>);
+type Sources<S, R> = (Body<S, R>, Direct<VarInt>);
 pin_project_lite::pin_project! {
     /// Only the resident call pins the decoder and the next DATA frame.
     pub(super) struct Progress<S: WebTransportConnection, R: RequestStreamRole> {
@@ -253,8 +253,8 @@ struct ReadEvents;
 /// A close takes effect before the operation waits for FIN. The close
 /// itself stays in the operation until the stream ends or data follows.
 enum Notice<M> {
-    DrainRequested(CapsuleHeader<M>),
-    Uninterpreted(CapsuleHeader<M>),
+    DrainRequested(CapsuleHeader<CapsuleType, M>),
+    Uninterpreted(CapsuleHeader<CapsuleType, M>),
     CloseReceived,
 }
 
@@ -268,7 +268,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Operation<Sources<S, R>> f
     type Yield = Notice<MetadataOf<S>>;
 }
 
-type Slots<'s, S, R> = (LentSlot<'s, Body<S, R>>, LentSlot<'s, Direct<u64>>);
+type Slots<'s, S, R> = (LentSlot<'s, Body<S, R>>, LentSlot<'s, Direct<VarInt>>);
 
 impl<'s, S: WebTransportConnection, R: RequestStreamRole> Start<'s, Slots<'s, S, R>>
     for ReadEvents
@@ -277,26 +277,23 @@ impl<'s, S: WebTransportConnection, R: RequestStreamRole> Start<'s, Slots<'s, S,
 
     fn start(
         self,
-        (mut io, mut unread): Slots<'s, S, R>,
+        (io, mut unread): Slots<'s, S, R>,
         mut out: Emitter<'s, Notice<MetadataOf<S>>>,
     ) -> Self::Fut {
         async move {
-            while let Some(header) = io.read_capsule_header().await? {
-                // Hold a loan of the call access, never a borrow of the
-                // request reader across a suspension.
-                let Capsule {
-                    header,
-                    mut payload,
-                } = Capsule {
-                    payload: header.value_limit(&mut io),
-                    header,
-                };
+            let mut io = Poisonable::new(io);
+            while !io.get_mut().at_end().await.map_err(Failure::Read)? {
+                let Whole(header) =
+                    Whole::<CapsuleHeader<CapsuleType, MetadataOf<S>>>::decode_from(&mut io)
+                        .await?;
                 use SessionCapsuleType as Type;
                 match Type::of(header.capsule_type()) {
                     // Flow control is disabled (draft §5.1). Its stream-level
                     // capsules are prohibited over HTTP/3 (draft §5.4).
                     Some(Type::FlowControl) => {
-                        payload.skip_capsule_value(header.length().get()).await?;
+                        CapsulePayload::new(io.get_mut(), header.length())
+                            .finish()
+                            .await?;
                     }
                     Some(Type::MaxStreamData) => {
                         return Err(Failure::Malformed(NextEventError::MaxStreamDataProhibited));
@@ -307,6 +304,7 @@ impl<'s, S: WebTransportConnection, R: RequestStreamRole> Start<'s, Slots<'s, S,
                         ));
                     }
                     Some(Type::CloseSession) => {
+                        let length = header.length();
                         let header = CloseSessionHeader::new(header).map_err(|error| {
                             Failure::Malformed(match error {
                                 CloseSessionHeaderError::TooShort { .. } => {
@@ -320,12 +318,12 @@ impl<'s, S: WebTransportConnection, R: RequestStreamRole> Start<'s, Slots<'s, S,
                                 }
                             })
                         })?;
-                        let value = payload
+                        let value = CapsulePayload::new(io.get_mut(), length)
                             .read_close_session(header.without_metadata())
                             .await?;
                         let close = ReceivedClose::Capsule { header, value };
                         out.emit(Notice::CloseReceived).await;
-                        return Ok(if io.at_end().await.map_err(Failure::Read)? {
+                        return Ok(if io.get_mut().at_end().await.map_err(Failure::Read)? {
                             End::AtEnd(close)
                         } else {
                             End::TrailingData(close)
@@ -343,7 +341,8 @@ impl<'s, S: WebTransportConnection, R: RequestStreamRole> Start<'s, Slots<'s, S,
                         // the skip owns its progress, even across cancelled waits.
                         let left = unread
                             .with(|view| core::mem::take(view.into_pin().get_pin_mut().get_mut()));
-                        payload.skip_capsule_value(left).await?;
+                        // The application already consumed the prefix on this IO.
+                        CapsulePayload::new(io.get_mut(), left).finish().await?;
                     }
                 }
             }
@@ -377,7 +376,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
             ReadTurn::Offered(_) | ReadTurn::Drain(_) => return Poll::Pending,
             ReadTurn::Taken => {
                 if self.waits.waits(Task::NextFrame) {
-                    debug_assert_ne!(self.unread, 0);
+                    debug_assert_ne!(self.unread, VarInt::ZERO);
                     let mut content = self.reader.content();
                     let mut view = Pin::new(&mut content);
                     // poll_ready skips empty DATA and can also finish at FIN.
@@ -432,7 +431,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
                     return Poll::Pending;
                 }
                 Poll::Ready(ControlFlow::Continue(Notice::Uninterpreted(header))) => {
-                    self.unread = header.length().get();
+                    self.unread = header.length();
                     self.read = ReadTurn::Offered(header);
                     self.waits.wake(Task::Reading);
                     return Poll::Pending;
@@ -475,8 +474,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
 }
 
 enum Handoff<M> {
-    Value(CapsuleHeader<M>),
-    Drain(CapsuleHeader<M>),
+    Value(CapsuleHeader<CapsuleType, M>),
+    Drain(CapsuleHeader<CapsuleType, M>),
     Closed(ReceivedClose<M>),
 }
 

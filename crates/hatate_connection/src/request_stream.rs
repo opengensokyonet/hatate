@@ -88,10 +88,7 @@ pub use self::{
     },
     data_frame_writer::{DataFrameWriter, DataFrameWriterView, DataFramesSink, WriteDataFrame},
     data_stream::{DataStreamReader, NextDataFrame},
-    frame::{
-        DataPayload, FrameHeader, FrameOf, HttpFamily, NextFrame, ReceivedHeaders,
-        RequestStreamFrame,
-    },
+    frame::{DataPayload, FrameOf, HttpFamily, NextFrame, ReceivedHeaders, RequestStreamFrame},
     headers::HeadersFrame,
     into_headers::IntoHeaders,
     read_error::ReadRequestStreamError,

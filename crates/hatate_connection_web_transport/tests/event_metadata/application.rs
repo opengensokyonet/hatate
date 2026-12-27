@@ -119,7 +119,7 @@ fn an_unrecognized_type_returns_the_original_payload_for_handoff() {
         let SessionEvent::UninterpretedCapsuleReceived(capsule) = rig.event() else {
             panic!("expected an unrecognized type")
         };
-        let Err(iku_capsule::ChangeCapsuleTypeError { original, .. }) =
+        let Err(iku_capsule::ChangeTypeError { original, .. }) =
             capsule.try_into_type::<RecordType>()
         else {
             panic!("only type 5 denotes a record")

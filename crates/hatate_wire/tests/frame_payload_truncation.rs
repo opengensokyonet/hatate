@@ -13,6 +13,7 @@ use hatate_wire::{
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::prelude::*;
 use nitori_io::{Read, Skip, prelude::*};
+use sakuya_var_int::VarInt;
 
 /// Whether the payload of the DATA frame at the start of the stream said it
 /// was truncated before each read of up to 8 bytes, and after the last, and
@@ -24,7 +25,10 @@ async fn truncated_around_reads<
 >(
     io: &mut A,
     reads: usize,
-) -> (Vec<bool>, Vec<Result<usize, PayloadError<F::Error>>>)
+) -> (
+    Vec<bool>,
+    Vec<Result<usize, PayloadError<F::Error, VarInt>>>,
+)
 where
     <F as Read>::Error: core::fmt::Debug,
 {
@@ -56,7 +60,7 @@ fn a_stream_that_ends_inside_the_payload_leaves_it_truncated_for_good() {
     assert_eq!(seen, [false, false, true, true]);
     assert!(matches!(results[0], Ok(2)), "{results:?}");
     assert!(
-        matches!(results[1], Err(PayloadError::Truncated { missing }) if missing.get() == 3),
+        matches!(results[1], Err(PayloadError::Truncated { missing }) if missing.get().get() == 3),
         "{results:?}"
     );
     assert!(

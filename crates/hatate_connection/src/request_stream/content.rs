@@ -4,11 +4,12 @@ use core::{
     pin::{Pin, pin},
     task::{Context, Poll},
 };
+use sakuya_var_int::VarInt;
 
 use bytes::BufMut;
 use hatate_wire::frame::{
     FrameType, RequestFrameType,
-    payload::{FramePayload, PayloadError, PayloadLimit, PayloadSource},
+    payload::{FramePayload, PayloadError},
 };
 use nitori_call::{
     AccessPlan, Lent, ProvideAccess, Receiver, ReceiverAccess, ReceiverFamily, ViewLoan,
@@ -115,9 +116,11 @@ where
 }
 
 /// The payload of the current frame, borrowed from the component.
-type Current<'a, S> =
-    FramePayload<&'a mut RequestIo<<S as SharedConnection>::Composition>, &'a mut PayloadLimit>;
-type Payload<S> = PayloadSource<StreamFamily<S>>;
+type Current<'a, S> = FramePayload<
+    &'a mut RequestIo<<S as SharedConnection>::Composition>,
+    &'a mut nitori_codec::payload::PayloadLimit<VarInt>,
+>;
+type Payload<S> = nitori_codec::payload::PayloadSource<StreamFamily<S>, VarInt>;
 
 impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     /// The payload of the DATA frame that was given, or `None` where there is
@@ -173,7 +176,9 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
         };
         match left {
             Some(left) => Ok(left),
-            None => Ok(self.content()?.map_or(0, |payload| payload.remaining())),
+            None => Ok(self
+                .content()?
+                .map_or(0, |payload| payload.remaining().get())),
         }
     }
 
@@ -216,7 +221,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
 fn poll_content<S, R, T>(
     view: Pin<&mut ContentView<'_, S, R>>,
     end: T,
-    poll: impl FnOnce(&mut Current<'_, S>) -> Poll<Result<T, PayloadError<StreamErrorOf<S>>>>,
+    poll: impl FnOnce(&mut Current<'_, S>) -> Poll<Result<T, PayloadError<StreamErrorOf<S>, VarInt>>>,
 ) -> Poll<Result<T, ReadErrorOf<S>>>
 where
     S: SharedConnection,
@@ -294,7 +299,9 @@ impl<S: SharedConnection, R: RequestStreamRole> AtEnd for ContentSource<S, R> {
         Self: 'v,
     {
         let payload = view.get_mut().http.content()?;
-        Poll::Ready(Ok(payload.is_none_or(|payload| payload.remaining() == 0)))
+        Poll::Ready(Ok(
+            payload.is_none_or(|payload| payload.remaining().get() == 0)
+        ))
     }
 }
 

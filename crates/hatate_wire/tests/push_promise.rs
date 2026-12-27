@@ -8,7 +8,6 @@ use core::{
     pin::pin,
     task::{Context, Waker},
 };
-use hatate_wire::poisonable::Poisonable;
 use hatate_wire::test_support::{BorrowedFrames, PacedSlice};
 use hatate_wire::{
     Role,
@@ -21,6 +20,7 @@ use hatate_wire::{
     stream::{FrameStream, FrameStreamParts, kind::RequestStreamKind},
 };
 use nitori_call::{OnReceiver, ReceiverAccess, call};
+use nitori_codec::Poisonable;
 use nitori_codec::{DecodeFrom, PoisonError, payload::Chunks, prelude::*};
 use nitori_hetero::List;
 use nitori_io::{Read, ReadChunk, Value, Write};
@@ -44,7 +44,7 @@ struct Promise {
 #[call(sync)]
 async fn read_promise<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
-) -> Result<Promise, DecodePushPromisePayloadError<ReadVarIntError<PayloadError<F::Error>>>>
+) -> Result<Promise, DecodePushPromisePayloadError<ReadVarIntError<PayloadError<F::Error, VarInt>>>>
 where
     <F as Read>::Error: core::fmt::Debug,
 {
@@ -60,10 +60,10 @@ where
     );
     let widths = frame.widths();
     let mut promise = PushPromisePayload::decode_from(frame.payload()).await?;
-    let remaining = promise.section.remaining();
+    let remaining = promise.section.remaining().get();
     let section = read_some(&mut promise.section, 1000).await.unwrap();
     let push_id = promise.push_id.value;
-    assert_eq!(promise.section.remaining(), 0);
+    assert_eq!(promise.section.remaining().get(), 0);
     Ok(Promise {
         push_id,
         widths,
@@ -280,7 +280,7 @@ fn dropping_a_partly_read_push_id_interrupts_the_payload_on_a_receiver() {
     .unwrap();
     let mut stream = FrameStream::from_parts(FrameStreamParts { io, state });
     let mut frame = stream.frame();
-    assert_eq!(frame.payload().remaining(), 3);
+    assert_eq!(frame.payload().remaining().get(), 3);
     {
         let read =
             <PushPromisePayload<_, ()> as DecodeFrom<_, OnReceiver>>::decode_from(frame.payload());
@@ -291,7 +291,7 @@ fn dropping_a_partly_read_push_id_interrupts_the_payload_on_a_receiver() {
         assert!(read.as_mut().poll(&mut cx).is_pending());
         assert!(read.as_mut().poll(&mut cx).is_pending());
     }
-    assert_eq!(frame.payload().remaining(), 2);
+    assert_eq!(frame.payload().remaining().get(), 2);
 
     let (Err(error), _) =
         run(<PushPromisePayload<_, ()> as DecodeFrom<_, OnReceiver>>::decode_from(frame.payload()))
@@ -304,6 +304,6 @@ fn dropping_a_partly_read_push_id_interrupts_the_payload_on_a_receiver() {
             source: PoisonError::Midway
         })
     ));
-    assert_eq!(frame.payload().remaining(), 2);
+    assert_eq!(frame.payload().remaining().get(), 2);
     assert_eq!(stream.into_io().rest(), &input[3..]);
 }

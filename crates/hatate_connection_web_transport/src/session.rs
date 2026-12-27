@@ -125,7 +125,7 @@ pin_project_lite::pin_project! {
     ///
     /// Use [`SessionWriter::request_drain`] or [`SessionWriter::close`] for
     /// the session's notifications. [`SessionWriter::write_capsule`] takes
-    /// an [`iku_capsule::Capsule`] and returns [`iku_capsule::CapsuleOutput`]
+    /// an `iku_capsule::Capsule` and returns `iku_capsule::TlvOutput`
     /// with the combined header report and the payload encoder's output.
     /// It consumes the input even on error. A type handled by the session
     /// or a capsule too large for DATA is rejected before writing and

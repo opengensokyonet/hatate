@@ -23,8 +23,8 @@ fn field<T: Copy + Into<VarInt> + TryFrom<VarInt>>(
 fn check_latest(handle: &ConnectionHandle<Shared>, role: Role) {
     handle.with_peer_control(|control| {
         let settings = control.settings.unwrap();
-        field(&settings.header.r#type, 4, &[0x40, 4]);
-        field(&settings.header.length, 20, &[0x80, 0, 0, 20]);
+        field(settings.header.type_field(), 4, &[0x40, 4]);
+        field(settings.header.length_field(), 20, &[0x80, 0, 0, 20]);
         let [blocked, maximum, capacity] = settings.parameters.as_slice() else {
             panic!("expected only the three known settings in wire order")
         };
@@ -36,15 +36,15 @@ fn check_latest(handle: &ConnectionHandle<Shared>, role: Role) {
         field(&capacity.value, 16, &[0x40, 16]);
 
         let goaway = control.goaway.unwrap();
-        field(&goaway.header.r#type, 7, &[0x80, 0, 0, 7]);
-        field(&goaway.header.length, 2, &[0x40, 2]);
+        field(goaway.header.type_field(), 7, &[0x80, 0, 0, 7]);
+        field(goaway.header.length_field(), 2, &[0x40, 2]);
         field(&goaway.id, 4, &[0x40, 4]);
         match role {
             Role::Client => assert!(control.max_push_id.is_none()),
             Role::Server => {
                 let push = control.max_push_id.unwrap();
-                field(&push.header.r#type, 13, &[0x40, 13]);
-                field(&push.header.length, 4, &[0x80, 0, 0, 4]);
+                field(push.header.type_field(), 13, &[0x40, 13]);
+                field(push.header.length_field(), 4, &[0x80, 0, 0, 4]);
                 field(&push.id, 11, &[0x80, 0, 0, 11]);
             }
         }

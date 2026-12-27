@@ -60,8 +60,8 @@
 /// [`protocol::Part`](crate::protocol::Part),
 /// [`PartStart`](crate::protocol::PartStart),
 /// [`PartKeeps`](crate::protocol::PartKeeps),
-/// [`TrackRequestStreams`](crate::protocol::TrackRequestStreams),
-/// [`PartStreamEnds`](crate::protocol::stream_ends::PartStreamEnds) and
+/// `protocol::TrackRequestStreams`,
+/// `protocol::stream_ends::PartStreamEnds` and
 /// [`Selection`](crate::protocol::Selection), a hidden macro of the same name
 /// at the same path (`pub use __my_part_entry as Part;`): it is called with
 /// `[next] [state]` and calls `next! { state [ext { decls } [driver]] }`,

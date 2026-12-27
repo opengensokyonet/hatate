@@ -137,6 +137,6 @@ fn a_failed_payload_skip_keeps_reporting_a_skip_failure() {
             source: PayloadError::Failed
         })
     ));
-    assert_eq!(stream.frame().into_payload().remaining(), 1);
+    assert_eq!(stream.frame().into_payload().remaining().get(), 1);
     assert_eq!(stream.into_io().rest(), b"b\x00\x01c");
 }

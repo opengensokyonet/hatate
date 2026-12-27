@@ -20,6 +20,7 @@ use hatate_wire::{
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{PoisonError, prelude::*};
 use nitori_io::Read;
+use sakuya_var_int::VarInt;
 
 /// The bytes of a DATA frame of a payload of up to 63 bytes, at the shortest
 /// widths.
@@ -58,7 +59,7 @@ async fn drop_a_section_prefix<F: Read<Metadata = ()>, A: ReceiverAccess<Family 
     io: &mut A,
     polls: usize,
 ) -> (
-    Result<SectionPrefix, DecodeSectionPrefixError<PayloadError<F::Error>>>,
+    Result<SectionPrefix, DecodeSectionPrefixError<PayloadError<F::Error, VarInt>>>,
     u64,
 )
 where
@@ -67,7 +68,7 @@ where
     let mut payload = open(io).await;
     drop_after(payload.decode::<SectionPrefix, _>(), polls);
     let result = payload.decode::<SectionPrefix, _>().await;
-    (result, payload.remaining())
+    (result, payload.remaining().get())
 }
 
 #[test]

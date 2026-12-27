@@ -3,27 +3,33 @@
 mod common;
 
 use common::{field_bytes, frame_bytes, run};
-use core::num::NonZeroU64;
+
 use hatate_wire::{
-    error_code::{ErrorCode, ErrorCodeOf as _},
+    error_code::{ErrorCode, ErrorCodeOf},
     frame::{
         CancelPushFrameType, Frame, FrameTypeMismatchError, FrameWidths, GoawayFrameType, GoawayId,
         Http2FrameType, Http3FrameType, MaxPushIdFrameType, PushId,
-        codec::{DecodeFrameError, DecodeToEndError, DecodeWholeFrameError},
+        codec::{
+            DecodeTlvError, DecodeToEndError, DecodeWholeFrameError, EncodePayloadError,
+            EncodeTlvError, ReadHeaderError,
+        },
         control::{CancelPushFrame, GoawayFrame, MaxPushIdFrame},
         payload::{FramePayload, PayloadError},
     },
-    test_support::{PacedSlice, PacedSliceError},
+    test_support::PacedSlice,
 };
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::prelude::*;
 use nitori_io::{Read, Value};
-use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
+use sakuya_var_int::{
+    VarInt, VarIntField, VarIntWidth,
+    stream::{ReadVarIntError, WriteVarIntError},
+};
 
-type E = PayloadError<PacedSliceError>;
 /// The failures of reading a whole frame of one integer from a source whose
 /// failures are `E`.
-type Error<E> = DecodeWholeFrameError<E, FrameTypeMismatchError, ReadVarIntError<PayloadError<E>>>;
+type Error<E> =
+    DecodeWholeFrameError<E, FrameTypeMismatchError, ReadVarIntError<PayloadError<E, VarInt>>>;
 
 macro_rules! frame_reader {
     ($name:ident, $frame:ty) => {
@@ -118,6 +124,75 @@ where
     }
 }
 
+#[derive(Debug)]
+struct CancelledError;
+
+impl ErrorCodeOf<ErrorCode> for CancelledError {
+    fn error_code(&self) -> Option<ErrorCode> {
+        Some(ErrorCode::H3_REQUEST_CANCELLED)
+    }
+}
+
+/// Accept the frame header and part of the ID, then fail the write.
+struct CancelAfter(usize);
+
+nitori_call::family_receiver!(impl [] for CancelAfter);
+
+impl nitori_io::Write<()> for CancelAfter {
+    type Error = CancelledError;
+    type Report = ();
+
+    fn poll_write<'v, B: bytes::Buf + ?Sized>(
+        host: core::pin::Pin<&mut Self::ReceiverView<'v>>,
+        _: &mut core::task::Context<'_>,
+        input: &mut B,
+        _: &(),
+    ) -> core::task::Poll<nitori_io::WriteResult<Self, ()>>
+    where
+        Self: 'v,
+    {
+        use core::task::Poll;
+        if !input.has_remaining() {
+            return Poll::Ready(Ok(None));
+        }
+        let room = &mut host.get_pin_mut().get_mut().0;
+        let Some(count) = core::num::NonZeroUsize::new((*room).min(input.remaining())) else {
+            return Poll::Ready(Err(CancelledError));
+        };
+        *room -= count.get();
+        input.advance(count.get());
+        Poll::Ready(Ok(Some(nitori_io::WriteSegment { count, report: () })))
+    }
+}
+
+#[test]
+fn goaway_encoding_forwards_only_the_receivers_code() {
+    let frame = || {
+        Frame::new(
+            GoawayFrameType,
+            payload_of(GoawayId::new(VarInt::from_u32(300))),
+        )
+        .unwrap()
+    };
+    let error = CancelAfter(3).sync_encode_unpin(frame()).unwrap_err();
+    assert_eq!(error.error_code(), Some(ErrorCode::H3_REQUEST_CANCELLED));
+    assert!(matches!(error, EncodeTlvError::Payload {
+        source: EncodePayloadError::Value {
+            source: WriteVarIntError::Receiver { source: CancelledError, completed },
+        },
+    } if completed.get() == 1));
+
+    let mut bytes = [0; 3];
+    let error = bytes.as_mut_slice().sync_encode_unpin(frame()).unwrap_err();
+    assert_eq!(error.error_code(), None);
+    assert!(matches!(error, EncodeTlvError::Payload {
+        source: EncodePayloadError::Value {
+            source: WriteVarIntError::WriteZero { source },
+        },
+    } if source.completed == 1));
+    assert_eq!(bytes, [0x07, 0x02, 0x41]);
+}
+
 #[test]
 fn new_writes_the_shortest_widths() {
     let mut out = Vec::new();
@@ -161,9 +236,7 @@ fn a_payload_shorter_than_its_integer_is_a_frame_error() {
         assert!(
             matches!(
                 &error,
-                DecodeWholeFrameError::Payload {
-                    source: DecodeToEndError::Value { source }
-                } if source.is_incomplete()
+                DecodeWholeFrameError::Tlv {source:DecodeTlvError::Payload {source:DecodeToEndError::Value { source }}} if source.is_incomplete()
             ),
             "{error:?}"
         );
@@ -188,8 +261,8 @@ fn bytes_after_the_integer_are_a_frame_error() {
     assert!(
         matches!(
             &error,
-            DecodeWholeFrameError::Payload { source: DecodeToEndError::Unread { left } }
-                if left.get() == 1
+            DecodeWholeFrameError::Tlv {source:DecodeTlvError::Payload {source:DecodeToEndError::Unread { left }}}
+                if left.get().get() == 1
         ),
         "{error:?}"
     );
@@ -200,8 +273,8 @@ fn bytes_after_the_integer_are_a_frame_error() {
     assert!(
         matches!(
             &error,
-            DecodeWholeFrameError::Payload { source: DecodeToEndError::Unread { left } }
-                if left.get() == 3
+            DecodeWholeFrameError::Tlv {source:DecodeTlvError::Payload {source:DecodeToEndError::Unread { left }}}
+                if left.get().get() == 3
         ),
         "{error:?}"
     );
@@ -217,8 +290,10 @@ fn bytes_after_the_integer_are_a_frame_error() {
     assert!(
         matches!(
             error,
-            DecodeWholeFrameError::Payload {
-                source: DecodeToEndError::Unread { .. }
+            DecodeWholeFrameError::Tlv {
+                source: DecodeTlvError::Payload {
+                    source: DecodeToEndError::Unread { .. }
+                }
             }
         ),
         "{error:?}"
@@ -231,8 +306,15 @@ fn a_frame_of_another_type_is_not_the_frame() {
     let error = PacedSlice::new(&[0x0d, 0x01, 0x08])
         .sync_read_goaway_unpin()
         .unwrap_err();
-    let DecodeWholeFrameError::Frame {
-        source: DecodeFrameError::Type { source },
+    let DecodeWholeFrameError::Tlv {
+        source:
+            DecodeTlvError::Header {
+                source:
+                    ReadHeaderError::InvalidType {
+                        source: sakuya_var_int::TypeFieldError::Unrecognized { source, .. },
+                        ..
+                    },
+            },
     } = &error
     else {
         panic!("{error:?}");
@@ -247,10 +329,7 @@ fn a_type_of_http2_is_rejected() {
     let error = PacedSlice::new(&[0x02, 0x01, 0x04])
         .sync_read_goaway_unpin()
         .unwrap_err();
-    let DecodeWholeFrameError::Frame {
-        source: DecodeFrameError::Http2Type { source },
-    } = &error
-    else {
+    let DecodeWholeFrameError::Http2Type { source, .. } = &error else {
         panic!("{error:?}");
     };
     assert_eq!(source.frame_type(), Http2FrameType::Priority);
@@ -265,9 +344,7 @@ fn a_stream_that_ends_inside_the_payload_is_a_frame_error() {
     assert!(
         matches!(
             &error,
-            DecodeWholeFrameError::Payload {
-                source: DecodeToEndError::Value { source }
-            } if matches!(source.host_error(), Some(PayloadError::Truncated { .. }))
+            DecodeWholeFrameError::Tlv {source:DecodeTlvError::Payload {source:DecodeToEndError::Value { source }}} if matches!(source.host_error(), Some(PayloadError::Truncated { .. }))
         ),
         "{error:?}"
     );
@@ -326,7 +403,7 @@ async fn goaway_twice<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> [Result<
     Value<VarIntField<GoawayId>, ()>,
-    DecodeToEndError<ReadVarIntError<PayloadError<F::Error>>>,
+    DecodeToEndError<ReadVarIntError<PayloadError<F::Error, VarInt>>, VarInt>,
 >; 2]
 where
     <F as Read>::Error: core::fmt::Debug,
@@ -373,9 +450,9 @@ fn the_error_code_follows_the_failure_of_the_payload() {
     );
     assert_eq!(error.error_code(), None);
     // Bytes after the integer are a frame error, however many are counted.
-    let error = DecodeToEndError::<ReadVarIntError<E>>::Unread {
-        left: NonZeroU64::MIN,
-    };
+    let [first, _] = PacedSlice::new(&[0x07, 2, 1, 2]).sync_goaway_twice_unpin();
+    let error = first.unwrap_err();
+    assert!(matches!(error, DecodeToEndError::Unread {left} if left.get().get() == 1));
     assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_ERROR));
 }
 
