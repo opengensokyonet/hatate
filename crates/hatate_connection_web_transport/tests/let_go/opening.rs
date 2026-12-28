@@ -65,7 +65,7 @@ fn the_header_of_a_stream_wakes_its_reader_outside_the_connection() {
             core::mem::forget(stream);
         });
         pair.client.layer.limit_next_write(taken);
-        let streams = pair.client_session.share();
+        let streams = pair.client_session.session.clone();
         assert!(poll(pin!(streams.open_unidirectional())).is_ready());
         assert_eq!(WOKEN.get(), [1, 0, 0]);
     }
@@ -85,7 +85,7 @@ enum Ends {
 fn a_task_that_panics_at_the_header_of_a_stream_leaves_none_of_it_open() {
     for bidirectional in [false, true] {
         let pair = EstablishedPair::new();
-        let streams = pair.client_session.share();
+        let streams = pair.client_session.session.clone();
         let layer = pair.server.layer.clone();
         let mut one = pin!(QuicLayer::accept_unidirectional(&layer));
         let mut both = pin!(QuicLayer::accept_bidirectional(&layer));
@@ -133,7 +133,7 @@ fn a_task_that_panics_at_the_header_of_a_stream_leaves_none_of_it_open() {
 fn what_follows_a_header_wakes_a_task_outside_the_connection() {
     for ends in [Ends::Finish, Ends::Reset, Ends::Drop, Ends::Session] {
         let pair = EstablishedPair::new();
-        let streams = pair.client_session.share();
+        let streams = pair.client_session.session.clone();
         pair.client.layer.limit_next_write(1);
         let Poll::Ready(Ok(mut send)) = poll(pin!(streams.open_unidirectional())) else {
             panic!("the peer allows the stream");
@@ -172,11 +172,14 @@ fn a_session_that_ends_while_a_stream_opens_leaves_the_header_to_the_driver() {
     for bidirectional in [false, true] {
         for taken in 0..3 {
             let pair = EstablishedPair::new();
-            let streams = pair.client_session.share();
+            let streams = pair.client_session.session.clone();
             let mut session = Box::pin(pair.client_session);
             let end = move || {
-                let session = session.as_mut();
-                session.abort(ErrorCode::H3_REQUEST_CANCELLED).unwrap();
+                let mut session = session.as_mut();
+                session
+                    .writer
+                    .abort(ErrorCode::H3_REQUEST_CANCELLED)
+                    .unwrap();
             };
             pair.client.layer.limit_next_write(taken);
             let layer = &pair.server.layer;

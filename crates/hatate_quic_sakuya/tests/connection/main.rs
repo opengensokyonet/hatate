@@ -33,7 +33,8 @@ use hatate_connection::{
 use hatate_connection_datagram::DatagramLimitsAccess as _;
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
-    Commitment, ReceivedClose, ResponseHeaders, Session, SessionEnd, SessionEvent,
+    Commitment, Handshake, ReceivedClose, ResponseHeaders, RunningSession, Session, SessionEnd,
+    SessionEvent,
 };
 use hatate_quic_sakuya::{DatagramHandles, LayerAdapter};
 use hatate_wire::{Role, error_code::ErrorCode};
@@ -80,7 +81,7 @@ type Http3Config<C> = ConnectionConfig<LayerChoices<Layer<C>>>;
 type Http3Handle<C> = ConnectionHandle<Arc<Mutex<ConnectionDriver<C>>>>;
 
 /// The session of a side of that connection.
-type SessionOf<C, R> = Session<Arc<Mutex<ConnectionDriver<C>>>, R>;
+type SessionOf<C, R> = RunningSession<Arc<Mutex<ConnectionDriver<C>>>, R, RefCellSynchronization>;
 
 /// HTTP/3 with WebTransport for one side, on the connections of a composition
 /// of sakuya: the type of the layer is different on each side.
@@ -437,9 +438,11 @@ async fn accept_session(http: &Http3Handle<Http3Server>) -> SessionOf<Http3Serve
     assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
     // the session takes what the client announced, which may arrive later
     http.peer_settings(|_| ()).await.unwrap();
-    let mut session = Session::declare(request).unwrap();
-    session.write_response(ok()).await.unwrap();
-    session
+    let session = Session::declare(request).unwrap();
+    let Handshake::Established(running) = session.write_response(ok()).await.unwrap() else {
+        panic!("expected establishment")
+    };
+    running
 }
 
 /// Asks the server for a session, and waits until it is established.
@@ -451,10 +454,13 @@ async fn open_session(http: &Http3Handle<Http3Client>) -> SessionOf<Http3Client,
         .encode_into(request.send.part_mut::<hatate_connection::Http>())
         .await
         .unwrap();
-    let mut session = Session::declare(request).unwrap();
+    let session = Session::declare(request).unwrap();
     let head = session.read_response::<ResponseHeaders>().await.unwrap();
-    assert_eq!(head.status().get(), 200);
-    session
+    assert_eq!(head.headers.unwrap().status().get(), 200);
+    let Handshake::Established(running) = head.handshake else {
+        panic!("expected establishment")
+    };
+    running
 }
 
 /// The client ends a session, and closes the connection once the driver of the
@@ -465,10 +471,7 @@ async fn session_ended_before_the_connection(connected: Connected) {
     let http = Http3Client::start(quic_layer(&client.layer));
     let serving = Http3Server::start(quic_layer(&server.layer));
     let served = spawn_local(async move {
-        let session = accept_session(&serving).await;
-        let Ok(mut running) = session.start::<RefCellSynchronization>() else {
-            panic!("the session was established");
-        };
+        let mut running = accept_session(&serving).await;
         // much longer than the client waits for an answer of the transport alone
         tokio::time::sleep(Duration::from_secs(5)).await;
         let (end, event) = tokio::join!(running.driver, running.reader.next_event());
@@ -478,10 +481,7 @@ async fn session_ended_before_the_connection(connected: Connected) {
             Ok(SessionEvent::Closed(ReceivedClose::Fin))
         ));
     });
-    let session = open_session(&http).await;
-    let Ok(mut running) = session.start::<RefCellSynchronization>() else {
-        panic!("the session was established");
-    };
+    let mut running = open_session(&http).await;
     running.writer.finish().unwrap();
     assert_eq!(running.driver.await, SessionEnd::LocallyClosed);
     close(&http, &server.connection).await;
@@ -493,7 +493,8 @@ async fn session_ended_before_the_connection(connected: Connected) {
 /// stop.
 async fn session(connected: Connected) {
     let serve = async |http: Http3Handle<Http3Server>| {
-        let session = accept_session(&http).await;
+        let running = accept_session(&http).await;
+        let session = &running.session;
 
         // the client opens its first stream once a datagram came back
         let mut arrived = session.datagram_receiver().clone();
@@ -522,7 +523,8 @@ async fn session(connected: Connected) {
         stopped.stop_sending(StreamErrorCode::new(62)).unwrap();
     };
     exchange(connected, serve, async |http| {
-        let session = open_session(http).await;
+        let running = open_session(http).await;
+        let session = &running.session;
 
         let mut arrived = session.datagram_receiver().clone();
         let mut sender = session.datagram_sender().clone();
@@ -556,12 +558,11 @@ async fn session(connected: Connected) {
         );
 
         let mut stream = session.open_unidirectional().await.unwrap();
-        let error = loop {
-            if let Err(error) = stream.write_all_unpin(&[0; 1024][..], ()).await {
-                break error;
-            }
-            tokio::task::yield_now().await;
-        };
+        assert_eq!(stream.stopped().await.unwrap(), StreamErrorCode::new(62));
+        let error = stream
+            .write_all_unpin(&[0; 1024][..], ())
+            .await
+            .unwrap_err();
         let WriteAllError::Receiver { source, .. } = error else {
             panic!("the stream reports why it takes no more: {error:?}");
         };
@@ -639,6 +640,57 @@ fn datagrams_over_udp() {
 #[test]
 fn a_session_on_a_network_in_memory() {
     run(true, async { session(in_memory().await).await });
+}
+
+#[test]
+fn stop_sending_wakes_an_idle_webtransport_reply_without_a_stream_header() {
+    use std::task::{Context, Poll, Wake, Waker};
+    use tokio::sync::oneshot;
+
+    // Only the waiter's own notification can advance this test. Other work
+    // on either connection cannot cause a speculative poll of the writer.
+    struct Signal(Mutex<Option<oneshot::Sender<()>>>);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            let sender = self.0.lock().unwrap().take();
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    run(true, async {
+        let connected = in_memory().await;
+        let Connected { client, server, .. } = &connected;
+        let http = Http3Client::start(quic_layer(&client.layer));
+        let serving = Http3Server::start(quic_layer(&server.layer));
+        let (local, remote) = tokio::join!(open_session(&http), accept_session(&serving));
+        let mut opened = local.session.open_bidirectional().await.unwrap();
+        let mut accepted = remote.session.accept_bidirectional().await.unwrap();
+        assert_eq!(accepted.send.id(), opened.receive.id());
+
+        let (sender, mut notified) = oneshot::channel();
+        let waker = Waker::from(Arc::new(Signal(Mutex::new(Some(sender)))));
+        let mut stopped = pin!(accepted.send.stopped());
+        assert!(
+            stopped
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(ends::poll_once(pin!(&mut notified)).await.is_pending());
+
+        let code = StreamErrorCode::new(0xfedc_ba98);
+        opened.receive.stop_sending(code).unwrap();
+        within("STOP_SENDING wakes the idle reply", notified)
+            .await
+            .unwrap();
+        let Poll::Ready(result) = stopped.poll(&mut Context::from_waker(&waker)) else {
+            panic!("the reply was woken without a stop result");
+        };
+        assert_eq!(result.unwrap(), code);
+        close(&http, &server.connection).await;
+    });
 }
 
 #[test]

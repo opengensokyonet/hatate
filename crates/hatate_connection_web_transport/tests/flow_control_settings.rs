@@ -74,13 +74,13 @@ fn a_session_goes_past_the_limits_of_the_peer_when_only_the_peer_sent_any() {
             .encode_into(request.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
-    let mut session = Session::declare(request).unwrap();
+    let session = Session::declare(request).unwrap();
     client.poll_driver();
     let stream = peer.accept_bidirectional().unwrap();
     stream.send.write(&wire_headers(&[(b":status", b"200")]));
-    assert_eq!(read_response(&client, &client, &mut session), 200);
+    let session = crate::common::running(read_response(&client, &client, session, 200));
 
-    let streams = session.share();
+    let streams = session.session.clone();
     let mut open = Vec::new();
     for _ in 0..3 {
         let mut one = complete(&[&client], streams.open_unidirectional()).unwrap();

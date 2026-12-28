@@ -34,7 +34,7 @@ use hatate_connection::{
     },
 };
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{Session, SessionState};
+use hatate_connection_web_transport::Session;
 use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_call::{Receiver, family_receiver};
 use nitori_driver::nitori_hetero::list::list;
@@ -277,8 +277,15 @@ fn complete<F: Future>(driver: &Shared, future: F) -> F::Output {
     panic!("the operation did not complete")
 }
 
-struct Rig {
-    session: Session<Shared, hatate_connection::Server>,
+type Active = Rig<
+    hatate_connection_web_transport::RunningSession<
+        Shared,
+        hatate_connection::Server,
+        RefCellSynchronization,
+    >,
+>;
+struct Rig<T = Session<Shared, hatate_connection::Server>> {
+    session: T,
     driver: Shared,
     peer: MemoryLayer,
     request: MemorySendStream,
@@ -287,6 +294,31 @@ struct Rig {
 }
 
 impl Rig {
+    fn establish(self) -> Active {
+        let Self {
+            session,
+            driver,
+            peer,
+            request,
+            received,
+            window,
+        } = self;
+        window.borrow_mut().remaining = SUCCESS.len();
+        let Poll::Ready(Ok(hatate_connection_web_transport::Handshake::Established(session))) =
+            poll(pin!(session.write_response(response(200))))
+        else {
+            panic!("expected establishment")
+        };
+        Rig {
+            session,
+            driver,
+            peer,
+            request,
+            received,
+            window,
+        }
+    }
+
     fn declared() -> Self {
         let (peer, inner) = memory_layers();
         let stream = peer.open_bidirectional();
@@ -339,47 +371,44 @@ impl Rig {
 // bytes followed by the static index of :status 200.
 const SUCCESS: &[u8] = &[1, 3, 0, 0, 0xd9];
 
-fn cancel_response(status: u16, accepted: usize, expected: SessionState) {
-    let mut rig = Rig::declared();
+fn cancel_response(status: u16, accepted: usize) {
+    let rig = Rig::declared();
     rig.window.borrow_mut().remaining = accepted;
+    let signal = std::sync::Arc::new(common::Signal::default());
     {
         let mut write = pin!(rig.session.write_response(response(status)));
-        assert!(poll(write.as_mut()).is_pending());
+        assert!(signal.poll(write.as_mut()).is_pending());
         assert!(rig.window.borrow().waiting.is_some());
         // The rejected response differs only in the last byte, still pending.
         assert_eq!(rig.received.read_available(), &SUCCESS[..accepted]);
     }
-    assert_eq!(rig.session.state(), expected);
-    let Err(error) = rig.session.start::<RefCellSynchronization>() else {
-        panic!("an incomplete or rejected response cannot start a session")
-    };
-    let mut session = pin!(error.session);
-    assert_eq!(session.state(), expected);
-    session
-        .as_mut()
-        .abort(ErrorCode::H3_REQUEST_CANCELLED)
-        .unwrap();
-    assert_eq!(session.state(), expected);
+    assert_eq!(std::sync::Arc::strong_count(&signal), 1);
+    rig.window.borrow_mut().waiting.take().unwrap().wake();
+    assert!(!signal.take());
+    assert_eq!(rig.request.stopped(), Some(ErrorCode::H3_NO_ERROR));
+    assert_eq!(
+        rig.received.reset_code(),
+        Some(ErrorCode::H3_REQUEST_CANCELLED)
+    );
 }
 
 #[test]
-fn cancelling_before_any_byte_or_inside_successful_headers_leaves_the_session_declared() {
+fn cancelling_before_any_byte_or_inside_successful_headers_abandons_connect() {
     for accepted in 0..SUCCESS.len() {
-        cancel_response(200, accepted, SessionState::Declared);
+        cancel_response(200, accepted);
     }
 }
 
 #[test]
 fn rejection_takes_effect_even_before_the_first_write_completes() {
     for accepted in [0, SUCCESS.len() - 1] {
-        cancel_response(404, accepted, SessionState::Rejected);
+        cancel_response(404, accepted);
     }
 }
 
 #[test]
 fn the_last_byte_of_successful_headers_establishes_the_session() {
-    let mut rig = Rig::declared();
-    assert_eq!(rig.session.state(), SessionState::Declared);
+    let rig = Rig::declared();
     rig.peer
         .send_datagram(Bytes::from_static(b"\x00early"))
         .unwrap();
@@ -401,7 +430,12 @@ fn the_last_byte_of_successful_headers_establishes_the_session() {
             let progress = poll(write.as_mut());
             assert_eq!(rig.received.read_available(), [byte]);
             if i + 1 == SUCCESS.len() {
-                assert!(matches!(progress, Poll::Ready(Ok(()))));
+                assert!(matches!(
+                    progress,
+                    Poll::Ready(Ok(hatate_connection_web_transport::Handshake::Established(
+                        _
+                    )))
+                ));
                 let Poll::Ready(Ok(Some(payload))) = poll(incoming.as_mut()) else {
                     panic!("expected receipt as soon as the response was complete")
                 };
@@ -412,14 +446,6 @@ fn the_last_byte_of_successful_headers_establishes_the_session() {
             }
         }
     }
-    assert_eq!(rig.session.state(), SessionState::Established);
-    let mut session = pin!(rig.session);
-    assert!(session.as_mut().connect_stream().is_none());
-    session
-        .as_mut()
-        .abort(ErrorCode::H3_REQUEST_CANCELLED)
-        .unwrap();
-    assert_eq!(session.state(), SessionState::Established);
 }
 
 #[test]
@@ -436,18 +462,19 @@ fn a_failed_successful_response_keeps_its_original_error_without_establishing() 
         assert_eq!(rig.received.read_available(), &SUCCESS[..2]);
         rig.received.stop_sending(code);
         grant(&rig.window, SUCCESS.len() - 2);
-        let Poll::Ready(Err(WriteResponseError::Write {
-            source: WriteRequestStreamError::Stream { source },
+        let Poll::Ready(Err(hatate_connection_web_transport::ResponseError::FinishOnly {
+            session,
+            source:
+                WriteResponseError::Write {
+                    source: WriteRequestStreamError::Stream { source },
+                },
         })) = poll(write.as_mut())
         else {
             panic!("the peer stopped the response")
         };
         assert_eq!(source.source, MemoryWriteError::Stopped { code });
+        session.abort(code).unwrap();
     }
-    assert_eq!(rig.session.state(), SessionState::Declared);
-    let mut session = pin!(rig.session);
-    session.as_mut().abort(code).unwrap();
-    assert_eq!(session.state(), SessionState::Declared);
 }
 
 fn grant(window: &Window, bytes: usize) {

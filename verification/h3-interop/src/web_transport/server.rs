@@ -148,12 +148,12 @@ async fn answer(
         .iter()
         .find(|protocol| shared.protocols.contains(protocol))
         .cloned();
-    let mut session = request.declare(http).await?;
+    let session = request.declare(http).await?;
     if let Some(protocol) = &protocol {
         session::save_protocol(&shared.downloads, protocol).context(SaveProtocolSnafu)?;
     }
     let described = session::describe(protocol.as_ref());
-    request::accept(&mut session, protocol).await?;
+    let session = request::accept(session, protocol).await?;
     eprintln!("server: connection {number} has a session with {endpoint}, with {described}");
     let job = match shared.common.test_case {
         TestCase::Fetch(carrier) => match files(&environment.requests, &endpoint) {

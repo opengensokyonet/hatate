@@ -16,9 +16,7 @@ use common::{
 use hatate_connection::{Client, ReadRequestStreamError, RequestStreamRole, Server};
 use hatate_connection_datagram::{SendHttpDatagramError, StopReceivingDatagrams as _};
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{
-    DeclareSessionError, ReadResponseError, Session, SessionState,
-};
+use hatate_connection_web_transport::{DeclareSessionError, ReadResponseError, Session};
 use hatate_wire::error_code::ErrorCode;
 
 /// A session that both ends declared, and neither established.
@@ -42,7 +40,9 @@ impl Declared {
     }
 }
 
-fn assert_send_side_closed<R: RequestStreamRole>(session: &WtSession<R>) {
+fn assert_send_side_closed(
+    session: &hatate_connection_web_transport::SharedSession<common::Shared<Wt>>,
+) {
     assert_eq!(
         send(
             &mut session.datagram_sender().clone(),
@@ -106,7 +106,6 @@ fn stopping_the_datagrams_with_none_queued_ends_the_wait_during_the_handshake() 
         session.datagram_receiver().stop_receiving().unwrap();
         assert!(signal.take(), "the receiver was not woken");
         assert_eq!(poll(waiting), Poll::Ready(Ok(None)));
-        assert_eq!(session.state(), SessionState::Declared);
     }
     let Declared { local, remote, .. } = Declared::new();
     check(&local);
@@ -118,13 +117,18 @@ fn a_rejected_session_sends_no_datagrams() {
     let Declared {
         client,
         server,
-        mut local,
-        mut remote,
+        local,
+        remote,
     } = Declared::new();
-    write_response(&[&client, &server], &mut remote, response(404));
-    assert_send_side_closed(&remote);
-    assert_eq!(read_response(&client, &server, &mut local), 404);
-    assert_send_side_closed(&local);
+    let a = remote.share();
+    let b = local.share();
+    let _remote = crate::common::rejected(
+        write_response(&[&client, &server], remote, response(404)),
+        404,
+    );
+    assert_send_side_closed(&a);
+    let _local = crate::common::rejected(read_response(&client, &server, local, 404), 404);
+    assert_send_side_closed(&b);
 }
 
 #[test]
@@ -135,18 +139,27 @@ fn a_terminated_session_sends_no_datagrams_whether_it_was_established_or_not() {
     ) {
         let mut session = pin!(session);
         end(session.as_mut());
-        assert_send_side_closed(&session);
+        assert_send_side_closed(&session.share());
     }
     for established in [false, true] {
         let Declared {
             client,
             server,
-            mut local,
-            mut remote,
+            local,
+            remote,
         } = Declared::new();
         if established {
-            write_response(&[&client, &server], &mut remote, response(200));
-            assert_eq!(read_response(&client, &server, &mut local), 200);
+            let mut remote =
+                crate::common::running(write_response(&[&client, &server], remote, response(200)));
+            let mut local = crate::common::running(read_response(&client, &server, local, 200));
+            local.writer.finish().unwrap();
+            remote
+                .writer
+                .abort(ErrorCode::H3_REQUEST_CANCELLED)
+                .unwrap();
+            assert_send_side_closed(&local.session);
+            assert_send_side_closed(&remote.session);
+            continue;
         }
         check(local, |session| session.finish().unwrap());
         check(remote, |session| {
@@ -162,13 +175,16 @@ fn a_dropped_session_sends_no_datagrams_whether_it_was_established_or_not() {
             client,
             server,
             local: _local,
-            mut remote,
+            remote,
         } = Declared::new();
-        if established {
-            write_response(&[&client, &server], &mut remote, response(200));
-        }
         let mut sender = remote.datagram_sender().clone();
-        drop(remote);
+        if established {
+            let remote =
+                crate::common::running(write_response(&[&client, &server], remote, response(200)));
+            drop(remote);
+        } else {
+            drop(remote);
+        }
         assert_eq!(
             send(&mut sender, Bytes::from_static(b"late")),
             Err(SendHttpDatagramError::SendSideClosed)
@@ -181,7 +197,8 @@ fn a_dropped_session_sends_no_datagrams_whether_it_was_established_or_not() {
 fn a_session_whose_response_cannot_be_read_sends_no_datagrams() {
     let (client, server) = default_pair();
     let request = request_streams(&client, &server, connect("/session"));
-    let mut session = Session::declare(request.client).unwrap();
+    let session = Session::declare(request.client).unwrap();
+    let copy = session.share();
     request
         .server
         .send
@@ -193,7 +210,10 @@ fn a_session_whose_response_cannot_be_read_sends_no_datagrams() {
             &[&client, &server],
             session.read_response::<hatate_connection_web_transport::ResponseHeaders>()
         ),
-        Err(ReadResponseError::Read { .. })
+        Err(hatate_connection_web_transport::ResponseError::FinishOnly {
+            source: ReadResponseError::Read { .. },
+            ..
+        })
     ));
-    assert_send_side_closed(&session);
+    assert_send_side_closed(&copy);
 }

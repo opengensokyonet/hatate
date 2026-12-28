@@ -61,13 +61,13 @@ fn a_zero_budget_applies_only_before_the_session_is_established() {
     let early = uni(&c, 0);
     settle(&c, &s);
     assert_eq!(early.stopped(), Some(FULL));
-    let mut server = Session::declare(request.server).unwrap();
+    let server = Session::declare(request.server).unwrap();
     let later = bi(&c, 0);
     settle(&c, &s);
     full(&later);
-    write_response(&[&c, &s], &mut server, response(200));
+    let server = crate::common::running(write_response(&[&c, &s], server, response(200)));
     let current = bi(&c, 0);
-    let stream = complete(&[&c, &s], server.share().accept_bidirectional()).unwrap();
+    let stream = complete(&[&c, &s], server.session.clone().accept_bidirectional()).unwrap();
     assert_eq!(stream.receive.id(), current.send.stream_id());
     assert_eq!(current.receive.reset_code(), None);
 }
@@ -82,7 +82,7 @@ fn a_declared_session_can_replace_the_oldest_unclaimed_stream_without_reordering
     settle(&c, &s);
     let later_other = uni(&c, 44);
     settle(&c, &s);
-    let mut server = Session::declare(request.server).unwrap();
+    let server = Session::declare(request.server).unwrap();
     let streams = server.share();
     let b = bi(&c, 0);
     settle(&c, &s);
@@ -97,7 +97,7 @@ fn a_declared_session_can_replace_the_oldest_unclaimed_stream_without_reordering
     settle(&c, &s);
     full(&too_late);
     assert!(poll(pin!(streams.accept_unidirectional())).is_pending());
-    write_response(&[&c, &s], &mut server, response(200));
+    let _server = crate::common::running(write_response(&[&c, &s], server, response(200)));
     for expected in [&u, &later] {
         let read = complete(&[&c, &s], streams.accept_unidirectional()).unwrap();
         assert_eq!(read.id(), expected.stream_id());
@@ -114,13 +114,13 @@ fn an_unclaimed_arrival_cannot_displace_one_that_is_already_associated() {
     let request = request_streams(&c, &s, connect("/known"));
     let first = uni(&c, 0);
     settle(&c, &s);
-    let mut server = Session::declare(request.server).unwrap();
+    let server = Session::declare(request.server).unwrap();
     let other = bi(&c, 40);
     settle(&c, &s);
     full(&other);
     assert_eq!(first.stopped(), None);
-    write_response(&[&c, &s], &mut server, response(200));
-    let read = complete(&[&c, &s], server.share().accept_unidirectional()).unwrap();
+    let server = crate::common::running(write_response(&[&c, &s], server, response(200)));
+    let read = complete(&[&c, &s], server.session.clone().accept_unidirectional()).unwrap();
     assert_eq!(read.id(), first.stream_id());
     let queued = bi(&c, 44);
     settle(&c, &s);
@@ -130,6 +130,7 @@ fn an_unclaimed_arrival_cannot_displace_one_that_is_already_associated() {
     assert_eq!(extra.stopped(), Some(FULL));
     pin!(server)
         .as_mut()
+        .writer
         .abort(hatate_wire::error_code::ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert_eq!(first.stopped(), Some(WT_SESSION_GONE));
@@ -148,11 +149,11 @@ fn pending_ids_share_one_limit_even_when_the_claimed_id_has_not_been_selected() 
     full(&newer);
     assert_eq!(oldest.stopped(), None);
     assert_eq!(second.stopped(), None);
-    let mut server = Session::declare(request.server).unwrap();
-    write_response(&[&c, &s], &mut server, response(200));
-    assert!(poll(pin!(server.share().accept_bidirectional())).is_pending());
+    let server = Session::declare(request.server).unwrap();
+    let server = crate::common::running(write_response(&[&c, &s], server, response(200)));
+    assert!(poll(pin!(server.session.clone().accept_bidirectional())).is_pending());
     let retry = bi(&c, 0);
-    let stream = complete(&[&c, &s], server.share().accept_bidirectional()).unwrap();
+    let stream = complete(&[&c, &s], server.session.clone().accept_bidirectional()).unwrap();
     assert_eq!(stream.receive.id(), retry.send.stream_id());
 }
 
@@ -160,21 +161,21 @@ fn pending_ids_share_one_limit_even_when_the_claimed_id_has_not_been_selected() 
 fn a_client_buffers_early_streams_before_the_application_declares() {
     let (c, s) = pair(3);
     let request = request_streams(&c, &s, connect("/client"));
-    let mut server = Session::declare(request.server).unwrap();
+    let server = Session::declare(request.server).unwrap();
     let remote = server.share();
     let u = complete(&[&s], remote.open_unidirectional()).unwrap();
     let b = complete(&[&s], remote.open_bidirectional()).unwrap();
     settle(&c, &s);
-    let mut client = Session::declare(request.client).unwrap();
+    let client = Session::declare(request.client).unwrap();
     let streams = client.share();
     let mut read = pin!(streams.accept_unidirectional());
     let mut duplex = pin!(streams.accept_bidirectional());
     assert!(poll(read.as_mut()).is_pending());
     assert!(poll(duplex.as_mut()).is_pending());
-    write_response(&[&c, &s], &mut server, response(200));
+    let _server = crate::common::running(write_response(&[&c, &s], server, response(200)));
     assert!(poll(read.as_mut()).is_pending());
     assert!(poll(duplex.as_mut()).is_pending());
-    assert_eq!(common::read_response(&c, &s, &mut client), 200);
+    let _client = crate::common::running(common::read_response(&c, &s, client, 200));
     assert_eq!(complete(&[&c, &s], read).unwrap().id(), u.id());
     assert_eq!(
         complete(&[&c, &s], duplex).unwrap().receive.id(),
@@ -189,21 +190,21 @@ fn rejecting_one_session_keeps_unclaimed_streams_for_the_next() {
     let b = uni(&c, 4);
     let a = uni(&c, 0);
     settle(&c, &s);
-    let mut no = Session::declare(first.server).unwrap();
+    let no = Session::declare(first.server).unwrap();
     let first_handles = no.share();
     let mut old = pin!(first_handles.accept_unidirectional());
     assert!(poll(old.as_mut()).is_pending());
-    write_response(&[&c, &s], &mut no, response(404));
+    let _no = crate::common::rejected(write_response(&[&c, &s], no, response(404)), 404);
     assert_eq!(a.stopped(), Some(WT_SESSION_GONE));
     assert_eq!(b.stopped(), None);
     let next = request_streams(&c, &s, connect("/yes"));
     assert_eq!(next.server.receive.id().get().get(), 4);
-    let mut yes = Session::declare(next.server).unwrap();
+    let yes = Session::declare(next.server).unwrap();
     let extra = bi(&c, 4);
     settle(&c, &s);
-    write_response(&[&c, &s], &mut yes, response(200));
+    let yes = crate::common::running(write_response(&[&c, &s], yes, response(200)));
     assert!(matches!(poll(old), std::task::Poll::Ready(Err(_))));
-    let next_handles = yes.share();
+    let next_handles = yes.session.clone();
     assert_eq!(
         complete(&[&c, &s], next_handles.accept_unidirectional())
             .unwrap()
@@ -225,8 +226,8 @@ fn establishment_returns_the_entire_early_budget_before_the_first_accept() {
     let selected = request_streams(&c, &s, connect("/early"));
     let held = uni(&c, 0);
     settle(&c, &s);
-    let mut server = Session::declare(selected.server).unwrap();
-    write_response(&[&c, &s], &mut server, response(200));
+    let server = Session::declare(selected.server).unwrap();
+    let server = crate::common::running(write_response(&[&c, &s], server, response(200)));
     let unknown = uni(&c, 8);
     settle(&c, &s);
     let excess = uni(&c, 12);
@@ -234,7 +235,7 @@ fn establishment_returns_the_entire_early_budget_before_the_first_accept() {
     assert_eq!(unknown.stopped(), None);
     assert_eq!(excess.stopped(), Some(FULL));
     assert_eq!(held.stopped(), None);
-    let h = server.share();
+    let h = server.session.clone();
     assert_eq!(
         complete(&[&c, &s], h.accept_unidirectional()).unwrap().id(),
         held.stream_id()
@@ -287,7 +288,7 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
         send(b"\0a");
         send(b"\0b");
         s.poll_driver();
-        let mut session = Session::declare(first.server).unwrap();
+        let session = Session::declare(first.server).unwrap();
         let mut receiver = session.datagram_receiver().clone();
         let mut early = receiver.clone();
         let mut waiting = pin!(receive(&mut early));
@@ -316,13 +317,13 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
             Poll::Ready(Ok(Some(Bytes::from_static(b"d"))))
         );
         assert!(poll(waiting.as_mut()).is_pending());
-        write_response(&[&c, &s], &mut session, response(200));
+        let session = crate::common::running(write_response(&[&c, &s], session, response(200)));
         assert_eq!(
             poll(waiting),
             Poll::Ready(Ok(Some(Bytes::from_static(b"b"))))
         );
         assert!(poll(pin!(receive(&mut receiver))).is_pending());
-        let handles = session.share();
+        let handles = session.session.clone();
         let mut accepted = pin!(handles.accept_bidirectional());
         if prefer_declared {
             let Poll::Ready(Ok(accepted)) = poll(accepted.as_mut()) else {

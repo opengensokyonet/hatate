@@ -32,8 +32,8 @@ use hatate_connection::{
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
-    FinishCapsule as _, InactiveSessionError, NextEventError, ReceivedClose, RunningSession,
-    Session, SessionEnd, SessionEvent, TerminatedSessionError,
+    FinishCapsule as _, NextEventError, ReceivedClose, RunningSession, Session, SessionEnd,
+    SessionEvent, TerminatedSessionError,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_call::{Receiver, family_receiver};
@@ -320,10 +320,11 @@ impl Rig {
         .unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         complete(&driver, handle.peer_settings(|_| ())).unwrap();
-        let mut session = Session::declare(request).unwrap();
-        complete(&driver, session.write_response(response(200))).unwrap();
-        let streams = session.share();
-        let session = session.start::<Sync>().unwrap();
+        let session = Session::declare(request).unwrap();
+        let session = crate::common::running(
+            complete(&driver, session.write_response(response(200))).unwrap(),
+        );
+        let streams = session.session.clone();
         Self {
             peer,
             streams,
@@ -380,10 +381,8 @@ impl Rig {
         assert!(matches!(
             poll(pin!(self.session.reader.next_event())),
             Poll::Ready(Err(NextEventError::Inactive {
-                source: InactiveSessionError::Terminated {
-                    source: TerminatedSessionError {
-                        end: SessionEnd::PeerClosed
-                    }
+                source: TerminatedSessionError {
+                    end: SessionEnd::PeerClosed
                 }
             }))
         ));

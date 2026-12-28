@@ -68,9 +68,15 @@ fn the_driver_reader_writer_and_their_capsule_operations_are_send() {
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     complete(&mut connection, handle.peer_settings(|_| ())).unwrap();
-    let mut session = Session::declare(request).unwrap();
-    complete(&mut connection, session.write_response(response(200))).unwrap();
-    let mut running = session.start::<MutexSynchronization>().unwrap();
+    let session = Session::declare(request).unwrap();
+    let session = crate::common::running(
+        complete(
+            &mut connection,
+            session.write_response_with::<MutexSynchronization, _>(response(200)),
+        )
+        .unwrap(),
+    );
+    let mut running = session;
     assert_send(&running.driver);
     assert_send(&running.reader);
     assert_send(&running.writer);

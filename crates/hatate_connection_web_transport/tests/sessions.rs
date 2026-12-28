@@ -20,7 +20,7 @@ use hatate_connection::{
 use hatate_connection_datagram::{Config as DatagramConfig, SendHttpDatagramError};
 use hatate_connection_extended_connect::{ConnectProtocolExt, Headers};
 use hatate_connection_web_transport::{
-    ClientRequirement, DeclareSessionError, ServerRequirement, Session, SessionState, Settings,
+    ClientRequirement, DeclareSessionError, ServerRequirement, Session, Settings,
     WebTransportConnection,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
@@ -85,38 +85,39 @@ fn sessions_and_datagrams_can_be_borrowed_together_with_datagrams_last() {
 fn both_roles_declare_and_a_2xx_response_establishes_the_session() {
     let (client, server) = default_pair();
     let streams = request_streams(&client, &server, connect("/session"));
-    let mut server_session = Session::declare(streams.server).unwrap();
-    let mut client_session = Session::declare(streams.client).unwrap();
+    let server_session = Session::declare(streams.server).unwrap();
+    let client_session = Session::declare(streams.client).unwrap();
     assert_eq!(server_session.id(), client_session.id());
-    assert_eq!(server_session.state(), SessionState::Declared);
-    assert_eq!(client_session.state(), SessionState::Declared);
 
-    write_response(&[&client, &server], &mut server_session, response(200));
-    assert_eq!(server_session.state(), SessionState::Established);
-    assert_eq!(read_response(&client, &server, &mut client_session), 200);
-    assert_eq!(client_session.state(), SessionState::Established);
+    let server_session = crate::common::running(write_response(
+        &[&client, &server],
+        server_session,
+        response(200),
+    ));
+    let client_session =
+        crate::common::running(read_response(&client, &server, client_session, 200));
 
     // The HTTP datagrams of the session go both ways.
     send(
-        &mut client_session.datagram_sender().clone(),
+        &mut client_session.session.datagram_sender().clone(),
         Bytes::from_static(b"ping"),
     )
     .unwrap();
     let received = complete(
         &[&client, &server],
-        receive(&mut server_session.datagram_receiver().clone()),
+        receive(&mut server_session.session.datagram_receiver().clone()),
     )
     .unwrap()
     .unwrap();
     assert_eq!(bytes(received), b"ping");
     send(
-        &mut server_session.datagram_sender().clone(),
+        &mut server_session.session.datagram_sender().clone(),
         Bytes::from_static(b"pong"),
     )
     .unwrap();
     let received = complete(
         &[&client, &server],
-        receive(&mut client_session.datagram_receiver().clone()),
+        receive(&mut client_session.session.datagram_receiver().clone()),
     )
     .unwrap()
     .unwrap();
@@ -127,8 +128,8 @@ fn both_roles_declare_and_a_2xx_response_establishes_the_session() {
 fn a_final_response_other_than_2xx_rejects_the_session_and_drops_its_datagrams() {
     let (client, server) = default_pair();
     let streams = request_streams(&client, &server, connect("/session"));
-    let mut server_session = Session::declare(streams.server).unwrap();
-    let mut client_session = Session::declare(streams.client).unwrap();
+    let server_session = Session::declare(streams.server).unwrap();
+    let client_session = Session::declare(streams.client).unwrap();
     // A datagram the client sends before the response waits for the
     // server's session.
     send(
@@ -138,29 +139,33 @@ fn a_final_response_other_than_2xx_rejects_the_session_and_drops_its_datagrams()
     .unwrap();
     settle(&client, &server);
 
-    write_response(&[&client, &server], &mut server_session, response(404));
-    assert_eq!(server_session.state(), SessionState::Rejected);
+    let server_session_copy = server_session.share();
+    let _server_session = crate::common::rejected(
+        write_response(&[&client, &server], server_session, response(404)),
+        404,
+    );
     assert!(
         complete(
             &[&client, &server],
-            receive(&mut server_session.datagram_receiver().clone())
+            receive(&mut server_session_copy.datagram_receiver().clone())
         )
         .unwrap()
         .is_none()
     );
     assert_eq!(
         send(
-            &mut server_session.datagram_sender().clone(),
+            &mut server_session_copy.datagram_sender().clone(),
             Bytes::from_static(b"x")
         ),
         Err(SendHttpDatagramError::SendSideClosed)
     );
 
-    assert_eq!(read_response(&client, &server, &mut client_session), 404);
-    assert_eq!(client_session.state(), SessionState::Rejected);
+    let client_session_copy = client_session.share();
+    let _client_session =
+        crate::common::rejected(read_response(&client, &server, client_session, 404), 404);
     assert_eq!(
         send(
-            &mut client_session.datagram_sender().clone(),
+            &mut client_session_copy.datagram_sender().clone(),
             Bytes::from_static(b"x")
         ),
         Err(SendHttpDatagramError::SendSideClosed)
@@ -170,8 +175,7 @@ fn a_final_response_other_than_2xx_rejects_the_session_and_drops_its_datagrams()
     let streams = request_streams(&client, &server, connect("/again"));
     let server_session = Session::declare(streams.server).unwrap();
     let client_session = Session::declare(streams.client).unwrap();
-    assert_eq!(server_session.state(), SessionState::Declared);
-    assert_eq!(client_session.state(), SessionState::Declared);
+    assert_eq!(server_session.id(), client_session.id());
 }
 
 #[test]
@@ -211,7 +215,7 @@ fn a_client_declares_one_session_at_a_time() {
     // Once the first session is dropped, the second is declared.
     drop(first_session);
     let session = Session::declare(request).unwrap();
-    assert_eq!(session.state(), SessionState::Declared);
+    assert_eq!(session.id(), stream);
 }
 
 /// The client declares a session on a pair whose server is `server`, with
@@ -449,9 +453,8 @@ fn a_server_does_not_require_wt_enabled_of_the_client() {
         };
         let (client, server) = pair(client, Locals::default());
         let streams = request_streams(&client, &server, connect("/session"));
-        let session = Session::declare(streams.server)
+        let _session = Session::declare(streams.server)
             .unwrap_or_else(|error| panic!("{wt_enabled:?}: {error:?}"));
-        assert_eq!(session.state(), SessionState::Declared);
     }
 }
 
@@ -485,8 +488,7 @@ fn a_server_declares_a_session_only_once_the_client_settings_arrived() {
     let control = peer.open_unidirectional();
     control.write(&CLIENT_CONTROL);
     complete(&[&server], server.handle.peer_settings(|_| ())).unwrap();
-    let session = Session::declare(request).unwrap();
-    assert_eq!(session.state(), SessionState::Declared);
+    let _session = Session::declare(request).unwrap();
 }
 
 #[test]
@@ -727,8 +729,7 @@ fn an_informational_response_still_allows_both_roles_to_declare() {
     assert!(matches!(read, Some(RequestStreamFrame::Headers(_))));
     let server_session = Session::declare(streams.server).unwrap();
     let client_session = Session::declare(streams.client).unwrap();
-    assert_eq!(server_session.state(), SessionState::Declared);
-    assert_eq!(client_session.state(), SessionState::Declared);
+    assert_eq!(server_session.id(), client_session.id());
 }
 
 /// Ambiguous, and so a compile error, for a type that implements

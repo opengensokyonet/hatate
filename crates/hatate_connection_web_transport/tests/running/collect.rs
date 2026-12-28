@@ -10,7 +10,7 @@ use hatate_connection::{
 };
 use hatate_connection_extended_connect::{Headers, RequestPseudoHeaders};
 use hatate_connection_web_transport::{
-    DeclareSessionError, ReadResponseError, Session, SessionState, WriteResponseError,
+    DeclareSessionError, ReadResponseError, Session, WriteResponseError,
 };
 use hatate_qpack::field_line::FieldLine as WireFieldLine;
 use hatate_wire::error_code::ErrorCode;
@@ -84,15 +84,17 @@ fn selecting_the_protocol_skips_fields_on_both_sides() {
         .fields
         .append(line("wt-available-protocols", r#""chat-v1""#));
     let request = request_streams(&client, &server, offer);
-    let mut local = Session::declare(request.client).unwrap();
-    let mut remote = Session::declare(request.server).unwrap();
+    let local = Session::declare(request.client).unwrap();
+    let remote = Session::declare(request.server).unwrap();
     let mut head = response(200);
     head.fields.append(line("x-before", "first"));
     head.fields.append(line("wt-protocol", r#""chat-v1""#));
     head.fields.append(line("x-after", "last"));
-    complete(&ends, remote.write_response(head)).unwrap();
+    let _session = crate::common::running(complete(&ends, remote.write_response(head)).unwrap());
 
-    let selected = complete(&ends, local.read_response::<OneLine<true>>()).unwrap();
+    let read = complete(&ends, local.read_response::<OneLine<true>>()).unwrap();
+    let _local = crate::common::running(read.handshake);
+    let selected = read.headers.unwrap();
     assert_eq!(selected.status().get(), 200);
     let field = selected.field.unwrap();
     assert_eq!(field.line.name.as_bytes(), b"wt-protocol");
@@ -101,7 +103,6 @@ fn selecting_the_protocol_skips_fields_on_both_sides() {
         field.wire,
         WireFieldLine::LiteralWithLiteralName { .. }
     ));
-    assert_eq!(local.state(), SessionState::Established);
 }
 
 #[test]
@@ -109,30 +110,25 @@ fn running_out_of_room_during_push_preserves_the_rejection_body() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let request = request_streams(&client, &server, connect("/missing"));
-    let mut local = Session::declare(request.client).unwrap();
-    let mut remote = Session::declare(request.server).unwrap();
+    let local = Session::declare(request.client).unwrap();
+    let remote = Session::declare(request.server).unwrap();
     let mut head = response(404);
     head.fields.append(line("x-first", "one"));
     head.fields.append(line("x-second", "two"));
     head.fields.append(line("content-length", "7"));
     head.fields.append(line("content-type", "text/plain"));
-    complete(&ends, remote.write_response(head)).unwrap();
-    let mut remote = pin!(remote);
+    let mut remote =
+        crate::common::rejected(complete(&ends, remote.write_response(head)).unwrap(), 404);
     {
-        let mut writer = remote.as_mut().connect_stream().unwrap().writer;
+        let mut writer = remote.connect_stream().unwrap().writer;
         complete(&ends, Data(*b"missing").encode_into(&mut writer)).unwrap();
     }
-    remote.as_mut().finish().unwrap();
+    remote.finish().unwrap();
 
-    assert!(matches!(
-        complete(&ends, local.read_response::<OneLine<false>>()),
-        Err(ReadResponseError::Build {
-            source: "no room for another field"
-        })
-    ));
-    assert_eq!(local.state(), SessionState::Rejected);
-    let mut local = pin!(local);
-    let mut reader = local.as_mut().connect_stream().unwrap().reader;
+    let read = complete(&ends, local.read_response::<OneLine<false>>()).unwrap();
+    assert!(matches!(read.headers, Err("no room for another field")));
+    let mut local = crate::common::rejected(read.handshake, 404);
+    let mut reader = local.connect_stream().unwrap().reader;
     let mut data = std::pin::pin!(reader.data_stream().unwrap());
     let mut body = Vec::new();
     complete(&ends, data.as_mut().read_to_end(&mut body)).unwrap();
@@ -214,25 +210,30 @@ fn the_server_can_correct_a_success_response_before_any_bytes_are_written() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let request = request_streams(&client, &server, connect("/correct"));
-    let mut local = Session::declare(request.client).unwrap();
+    let local = Session::declare(request.client).unwrap();
     let mut remote = Session::declare(request.server).unwrap();
     for (field, expected) in forbidden() {
         let mut head = response(200);
         head.fields.append(field);
-        assert!(matches!(
-            complete(&ends, remote.write_response(head)),
-            Err(WriteResponseError::ForbiddenField { source }) if source == expected
-        ));
-        assert_eq!(remote.state(), SessionState::Declared);
+        let Err(hatate_connection_web_transport::ResponseError::Retry {
+            source: WriteResponseError::ForbiddenField { source },
+            session,
+        }) = complete(&ends, remote.write_response(head))
+        else {
+            panic!("expected invalid field")
+        };
+        assert_eq!(source, expected);
+        remote = session;
     }
     let mut corrected = response(200);
     corrected.fields.append(line("x-corrected", "yes"));
-    complete(&ends, remote.write_response(corrected)).unwrap();
-    let received = complete(&ends, local.read_response::<OneLine<false>>()).unwrap();
+    let _remote =
+        crate::common::running(complete(&ends, remote.write_response(corrected)).unwrap());
+    let read = complete(&ends, local.read_response::<OneLine<false>>()).unwrap();
+    let _local = crate::common::running(read.handshake);
+    let received = read.headers.unwrap();
     assert_eq!(received.status().get(), 200);
     assert_eq!(received.field.unwrap().line.name.as_bytes(), b"x-corrected");
-    assert_eq!(local.state(), SessionState::Established);
-    assert_eq!(remote.state(), SessionState::Established);
 }
 
 fn invalid_success<const PROTOCOL_ONLY: bool>(
@@ -242,7 +243,7 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let mut request = request_streams(&client, &server, connect("/invalid-response"));
-    let mut local = Session::declare(request.client).unwrap();
+    let local = Session::declare(request.client).unwrap();
     let mut receiver = local.datagram_receiver().clone();
     let mut sender = request
         .server
@@ -289,9 +290,11 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
     .unwrap();
     assert!(matches!(
         complete(&ends, local.read_response::<OneLine<PROTOCOL_ONLY>>()),
-        Err(ReadResponseError::ForbiddenField { source }) if source == expected
+        Err(hatate_connection_web_transport::ResponseError::Terminated {
+            source: ReadResponseError::ForbiddenField { source }
+        }) if source == expected
     ));
-    assert_eq!(local.state(), SessionState::Declared);
+
     assert!(complete(&ends, receive(&mut receiver)).unwrap().is_none());
     assert!(matches!(
         poll(waiting.as_mut()),

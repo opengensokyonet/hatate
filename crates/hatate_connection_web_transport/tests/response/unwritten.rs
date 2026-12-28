@@ -53,26 +53,28 @@ impl Script {
 }
 
 struct Stalled {
-    rig: Rig,
+    rig: Active,
     script: Rc<RefCell<Script>>,
     send: Send<Shared>,
     peer: MemoryReceiveStream,
 }
 
 /// An established session.
-fn established() -> Rig {
-    let mut rig = Rig::declared();
-    rig.window.borrow_mut().remaining = SUCCESS.len();
-    complete(&rig.driver, rig.session.write_response(response(200))).unwrap();
+fn established() -> Active {
+    let rig = Rig::declared().establish();
     while rig.peer.accept_unidirectional().is_some() {}
     rig
 }
 
 /// Opens a stream whose transport takes nothing of the header for now.
-fn stalled(rig: &Rig) -> (Rc<RefCell<Script>>, Send<Shared>, MemoryReceiveStream) {
+fn stalled(rig: &Active) -> (Rc<RefCell<Script>>, Send<Shared>, MemoryReceiveStream) {
     let script = Rc::new(RefCell::new(Script::default()));
     rig.window.borrow_mut().opened.script = Some(script.clone());
-    let send = complete(&rig.driver, rig.session.share().open_unidirectional()).unwrap();
+    let send = complete(
+        &rig.driver,
+        rig.session.session.clone().open_unidirectional(),
+    )
+    .unwrap();
     let peer = rig.peer.accept_unidirectional().unwrap();
     assert!(script.borrow().waiting.is_some());
     (script, send, peer)
@@ -163,8 +165,8 @@ fn a_header_that_the_transport_refuses_at_once_is_never_kept_in_a_reset() {
     for then in [Then::TakesNothing, Then::Fails] {
         for ends in [Ends::Meanwhile, Ends::Session, Ends::LetGo] {
             let rig = established();
-            let streams = rig.session.share();
-            let running = rig.session.start::<RefCellSynchronization>().unwrap();
+            let streams = rig.session.session.clone();
+            let running = rig.session;
             let mut running = Some(running.driver);
             let script = Rc::new(RefCell::new(Script {
                 then,
@@ -298,7 +300,11 @@ fn the_last_handle_of_a_finished_stream_is_dropped_outside_the_connection() {
         }
     };
     rig.window.borrow_mut().opened.script = Some(Rc::new(RefCell::new(script)));
-    let mut send = complete(&rig.driver, rig.session.share().open_unidirectional()).unwrap();
+    let mut send = complete(
+        &rig.driver,
+        rig.session.session.clone().open_unidirectional(),
+    )
+    .unwrap();
     rig.window.borrow_mut().opened.script = None;
     let peer = rig.peer.accept_unidirectional().unwrap();
     send.finish().unwrap();
@@ -323,7 +329,7 @@ fn the_options_of_a_header_are_dropped_outside_the_connection() {
     }
     for ends in [Ends::Written, Ends::Refused, Ends::Connection] {
         let rig = established();
-        let streams = rig.session.share();
+        let streams = rig.session.session.clone();
         let mut driver = Some(Box::pin(SharedConnectionDriver::new(rig.driver.clone())));
         let script = Rc::new(RefCell::new(Script::default()));
         rig.window.borrow_mut().opened.script = Some(script.clone());
@@ -364,7 +370,7 @@ fn the_end_of_the_session_asks_for_no_reset_before_the_header() {
             mut send,
             peer,
         } = Stalled::new();
-        let running = rig.session.start::<RefCellSynchronization>().unwrap();
+        let running = rig.session;
         if during_an_empty_write {
             script.borrow_mut().during = Some(Box::new(move || drop(running.driver)));
             let view = Pin::new(&mut send).view();

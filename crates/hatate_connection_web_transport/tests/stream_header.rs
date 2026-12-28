@@ -37,7 +37,7 @@ impl Opened {
     fn new(taken: usize) -> Self {
         let pair = EstablishedPair::new();
         pair.client.layer.limit_next_write(taken);
-        let handle = pair.client_session.share();
+        let handle = pair.client_session.session.clone();
         let Poll::Ready(Ok(send)) = poll(pin!(handle.open_unidirectional())) else {
             panic!("only stream credit delays an open")
         };
@@ -275,6 +275,7 @@ fn a_wait_that_ends_with_the_session_leaves_no_waker_to_the_transport() {
             assert!(signal.poll(commit.as_mut()).is_pending());
         }
         pin!(opened.pair.client_session)
+            .writer
             .abort(ErrorCode::H3_REQUEST_CANCELLED)
             .unwrap();
         signal.take();
@@ -369,6 +370,7 @@ fn the_end_of_the_session_resets_after_the_header_whatever_was_asked_for() {
         } = pair;
         let end_session = || {
             pin!(client_session)
+                .writer
                 .abort(ErrorCode::H3_REQUEST_CANCELLED)
                 .unwrap();
         };
@@ -463,7 +465,7 @@ fn the_end_of_the_layer_lets_go_of_the_header_and_wakes_the_application() {
 #[test]
 fn several_headers_wait_at_once_and_each_wake_reaches_its_own() {
     let pair = EstablishedPair::new();
-    let handle = pair.client_session.share();
+    let handle = pair.client_session.session.clone();
     let mut streams = Vec::new();
     for taken in 0..3 {
         pair.client.layer.limit_next_write(taken);
@@ -487,7 +489,7 @@ fn several_headers_wait_at_once_and_each_wake_reaches_its_own() {
 fn the_driver_goes_on_with_a_header_when_the_transport_wakes_it() {
     for change_waker in [false, true] {
         let pair = EstablishedPair::new();
-        let handle = pair.client_session.share();
+        let handle = pair.client_session.session.clone();
         let drive = |signal: &Arc<Signal>| {
             let mut driver = pair.client.shared.borrow_mut();
             assert!(signal.poll(Pin::new(&mut *driver)).is_pending());
@@ -528,7 +530,7 @@ fn the_driver_goes_on_with_a_header_when_the_transport_wakes_it() {
 #[test]
 fn the_driver_writes_a_header_that_joins_one_that_waits() {
     let pair = EstablishedPair::new();
-    let handle = pair.client_session.share();
+    let handle = pair.client_session.session.clone();
     let signal = Arc::new(Signal::default());
     let drive = || {
         let mut driver = pair.client.shared.borrow_mut();
@@ -555,4 +557,135 @@ fn the_driver_writes_a_header_that_joins_one_that_waits() {
     assert!(signal.take());
     drive();
     assert_eq!(waits.read_available(), HEADER[1..]);
+}
+
+#[test]
+fn an_idle_writer_observes_stop_before_acknowledgement_and_only_wakes_the_last_task() {
+    for taken in 0..=HEADER.len() {
+        let Opened {
+            pair,
+            mut send,
+            mut peer,
+            ..
+        } = Opened::new(taken);
+        let first = Arc::new(Signal::default());
+        let last = Arc::new(Signal::default());
+        let mut stopped = pin!(send.stopped());
+        assert!(first.poll(stopped.as_mut()).is_pending());
+        assert!(last.poll(stopped.as_mut()).is_pending());
+        assert_eq!(Arc::strong_count(&first), 1);
+        if taken < HEADER.len() {
+            assert_eq!(peer.observations(), 0);
+            peer.grant_write(HEADER.len());
+            pair.client.poll_driver();
+            assert!(last.take());
+            assert!(last.poll(stopped.as_mut()).is_pending());
+        }
+        assert!(peer.observations() > 0);
+        let expected = app_code(u32::MAX);
+        peer.stop_sending(expected.http_code());
+        assert!(!first.take());
+        assert!(last.take());
+        assert!(matches!(last.poll(stopped), Poll::Ready(Ok(code)) if code == expected));
+        assert_eq!(Arc::strong_count(&last), 1);
+    }
+}
+
+#[test]
+fn cancelling_stop_observation_keeps_the_writer_open() {
+    let Opened {
+        pair,
+        mut send,
+        peer,
+        ..
+    } = Opened::new(1);
+    let signal = Arc::new(Signal::default());
+    for _ in 0..2 {
+        assert!(signal.poll(pin!(send.stopped())).is_pending());
+        assert_eq!(Arc::strong_count(&signal), 1);
+        peer.grant_write(10);
+        pair.client.poll_driver();
+        assert!(!signal.take());
+    }
+    complete(&[&pair.client], send.write_all_unpin(&b"ok"[..], ())).unwrap();
+    send.finish().unwrap();
+    assert!(matches!(
+        poll(pin!(send.stopped())),
+        Poll::Ready(Err(
+            hatate_connection_web_transport::StoppedError::LocallyEnded
+        ))
+    ));
+    assert_eq!(peer.read_available(), [&HEADER[1..], b"ok"].concat());
+    assert!(peer.acknowledge_fin());
+    assert_eq!(
+        complete(&[&pair.client], send.all_data_committed()).unwrap(),
+        Commitment::Fin
+    );
+}
+
+#[test]
+fn stop_observation_keeps_unmapped_peer_codes_and_distinguishes_shutdown() {
+    use hatate_connection_web_transport::StoppedError;
+    for taken in [1, HEADER.len()] {
+        let Opened {
+            mut pair, mut send, ..
+        } = Opened::new(taken);
+        let signal = Arc::new(Signal::default());
+        let mut wait = pin!(send.stopped());
+        assert!(signal.poll(wait.as_mut()).is_pending());
+        pair.client_session
+            .writer
+            .abort(ErrorCode::H3_REQUEST_CANCELLED)
+            .unwrap();
+        assert!(signal.take());
+        assert!(matches!(
+            signal.poll(wait),
+            Poll::Ready(Err(StoppedError::Stream {
+                source: StreamError::Ended { .. }
+            }))
+        ));
+
+        let Opened { pair, mut send, .. } = Opened::new(taken);
+        let mut wait = pin!(send.stopped());
+        assert!(signal.poll(wait.as_mut()).is_pending());
+        pair.server.layer.close(ErrorCode::H3_NO_ERROR);
+        pair.client.poll_driver();
+        assert!(signal.take());
+        assert!(matches!(
+            signal.poll(wait),
+            Poll::Ready(Err(StoppedError::LayerEnded { .. }))
+        ));
+    }
+    let Opened {
+        pair: _pair,
+        mut send,
+        mut peer,
+        ..
+    } = Opened::new(HEADER.len());
+    peer.stop_sending(ErrorCode::H3_MESSAGE_ERROR);
+    assert!(matches!(
+        poll(pin!(send.stopped())),
+        Poll::Ready(Err(StoppedError::Stream {
+            source: StreamError::Peer {
+                code: ErrorCode::H3_MESSAGE_ERROR,
+                source: MemoryWriteError::Stopped {
+                    code: ErrorCode::H3_MESSAGE_ERROR
+                }
+            }
+        }))
+    ));
+}
+
+#[test]
+fn an_idle_reply_direction_observes_stop_without_a_header() {
+    let pair = EstablishedPair::new();
+    let ends = [&pair.client, &pair.server];
+    let mut local = complete(&ends, pair.client_session.session.open_bidirectional()).unwrap();
+    let mut remote = complete(&ends, pair.server_session.session.accept_bidirectional()).unwrap();
+    let signal = Arc::new(Signal::default());
+    let mut wait = pin!(remote.send.stopped());
+    assert!(signal.poll(wait.as_mut()).is_pending());
+    local.receive.stop_sending(app_code(1234)).unwrap();
+    assert!(signal.take());
+    assert!(matches!(signal.poll(wait), Poll::Ready(Ok(code)) if code == app_code(1234)));
 }

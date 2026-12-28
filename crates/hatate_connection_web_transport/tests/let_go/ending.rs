@@ -14,7 +14,7 @@ use std::{
 };
 
 use hatate_connection::{Client, SharedConnectionDriver, test_support::MemoryReceiveStream};
-use hatate_connection_web_transport::{Commitment, Session};
+use hatate_connection_web_transport::Commitment;
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::{StreamErrorCode, WT_SESSION_GONE};
 use nitori_io::{ReadChunkHostExt as _, calls::WriteAllHostExt as _};
@@ -29,7 +29,7 @@ use super::{
 };
 
 type Sending = hatate_connection_web_transport::Send<Shared<Wt>>;
-type ClientSession = Session<Shared<Wt>, Client>;
+type ClientSession = crate::common::Running<Client>;
 
 /// A stream after `then` came between its header and its end.
 struct Overtaken {
@@ -115,7 +115,7 @@ fn before_its_end(
 /// Opens a stream whose transport takes `taken` bytes of the header.
 fn open(pair: &EstablishedPair, taken: usize) -> (Sending, MemoryReceiveStream) {
     pair.client.layer.limit_next_write(taken);
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let Poll::Ready(Ok(send)) = poll(pin!(streams.open_unidirectional())) else {
         panic!("the peer allows the stream");
     };
@@ -201,7 +201,10 @@ fn the_end_of_the_session_takes_the_place_of_a_fin_but_not_of_a_reset() {
         (reset_with_two, StreamErrorCode::new(2).http_code()),
     ] {
         let overtaken = before_its_end(end, |_, session, _| {
-            let ended = session.as_mut().abort(ErrorCode::H3_REQUEST_CANCELLED);
+            let ended = session
+                .as_mut()
+                .writer
+                .abort(ErrorCode::H3_REQUEST_CANCELLED);
             format!("{ended:?}")
         });
         assert_eq!(overtaken.result, "Ok(())");

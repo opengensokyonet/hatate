@@ -96,7 +96,7 @@ impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpReceive
         self.0.0.cancellation.holds()
     }
 
-    fn needs_driver(&mut self) -> bool {
+    fn needs_driver(&mut self, _: crate::stream_ends::Dropping<Self>) -> bool {
         self.0.0.cancellation.tells()
     }
 
@@ -177,7 +177,7 @@ impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpSend<S,
         self.0.0.stream.is_some()
     }
 
-    fn needs_driver(&mut self) -> bool {
+    fn needs_driver(&mut self, _: crate::stream_ends::Dropping<Self>) -> bool {
         self.0.0.side.tells()
     }
 

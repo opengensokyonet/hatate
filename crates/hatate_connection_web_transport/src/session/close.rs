@@ -19,8 +19,8 @@ use nitori_sync::Synchronization;
 use snafu::{ResultExt as _, Snafu};
 
 use super::{
-    ConnectWriter, FinishSessionError, InactiveSessionError, SendErrorOf, SessionEnd,
-    SessionWriter, TerminatedSessionError, finish_session_error,
+    ConnectWriter, FinishSessionError, SendErrorOf, SessionEnd, SessionWriter,
+    TerminatedSessionError, finish_session_error,
     running::{Life, Outcome, Shared, Task, Work},
 };
 use crate::connection::WebTransportConnection;
@@ -136,12 +136,11 @@ pub enum WriteCloseSessionCapsuleError<E> {
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum CloseSessionError<W> {
-    /// The session is not established, or was terminated: it is closed once
-    /// at most.
+    /// The session already ended.
     #[snafu(display("the session writes no capsules"))]
     Inactive {
-        /// Which.
-        source: InactiveSessionError,
+        /// How it ended.
+        source: TerminatedSessionError,
     },
     /// The DATA frame of the WT_CLOSE_SESSION capsule could not be written,
     /// as [`Data`] fails: the session reset the
@@ -170,11 +169,11 @@ pub enum CloseSessionError<W> {
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum RequestDrainError<W> {
-    /// The session is not established, or was terminated.
+    /// The session already ended.
     #[snafu(display("the session writes no capsules"))]
     Inactive {
-        /// Which.
-        source: InactiveSessionError,
+        /// How it ended.
+        source: TerminatedSessionError,
     },
     /// The DATA frame of the WT_DRAIN_SESSION capsule could not be written,
     /// as [`Data`] fails: the capsules of the
@@ -393,9 +392,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         self.send(
             DrainSessionCapsule,
             false,
-            |source| RequestDrainError::Inactive {
-                source: source.into(),
-            },
+            |source| RequestDrainError::Inactive { source },
             |source| RequestDrainError::Write { source },
         )
         .await
@@ -429,9 +426,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             .send(
                 CloseSessionCapsule(close),
                 true,
-                |source| CloseSessionError::Inactive {
-                    source: source.into(),
-                },
+                |source| CloseSessionError::Inactive { source },
                 |source| CloseSessionError::Write { source },
             )
             .await?;

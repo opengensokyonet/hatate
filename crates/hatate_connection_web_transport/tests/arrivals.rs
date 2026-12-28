@@ -69,11 +69,11 @@ fn server_holds_predeclaration_streams_in_each_arrival_order_until_success() {
         settle(&c, &s);
         opened.push((u, b, data));
     }
-    let mut server = Session::declare(request.server).unwrap();
+    let server = Session::declare(request.server).unwrap();
     let streams = server.share();
     assert!(poll(pin!(streams.accept_unidirectional())).is_pending());
     assert!(poll(pin!(streams.accept_bidirectional())).is_pending());
-    write_response(&[&c, &s], &mut server, response(200));
+    let _server = crate::common::running(write_response(&[&c, &s], server, response(200)));
 
     for (u, b, data) in opened {
         let mut incoming = complete(&[&c, &s], streams.accept_unidirectional())
@@ -108,8 +108,8 @@ fn server_holds_predeclaration_streams_in_each_arrival_order_until_success() {
 fn client_clone_can_accept_after_cancellation_only_once_the_response_is_read() {
     let (c, s) = default_pair();
     let request = request_streams(&c, &s, connect("/client"));
-    let mut client = Session::declare(request.client).unwrap();
-    let mut server = Session::declare(request.server).unwrap();
+    let client = Session::declare(request.client).unwrap();
+    let server = Session::declare(request.server).unwrap();
     let streams = client.share();
     let u = uni(&s, client.id(), b"abc");
     let b = bi(&s, client.id(), b"def");
@@ -123,10 +123,10 @@ fn client_clone_can_accept_after_cancellation_only_once_the_response_is_read() {
     let mut duplex = pin!(streams.accept_bidirectional());
     assert!(poll(waiting.as_mut()).is_pending());
     assert!(poll(duplex.as_mut()).is_pending());
-    write_response(&[&c, &s], &mut server, response(200));
+    let _server = crate::common::running(write_response(&[&c, &s], server, response(200)));
     assert!(poll(waiting.as_mut()).is_pending());
     assert!(poll(duplex.as_mut()).is_pending());
-    assert_eq!(read_response(&c, &s, &mut client), 200);
+    let _client = crate::common::running(read_response(&c, &s, client, 200));
     let mut incoming = complete(&[&c, &s], waiting).ok().unwrap();
     assert_eq!(incoming.id(), u.stream_id());
     let accepted = complete(&[&c, &s], duplex).ok().unwrap();
@@ -155,9 +155,10 @@ fn rejected_or_undeclared_connect_discards_early_and_late_streams() {
         assert_eq!(early.send.stopped(), None);
         assert_eq!(u.stopped(), None);
         if declare {
-            let mut server = Session::declare(request.server).unwrap();
+            let server = Session::declare(request.server).unwrap();
             let streams = server.share();
-            write_response(&[&c, &s], &mut server, response(404));
+            let _server =
+                crate::common::rejected(write_response(&[&c, &s], server, response(404)), 404);
             assert!(complete(&[&c, &s], streams.accept_bidirectional()).is_err());
             rejected(&early, WT_SESSION_GONE);
         } else {
@@ -183,7 +184,7 @@ fn connection_limit_counts_both_kinds_across_connect_requests_and_rejects_only_n
     let (c, s) = default_pair();
     let mut other = request_streams(&c, &s, connect("/other"));
     let request = request_streams(&c, &s, connect("/kept"));
-    let mut server = Session::declare(request.server).unwrap();
+    let server = Session::declare(request.server).unwrap();
     let streams = server.share();
     let other_stream = uni(&c, other.server.receive.id(), b"other");
     let u = uni(&c, server.id(), b"first");
@@ -194,7 +195,7 @@ fn connection_limit_counts_both_kinds_across_connect_requests_and_rejects_only_n
     settle(&c, &s);
     rejected(&excess, WT_BUFFERED_STREAM_REJECTED);
     assert_eq!(other_stream.stopped(), None);
-    write_response(&[&c, &s], &mut server, response(200));
+    let _server = crate::common::running(write_response(&[&c, &s], server, response(200)));
     let accepted = complete(&[&c, &s], streams.accept_unidirectional())
         .ok()
         .unwrap();
@@ -221,8 +222,8 @@ fn connection_limit_counts_both_kinds_across_connect_requests_and_rejects_only_n
 fn termination_reaches_held_halves_and_preserves_an_application_reset() {
     let pair = EstablishedPair::new();
     let (c, s) = (&pair.client, &pair.server);
-    let streams = pair.server_session.share();
-    let id = pair.server_session.id();
+    let streams = pair.server_session.session.clone();
+    let id = pair.server_session.session.id();
     let u = uni(c, id, b"open");
     let live = bi(c, id, b"live");
     settle(c, s);
@@ -265,6 +266,7 @@ fn termination_reaches_held_halves_and_preserves_an_application_reset() {
     assert_eq!(live.receive.reset_code(), None);
 
     pin!(pair.server_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .ok()
         .unwrap();
@@ -293,8 +295,8 @@ impl Wake for Notified {
 fn cancelling_a_waiter_keeps_other_wakes_and_old_handles_cannot_take_a_new_sessions_streams() {
     let pair = EstablishedPair::new();
     let (c, s) = (&pair.client, &pair.server);
-    let id = pair.server_session.id();
-    let streams = pair.server_session.share();
+    let id = pair.server_session.session.id();
+    let streams = pair.server_session.session.clone();
     let clone = streams.clone();
     let signal = Arc::new(Notified::default());
     let waker = Waker::from(signal.clone());
@@ -315,6 +317,7 @@ fn cancelling_a_waiter_keeps_other_wakes_and_old_handles_cannot_take_a_new_sessi
     let mut ending = pin!(clone.accept_unidirectional());
     assert!(ending.as_mut().poll(&mut cx).is_pending());
     pin!(pair.server_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .ok()
         .unwrap();
@@ -323,14 +326,14 @@ fn cancelling_a_waiter_keeps_other_wakes_and_old_handles_cannot_take_a_new_sessi
 
     let sessions = establish(c, s, "/new");
     let new_server = sessions.server_session;
-    assert_ne!(new_server.id(), id);
+    assert_ne!(new_server.session.id(), id);
     let late = bi(c, id, b"late");
-    let fresh = uni(c, new_server.id(), b"fresh");
+    let fresh = uni(c, new_server.session.id(), b"fresh");
     settle(c, s);
     rejected(&late, WT_SESSION_GONE);
     assert!(matches!(ending.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
     assert!(complete(&[c, s], streams.accept_unidirectional()).is_err());
-    let next = new_server.share();
+    let next = new_server.session.clone();
     let received = complete(&[c, s], next.accept_unidirectional())
         .ok()
         .unwrap();
@@ -377,7 +380,7 @@ mod accept_waiters {
         }
 
         fn arrive(self, pair: &EstablishedPair) -> StreamId {
-            let session = pair.server_session.id();
+            let session = pair.server_session.session.id();
             let id = match self {
                 Self::Uni => uni(&pair.client, session, b"uni").stream_id(),
                 Self::Bi => bi(&pair.client, session, b"bi").send.stream_id(),
@@ -393,7 +396,7 @@ mod accept_waiters {
             for cancel_moved in [true, false] {
                 for same_handle in [false, true] {
                     let pair = EstablishedPair::new();
-                    let streams = pair.server_session.share();
+                    let streams = pair.server_session.session.clone();
                     let clone = streams.clone();
                     let original = Arc::new(Calls::default());
                     let replacement = Arc::new(Calls::default());
@@ -435,7 +438,7 @@ mod accept_waiters {
     fn dropping_a_notified_accept_cannot_cancel_a_later_registration() {
         for kind in [Direction::Uni, Direction::Bi] {
             let pair = EstablishedPair::new();
-            let streams = pair.server_session.share();
+            let streams = pair.server_session.session.clone();
             let clone = streams.clone();
             let calls = Arc::new(Calls::default());
             let shared = Waker::from(calls.clone());
@@ -464,7 +467,7 @@ mod accept_waiters {
     fn termination_wakes_each_current_task_and_no_superseded_task() {
         for kind in [Direction::Uni, Direction::Bi] {
             let pair = EstablishedPair::new();
-            let streams = pair.server_session.share();
+            let streams = pair.server_session.session.clone();
             let clone = streams.clone();
             let first = Arc::new(Calls::default());
             let second = Arc::new(Calls::default());
@@ -490,6 +493,7 @@ mod accept_waiters {
             }
             let before = (first.count(), second.count(), stale.count());
             pin!(pair.server_session)
+                .writer
                 .abort(ErrorCode::H3_REQUEST_CANCELLED)
                 .ok()
                 .unwrap();

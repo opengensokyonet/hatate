@@ -1,12 +1,11 @@
 //! The session drives one response at a time until the final one.
-mod relay;
-
 use super::{
-    ConnectWriter, ReceiveErrorOf, SendErrorOf, Session, SessionState, TerminatedSessionError,
-    WebTransportConnection, WtDatagramReceiver,
+    ClosingSession, ConnectWriter, ReceiveErrorOf, RejectedSession, RunningSession, SendErrorOf,
+    Session, SessionState, TerminatedSessionError, WebTransportConnection, WtDatagramReceiver,
 };
 use crate::{
     connection::SessionNeeds,
+    relay::Relay,
     sessions::{WebTransportAuthority, state_for_final_response},
 };
 use core::{future::poll_fn, pin::pin, task::Poll};
@@ -19,13 +18,13 @@ use hatate_connection::{
 };
 use hatate_connection_extended_connect::{RequestPseudoHeaders, ResponseHead};
 use hatate_wire::{Role, error_code::ErrorCode};
-use hatate_wire_web_transport::WT_SESSION_GONE;
 use iku_capsule::CapsuleMessageFieldError;
 use iku_semantics::{
     field::{FieldLine, FieldSection, WithIndexing},
     status::{StatusClass, StatusCode},
 };
 use iku_uri::Authority;
+use nitori_sync::{RefCellSynchronization, Synchronization};
 use snafu::{ResultExt as _, Snafu};
 
 /// Collects the response status and all ordinary fields, with their
@@ -62,21 +61,6 @@ impl BuildHeaders for ResponseHeaders {
     }
 }
 
-/// Why the session can no longer exchange response heads.
-#[derive(Debug, Snafu)]
-#[snafu(module)]
-pub enum HandshakeError {
-    /// The session was terminated.
-    #[snafu(transparent)]
-    Terminated {
-        /// Why.
-        source: TerminatedSessionError,
-    },
-    /// The final response already settled the handshake.
-    #[snafu(display("the session has a final response"))]
-    FinalResponseReached,
-}
-
 pub(super) fn prohibited(
     field: hatate_connection::protocol::ContentField,
 ) -> CapsuleMessageFieldError {
@@ -90,12 +74,12 @@ pub(super) fn prohibited(
 /// Why the session could not accept another response head from the server.
 #[derive(Debug, Snafu)]
 #[snafu(module)]
-pub enum ReadResponseError<E, B> {
-    /// The session is no longer handshaking.
+pub enum ReadResponseError<E> {
+    /// The application already ended the session.
     #[snafu(transparent)]
     Inactive {
         /// Why.
-        source: HandshakeError,
+        source: TerminatedSessionError,
     },
     /// The reader failed.
     #[snafu(display("could not read the CONNECT response"))]
@@ -109,12 +93,6 @@ pub enum ReadResponseError<E, B> {
     ForbiddenField {
         /// The offending field.
         source: CapsuleMessageFieldError,
-    },
-    /// A valid response was consumed but the collector could not represent it.
-    #[snafu(display("could not collect the CONNECT response"))]
-    Build {
-        /// Why.
-        source: B,
     },
 }
 
@@ -137,11 +115,11 @@ impl ForbiddenSessionStatusError {
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum WriteResponseError<W> {
-    /// The session is no longer handshaking.
+    /// The application already ended the session.
     #[snafu(transparent)]
     Inactive {
         /// Why.
-        source: HandshakeError,
+        source: TerminatedSessionError,
     },
     /// The server cannot use this successful status (RFC 9297 §3.2).
     #[snafu(transparent)]
@@ -165,15 +143,6 @@ pub enum WriteResponseError<W> {
 }
 
 impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
-    fn check_handshake(&self) -> Result<(), HandshakeError> {
-        self.check_not_terminated()?;
-        if self.phase == SessionState::Declared {
-            Ok(())
-        } else {
-            Err(HandshakeError::FinalResponseReached)
-        }
-    }
-
     /// Whether the end that has the final response can no longer read or write
     /// a head, for a session that waits for it.
     pub(super) fn head_is_abandoned(&mut self) -> bool {
@@ -191,27 +160,110 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     }
 }
 
-/// A session while it reads or writes a head. When the operation is over, or is
-/// dropped, and the session waits for a final response that can no longer come,
-/// this ends what waits for its establishment. Nothing borrows the connection
-/// then.
-struct Handshake<'s, S: WebTransportConnection, R: RequestStreamRole> {
-    session: &'s mut Session<S, R>,
+/// Ownership after one response head. Only informational responses allow
+/// another handshake operation.
+#[must_use]
+pub enum Handshake<
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: Synchronization = RefCellSynchronization,
+> {
+    /// Exchange the next head with this session.
+    Informational(Session<S, R>),
+    /// The driver and both application handles are ready.
+    Established(RunningSession<S, R, Y>),
+    /// The application can complete the remaining HTTP exchange.
+    Rejected {
+        /// The checked status, available even on local collection failure.
+        status: StatusCode,
+        /// Abort this with H3_MESSAGE_ERROR for 204, 205 or 206.
+        session: RejectedSession<S, R>,
+    },
 }
 
-impl<'s, S: WebTransportConnection, R: RequestStreamRole> Handshake<'s, S, R> {
-    const fn new(session: &'s mut Session<S, R>) -> Self {
-        Self { session }
+/// A checked response. Local collection can fail independently of the handshake.
+#[must_use]
+pub struct ReadResponse<
+    S: WebTransportConnection + 'static,
+    B: CollectHeaders<S>,
+    Y: Synchronization = RefCellSynchronization,
+> {
+    /// The result of the application's builder.
+    pub headers: Result<B::Output, B::Error>,
+    /// Ownership determined by the checked status.
+    pub handshake: Handshake<S, Client, Y>,
+}
+
+/// A failed response operation and the remaining authority over CONNECT.
+#[derive(Snafu)]
+#[snafu(module)]
+pub enum ResponseError<S: WebTransportConnection, R: RequestStreamRole, E> {
+    /// The writer refused the head before committing it.
+    #[snafu(display("the response can be corrected"))]
+    Retry {
+        /// The original failure.
+        source: E,
+        /// A new head can be supplied.
+        session: Session<S, R>,
+    },
+    /// No final head can be completed.
+    #[snafu(display("the CONNECT exchange needs cleanup"))]
+    FinishOnly {
+        /// The original failure.
+        source: E,
+        /// Only FIN, abort or drop remain.
+        session: ClosingSession<S, R>,
+    },
+    /// No application cleanup is required.
+    #[snafu(display("the CONNECT exchange ended"))]
+    Terminated {
+        /// The original failure.
+        source: E,
+    },
+}
+
+impl<S: WebTransportConnection, R: RequestStreamRole, E: core::fmt::Debug> core::fmt::Debug
+    for ResponseError<S, R, E>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (name, source) = match self {
+            Self::Retry { source, .. } => ("Retry", source),
+            Self::FinishOnly { source, .. } => ("FinishOnly", source),
+            Self::Terminated { source } => ("Terminated", source),
+        };
+        f.debug_struct(name)
+            .field("source", source)
+            .finish_non_exhaustive()
     }
 }
 
-impl<S: WebTransportConnection, R: RequestStreamRole> Drop for Handshake<'_, S, R> {
-    fn drop(&mut self) {
-        let Self { session } = self;
-        if session.check_handshake().is_ok() && session.head_is_abandoned() {
-            super::unanswered(&session.datagram_receiver, session.id);
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
+    fn outcome<Y: Synchronization>(self, status: Option<StatusCode>) -> Handshake<S, R, Y> {
+        match self.phase {
+            SessionState::Declared => Handshake::Informational(self),
+            SessionState::Established => Handshake::Established(self.start()),
+            SessionState::Rejected => Handshake::Rejected {
+                status: status.expect("only a final status rejects a session"),
+                session: RejectedSession(self),
+            },
         }
     }
+
+    fn finish_only<E>(self, source: E) -> ResponseError<S, R, E> {
+        super::unanswered(&self.datagram_receiver, self.id);
+        ResponseError::FinishOnly {
+            source,
+            session: ClosingSession(self),
+        }
+    }
+}
+
+// Give a response operation its own cancellable waker, including while
+// reading the first byte or writing a non-accepting head.
+async fn exchange<F: Future>(operation: F) -> F::Output {
+    let mut operation = pin!(operation);
+    let mut relay = Relay::default();
+    poll_fn(|cx| relay.poll(cx, |cx| operation.as_mut().poll(cx))).await
 }
 
 /// Runs `poll`, a poll of the last write of an accepting response with
@@ -224,8 +276,11 @@ fn commit<'w, S: WebTransportConnection>(
     status: StatusCode,
     poll: impl FnOnce() -> Poll<HeadersWritten<'w, S>>,
 ) -> Poll<HeadersWritten<'w, S>> {
+    // Dropping HeadersWritten can return QPACK references to the connection.
+    // Keep it outside the loan even if publishing establishment unwinds.
+    let mut written = Poll::Pending;
     receiver.with_session(|loan| {
-        let written = poll();
+        written = poll();
         if matches!(&written, Poll::Ready(written) if written.complete()) {
             *phase = state_for_final_response(status);
             match loan {
@@ -238,46 +293,42 @@ fn commit<'w, S: WebTransportConnection>(
                 }
             }
         }
-        written
-    })
+    });
+    written
 }
 
-impl<S: WebTransportConnection> Session<S, Client> {
-    /// Reads one informational or final response using the supplied builder.
-    ///
-    /// Choose [`ResponseHeaders`] for all fields. A custom builder may skip
-    /// fields it does not need. Its output must still provide the response
-    /// status through [`iku_semantics::head::ResponseControl`].
-    ///
-    /// # Errors
-    ///
-    /// [`ReadResponseError::Build`] means this head was valid and consumed
-    /// but the builder could not represent it. No partial head is returned.
-    /// Check [`Self::state`] before continuing. A final response still settles
-    /// the handshake, including access to a rejected response's body through
-    /// [`Self::connect_stream`]. A stream failure ends the session and
-    /// revokes all early streams and datagrams before returning the
-    /// original error. Later calls report an inactive handshake.
-    ///
-    /// A read that is cancelled while it waits for a frame to begin loses
-    /// nothing. One cancelled inside a frame leaves the session
-    /// [`SessionState::Declared`] and revokes the early streams and datagrams at
-    /// once, and the next call fails.
-    ///
-    /// [`ReadResponseError::ForbiddenField`] takes priority over local
-    /// collection failure. A response that would enable the Capsule Protocol
-    /// with Content-Length or Content-Type ends the session before it can
-    /// release any early data. A rejecting HTTP response can describe its
-    /// own content with these fields.
+#[allow(
+    clippy::result_large_err,
+    reason = "return CONNECT ownership without allocating on failure"
+)]
+impl<S: WebTransportConnection + 'static> Session<S, Client> {
+    /// Reads one response, returning the builder result alongside the
+    /// handshake. Dropping this future abandons the CONNECT exchange.
+    /// Use [`ResponseHeaders`] to collect every field.
     pub async fn read_response<B: CollectHeaders<S>>(
-        &mut self,
-    ) -> Result<B::Output, ReadResponseError<ReceiveErrorOf<S>, B::Error>>
+        self,
+    ) -> Result<ReadResponse<S, B>, ResponseError<S, Client, ReadResponseError<ReceiveErrorOf<S>>>>
     where
         B::Output: iku_semantics::head::ResponseControl,
     {
-        self.check_handshake()?;
-        let handshake = Handshake::new(self);
-        let session = &mut *handshake.session;
+        self.read_response_with::<B, RefCellSynchronization>().await
+    }
+
+    /// Like [`Self::read_response`], selecting the synchronization family of
+    /// the established session. A prohibited field on an accepting head
+    /// aborts CONNECT before returning any builder result.
+    pub async fn read_response_with<B: CollectHeaders<S>, Y: Synchronization>(
+        mut self,
+    ) -> Result<ReadResponse<S, B, Y>, ResponseError<S, Client, ReadResponseError<ReceiveErrorOf<S>>>>
+    where
+        B::Output: iku_semantics::head::ResponseControl,
+    {
+        if let Err(source) = self.check_not_terminated() {
+            return Err(ResponseError::Terminated {
+                source: source.into(),
+            });
+        }
+        let session = &mut self;
         let super::ConnectReader {
             reader: Some(reader),
         } = &mut session.reader
@@ -288,75 +339,115 @@ impl<S: WebTransportConnection> Session<S, Client> {
         // the head is decoded, before anything else on it sees the response.
         // What is known here follows without waiting for anything.
         let mut settled = None;
-        let head = read_response_with::<_, S, B, SessionNeeds<S::Composition>>(
+        let head = exchange(read_response_with::<_, S, B, SessionNeeds<S::Composition>>(
             reader,
             WebTransportAuthority::grant(),
-            |_, status, field| settled = Some((state_for_final_response(status), field)),
-        )
+            |_, status, field| settled = Some((status, field)),
+        ))
         .await
-        .inspect_err(|error| {
-            // The response reader cannot recover from a stream failure.
-            // A local builder error is inside the Ok result.
-            super::forget(&session.datagram_receiver, session.id);
-            session.end = Some(super::SessionEnd::ReadFailed);
-            let code = match error {
-                ReadRequestStreamError::Malformed { .. } => ErrorCode::H3_MESSAGE_ERROR,
-                _ => WT_SESSION_GONE,
-            };
-            session.writer.reset(code);
-        })
-        .context(read_response_error::ReadSnafu)?;
-        match settled {
-            Some((SessionState::Established, Some(field))) => {
-                session.end = Some(super::SessionEnd::ReadFailed);
-                session
-                    .reader
-                    .reader
-                    .take()
-                    .expect("receiving a response")
-                    .stop_sending(ErrorCode::H3_MESSAGE_ERROR);
-                session.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
-                return Err(ReadResponseError::ForbiddenField {
-                    source: prohibited(field),
+        .context(read_response_error::ReadSnafu);
+        let headers = match head {
+            Ok(headers) => headers,
+            Err(
+                source @ ReadResponseError::Read {
+                    source:
+                        ReadRequestStreamError::Stream { .. }
+                        | ReadRequestStreamError::Interrupted
+                        | ReadRequestStreamError::Failed
+                        | ReadRequestStreamError::Incomplete,
+                },
+            ) => return Err(self.finish_only(source)),
+            Err(source) => {
+                if matches!(
+                    source,
+                    ReadResponseError::Read {
+                        source: ReadRequestStreamError::Malformed { .. }
+                    }
+                ) {
+                    let _ = core::pin::Pin::new(&mut self).abort(ErrorCode::H3_MESSAGE_ERROR);
+                }
+                return Err(ResponseError::Terminated { source });
+            }
+        };
+        if let Some((status, field)) = settled {
+            let state = state_for_final_response(status);
+            if state == SessionState::Established
+                && let Some(field) = field
+            {
+                let _ = core::pin::Pin::new(&mut self).abort(ErrorCode::H3_MESSAGE_ERROR);
+                return Err(ResponseError::Terminated {
+                    source: ReadResponseError::ForbiddenField {
+                        source: prohibited(field),
+                    },
                 });
             }
-            Some((state, _)) => session.phase = state,
-            None => {}
+            self.phase = state;
         }
-        head.context(read_response_error::BuildSnafu)
+        Ok(ReadResponse {
+            headers,
+            handshake: self.outcome(settled.map(|(status, _)| status)),
+        })
     }
 }
 
-impl<S: WebTransportConnection> Session<S, Server> {
-    /// Writes one informational or final response. A refusal is decided
-    /// before encoding, an acceptance only on the last successful write.
-    ///
-    /// # Errors
-    ///
-    /// A successful status of 204, 205 or 206 or a success head with
-    /// Content-Length or Content-Type is refused before accepting its status
-    /// or writing any bytes. The application can correct the head and retry.
-    /// Also reports an inactive handshake or the original response writer error.
-    /// An interruption partway through the successful HEADERS frame leaves
-    /// [`Self::state`] at [`SessionState::Declared`]. Use [`Self::abort`] to
-    /// end that exchange. The request writer cannot restart a partial frame.
-    ///
-    /// After such an interruption, or a failure of the stream, no response can
-    /// establish the session: early streams and datagrams are revoked at once,
-    /// also when the head was informational. A write that is cancelled before
-    /// QUIC took a byte of the frame changes nothing, and another head can be
-    /// written.
+#[allow(
+    clippy::result_large_err,
+    reason = "return CONNECT ownership without allocating on failure"
+)]
+impl<S: WebTransportConnection + 'static> Session<S, Server> {
+    /// Writes one head. Rejection takes effect when the status is accepted.
+    /// Establishment waits for QUIC to take the entire HEADERS frame.
+    /// Dropping the future abandons CONNECT, even before the first byte.
     pub async fn write_response<H: IntoHeaders>(
+        self,
+        headers: H,
+    ) -> Result<Handshake<S, Server>, ResponseError<S, Server, WriteResponseError<SendErrorOf<S>>>>
+    where
+        Selected<S::Composition>: SendRequest<H::Request>,
+    {
+        self.write_response_with::<RefCellSynchronization, H>(headers)
+            .await
+    }
+
+    /// Like [`Self::write_response`], selecting the synchronization family of
+    /// the established session. Correct an invalid head with [`ResponseError::Retry`].
+    pub async fn write_response_with<Y: Synchronization, H: IntoHeaders>(
+        mut self,
+        headers: H,
+    ) -> Result<Handshake<S, Server, Y>, ResponseError<S, Server, WriteResponseError<SendErrorOf<S>>>>
+    where
+        Selected<S::Composition>: SendRequest<H::Request>,
+    {
+        match self.write_head(headers).await {
+            Ok(status) => Ok(self.outcome(status)),
+            Err(
+                source @ (WriteResponseError::Inactive { .. }
+                | WriteResponseError::Write {
+                    source:
+                        WriteRequestStreamError::ConnectionEnded { .. }
+                        | WriteRequestStreamError::RequestAborted { .. },
+                }),
+            ) => Err(ResponseError::Terminated { source }),
+            Err(source) if self.phase == SessionState::Rejected || self.head_is_abandoned() => {
+                Err(self.finish_only(source))
+            }
+            Err(source) => Err(ResponseError::Retry {
+                source,
+                session: self,
+            }),
+        }
+    }
+
+    async fn write_head<H: IntoHeaders>(
         &mut self,
         headers: H,
-    ) -> Result<(), WriteResponseError<SendErrorOf<S>>>
+    ) -> Result<Option<StatusCode>, WriteResponseError<SendErrorOf<S>>>
     where
         Selected<S::Composition>: SendRequest<H::Request>,
     {
         use write_response_error::ForbiddenFieldSnafu;
-        self.check_handshake()?;
-        let mut handshake = Handshake::new(self);
-        let Handshake { session } = &mut handshake;
+        self.check_not_terminated()?;
+        let session = self;
         let ConnectWriter::Open(writer) = &mut session.writer else {
             unreachable!("a declared session holds the writer")
         };
@@ -382,16 +473,18 @@ impl<S: WebTransportConnection> Session<S, Server> {
             session.phase = SessionState::Rejected;
         }
         let checked = checked?;
-        let status = match checked.final_status() {
+        let final_status = checked.final_status();
+        let status = match final_status {
             Some(status) if taken == Some(SessionState::Established) => status,
             _ => {
-                let sent = checked.encode()?.await;
-                return sent.into_result().map_err(WriteResponseError::from);
+                let sent = exchange(checked.encode()?).await;
+                sent.into_result()?;
+                return Ok(final_status);
             }
         };
         let write = checked.encode()?;
         let mut send = pin!(write);
-        let mut relay = relay::Relay::default();
+        let mut relay = Relay::default();
         // The last write and what it settles are one operation on the
         // connection: whoever sees the whole response finds it settled.
         let sent = poll_fn(|cx| {
@@ -406,6 +499,7 @@ impl<S: WebTransportConnection> Session<S, Server> {
             })
         })
         .await;
-        sent.into_result().map_err(WriteResponseError::from)
+        sent.into_result()?;
+        Ok(final_status)
     }
 }

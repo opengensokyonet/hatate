@@ -10,8 +10,8 @@ use hatate_connection::{
     quic::QuicLayer,
 };
 use hatate_connection_web_transport::{
-    FinishCapsule as _, NextEventError, ReceivedClose, RunningSession, Session, SessionDriver,
-    SessionEvent, SessionReader, SessionWriter, WebTransportConnection,
+    FinishCapsule as _, NextEventError, ReceivedClose, RunningSession, SessionDriver, SessionEvent,
+    SessionReader, SessionWriter, WebTransportConnection,
 };
 use iku_structured_fields::String as SfString;
 use iku_web_transport::{ApplicationErrorMessage, CloseSession};
@@ -64,9 +64,6 @@ pub(super) enum Job {
 /// Why a session did not do what it was made for.
 #[derive(Debug, Snafu)]
 pub(super) enum SessionError {
-    /// The session does not start.
-    #[snafu(display("the session does not start"))]
-    Start { source: AnyError },
     /// The files take too long.
     #[snafu(display("{missing} files did not come within {TRANSFER:?}"))]
     FilesTimedOut { missing: usize },
@@ -99,7 +96,7 @@ pub(super) enum SessionError {
 
 /// Does `job` on `session`, up to the end of the session.
 pub(super) async fn run<S: Connection, R: RequestStreamRole + 'static>(
-    session: Session<S, R>,
+    session: RunningSession<S, R, RefCellSynchronization>,
     job: Job,
 ) -> Result<(), SessionError> {
     let RunningSession {
@@ -107,10 +104,7 @@ pub(super) async fn run<S: Connection, R: RequestStreamRole + 'static>(
         driver,
         mut reader,
         mut writer,
-    } = session
-        .start::<RefCellSynchronization>()
-        .map_err(AnyError::from)
-        .context(StartSnafu)?;
+    } = session;
     match job {
         Job::Serve(directory) => {
             let serving = join3(driver, transfer::serve(session, directory), async {

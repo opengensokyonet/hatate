@@ -76,15 +76,19 @@ impl Case {
                 .encode_into(accepted.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
-        let mut session = Session::declare(request).unwrap();
-        complete(&ends, session.read_response::<ResponseHeaders>()).unwrap();
+        let session = Session::declare(request).unwrap();
+        let session = crate::common::running(
+            complete(&ends, session.read_response_with::<ResponseHeaders, _>())
+                .unwrap()
+                .handshake,
+        );
         let shared = client.shared.clone();
         BORROW.set(Some(Rc::new(move || {
             assert!(!BORROWED.get(), "the state of the session is borrowed");
             SharedConnection::with(&shared, |_| ());
         })));
         Self {
-            session: session.start().unwrap(),
+            session,
             client,
             server,
             request: accepted,

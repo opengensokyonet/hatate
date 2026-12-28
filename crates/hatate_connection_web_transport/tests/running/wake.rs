@@ -1,5 +1,5 @@
 use super::{
-    EstablishedPair, Local, Session, SessionEnd, SessionEvent, Signal, capsule, complete, connect,
+    EstablishedPair, Session, SessionEnd, SessionEvent, Signal, capsule, complete, connect,
     default_pair, poll, request_streams, response,
 };
 use hatate_connection::Data;
@@ -12,7 +12,7 @@ use std::{num::NonZeroUsize, pin::pin, sync::Arc, task::Poll};
 #[test]
 fn finishing_each_side_wakes_the_driver_waiting_for_peer_input() {
     let pair = EstablishedPair::new();
-    let mut running = pair.server_session.start::<Local>().unwrap();
+    let mut running = pair.server_session;
     let mut driver = pin!(running.driver);
     let resident = Arc::new(Signal::default());
     assert!(resident.poll(driver.as_mut()).is_pending());
@@ -22,7 +22,7 @@ fn finishing_each_side_wakes_the_driver_waiting_for_peer_input() {
     assert!(resident.take(), "finishing must wake the parked driver");
     assert!(resident.poll(driver.as_mut()).is_pending());
     let _ = resident.take();
-    pin!(pair.client_session).finish().unwrap();
+    pin!(pair.client_session).writer.finish().unwrap();
     assert!(resident.take(), "the peer's end must wake the driver");
     assert_eq!(
         resident.poll(driver.as_mut()),
@@ -35,9 +35,10 @@ fn a_wait_for_the_next_frame_ends_with_its_capsule() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let mut streams = request_streams(&client, &server, connect("/frames"));
-    let mut session = Session::declare(streams.server).unwrap();
-    complete(&ends, session.write_response(response(200))).unwrap();
-    let mut running = session.start::<Local>().unwrap();
+    let session = Session::declare(streams.server).unwrap();
+    let session =
+        crate::common::running(complete(&ends, session.write_response(response(200))).unwrap());
+    let mut running = session;
     let mut driver = pin!(running.driver);
     let first = capsule(5, b"abc");
     let (first, rest) = first.split_at(first.len() - 2);

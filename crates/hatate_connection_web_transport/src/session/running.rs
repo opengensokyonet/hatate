@@ -1,12 +1,11 @@
 //! The shared session and the three owners of CONNECT.
 use super::{
-    ConnectReader, ConnectWriter, InactiveSessionError, MetadataOf, NextEventError, ReceiveErrorOf,
-    ReceivedClose, Session, SessionEnd, TerminatedSessionError, WebTransportConnection,
-    WtDatagramReceiver, WtDatagramSender, event::Progress, forget,
+    ConnectReader, ConnectWriter, MetadataOf, NextEventError, ReceiveErrorOf, ReceivedClose,
+    Session, SessionEnd, TerminatedSessionError, WebTransportConnection, WtDatagramReceiver,
+    WtDatagramSender, event::Progress, forget,
 };
 use alloc::boxed::Box;
 use core::{
-    fmt,
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -20,7 +19,6 @@ use hatate_wire_web_transport::WT_SESSION_GONE;
 use iku_capsule::{CapsuleHeader, CapsuleType};
 use nitori_sync::{SharedState as _, Synchronization};
 use sakuya_var_int::VarInt;
-use snafu::Snafu;
 
 mod closing;
 mod given_up;
@@ -93,45 +91,9 @@ pub struct SessionWriter<
     Y: Synchronization,
 >(pub(super) Shared<S, R, Y>);
 
-/// Why the original session could not be started.
-#[derive(Snafu)]
-#[snafu(display("could not start the WebTransport session"))]
-pub struct StartSessionError<S: WebTransportConnection, R: RequestStreamRole> {
-    /// The intact session, including all handshake progress.
-    pub session: Session<S, R>,
-    /// The session is not established or it is already terminated.
-    pub source: InactiveSessionError,
-}
-impl<S: WebTransportConnection, R: RequestStreamRole> fmt::Debug for StartSessionError<S, R> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StartSessionError")
-            .field("stream", &self.session.id())
-            .field("source", &self.source)
-            .finish_non_exhaustive()
-    }
-}
-
 impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
-    /// Installs the CONNECT stream in its own driver. The three CONNECT entries
-    /// use the same synchronization family, selected by the host.
-    ///
-    /// # Errors
-    ///
-    /// Returns the session unchanged if it has not been established or
-    /// has been terminated.
-    #[allow(
-        clippy::result_large_err,
-        reason = "the caller takes back the original session without allocating on failure"
-    )]
-    pub fn start<Y: Synchronization>(
-        self,
-    ) -> Result<RunningSession<S, R, Y>, StartSessionError<S, R>> {
-        if let Err(source) = self.check_active() {
-            return Err(StartSessionError {
-                session: self,
-                source,
-            });
-        }
+    pub(super) fn start<Y: Synchronization>(self) -> RunningSession<S, R, Y> {
+        debug_assert_eq!(self.phase, super::SessionState::Established);
         let session = self.share();
         let ConnectReader {
             reader: Some(mut reader),
@@ -160,7 +122,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
             state: Y::share(State::Running(Resident::new(work))),
             connection,
         };
-        Ok(RunningSession {
+        RunningSession {
             session,
             driver: SessionDriver {
                 session: shared.clone(),
@@ -168,7 +130,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
             },
             reader: SessionReader(shared.clone()),
             writer: SessionWriter(shared),
-        })
+        }
     }
 }
 

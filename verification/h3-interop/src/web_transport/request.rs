@@ -1,7 +1,7 @@
 //! The requests that make sessions, and their answers. All that the WebTransport
 //! programs do with the forms of requests and responses is here.
 
-use core::{pin::pin, time::Duration};
+use core::time::Duration;
 
 use hatate_connection::{
     Client, ConnectionHandle, HeadersFrame, OpenRequestError, PseudoHeaders, ReceiveEnd,
@@ -9,7 +9,7 @@ use hatate_connection::{
 };
 use hatate_connection_datagram::HttpDatagramControl as _;
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{ResponseHeaders, Session, SessionState};
+use hatate_connection_web_transport::{Handshake, ResponseHeaders, RunningSession, Session};
 use hatate_wire_web_transport::{WT_ALPN_ERROR, WtEnabled};
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
@@ -50,7 +50,8 @@ fn asks_for_session(requested: &Protocol) -> bool {
 pub(super) const ENDING: Duration = Duration::from_millis(100);
 
 /// A session of the client.
-pub(super) type ClientSession = Session<ClientShared, Client>;
+pub(super) type ClientSession =
+    RunningSession<ClientShared, Client, nitori_sync::RefCellSynchronization>;
 /// A session of the server.
 pub(super) type ServerSession = Session<ServerShared, Server>;
 /// A request on its stream, at the server.
@@ -132,20 +133,25 @@ pub(super) async fn open(
     let mut session = Session::declare(request)
         .map_err(AnyError::from)
         .context(DeclareSnafu)?;
-    let head = loop {
+    let (head, mut session) = loop {
         let head = session
             .read_response::<ResponseHeaders>()
             .await
             .map_err(AnyError::from)
             .context(ReadSnafu)?;
-        match session.state() {
-            SessionState::Declared => {}
-            SessionState::Established => break head,
-            SessionState::Rejected => {
-                return RefusedSnafu {
-                    status: head.status(),
+        match head.handshake {
+            Handshake::Informational(next) => session = next,
+            Handshake::Established(running) => {
+                break (
+                    head.headers.map_err(AnyError::from).context(ReadSnafu)?,
+                    running,
+                );
+            }
+            Handshake::Rejected { status, session } => {
+                if matches!(status.get(), 204..=206) {
+                    let _ = session.abort(hatate_wire::error_code::ErrorCode::H3_MESSAGE_ERROR);
                 }
-                .fail();
+                return RefusedSnafu { status }.fail();
             }
         }
     };
@@ -166,7 +172,7 @@ pub(super) async fn open(
     };
     // the server is to know why there is no session (§3.3); a session that
     // ended already has nothing to abort
-    let _ = pin!(session).abort(WT_ALPN_ERROR);
+    let _ = session.writer.abort(WT_ALPN_ERROR);
     tokio::time::sleep(ENDING).await;
     Err(failure)
 }
@@ -282,18 +288,23 @@ impl SessionRequest {
 
 /// Accepts `session`, with `protocol` if one was selected.
 pub(super) async fn accept(
-    session: &mut ServerSession,
+    session: ServerSession,
     protocol: Option<SfString>,
-) -> Result<(), AnswerError> {
+) -> Result<RunningSession<ServerShared, Server, nitori_sync::RefCellSynchronization>, AnswerError>
+{
     let mut fields = FieldSection::new();
     if let Some(protocol) = protocol {
         let Ok(()) = fields.set_field(SelectedProtocolKey, SelectedProtocol::new(protocol));
     }
-    session
+    let Handshake::Established(running) = session
         .write_response(response(status(200), fields))
         .await
         .map_err(AnyError::from)
-        .context(WriteAnswerSnafu)
+        .context(WriteAnswerSnafu)?
+    else {
+        unreachable!("a valid 200 establishes the session")
+    };
+    Ok(running)
 }
 
 /// Answers the request on `stream` with `status` alone.

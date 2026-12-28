@@ -5,7 +5,7 @@ mod common;
 use common::{CLIENT_CONTROL, End, SERVER_CONTROL, Wt, complete, wire_connect};
 use hatate_connection::{RequestStreamFrame, test_support::memory_layers};
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{Session, SessionState};
+use hatate_connection_web_transport::Session;
 use hatate_wire::Role;
 use hatate_wire_web_transport::WtEnabled;
 use nitori_driver::nitori_hetero::list::list;
@@ -61,8 +61,7 @@ fn a_server_ignores_any_value_the_client_sends() {
         )
         .unwrap();
         assert_eq!(kept, None, "{value}");
-        let session = Session::declare(request).unwrap_or_else(|error| panic!("{value}: {error}"));
-        assert_eq!(session.state(), SessionState::Declared);
+        let _session = Session::declare(request).unwrap_or_else(|error| panic!("{value}: {error}"));
     }
 }
 

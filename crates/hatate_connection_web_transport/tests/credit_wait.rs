@@ -45,7 +45,7 @@ fn queries_and_waits_leave_all_stream_numbers_and_header_bytes_to_the_opener() {
     let (local, remote) = (&pair.client.layer, &pair.server.layer);
     local.limit_unidirectional_streams(4);
     local.limit_bidirectional_streams(2);
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     for _ in 0..8 {
         for d in [Uni, Bi] {
             assert!(streams.can_open(d).unwrap());
@@ -77,7 +77,7 @@ fn a_woken_clone_rechecks_the_limit_if_a_different_clone_got_there_first() {
     let pair = EstablishedPair::new();
     let layer = &pair.client.layer;
     layer.limit_bidirectional_streams(1);
-    let first = pair.client_session.share();
+    let first = pair.client_session.session.clone();
     let second = first.clone();
     let task = Arc::new(Task::default());
     let waker = task.waker();
@@ -109,7 +109,7 @@ fn a_head_waiting_to_be_written_has_already_used_one_stream_number() {
     let layer = &pair.client.layer;
     layer.limit_unidirectional_streams(5);
     layer.limit_next_write(1);
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let Poll::Ready(Ok(first)) = poll(pin!(streams.open_unidirectional())) else {
         panic!("byte credit must not block the open")
     };
@@ -135,7 +135,7 @@ fn a_cancelled_wait_and_an_old_registration_never_get_woken_by_session_end() {
     let layer = &pair.client.layer;
     layer.limit_unidirectional_streams(3);
     layer.limit_bidirectional_streams(1);
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let clone = streams.clone();
     let cancelled = Arc::new(Task::default());
     let old = Arc::new(Task::default());
@@ -169,6 +169,7 @@ fn a_cancelled_wait_and_an_old_registration_never_get_woken_by_session_end() {
             .is_pending()
     );
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert!(live.count() > 0 && waiting.count() > 0);
@@ -199,8 +200,8 @@ fn a_cancelled_wait_and_an_old_registration_never_get_woken_by_session_end() {
 fn a_declared_session_can_wait_and_rejection_does_not_move_the_wait_into_the_next_session() {
     let (c, s) = default_pair();
     let request = request_streams(&c, &s, connect("/early"));
-    let mut client = Session::declare(request.client).unwrap();
-    let mut server = Session::declare(request.server).unwrap();
+    let client = Session::declare(request.client).unwrap();
+    let server = Session::declare(request.server).unwrap();
     c.layer.limit_unidirectional_streams(3);
     let streams = client.share();
     assert!(!streams.can_open(Uni).unwrap());
@@ -211,13 +212,13 @@ fn a_declared_session_can_wait_and_rejection_does_not_move_the_wait_into_the_nex
             .poll(&mut Context::from_waker(&wake.waker()))
             .is_pending()
     );
-    write_response(&[&c, &s], &mut server, response(403));
-    assert_eq!(read_response(&c, &s, &mut client), 403);
+    let _server = crate::common::rejected(write_response(&[&c, &s], server, response(403)), 403);
+    let _client = crate::common::rejected(read_response(&c, &s, client, 403), 403);
     assert!(wake.count() > 0);
     let pair = establish(&c, &s, "/second");
     let next = pair.client_session;
     c.layer.limit_unidirectional_streams(4);
-    assert!(next.share().can_open(Uni).unwrap());
+    assert!(next.session.clone().can_open(Uni).unwrap());
     assert!(matches!(
         poll(op.as_mut()),
         Poll::Ready(Err(StreamAccessError::Ended { .. }))
@@ -231,7 +232,7 @@ fn a_declared_session_can_wait_and_rejection_does_not_move_the_wait_into_the_nex
 #[test]
 fn an_ended_layer_is_observable_before_the_driver_tears_down_the_session() {
     let pair = EstablishedPair::new();
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     pair.client.layer.limit_bidirectional_streams(1);
     let mut op = pin!(streams.wait_for_credit(Bi));
     assert!(poll(op.as_mut()).is_pending());

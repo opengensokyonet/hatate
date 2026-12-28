@@ -26,8 +26,7 @@ use sakuya_var_int::VarInt;
 use super::{
     BORROW, DROPPED, GONE, Owner, TASK, Task, WOKEN,
     common::{
-        EstablishedPair, WtSession, complete, default_pair, poll, response, settle, var_int,
-        wire_connect,
+        EstablishedPair, complete, default_pair, poll, response, settle, var_int, wire_connect,
     },
     reset, run, wait,
 };
@@ -49,7 +48,7 @@ const WAITS: [Waits; 4] = [Waits::Write, Waits::Commit, Waits::Read, Waits::Open
 
 /// A task that waits on the session of the client until the wait fails.
 fn task(pair: &EstablishedPair, waits: Waits) -> Task {
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     match waits {
         Waits::Write | Waits::Commit => {
             // The stream header, and nothing after it.
@@ -114,8 +113,11 @@ fn ends_with_the_session(waits: Waits) {
     for runs in [false, true] {
         let pair = EstablishedPair::new();
         start(task(&pair, waits), runs);
-        let session = pin!(pair.client_session);
-        session.abort(ErrorCode::H3_REQUEST_CANCELLED).unwrap();
+        let mut session = pin!(pair.client_session);
+        session
+            .writer
+            .abort(ErrorCode::H3_REQUEST_CANCELLED)
+            .unwrap();
         assert!(GONE.get(), "runs: {runs}");
     }
 }
@@ -159,7 +161,7 @@ fn the_end_of_a_stream_wakes_a_write_that_was_given_up_outside_the_connection() 
     for then in [Then::Finish, Then::Reset, Then::Drop] {
         let pair = EstablishedPair::new();
         borrow_client(&pair);
-        let streams = pair.client_session.share();
+        let streams = pair.client_session.session.clone();
         pair.client.layer.limit_next_write(3);
         let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.open_unidirectional())) else {
             panic!("the peer allows the stream");
@@ -185,7 +187,7 @@ fn stopping_a_stream_wakes_a_read_that_was_given_up_outside_the_connection() {
     borrow_client(&pair);
     // The peer resets its side at once.
     pair.server.layer.enable_reliable_replies();
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.open_bidirectional())) else {
         panic!("the peer allows the stream");
     };
@@ -204,7 +206,7 @@ fn stopping_a_stream_wakes_a_read_that_was_given_up_outside_the_connection() {
 fn a_new_wait_for_the_acknowledgement_lets_go_of_the_old_waker_outside_the_connection() {
     let pair = EstablishedPair::new();
     borrow_client(&pair);
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.open_unidirectional())) else {
         panic!("the peer allows the stream");
     };
@@ -221,7 +223,7 @@ fn a_new_wait_for_a_stream_to_open_lets_go_of_the_old_waker_outside_the_connecti
     let pair = EstablishedPair::new();
     borrow_client(&pair);
     pair.client.layer.limit_unidirectional_streams(0);
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let mut opening = pin!(streams.open_unidirectional());
     reset();
     wait(0, opening.as_mut());
@@ -234,7 +236,7 @@ fn the_driver_takes_over_a_finished_stream_without_the_waker_of_the_application(
     let pair = EstablishedPair::new();
     borrow_client(&pair);
     let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.open_unidirectional())) else {
         panic!("the peer allows the stream");
     };
@@ -255,8 +257,9 @@ fn a_stream_that_comes_after_its_session_wakes_a_write_outside_the_connection() 
     let pair = EstablishedPair::new();
     let shared = pair.server.shared.clone();
     let mut driver = SharedConnectionDriver::new(shared.clone());
-    let session = pair.server_session.id();
+    let session = pair.server_session.session.id();
     pin!(pair.server_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     // One waker, so that the connection has no old one to let go of.
@@ -282,14 +285,17 @@ fn a_stream_that_comes_after_its_session_wakes_a_write_outside_the_connection() 
 struct EndsSession;
 
 thread_local! {
-    static SESSION: RefCell<Option<Pin<Box<WtSession<Client>>>>> = const { RefCell::new(None) };
+    static SESSION: RefCell<Option<Pin<Box<crate::common::Running<Client>>>>> = const { RefCell::new(None) };
 }
 
 impl Wake for EndsSession {
     fn wake(self: Arc<Self>) {
         if let Some(mut session) = SESSION.take() {
-            let session = session.as_mut();
-            session.abort(ErrorCode::H3_REQUEST_CANCELLED).unwrap();
+            let mut session = session.as_mut();
+            session
+                .writer
+                .abort(ErrorCode::H3_REQUEST_CANCELLED)
+                .unwrap();
         }
     }
 }
@@ -298,7 +304,7 @@ impl Wake for EndsSession {
 fn a_stream_that_opens_while_the_session_ends_is_reset() {
     for bidirectional in [false, true] {
         let pair = EstablishedPair::new();
-        let streams = pair.client_session.share();
+        let streams = pair.client_session.session.clone();
         SESSION.set(Some(Box::pin(pair.client_session)));
         // The layer wakes the peer that accepts from the call that opens.
         let waker = Waker::from(Arc::new(EndsSession));
@@ -345,7 +351,7 @@ fn a_stream_that_opens_while_the_session_ends_is_reset() {
 fn the_end_of_a_session_resets_the_streams_that_no_task_waits_on() {
     for ends in ["abort", "finish", "drop"] {
         let pair = EstablishedPair::new();
-        let streams = pair.client_session.share();
+        let streams = pair.client_session.session.clone();
         let Poll::Ready(Ok(_stream)) = poll(pin!(streams.open_unidirectional())) else {
             panic!("the peer allows the stream");
         };
@@ -353,9 +359,10 @@ fn the_end_of_a_session_resets_the_streams_that_no_task_waits_on() {
         let session = pair.client_session;
         match ends {
             "abort" => pin!(session)
+                .writer
                 .abort(ErrorCode::H3_REQUEST_CANCELLED)
                 .unwrap(),
-            "finish" => pin!(session).finish().unwrap(),
+            "finish" => pin!(session).writer.finish().unwrap(),
             _ => drop(session),
         }
         assert_eq!(peer.reset_code(), Some(WT_SESSION_GONE), "{ends}");
@@ -376,7 +383,7 @@ impl Wake for Panicking {
 fn tasks_that_panic_leave_no_stream_of_the_session_open_and_no_task_waiting() {
     for panicking in [1, 2] {
         let pair = EstablishedPair::new();
-        let streams = pair.client_session.share();
+        let streams = pair.client_session.session.clone();
         let mut opened = [(); 2].map(|()| {
             pair.client.layer.limit_next_write(3);
             let Poll::Ready(Ok(stream)) = poll(pin!(streams.open_unidirectional())) else {
@@ -408,7 +415,10 @@ fn tasks_that_panic_leave_no_stream_of_the_session_open_and_no_task_waiting() {
         reset();
         let mut session = pin!(pair.client_session);
         let ended = catch_unwind(AssertUnwindSafe(|| {
-            session.as_mut().abort(ErrorCode::H3_REQUEST_CANCELLED)
+            session
+                .as_mut()
+                .writer
+                .abort(ErrorCode::H3_REQUEST_CANCELLED)
         }));
         assert!(ended.is_err(), "the panic goes on to the caller");
         for (_, peer) in &opened {
@@ -423,7 +433,7 @@ fn a_task_that_panics_at_the_end_of_a_stream_leaves_it_ended() {
     BORROW.set(None);
     for resets in [false, true] {
         let pair = EstablishedPair::new();
-        let streams = pair.client_session.share();
+        let streams = pair.client_session.session.clone();
         let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.open_unidirectional())) else {
             panic!("the peer allows the stream");
         };
@@ -474,7 +484,7 @@ fn a_blocked_response_lets_go_of_a_waker_outside_the_connection() {
     );
     assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
     peer.receive.limit_new_response(1);
-    let mut session = Session::declare(request).unwrap();
+    let session = Session::declare(request).unwrap();
     let shared = server.shared.clone();
     BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
     let mut responding = pin!(session.write_response(response(200)));
@@ -484,5 +494,10 @@ fn a_blocked_response_lets_go_of_a_waker_outside_the_connection() {
     wait(1, responding.as_mut());
     assert_eq!(DROPPED.get(), 1);
     peer.receive.grant_write(100);
-    assert!(matches!(poll(responding), Poll::Ready(Ok(()))));
+    assert!(matches!(
+        poll(responding),
+        Poll::Ready(Ok(hatate_connection_web_transport::Handshake::Established(
+            _
+        )))
+    ));
 }

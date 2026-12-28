@@ -394,28 +394,68 @@ pub fn reset_code<E: core::fmt::Debug>(
     }
 }
 
-/// Reads one response head, including an informational one.
+use hatate_connection::RequestStreamRole;
+use hatate_connection_web_transport::{
+    Handshake, ReadResponse, RejectedSession, ResponseHeaders, RunningSession,
+    WebTransportConnection,
+};
+pub type Running<R> = RunningSession<Shared<Wt>, R, Sync>;
+
+pub fn running<
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: nitori_sync::Synchronization,
+>(
+    outcome: Handshake<S, R, Y>,
+) -> RunningSession<S, R, Y> {
+    let Handshake::Established(running) = outcome else {
+        panic!("expected establishment")
+    };
+    running
+}
+
+pub fn rejected<S: WebTransportConnection + 'static, R: RequestStreamRole>(
+    outcome: Handshake<S, R>,
+    expected: u16,
+) -> RejectedSession<S, R> {
+    let Handshake::Rejected { session, status } = outcome else {
+        panic!("expected rejection")
+    };
+    assert_eq!(status.get(), expected);
+    session
+}
+
+pub fn informational<R: RequestStreamRole>(outcome: Handshake<Shared<Wt>, R>) -> WtSession<R> {
+    let Handshake::Informational(session) = outcome else {
+        panic!("expected an informational response")
+    };
+    session
+}
+
 pub fn read_response_head(
     ends: &[&End<Wt>],
-    session: &mut WtSession<Client>,
-) -> hatate_connection_extended_connect::ResponseHead {
-    complete(
-        ends,
-        session.read_response::<hatate_connection_web_transport::ResponseHeaders>(),
-    )
-    .unwrap()
+    session: WtSession<Client>,
+) -> ReadResponse<Shared<Wt>, ResponseHeaders> {
+    complete(ends, session.read_response::<ResponseHeaders>()).unwrap()
 }
 
-/// Reads one response and gives its status.
-pub fn read_response(client: &End<Wt>, server: &End<Wt>, session: &mut WtSession<Client>) -> u16 {
-    read_response_head(&[client, server], session)
-        .status()
-        .get()
+pub fn read_response(
+    client: &End<Wt>,
+    server: &End<Wt>,
+    session: WtSession<Client>,
+    expected: u16,
+) -> Handshake<Shared<Wt>, Client> {
+    let response = read_response_head(&[client, server], session);
+    assert_eq!(response.headers.unwrap().status().get(), expected);
+    response.handshake
 }
 
-/// Writes one response head through the server session.
-pub fn write_response(ends: &[&End<Wt>], session: &mut WtSession<Server>, head: Headers) {
-    complete(ends, session.write_response(head)).unwrap();
+pub fn write_response(
+    ends: &[&End<Wt>],
+    session: WtSession<Server>,
+    head: Headers,
+) -> Handshake<Shared<Wt>, Server> {
+    complete(ends, session.write_response(head)).unwrap()
 }
 
 /// A client and a server whose sessions on a request at `path` were
@@ -423,8 +463,8 @@ pub fn write_response(ends: &[&End<Wt>], session: &mut WtSession<Server>, head: 
 pub struct EstablishedPair {
     pub client: End<Wt>,
     pub server: End<Wt>,
-    pub client_session: WtSession<Client>,
-    pub server_session: WtSession<Server>,
+    pub client_session: Running<Client>,
+    pub server_session: Running<Server>,
 }
 
 impl EstablishedPair {
@@ -445,18 +485,22 @@ impl EstablishedPair {
 
 /// The established sessions on either end of one CONNECT stream.
 pub struct Sessions {
-    pub client_session: WtSession<Client>,
-    pub server_session: WtSession<Server>,
+    pub client_session: Running<Client>,
+    pub server_session: Running<Server>,
 }
 
 /// Declares sessions on a new request at `path` at `client` and `server`,
 /// and establishes them with a 200 response.
 pub fn establish(client: &End<Wt>, server: &End<Wt>, path: &'static str) -> Sessions {
     let streams = request_streams(client, server, connect(path));
-    let mut server_session = Session::declare(streams.server).unwrap();
-    let mut client_session = Session::declare(streams.client).unwrap();
-    write_response(&[client, server], &mut server_session, response(200));
-    assert_eq!(read_response(client, server, &mut client_session), 200);
+    let server_session = Session::declare(streams.server).unwrap();
+    let client_session = Session::declare(streams.client).unwrap();
+    let server_session = crate::common::running(write_response(
+        &[client, server],
+        server_session,
+        response(200),
+    ));
+    let client_session = crate::common::running(read_response(client, server, client_session, 200));
     Sessions {
         client_session,
         server_session,

@@ -8,14 +8,13 @@ mod wake;
 
 use common::Signal;
 use common::{
-    EstablishedPair, Sync as Local, capsule, close_capsule, complete, connect, default_pair,
-    drain_capsule, poll, request_streams, response,
+    EstablishedPair, capsule, close_capsule, complete, connect, default_pair, drain_capsule, poll,
+    request_streams, response,
 };
 use hatate_connection::{BuildHeaders, Data, PseudoHeaders};
 use hatate_connection_extended_connect::RequestPseudoHeaders;
 use hatate_connection_web_transport::{
-    FinishCapsule as _, InactiveSessionError, NextEventError, ReadResponseError, Session,
-    SessionEnd, SessionEvent, SessionState, TerminatedSessionError,
+    FinishCapsule as _, NextEventError, Session, SessionEnd, SessionEvent, TerminatedSessionError,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_semantics::{
@@ -34,27 +33,24 @@ use std::{
 };
 
 #[test]
-fn a_failed_start_returns_the_session_to_continue_the_handshake() {
+fn an_informational_response_returns_both_sessions_to_continue() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let streams = request_streams(&client, &server, connect("/start"));
-    let mut local = Session::declare(streams.client).unwrap();
-    let mut remote = Session::declare(streams.server).unwrap();
+    let local = Session::declare(streams.client).unwrap();
+    let remote = Session::declare(streams.server).unwrap();
     let id = local.id();
-    complete(&ends, remote.write_response(response(103))).unwrap();
-    assert_eq!(common::read_response(&client, &server, &mut local), 103);
-    let Err(error) = local.start::<Local>() else {
-        panic!("a 103 response left the session declared")
-    };
-    assert_eq!(error.source, InactiveSessionError::NotEstablished);
-    let mut local = error.session;
+    let remote = crate::common::informational(
+        complete(&ends, remote.write_response(response(103))).unwrap(),
+    );
+    let local = crate::common::informational(common::read_response(&client, &server, local, 103));
     assert_eq!(local.id(), id);
-    assert_eq!(local.state(), SessionState::Declared);
-    complete(&ends, remote.write_response(response(200))).unwrap();
-    assert_eq!(common::read_response(&client, &server, &mut local), 200);
-    let mut running = local.start::<Local>().unwrap();
+    let mut remote =
+        crate::common::running(complete(&ends, remote.write_response(response(200))).unwrap());
+    let local = crate::common::running(common::read_response(&client, &server, local, 200));
+    let mut running = local;
     running.writer.finish().unwrap();
-    pin!(remote).finish().unwrap();
+    remote.writer.finish().unwrap();
     assert_eq!(
         poll(pin!(running.driver)),
         Poll::Ready(SessionEnd::LocallyClosed)
@@ -67,9 +63,10 @@ fn an_unclaimed_capsule_survives_a_cancelled_wait_but_abandoning_it_ends_the_ses
         let (client, server) = default_pair();
         let ends = [&client, &server];
         let mut streams = request_streams(&client, &server, connect("/wait"));
-        let mut session = Session::declare(streams.server).unwrap();
-        complete(&ends, session.write_response(response(200))).unwrap();
-        let mut running = session.start::<Local>().unwrap();
+        let session = Session::declare(streams.server).unwrap();
+        let session =
+            crate::common::running(complete(&ends, session.write_response(response(200))).unwrap());
+        let mut running = session;
         let mut driver = pin!(running.driver);
         let signal = Arc::new(Signal::default());
         {
@@ -118,9 +115,10 @@ fn a_reader_keeps_one_value_while_the_writer_sends_a_drain_and_the_driver_handle
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let mut streams = request_streams(&client, &server, connect("/split"));
-    let mut session = Session::declare(streams.server).unwrap();
-    complete(&ends, session.write_response(response(200))).unwrap();
-    let mut running = session.start::<Local>().unwrap();
+    let session = Session::declare(streams.server).unwrap();
+    let session =
+        crate::common::running(complete(&ends, session.write_response(response(200))).unwrap());
+    let mut running = session;
     let mut driver = pin!(running.driver);
     let resident = Arc::new(Signal::default());
     let application = Arc::new(Signal::default());
@@ -196,10 +194,8 @@ fn a_reader_keeps_one_value_while_the_writer_sends_a_drain_and_the_driver_handle
     assert!(matches!(
         poll(pin!(running.reader.next_event())),
         Poll::Ready(Err(NextEventError::Inactive {
-            source: InactiveSessionError::Terminated {
-                source: TerminatedSessionError {
-                    end: SessionEnd::PeerClosed
-                }
+            source: TerminatedSessionError {
+                end: SessionEnd::PeerClosed
             }
         }))
     ));
@@ -208,7 +204,7 @@ fn a_reader_keeps_one_value_while_the_writer_sends_a_drain_and_the_driver_handle
 #[test]
 fn dropping_the_resident_wakes_the_reader_and_reports_the_cause() {
     let pair = EstablishedPair::new();
-    let mut running = pair.client_session.start::<Local>().unwrap();
+    let mut running = pair.client_session;
     let signal = Arc::new(Signal::default());
     let mut wait = pin!(running.reader.next_event());
     assert!(signal.poll(wait.as_mut()).is_pending());
@@ -217,10 +213,8 @@ fn dropping_the_resident_wakes_the_reader_and_reports_the_cause() {
     assert!(matches!(
         signal.poll(wait.as_mut()),
         Poll::Ready(Err(NextEventError::Inactive {
-            source: InactiveSessionError::Terminated {
-                source: TerminatedSessionError {
-                    end: SessionEnd::DriverDropped
-                }
+            source: TerminatedSessionError {
+                end: SessionEnd::DriverDropped
             }
         }))
     ));
@@ -260,19 +254,20 @@ fn only_a_completed_response_is_delivered_and_the_wire_status_is_not_rolled_back
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let streams = request_streams(&client, &server, connect("/builder"));
-    let mut local = Session::declare(streams.client).unwrap();
-    let mut remote = Session::declare(streams.server).unwrap();
-    complete(&ends, remote.write_response(response(103))).unwrap();
+    let local = Session::declare(streams.client).unwrap();
+    let remote = Session::declare(streams.server).unwrap();
+    let remote = crate::common::informational(
+        complete(&ends, remote.write_response(response(103))).unwrap(),
+    );
     let status = complete(&ends, local.read_response::<StatusOnly>()).unwrap();
-    assert_eq!(status.get(), 103);
-    assert_eq!(local.state(), SessionState::Declared);
-    complete(&ends, remote.write_response(response(200))).unwrap();
-    assert!(matches!(
-        complete(&ends, local.read_response::<StatusOnly>()),
-        Err(ReadResponseError::Build {
-            source: "local failure"
-        })
-    ));
-    assert_eq!(local.state(), SessionState::Established);
-    pin!(local).abort(ErrorCode::H3_REQUEST_CANCELLED).unwrap();
+    assert_eq!(status.headers.unwrap().get(), 103);
+    let local = common::informational(status.handshake);
+    let _remote =
+        crate::common::running(complete(&ends, remote.write_response(response(200))).unwrap());
+    let response = complete(&ends, local.read_response::<StatusOnly>()).unwrap();
+    assert_eq!(response.headers, Err("local failure"));
+    common::running(response.handshake)
+        .writer
+        .abort(ErrorCode::H3_REQUEST_CANCELLED)
+        .unwrap();
 }

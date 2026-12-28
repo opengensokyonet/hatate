@@ -80,8 +80,8 @@ fn an_arrival_and_the_end_wake_what_waits_for_a_stream_outside_the_connection() 
         for runs in [false, true] {
             let pair = EstablishedPair::new();
             let mut driver = SharedConnectionDriver::new(pair.server.shared.clone());
-            let session = pair.server_session.id();
-            let streams = pair.server_session.share();
+            let session = pair.server_session.session.id();
+            let streams = pair.server_session.session.clone();
             GONE.set(false);
             TASK.set(Some(Box::pin(async move {
                 assert_eq!(streams.accept_unidirectional().await.is_err(), end);
@@ -155,8 +155,8 @@ fn several_tasks_that_wait_for_a_stream_are_woken_outside_the_connection() {
     let mut driver = SharedConnectionDriver::new(pair.server.shared.clone());
     let shared = pair.server.shared.clone();
     BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
-    let session = pair.server_session.id();
-    let streams = pair.server_session.share();
+    let session = pair.server_session.session.id();
+    let streams = pair.server_session.session.clone();
     let mut first = pin!(streams.accept_unidirectional());
     let mut second = pin!(streams.accept_unidirectional());
     wait(0, first.as_mut());
@@ -175,8 +175,8 @@ fn a_read_of_a_stream_is_woken_or_let_go_outside_the_connection() {
         let mut driver = SharedConnectionDriver::new(pair.server.shared.clone());
         let shared = pair.server.shared.clone();
         BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
-        let session = pair.server_session.id();
-        let streams = pair.server_session.share();
+        let session = pair.server_session.session.id();
+        let streams = pair.server_session.session.clone();
         let peer = pair.client.layer.open_unidirectional();
         peer.write(&[0x40, 0x54]);
         peer.write(&var_int(session.get().get()));
@@ -214,7 +214,7 @@ fn what_waits_for_a_stream_header_is_woken_outside_the_connection() {
         let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
         let shared = pair.client.shared.clone();
         BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
-        let streams = pair.client_session.share();
+        let streams = pair.client_session.session.clone();
         pair.client.layer.limit_next_write(1);
         let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.open_unidirectional())) else {
             panic!("only stream credit delays an open");

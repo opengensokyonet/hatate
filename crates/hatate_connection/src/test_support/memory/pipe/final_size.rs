@@ -63,9 +63,27 @@ impl Pipe {
         }
     }
 
+    fn local_end(&self) -> Poll<Result<VarInt, MemoryWriteError>> {
+        if self.write_layer_ended() {
+            return Poll::Ready(Err(MemoryWriteError::LayerClosed));
+        }
+        if let Some(size) = self.final_size() {
+            return Poll::Ready(Ok(size));
+        }
+        // STOP prevents further writes even when a headerless direction
+        // does not generate a reset. A required prefix must finish first.
+        if self.stopped.is_some()
+            && !self.lacks_prefix()
+            && let Some(size) = self.submitted()
+        {
+            return Poll::Ready(Ok(size));
+        }
+        Poll::Pending
+    }
+
     /// The sending end may have ended, or failed.
     pub(super) fn wake_local_end(&mut self) {
-        if self.end != End::Open || self.write_layer_ended() {
+        if self.local_end().is_ready() {
             let waiting = self.sizes.local_end.drain(..);
             self.woken.extend(waiting.map(|(_, waker)| waker));
         }
@@ -128,13 +146,10 @@ impl LocalFinalSize for MemorySendStream {
 
     fn poll_final_size(&mut self, cx: &mut Context<'_>) -> Poll<Result<VarInt, MemoryWriteError>> {
         let mut pipe = lock(&self.pipe);
-        if pipe.write_layer_ended() {
-            return Poll::Ready(Err(MemoryWriteError::LayerClosed));
+        let result = pipe.local_end();
+        if result.is_pending() {
+            register(&mut pipe.sizes.local_end, &self.copy, cx);
         }
-        if let Some(final_size) = pipe.final_size() {
-            return Poll::Ready(Ok(final_size));
-        }
-        register(&mut pipe.sizes.local_end, &self.copy, cx);
-        Poll::Pending
+        result
     }
 }

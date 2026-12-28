@@ -23,7 +23,11 @@ type ServerWriter = SendEnd<Shared<Http3Server>, hatate_connection::Server>;
 /// Reads the headers of an answer and what follows them, as `read_content`.
 macro_rules! read_answer {
     ($receive:expr, $content:expr, $stop:expr) => {
-        match $receive.part_mut::<hatate_connection::Http>().next_frame::<Headers>().await {
+        match $receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await
+        {
             Ok(Some(RequestStreamFrame::Headers(head))) => {
                 assert_eq!(head.unwrap(), ok());
                 read_content!(ClientLayer, $receive, $content, $stop)
@@ -75,7 +79,11 @@ async fn answer(
         mut receive,
         mut send,
     } = request;
-    let head = match receive.part_mut::<hatate_connection::Http>().next_frame::<Headers>().await {
+    let head = match receive
+        .part_mut::<hatate_connection::Http>()
+        .next_frame::<Headers>()
+        .await
+    {
         Ok(Some(RequestStreamFrame::Headers(head))) => head.unwrap(),
         Ok(_) => panic!("a request starts with its headers"),
         Err(error) => {
@@ -85,7 +93,9 @@ async fn answer(
             };
             let code = <ServerLayer as QuicLayer>::ReceiveStream::reset_code(&source.source);
             assert_eq!(code, Some(CANCELLED), "{error:?}");
-            send.take::<hatate_connection::Http>().value.reset(CANCELLED);
+            send.take::<hatate_connection::Http>()
+                .value
+                .reset(CANCELLED);
             return;
         }
     };
@@ -105,7 +115,10 @@ async fn answer(
     let index = (0..plan.requests.len())
         .find(|index| plan.head(*index) == head)
         .expect("the headers arrive as they were sent");
-    assert!(progress.taken.borrow_mut().insert(index), "{index} came twice");
+    assert!(
+        progress.taken.borrow_mut().insert(index),
+        "{index} came twice"
+    );
     let step = |step| progress.server.borrow_mut()[index] = step;
     step("taken");
     let none = Bytes::new();
@@ -119,7 +132,10 @@ async fn answer(
         Action::UploadStopped { up, read, down } => {
             let ending = read_content!(ServerLayer, receive, content(index, up), read);
             assert_eq!(ending, Ending::Enough);
-            receive.take::<hatate_connection::Http>().value.stop_sending(ErrorCode::H3_NO_ERROR);
+            receive
+                .take::<hatate_connection::Http>()
+                .value
+                .stop_sending(ErrorCode::H3_NO_ERROR);
             step("stopped the request");
             let ending = write_message!(ServerLayer, send, ok(), content(index, down));
             assert_eq!(ending, Ending::Whole);
@@ -135,16 +151,23 @@ async fn answer(
         Action::UploadReset { up } => {
             let ending = read_content!(ServerLayer, receive, content(index, up), usize::MAX);
             assert_eq!(ending, Ending::Peer(CANCELLED));
-            send.take::<hatate_connection::Http>().value.reset(CANCELLED);
+            send.take::<hatate_connection::Http>()
+                .value
+                .reset(CANCELLED);
         }
         Action::DownloadReset { down } => {
             let ending = read_content!(ServerLayer, receive, none, usize::MAX);
             assert_eq!(ending, Ending::Whole);
             step("answering");
-            HeadersFrame(ok()).encode_into(send.part_mut::<hatate_connection::Http>()).await.unwrap();
+            HeadersFrame(ok())
+                .encode_into(send.part_mut::<hatate_connection::Http>())
+                .await
+                .unwrap();
             let ending = write_content!(ServerLayer, send, content(index, down));
             assert_eq!(ending, Ending::Whole);
-            send.take::<hatate_connection::Http>().value.reset(ErrorCode::H3_INTERNAL_ERROR);
+            send.take::<hatate_connection::Http>()
+                .value
+                .reset(ErrorCode::H3_INTERNAL_ERROR);
         }
         Action::Datagrams { .. } => echo_datagrams(&http, receive, send).await,
         Action::Session {
@@ -155,9 +178,10 @@ async fn answer(
             // the session takes what the client announced, which may arrive
             // later
             http.peer_settings(|_| ()).await.unwrap();
-            let mut session = Session::declare(BidirectionalStream { receive, send }).unwrap();
-            session.write_response(ok()).await.unwrap();
-            let Ok(mut running) = session.start::<RefCellSynchronization>() else {
+            let session = Session::declare(BidirectionalStream { receive, send }).unwrap();
+            let hatate_connection_web_transport::Handshake::Established(mut running) =
+                session.write_response(ok()).await.unwrap()
+            else {
                 panic!("the session was established");
             };
             let driver = spawn_local(running.driver);
@@ -295,7 +319,10 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
         Action::DownloadStopped { down, read } => {
             let up = write_message!(ClientLayer, send, head, none);
             let down = read_answer!(receive, content(index, down), read);
-            receive.take::<hatate_connection::Http>().value.stop_sending(CANCELLED);
+            receive
+                .take::<hatate_connection::Http>()
+                .value
+                .stop_sending(CANCELLED);
             (up, vec![Ending::Whole], down, vec![Ending::Enough])
         }
         Action::Abandoned { down, read } => {
@@ -305,13 +332,26 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
             (up, vec![Ending::Whole], down, vec![Ending::Enough])
         }
         Action::UploadReset { up } => {
-            let up = match HeadersFrame(head).encode_into(send.part_mut::<hatate_connection::Http>()).await {
+            let up = match HeadersFrame(head)
+                .encode_into(send.part_mut::<hatate_connection::Http>())
+                .await
+            {
                 Ok(()) => write_content!(ClientLayer, send, content(index, up)),
                 Err(error) => failed_write!(ClientLayer, error),
             };
-            send.take::<hatate_connection::Http>().value.reset(CANCELLED);
-            receive.take::<hatate_connection::Http>().value.stop_sending(CANCELLED);
-            (up, vec![Ending::Whole], Ending::Enough, vec![Ending::Enough])
+            send.take::<hatate_connection::Http>()
+                .value
+                .reset(CANCELLED);
+            receive
+                .take::<hatate_connection::Http>()
+                .value
+                .stop_sending(CANCELLED);
+            (
+                up,
+                vec![Ending::Whole],
+                Ending::Enough,
+                vec![Ending::Enough],
+            )
         }
         Action::DownloadReset { down } => {
             let up = write_message!(ClientLayer, send, head, none);
@@ -379,32 +419,51 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
             bidirectional,
             length,
         } => {
-            let written = match HeadersFrame(head).encode_into(send.part_mut::<hatate_connection::Http>()).await {
+            let written = match HeadersFrame(head)
+                .encode_into(send.part_mut::<hatate_connection::Http>())
+                .await
+            {
                 Ok(()) => Ending::Whole,
                 Err(error) => failed_write!(ClientLayer, error),
             };
             if written != Ending::Whole {
                 (written, vec![], Ending::Enough, vec![])
             } else {
-                let mut session = Session::declare(BidirectionalStream { receive, send }).unwrap();
+                let session = Session::declare(BidirectionalStream { receive, send }).unwrap();
                 match session.read_response::<ResponseHeaders>().await {
                     Ok(head) => {
-                        assert_eq!(head.status().get(), 200);
-                        let Ok(running) = session.start::<RefCellSynchronization>() else {
+                        assert_eq!(head.headers.unwrap().status().get(), 200);
+                        let hatate_connection_web_transport::Handshake::Established(running) =
+                            head.handshake
+                        else {
                             panic!("the session was established");
                         };
                         step("using the session");
                         let expected = content(index, length);
                         use_session(running, unidirectional, bidirectional, expected).await;
-                        (written, vec![Ending::Whole], Ending::Enough, vec![Ending::Enough])
+                        (
+                            written,
+                            vec![Ending::Whole],
+                            Ending::Enough,
+                            vec![Ending::Enough],
+                        )
                     }
                     // only GOAWAY may turn the request away
-                    Err(ReadResponseError::Read {
-                        source: ReadRequestStreamError::Stream { source },
+                    Err(hatate_connection_web_transport::ResponseError::FinishOnly {
+                        source:
+                            ReadResponseError::Read {
+                                source: ReadRequestStreamError::Stream { source },
+                            },
+                        ..
                     }) => {
                         let code =
                             <ClientLayer as QuicLayer>::ReceiveStream::reset_code(&source.source);
-                        (written, vec![Ending::Whole], Ending::of(code, &source), vec![])
+                        (
+                            written,
+                            vec![Ending::Whole],
+                            Ending::of(code, &source),
+                            vec![],
+                        )
                     }
                     Err(error) => panic!("no session: {error:?}"),
                 }
@@ -447,7 +506,10 @@ async fn use_session(
         streams.spawn_local(async move {
             let mut stream = session.open_unidirectional().await.unwrap();
             stream.write_all_unpin(&[number][..], ()).await.unwrap();
-            match (StreamUse::from(number), stream.write_all_unpin(&expected[..], ()).await) {
+            match (
+                StreamUse::from(number),
+                stream.write_all_unpin(&expected[..], ()).await,
+            ) {
                 (StreamUse::Reset, Ok(_)) => {
                     // the first byte says what the stream is
                     stream.reset_at(RESET, VarInt::from_u32(1)).unwrap();

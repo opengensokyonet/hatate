@@ -186,7 +186,7 @@ fn a_direction_that_closes_ends_the_datagrams_of_a_declared_session_but_not_the_
         ));
 
         // The session holds the other direction, and its place.
-        assert_eq!(session.state(), SessionState::Declared);
+        assert_eq!(session.phase, SessionState::Declared);
         let (_opened, accepted) = request(&ends);
         assert!(matches!(
             Session::declare(accepted),

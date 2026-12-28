@@ -17,7 +17,7 @@ use hatate_connection_datagram::{
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
-    ClientRequirement, DeclareDatagramError, DeclareSessionError, Session, SessionState,
+    ClientRequirement, DeclareDatagramError, DeclareSessionError, Session,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_codec::EncodeInto as _;
@@ -94,15 +94,13 @@ fn unused_copies_keep_the_queue_and_allow_an_immediate_retry() {
 
     drop(sender);
     assert!(local.send.is_exclusive());
-    let mut local = Session::declare(local).unwrap();
+    let local = Session::declare(local).unwrap();
     drop(receiver);
     assert!(remote.receive.is_exclusive());
-    let mut remote = Session::declare(remote).unwrap();
-    write_response(&ends, &mut remote, response(200));
-    assert_eq!(read_response(&client, &server, &mut local), 200);
-    assert_eq!(remote.state(), SessionState::Established);
-    assert_eq!(local.state(), SessionState::Established);
-    let mut receiver = remote.datagram_receiver().clone();
+    let remote = Session::declare(remote).unwrap();
+    let remote = crate::common::running(write_response(&ends, remote, response(200)));
+    let _local = crate::common::running(read_response(&client, &server, local, 200));
+    let mut receiver = remote.session.datagram_receiver().clone();
     for expected in [b"queued".as_slice(), b"after"] {
         let received = complete(&ends, receive(&mut receiver)).unwrap().unwrap();
         assert_eq!(bytes(received), expected);
@@ -255,7 +253,7 @@ fn a_shared_request_is_not_reset_for_exceeding_the_session_limit() {
             .next_frame::<Headers>(),
     );
     assert_eq!(reset_code(read), ErrorCode::H3_REQUEST_REJECTED);
-    assert_eq!(active.state(), SessionState::Declared);
+    let _running = common::running(write_response(&ends, active, response(200)));
 }
 
 #[test]
@@ -834,14 +832,13 @@ fn a_request_that_the_application_answers_for_can_still_be_declared() {
         settle(&client, &server);
         decide(&request).unwrap();
         assert!(request.receive.is_exclusive());
-        let mut wt = Session::declare(request).unwrap();
-        assert_eq!(wt.state(), SessionState::Declared);
+        let wt = Session::declare(request).unwrap();
         let mut receiver = wt.datagram_receiver().clone();
         assert!(
             poll(pin!(receive(&mut receiver))).is_pending(),
             "a WT receiver could take an early datagram"
         );
-        write_response(&[&client, &server], &mut wt, response(200));
+        let _wt = crate::common::running(write_response(&[&client, &server], wt, response(200)));
         assert_eq!(
             poll(pin!(receive(&mut receiver))),
             Poll::Ready(Ok(Some(Bytes::from_static(b"before"))))

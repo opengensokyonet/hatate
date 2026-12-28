@@ -83,11 +83,11 @@ fn exercise(end: End) {
         ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
-    let mut session = Session::declare(request).unwrap();
-    write_response(&ends, &mut session, response(200));
-    let streams = session.share();
-    let mut datagrams = session.datagram_sender().clone();
-    let mut running = session.start::<common::Sync>().unwrap();
+    let session = Session::declare(request).unwrap();
+    let session = crate::common::running(write_response(&ends, session, response(200)));
+    let streams = session.session.clone();
+    let mut datagrams = session.session.datagram_sender().clone();
+    let mut running = session;
     let mut driver = Some(running.driver);
     let _response = connect.receive.read_available();
 

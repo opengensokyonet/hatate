@@ -32,7 +32,7 @@ fn both_directions_distinguish_peer_signals_from_transport_and_local_ones() {
     ] {
         let http = code(raw);
         let pair = EstablishedPair::new();
-        let local = pair.client_session.share();
+        let local = pair.client_session.session.clone();
         let mut app = complete(&[&pair.client], local.open_bidirectional())
             .ok()
             .unwrap();
@@ -150,8 +150,12 @@ fn a_wide_session_id_counts_only_on_the_initiating_half_of_a_reset_stream() {
         .map(|_| client.layer.open_bidirectional())
         .collect::<Vec<_>>();
     let sessions = establish(&client, &server, "/wide-reset");
-    assert_eq!(sessions.client_session.id().get().get(), 64);
-    let mut local = complete(&[&client], sessions.client_session.open_bidirectional()).unwrap();
+    assert_eq!(sessions.client_session.session.id().get().get(), 64);
+    let mut local = complete(
+        &[&client],
+        sessions.client_session.session.open_bidirectional(),
+    )
+    .unwrap();
     let peer = server.layer.accept_bidirectional().unwrap();
     let one = VarInt::from_u32(1);
     let code = StreamErrorCode::new(30);
@@ -171,7 +175,7 @@ fn a_wide_session_id_counts_only_on_the_initiating_half_of_a_reset_stream() {
     raw.send.write(&prefix);
     let mut remote = complete(
         &[&client, &server],
-        sessions.server_session.accept_bidirectional(),
+        sessions.server_session.session.accept_bidirectional(),
     )
     .unwrap();
     let first = complete(
@@ -202,8 +206,8 @@ fn a_nonzero_session_id_with_a_wider_encoding_survives_every_split() {
     settle(&c, &s);
     let pair = establish(&c, &s, "/wide");
     let session = pair.client_session;
-    assert_eq!(session.id().get().get(), 64);
-    let streams = session.share();
+    assert_eq!(session.session.id().get().get(), 64);
+    let streams = session.session.clone();
     for cut in 0..4 {
         c.layer.limit_next_write(cut);
         let Poll::Ready(Ok(mut app)) = poll(pin!(streams.open_unidirectional())) else {

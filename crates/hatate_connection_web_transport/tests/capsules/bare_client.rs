@@ -9,8 +9,8 @@ use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_io::prelude::*;
 
 use super::{
-    CloseSessionError, End, ErrorCode, Headers, InactiveSessionError, Live, NextEventError,
-    ReceivedClose, RequestDrainError, RequestStreamFrame, Role, Session, SessionEnd, SessionEvent,
+    CloseSessionError, End, ErrorCode, Headers, Live, NextEventError, ReceivedClose,
+    RequestDrainError, RequestStreamFrame, Role, Session, SessionEnd, SessionEvent,
     TerminatedSessionError, Wt, bytes, close_session, complete, drive, expect_closed, poll,
     response, sends_no_datagrams, terminated, write_response,
 };
@@ -68,8 +68,8 @@ impl BareClient {
             assert!(common::poll(read).is_pending());
         }
         complete(&[&server], server.handle.peer_settings(|_| ())).unwrap();
-        let mut session = Session::declare(request).unwrap();
-        write_response(&[&server], &mut session, response(200));
+        let session = Session::declare(request).unwrap();
+        let session = crate::common::running(write_response(&[&server], session, response(200)));
         Self {
             server,
             peer,
@@ -265,7 +265,7 @@ fn a_received_close_terminates_the_session_and_is_given_at_the_end_of_the_stream
             &[&bare.server],
             drive(&mut bare.session.driver, bare.session.writer.close(&close_session(1, "")))
         ),
-        Err(CloseSessionError::Inactive { source: InactiveSessionError::Terminated { source } }) if source == reason
+        Err(CloseSessionError::Inactive { source }) if source == reason
     ));
     assert_eq!(
         bare.session.writer.abort(ErrorCode::H3_REQUEST_CANCELLED),
@@ -613,7 +613,7 @@ fn dropping_the_driver_while_waiting_for_fin_preserves_the_peer_close() {
     assert!(matches!(
         complete(&[&bare.server], bare.session.reader.next_event()),
         Err(NextEventError::Inactive {
-            source: InactiveSessionError::Terminated { source }
+            source
         }) if source == reason
     ));
     assert!(bare.stream.receive.finished());

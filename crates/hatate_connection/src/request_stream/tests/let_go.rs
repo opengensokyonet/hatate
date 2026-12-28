@@ -112,7 +112,7 @@ impl<S: SharedConnection> StreamEndPart<S> for Beside<S> {
     fn is_exclusive(&self) -> bool {
         true
     }
-    fn needs_driver(&mut self) -> bool {
+    fn needs_driver(&mut self, _: crate::stream_ends::Dropping<Self>) -> bool {
         self.held
     }
     fn prepare_in_driver(

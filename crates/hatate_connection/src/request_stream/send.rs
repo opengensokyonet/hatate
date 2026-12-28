@@ -259,7 +259,6 @@ impl<S: SharedConnection, R: RequestStreamRole> SendState<S, R> {
     /// connection ended before.
     pub(super) fn waits<T, E>(
         &mut self,
-
         waiting: &mut WaitingWrite<S>,
         cx: &Context<'_>,
     ) -> Poll<Result<T, E>>

@@ -3,16 +3,15 @@
 mod common;
 
 use common::{
-    End, Locals, SERVER_CONTROL, Wt, WtSession, bytes, complete, connect, data_frame, default_pair,
-    poll, read_response, read_response_head, request_streams, response, stays_pending,
-    wire_headers,
+    End, Locals, SERVER_CONTROL, Wt, bytes, complete, connect, data_frame, default_pair, poll,
+    read_response, read_response_head, request_streams, response, stays_pending, wire_headers,
 };
 use hatate_connection::{
     Client, Data, HeadersFrame, PseudoHeaders, RequestStreamFrame, WriteRequestStreamError,
     test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
 };
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{Session, SessionState};
+use hatate_connection_web_transport::Session;
 use hatate_wire::Role;
 use iku_semantics::field::FieldSection;
 use nitori_codec::EncodeInto as _;
@@ -28,27 +27,24 @@ fn the_session_handles_early_hints_and_lends_the_stream_only_after_rejection() {
         let (client, server) = default_pair();
         let ends = [&client, &server];
         let request = request_streams(&client, &server, connect("/session"));
-        let mut local = Session::declare(request.client).unwrap();
-        let mut remote = Session::declare(request.server).unwrap();
+        let local = Session::declare(request.client).unwrap();
+        let remote = Session::declare(request.server).unwrap();
         let id = local.id();
         assert_eq!(remote.id(), id);
-        for expected in [103, status] {
-            complete(&ends, remote.write_response(response(expected))).unwrap();
-            assert_eq!(read_response(&client, &server, &mut local), expected);
-        }
-
-        let mut local = pin!(local);
-        let mut remote = pin!(remote);
+        let remote =
+            common::informational(complete(&ends, remote.write_response(response(103))).unwrap());
+        let local = common::informational(read_response(&client, &server, local, 103));
+        let written = complete(&ends, remote.write_response(response(status))).unwrap();
+        let read = read_response(&client, &server, local, status);
         if status == 200 {
-            assert_eq!(local.state(), SessionState::Established);
-            assert_eq!(remote.state(), SessionState::Established);
-            assert!(local.as_mut().connect_stream().is_none());
-            assert!(remote.as_mut().connect_stream().is_none());
+            assert_eq!(common::running(read).session.id(), id);
+            assert_eq!(common::running(written).session.id(), id);
             continue;
         }
-
-        let mut reader = local.as_mut().connect_stream().unwrap().reader;
-        let mut writer = remote.as_mut().connect_stream().unwrap().writer;
+        let mut local = common::rejected(read, status);
+        let mut remote = common::rejected(written, status);
+        let mut reader = local.connect_stream().unwrap().reader;
+        let mut writer = remote.connect_stream().unwrap().writer;
         assert_eq!(reader.id(), id);
         assert_eq!(writer.id(), id);
         assert!(reader.connection_handle().peer_settings_received());
@@ -70,14 +66,12 @@ fn the_session_handles_early_hints_and_lends_the_stream_only_after_rejection() {
             complete(&ends, buffered.as_mut().flush()).unwrap();
         }
         complete(&ends, Data(*b"!").encode_into(&mut writer)).unwrap();
-        remote.as_mut().finish().unwrap();
+        remote.finish().unwrap();
         {
             let mut data = std::pin::pin!(reader.data_stream().unwrap());
             complete(&ends, data.as_mut().read_to_end(&mut body)).unwrap();
         }
         assert_eq!(body, b"not found!");
-        assert_eq!(local.state(), SessionState::Rejected);
-        assert_eq!(remote.state(), SessionState::Rejected);
     }
 }
 
@@ -86,22 +80,25 @@ fn a_pending_read_leaves_the_other_direction_available_after_rejection() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let request = request_streams(&client, &server, connect("/session"));
-    let mut local = Session::declare(request.client).unwrap();
-    let mut remote = Session::declare(request.server).unwrap();
-    complete(&ends, remote.write_response(response(404))).unwrap();
-    assert_eq!(read_response(&client, &server, &mut local), 404);
-    let mut remote = pin!(remote);
-    let mut local = pin!(local);
-    let mut stream = remote.as_mut().connect_stream().unwrap();
+    let local = Session::declare(request.client).unwrap();
+    let remote = Session::declare(request.server).unwrap();
+    let remote = crate::common::rejected(
+        complete(&ends, remote.write_response(response(404))).unwrap(),
+        404,
+    );
+    let local = crate::common::rejected(read_response(&client, &server, local, 404), 404);
+    let mut remote = remote;
+    let mut local = local;
+    let mut stream = remote.connect_stream().unwrap();
 
     {
         let mut end = pin!(stream.reader.next_frame::<Headers>());
         assert!(poll(end.as_mut()).is_pending());
         complete(&ends, Data(*b"missing").encode_into(&mut stream.writer)).unwrap();
-        local.as_mut().finish().unwrap();
+        local.finish().unwrap();
         assert!(complete(&ends, end).unwrap().is_none());
     }
-    remote.as_mut().finish().unwrap();
+    remote.finish().unwrap();
 }
 
 /// A session of a client that a bare server rejected: the test writes the bytes
@@ -111,7 +108,7 @@ struct Rejected {
     _peer: MemoryLayer,
     /// The CONNECT stream at the server.
     stream: MemoryBidirectionalStream,
-    session: WtSession<Client>,
+    session: hatate_connection_web_transport::RejectedSession<common::Shared<Wt>, Client>,
 }
 
 impl Rejected {
@@ -128,10 +125,12 @@ impl Rejected {
                 .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
-        let mut session = Session::declare(request).unwrap();
+        let session = Session::declare(request).unwrap();
         let stream = peer.accept_bidirectional().unwrap();
         stream.send.write(&wire_headers(&[(b":status", b"404")]));
-        let head = read_response_head(&[&client], &mut session);
+        let read = read_response_head(&[&client], session);
+        let session = common::rejected(read.handshake, 404);
+        let head = read.headers.unwrap();
         assert_eq!(head.status().get(), 404);
         Self {
             client,
@@ -150,14 +149,14 @@ fn the_reader_goes_on_where_an_earlier_loan_left_the_content() {
         stream,
         session,
     } = Rejected::new();
-    let mut session = pin!(session);
+    let mut session = session;
     let mut wire = data_frame(b"not ");
     wire.extend(data_frame(b"found"));
     let (first, rest) = wire.split_at(wire.len() - 4);
     stream.send.write(first);
     let mut body = Vec::new();
     {
-        let mut reader = session.as_mut().connect_stream().unwrap().reader;
+        let mut reader = session.connect_stream().unwrap().reader;
         let mut data = std::pin::pin!(reader.data_stream().unwrap());
         for _ in 0..2 {
             let maximum = NonZeroUsize::new(3).unwrap();
@@ -168,14 +167,14 @@ fn the_reader_goes_on_where_an_earlier_loan_left_the_content() {
     assert_eq!(body, b"not ");
     {
         // One octet of the second frame is there.
-        let mut reader = session.as_mut().connect_stream().unwrap().reader;
+        let mut reader = session.connect_stream().unwrap().reader;
         let mut data = std::pin::pin!(reader.data_stream().unwrap());
         complete(&[&client], data.read_exact_unpin(&mut body, 1)).unwrap();
     }
     assert_eq!(body, b"not f");
     stream.send.write(rest);
     stream.send.end();
-    let mut reader = session.as_mut().connect_stream().unwrap().reader;
+    let mut reader = session.connect_stream().unwrap().reader;
     let mut data = std::pin::pin!(reader.data_stream().unwrap());
     complete(&[&client], data.read_to_end_unpin(&mut body)).unwrap();
     assert_eq!(body, b"not found");
@@ -190,10 +189,10 @@ fn a_dropped_body_with_a_partial_frame_header_interrupts_frame_reads() {
             stream,
             session,
         } = Rejected::new();
-        let mut session = pin!(session);
+        let mut session = session;
         let wire = data_frame(b"missing");
         let (first, rest) = wire.split_at(1);
-        let mut reader = session.as_mut().connect_stream().unwrap().reader;
+        let mut reader = session.connect_stream().unwrap().reader;
         stream.send.write(first);
         {
             let mut body = Vec::new();
@@ -201,7 +200,7 @@ fn a_dropped_body_with_a_partial_frame_header_interrupts_frame_reads() {
             stays_pending(&[&client], pin!(data.read_to_end_unpin(&mut body)));
         }
         if lends_again {
-            reader = session.as_mut().connect_stream().unwrap().reader;
+            reader = session.connect_stream().unwrap().reader;
         }
         stream.send.write(rest);
         stream.send.end();
@@ -218,36 +217,44 @@ fn the_writer_goes_on_where_an_earlier_loan_left_the_message() {
     let ends = [&client, &server];
     let request = request_streams(&client, &server, connect("/session"));
     let _local = Session::declare(request.client).unwrap();
-    let mut remote = Session::declare(request.server).unwrap();
-    complete(&ends, remote.write_response(response(404))).unwrap();
-    let mut remote = pin!(remote);
+    let remote = Session::declare(request.server).unwrap();
+    let remote = crate::common::rejected(
+        complete(&ends, remote.write_response(response(404))).unwrap(),
+        404,
+    );
+    let mut remote = remote;
     let trailers = || Headers {
         pseudo: PseudoHeaders::Trailers,
         fields: FieldSection::new(),
     };
-    let mut writer = remote.as_mut().connect_stream().unwrap().writer;
+    let mut writer = remote.connect_stream().unwrap().writer;
     complete(&ends, Data(*b"missing").encode_into(&mut writer)).unwrap();
-    let mut writer = remote.as_mut().connect_stream().unwrap().writer;
+    let mut writer = remote.connect_stream().unwrap().writer;
     complete(&ends, HeadersFrame(trailers()).encode_into(&mut writer)).unwrap();
     // The trailers of the second loan ended the message.
-    let mut writer = remote.as_mut().connect_stream().unwrap().writer;
+    let mut writer = remote.connect_stream().unwrap().writer;
     assert!(matches!(
         complete(&ends, Data(*b"more").encode_into(&mut writer)),
         Err(WriteRequestStreamError::FrameAfterTrailers)
     ));
-    remote.as_mut().finish().unwrap();
+    remote.finish().unwrap();
 }
 
 #[test]
-fn pending_handshakes_do_not_lend_either_end() {
+fn both_sides_receive_the_rejection_after_early_hints() {
     let (client, server) = default_pair();
     let request = request_streams(&client, &server, connect("/pending"));
-    let mut local = Session::declare(request.client).unwrap();
-    let mut remote = Session::declare(request.server).unwrap();
-    complete(&[&client, &server], remote.write_response(response(103))).unwrap();
-    assert_eq!(read_response(&client, &server, &mut local), 103);
-    assert!(pin!(local).connect_stream().is_none());
-    assert!(pin!(remote).connect_stream().is_none());
+    let local = Session::declare(request.client).unwrap();
+    let remote = Session::declare(request.server).unwrap();
+    let remote = crate::common::informational(
+        complete(&[&client, &server], remote.write_response(response(103))).unwrap(),
+    );
+    let local = crate::common::informational(read_response(&client, &server, local, 103));
+    let _server = common::rejected(
+        complete(&[&client, &server], remote.write_response(response(403))).unwrap(),
+        403,
+    );
+    let _client = common::rejected(read_response(&client, &server, local, 403), 403);
 }
 
 #[test]
@@ -260,8 +267,8 @@ fn a_data_payload_returns_the_same_connect_loan() {
     } = Rejected::new();
     stream.send.write(&data_frame(b"body"));
     stream.send.end();
-    let mut session = pin!(session);
-    let mut reader = session.as_mut().connect_stream().unwrap().reader;
+    let mut session = session;
+    let mut reader = session.connect_stream().unwrap().reader;
     let id = reader.id();
     let Some(RequestStreamFrame::Data(payload)) =
         complete(&[&client], reader.next_frame::<Headers>()).unwrap()
@@ -276,5 +283,4 @@ fn a_data_payload_returns_the_same_connect_loan() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(session.state(), SessionState::Rejected);
 }

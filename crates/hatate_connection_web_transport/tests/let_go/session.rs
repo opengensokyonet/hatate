@@ -180,10 +180,12 @@ impl RawCase {
                 .next_frame::<Headers>(),
         );
         assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
-        let mut session = Session::declare(accepted).unwrap();
-        complete(&ends, session.write_response(response(200))).unwrap();
+        let session = Session::declare(accepted).unwrap();
+        let session = crate::common::running(
+            complete(&ends, session.write_response_with::<_, _>(response(200))).unwrap(),
+        );
         Self {
-            session: session.start().unwrap(),
+            session,
             client,
             server,
             request,
@@ -199,15 +201,15 @@ impl Case {
             request,
             session,
         } = RawCase::new();
-        let mut peer = Session::declare(request).unwrap();
-        assert_eq!(common::read_response(&client, &server, &mut peer), 200);
+        let peer = Session::declare(request).unwrap();
+        let peer = crate::common::running(common::read_response(&client, &server, peer, 200));
         let shared = server.shared.clone();
         BORROW.set(Some(Rc::new(move || {
             assert!(!BORROWED.get(), "the state of the session is borrowed");
             SharedConnection::with(&shared, |_| ());
         })));
         let case = Self {
-            peer: peer.start().unwrap(),
+            peer,
             session,
             client,
             server,

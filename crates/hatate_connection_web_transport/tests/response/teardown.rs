@@ -16,7 +16,7 @@ use hatate_connection::{
     test_support::{MemoryLayer, MemoryReceiveStream},
 };
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{Session, SessionState};
+use hatate_connection_web_transport::Session;
 use hatate_wire::error_code::ErrorCode;
 
 use crate::common::{
@@ -90,7 +90,7 @@ fn an_early_datagram_survives_driver_drop_as_soon_as_the_response_is_visible() {
         ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
-    let mut session = Session::declare(request).unwrap();
+    let session = Session::declare(request).unwrap();
     let mut receiver = session.datagram_receiver().clone();
     client
         .layer
@@ -101,14 +101,13 @@ fn an_early_datagram_survives_driver_drop_as_soon_as_the_response_is_visible() {
     let mut incoming = pin!(receive(&mut early));
     assert!(poll(incoming.as_mut()).is_pending());
 
-    assert!(matches!(
-        poll(pin!(session.write_response(response(200)))),
-        Poll::Ready(Ok(()))
-    ));
+    let Poll::Ready(Ok(done)) = poll(pin!(session.write_response(response(200)))) else {
+        panic!("expected success")
+    };
+    let _running = crate::common::running(done);
     // Check the observation before any query through the wrapped connection.
     assert_eq!(observed.seen.get(), SUCCESS.len());
     assert_eq!(server.handle.end(), Some(ConnectionEnd::DriverDropped));
-    assert_eq!(session.state(), SessionState::Established);
     assert_eq!(
         poll(incoming.as_mut()),
         Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
@@ -122,7 +121,7 @@ fn an_incomplete_success_is_not_establishment_when_the_driver_loses_its_state() 
     use nitori_driver::need::Ref;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    let mut rig = Rig::declared();
+    let rig = Rig::declared();
     rig.window.borrow_mut().remaining = SUCCESS.len() - 1;
     {
         let mut write = pin!(rig.session.write_response(response(200)));
@@ -135,13 +134,10 @@ fn an_incomplete_success_is_not_establishment_when_the_driver_loses_its_state() 
     }));
     assert!(unwound.is_err());
     assert_eq!(handle.end(), Some(ConnectionEnd::Panicked));
-    assert_eq!(rig.session.state(), SessionState::Declared);
-    let mut session = pin!(rig.session);
-    session
-        .as_mut()
-        .abort(ErrorCode::H3_REQUEST_CANCELLED)
-        .unwrap();
-    assert_eq!(session.state(), SessionState::Declared);
+    assert_eq!(
+        rig.received.reset_code(),
+        Some(ErrorCode::H3_REQUEST_CANCELLED)
+    );
 }
 
 #[test]
@@ -149,7 +145,7 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
     use hatate_connection_datagram::SendHttpDatagramError;
 
     for complete_response in [false, true] {
-        let mut rig = Rig::declared();
+        let rig = Rig::declared();
         let handle = ConnectionHandle::new(rig.driver.clone());
         let mut sender = rig.session.datagram_sender().clone();
         let mut receiver = rig.session.datagram_receiver().clone();
@@ -175,9 +171,13 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
             assert!(poll(incoming.as_mut()).is_pending());
             send(&mut sender, Bytes::from_static(b"still open")).unwrap();
 
+            let _running;
             if complete_response {
                 grant(&rig.window, 1);
-                assert!(matches!(poll(write.as_mut()), Poll::Ready(Ok(()))));
+                let Poll::Ready(Ok(done)) = poll(write.as_mut()) else {
+                    panic!("expected a complete response")
+                };
+                _running = crate::common::running(done);
                 assert_eq!(rig.received.read_available(), &SUCCESS[last..]);
             }
 
@@ -197,7 +197,6 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
             Err(SendHttpDatagramError::ConnectionEnded { .. })
         ));
         if complete_response {
-            assert_eq!(rig.session.state(), SessionState::Established);
             assert_eq!(
                 poll(incoming.as_mut()),
                 Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
@@ -207,7 +206,6 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
                 Poll::Ready(Ok(Some(Bytes::from_static(b"prefix"))))
             );
         } else {
-            assert_eq!(rig.session.state(), SessionState::Declared);
             assert_eq!(poll(incoming.as_mut()), Poll::Ready(Ok(None)));
         }
         assert_eq!(poll(pin!(receive(&mut receiver))), Poll::Ready(Ok(None)));

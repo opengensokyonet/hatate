@@ -25,7 +25,7 @@ use crate::{
 #[doc(hidden)]
 pub struct Dropping<C>(core::marker::PhantomData<fn(C) -> C>);
 impl<C> Dropping<C> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(core::marker::PhantomData)
     }
 }
@@ -77,7 +77,7 @@ pub trait StreamEndPart<S: SharedConnection>: Unpin + Sized {
     /// component that has copies gives up its share here, so that of two that
     /// are dropped at the same time one is the last. Calling this again gives
     /// the same answer, and `false` once the component let go.
-    fn needs_driver(&mut self) -> bool;
+    fn needs_driver(&mut self, _: crate::stream_ends::Dropping<Self>) -> bool;
 
     /// Moves what the component holds into `local`, and then tells the
     /// connection, in this order: telling it may panic, and what the component
@@ -116,7 +116,7 @@ pub trait StreamEndParts<S: SharedConnection>: List + Unpin {
     fn all_exclusive(&self) -> bool;
 
     /// Whether any component has something to tell the connection.
-    fn needs_driver(&mut self) -> bool;
+    fn needs_driver(&mut self, _: crate::stream_ends::Dropping<Self>) -> bool;
 
     /// [`StreamEndPart::prepare_in_driver`] of every component of the
     /// connection of `driver`. With the `std` feature, a panic in one of them
@@ -145,7 +145,7 @@ impl<S: SharedConnection> StreamEndParts<S> for List0 {
     fn all_exclusive(&self) -> bool {
         true
     }
-    fn needs_driver(&mut self) -> bool {
+    fn needs_driver(&mut self, _: crate::stream_ends::Dropping<Self>) -> bool {
         false
     }
     fn prepare_all_in_driver(
@@ -191,8 +191,8 @@ macro_rules! stream_end_parts {
             fn all_exclusive(&self) -> bool {
                 $(self.$at.is_exclusive() &&)+ self.$length.all_exclusive()
             }
-            fn needs_driver(&mut self) -> bool {
-                $(self.$at.needs_driver() ||)+ self.$length.needs_driver()
+            fn needs_driver(&mut self, _: crate::stream_ends::Dropping<Self>) -> bool {
+                $(self.$at.needs_driver(Dropping::new()) ||)+ self.$length.needs_driver(Dropping::new())
             }
             fn prepare_all_in_driver(
                 &mut self,
@@ -243,7 +243,7 @@ macro_rules! nonempty {
 for_positioned_shapes!(nonempty);
 
 pub(crate) fn finish_parts<S: SharedConnection, P: StreamEndParts<S>>(parts: &mut P) {
-    let connection = if parts.needs_driver() {
+    let connection = if parts.needs_driver(Dropping::new()) {
         parts.connection().cloned()
     } else {
         None
@@ -257,7 +257,7 @@ pub(crate) fn finish_parts<S: SharedConnection, P: StreamEndParts<S>>(parts: &mu
 
 /// Lets go of a component that is not in an end: what its destructor does.
 pub fn finish_part<S: SharedConnection, P: StreamEndPart<S>>(part: &mut P, _: P::DropKey) {
-    let connection = if part.needs_driver() {
+    let connection = if part.needs_driver(Dropping::new()) {
         Some(part.connection().clone())
     } else {
         None

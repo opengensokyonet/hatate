@@ -189,7 +189,7 @@ impl Case {
             .receive
             .part::<hatate_connection::Http>()
             .request_abort_handle::<WebTransportSessionsRemains>(WebTransportAuthority::grant());
-        let mut session = Session::declare(accepted).unwrap();
+        let session = Session::declare(accepted).unwrap();
         let accepts = Headers {
             pseudo: PseudoHeaders::Response(WithIndexing {
                 value: StatusCode::new(200).unwrap(),
@@ -197,11 +197,17 @@ impl Case {
             }),
             fields: FieldSection::new(),
         };
-        complete(&mut connection, session.write_response(accepts)).unwrap();
+        let crate::Handshake::Established(session) = complete(
+            &mut connection,
+            session.write_response_with::<Noting, _>(accepts),
+        )
+        .unwrap() else {
+            panic!("expected establishment")
+        };
         Self {
             connection,
             peer: send,
-            session: session.start().unwrap(),
+            session,
             abort,
             handle,
             received: receive,

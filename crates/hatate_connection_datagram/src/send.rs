@@ -58,6 +58,14 @@ use crate::{
 ///
 /// Only the component's destructor can surrender its share.
 ///
+/// ```compile_fail,E0061
+/// use hatate_connection::protocol::stream_ends::StreamEndPart;
+/// use hatate_connection_datagram::{DatagramConnection, DatagramSend};
+/// fn settle<S: DatagramConnection>(part: &mut DatagramSend<S>) {
+///     StreamEndPart::<S>::needs_driver(part);
+/// }
+/// ```
+///
 /// ```compile_fail,E0451
 /// use hatate_connection::protocol::stream_ends::{StreamEndPart, finish_part};
 /// use hatate_connection_datagram::{DatagramConnection, DatagramSend};
@@ -174,7 +182,10 @@ impl<S: DatagramConnection> StreamEndPart<S> for DatagramSend<S> {
     fn is_exclusive(&self) -> bool {
         self.share.is_exclusive()
     }
-    fn needs_driver(&mut self) -> bool {
+    fn needs_driver(
+        &mut self,
+        _: hatate_connection::protocol::stream_ends::Dropping<Self>,
+    ) -> bool {
         self.share.settle();
         matches!(self.share, Share::Sole)
     }

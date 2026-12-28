@@ -3,7 +3,7 @@ use super::super::{Rig, SUCCESS, grant};
 use crate::common::{Signal, poll, receive, response};
 use bytes::Bytes;
 use hatate_connection::quic::{DatagramLayer as _, StreamIdentity as _};
-use hatate_connection_web_transport::{SessionState, StreamsEndedError};
+use hatate_connection_web_transport::StreamsEndedError;
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_io::prelude::*;
 use std::{
@@ -19,7 +19,7 @@ enum Response {
 }
 
 fn exercise(outcome: Response) {
-    let mut rig = Rig::declared();
+    let rig = Rig::declared();
     let streams = rig.session.share();
     let mut receiver = rig.session.datagram_receiver().clone();
     let uni = rig.peer.open_unidirectional();
@@ -63,6 +63,7 @@ fn exercise(outcome: Response) {
         assert_eq!(bi.receive.reliable_size().unwrap().get(), 0);
         assert_eq!(bi.receive.final_size().unwrap().get(), 0);
     };
+    let _running;
     match outcome {
         Response::Reject => {
             let mut write = pin!(rig.session.write_response(response(404)));
@@ -83,13 +84,16 @@ fn exercise(outcome: Response) {
                 waiting();
                 if matches!(outcome, Response::Accept) {
                     grant(&rig.window, 1);
-                    assert!(matches!(poll(write.as_mut()), Poll::Ready(Ok(()))));
+                    let Poll::Ready(Ok(done)) = poll(write.as_mut()) else {
+                        panic!("expected a complete response")
+                    };
+                    _running = crate::common::running(done);
                     assert_eq!(rig.received.read_available(), &SUCCESS[prefix..]);
                 }
             }
             if matches!(outcome, Response::Cancel) {
                 // The rest of the head cannot be written any more.
-                assert_eq!(rig.session.state(), SessionState::Declared);
+
                 assert_stopped();
             }
             assert_released();

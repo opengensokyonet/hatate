@@ -14,7 +14,7 @@ use std::{
 #[test]
 fn application_drops_the_ends_before_acknowledgement() {
     let pair = EstablishedPair::new();
-    let a = pair.client_session.share();
+    let a = pair.client_session.session.clone();
     let mut pending = Vec::new();
     for _ in 0..32 {
         let mut send = complete(&[&pair.client], a.open_unidirectional())
@@ -34,6 +34,7 @@ fn application_drops_the_ends_before_acknowledgement() {
     assert_eq!(pending[0].sending_handles(), 1);
     assert!(pending[1..].iter().all(|raw| raw.sending_handles() == 0));
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert_eq!(pending[0].reset_code(), Some(WT_SESSION_GONE));
@@ -53,7 +54,7 @@ impl Wake for Notify {
 #[test]
 fn acknowledgement_can_precede_the_handoff() {
     let pair = EstablishedPair::new();
-    let a = pair.client_session.share();
+    let a = pair.client_session.session.clone();
     let mut app = complete(&[&pair.client], a.open_unidirectional())
         .ok()
         .unwrap();
@@ -66,6 +67,7 @@ fn acknowledgement_can_precede_the_handoff() {
     pair.client.poll_driver();
     assert_eq!(raw.sending_handles(), 0);
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert!(raw.finished());
@@ -74,7 +76,7 @@ fn acknowledgement_can_precede_the_handoff() {
 #[test]
 fn a_cancelled_wait_moves_to_the_driver_without_requiring_a_second_registration() {
     let pair = EstablishedPair::new();
-    let a = pair.client_session.share();
+    let a = pair.client_session.session.clone();
     let mut app = complete(&[&pair.client], a.open_unidirectional())
         .ok()
         .unwrap();
@@ -103,7 +105,7 @@ fn a_cancelled_wait_moves_to_the_driver_without_requiring_a_second_registration(
 #[test]
 fn while_held_the_application_gets_the_commit_and_can_keep_it_across_session_end() {
     let pair = EstablishedPair::new();
-    let a = pair.client_session.share();
+    let a = pair.client_session.session.clone();
     let mut app = complete(&[&pair.client], a.open_unidirectional())
         .ok()
         .unwrap();
@@ -130,6 +132,7 @@ fn while_held_the_application_gets_the_commit_and_can_keep_it_across_session_end
     }
     assert_eq!(raw.sending_handles(), 1);
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     complete(&[&pair.client], app.all_data_committed()).unwrap();
@@ -139,7 +142,7 @@ fn while_held_the_application_gets_the_commit_and_can_keep_it_across_session_end
 #[test]
 fn an_unconfirmed_finish_is_reset_at_session_end_and_the_commit_wait_fails() {
     let pair = EstablishedPair::new();
-    let a = pair.client_session.share();
+    let a = pair.client_session.session.clone();
     let mut app = complete(&[&pair.client], a.open_unidirectional())
         .ok()
         .unwrap();
@@ -155,6 +158,7 @@ fn an_unconfirmed_finish_is_reset_at_session_end_and_the_commit_wait_fails() {
             .is_pending()
     );
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert!(signal.0.load(Ordering::SeqCst) > 0);
@@ -166,7 +170,7 @@ fn an_unconfirmed_finish_is_reset_at_session_end_and_the_commit_wait_fails() {
 #[test]
 fn an_ack_before_session_end_is_still_a_success_when_the_task_next_runs() {
     let pair = EstablishedPair::new();
-    let a = pair.client_session.share();
+    let a = pair.client_session.session.clone();
     let mut app = complete(&[&pair.client], a.open_unidirectional())
         .ok()
         .unwrap();
@@ -176,6 +180,7 @@ fn an_ack_before_session_end_is_still_a_success_when_the_task_next_runs() {
     assert!(poll(future.as_mut()).is_pending());
     assert!(raw.acknowledge_fin());
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert!(raw.finished());
@@ -190,7 +195,7 @@ fn an_ack_before_session_end_is_still_a_success_when_the_task_next_runs() {
 fn notifications_do_not_need_to_repoll_all_unrelated_directions() {
     use std::pin::Pin;
     let pair = EstablishedPair::new();
-    let a = pair.client_session.share();
+    let a = pair.client_session.session.clone();
     let mut raw = Vec::new();
     let signal = Arc::new(Notify::default());
     let waker = Waker::from(signal.clone());
@@ -240,7 +245,7 @@ fn drive(client: &common::End<common::Wt>, waker: &Waker) {
 #[test]
 fn a_wake_during_poll_is_not_lost_and_an_old_waker_cannot_restore_a_finished_stream() {
     let pair = EstablishedPair::new();
-    let a = pair.client_session.share();
+    let a = pair.client_session.session.clone();
     let mut app = complete(&[&pair.client], a.open_unidirectional())
         .ok()
         .unwrap();
@@ -270,7 +275,7 @@ fn a_wake_during_poll_is_not_lost_and_an_old_waker_cannot_restore_a_finished_str
 #[test]
 fn a_stream_waiting_for_its_fin_wakes_the_task_that_polls_the_driver_now() {
     let pair = EstablishedPair::new();
-    let a = pair.client_session.share();
+    let a = pair.client_session.session.clone();
     let mut app = complete(&[&pair.client], a.open_unidirectional())
         .ok()
         .unwrap();
@@ -328,7 +333,7 @@ use std::{pin::Pin, task::Poll};
 #[test]
 fn a_reliable_reset_waits_for_the_current_reset_and_its_reliable_prefix() {
     let pair = EstablishedPair::new();
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let mut writer = complete(&[&pair.client], streams.open_unidirectional()).unwrap();
     let raw = pair.server.layer.accept_unidirectional().unwrap();
     complete(
@@ -364,6 +369,7 @@ fn a_reliable_reset_waits_for_the_current_reset_and_its_reliable_prefix() {
         assert!(raw.acknowledge_reset(VarInt::from_u32(4)));
         assert!(signal.count() > 0);
         pin!(pair.client_session)
+            .writer
             .abort(ErrorCode::H3_REQUEST_CANCELLED)
             .unwrap();
         assert!(
@@ -383,7 +389,7 @@ fn a_reliable_reset_waits_for_the_current_reset_and_its_reliable_prefix() {
 #[test]
 fn an_ack_for_the_termination_reset_is_not_an_ack_for_the_cancelled_fin() {
     let pair = EstablishedPair::new();
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let mut writer = complete(&[&pair.client], streams.open_unidirectional()).unwrap();
     let raw = pair.server.layer.accept_unidirectional().unwrap();
     complete(
@@ -395,6 +401,7 @@ fn an_ack_for_the_termination_reset_is_not_an_ack_for_the_cancelled_fin() {
     let mut future = pin!(writer.all_data_committed());
     assert!(poll(future.as_mut()).is_pending());
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert_eq!(raw.reset_code(), Some(WT_SESSION_GONE));
@@ -409,7 +416,7 @@ fn no_header_is_counted_again_in_the_responders_direction() {
     let pair = EstablishedPair::new();
     let raw = pair.client.layer.open_bidirectional();
     raw.send.write(&[0x40, 0x41, 0]);
-    let streams = pair.server_session.share();
+    let streams = pair.server_session.session.clone();
     let mut bi = complete(&[&pair.server], streams.accept_bidirectional()).unwrap();
     assert_eq!(bi.send.id(), raw.receive.stream_id());
     complete(
@@ -433,7 +440,7 @@ fn no_header_is_counted_again_in_the_responders_direction() {
 #[test]
 fn a_fin_can_be_replaced_by_an_explicit_reset_before_acknowledgement() {
     let pair = EstablishedPair::new();
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let mut writer = complete(&[&pair.client], streams.open_unidirectional()).unwrap();
     let raw = pair.server.layer.accept_unidirectional().unwrap();
     writer.finish().unwrap();
@@ -458,7 +465,7 @@ fn a_fin_can_be_replaced_by_an_explicit_reset_before_acknowledgement() {
 #[test]
 fn session_end_wakes_a_reset_observer_without_overwriting_the_app_reset() {
     let pair = EstablishedPair::new();
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let mut writer = complete(&[&pair.client], streams.open_unidirectional()).unwrap();
     let raw = pair.server.layer.accept_unidirectional().unwrap();
     writer
@@ -482,6 +489,7 @@ fn session_end_wakes_a_reset_observer_without_overwriting_the_app_reset() {
                 .is_pending()
         );
         pin!(pair.client_session)
+            .writer
             .abort(ErrorCode::H3_REQUEST_CANCELLED)
             .unwrap();
         assert_eq!(first.count(), 0);
@@ -500,7 +508,7 @@ fn session_end_wakes_a_reset_observer_without_overwriting_the_app_reset() {
 #[test]
 fn shutdown_reaches_fresh_and_parked_fins_without_touching_acknowledged_directions() {
     let pair = EstablishedPair::new();
-    let streams = pair.client_session.share();
+    let streams = pair.client_session.session.clone();
     let mut senders = Vec::new();
     let mut peer = Vec::new();
     for _ in 0..6 {
@@ -525,6 +533,7 @@ fn shutdown_reaches_fresh_and_parked_fins_without_touching_acknowledged_directio
     assert_eq!(peer[2].observations(), 0);
     assert_eq!(peer[3].observations(), 0);
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     for (i, raw) in peer.iter().enumerate() {
@@ -545,7 +554,7 @@ fn shutdown_reaches_fresh_and_parked_fins_without_touching_acknowledged_directio
 fn cancel_the_confirmation_without_releasing_its_writer() {
     for reset in [false, true] {
         let pair = EstablishedPair::new();
-        let streams = pair.client_session.share();
+        let streams = pair.client_session.session.clone();
         let mut sender = complete(&[&pair.client], streams.open_unidirectional()).unwrap();
         let peer = pair.server.layer.accept_unidirectional().unwrap();
         if reset {
@@ -573,6 +582,7 @@ fn cancel_the_confirmation_without_releasing_its_writer() {
         let lower_holds = peer.commit_waker().is_some_and(|w| w.will_wake(&waker));
         assert_eq!(peer.sending_handles(), 1 + usize::from(!reset));
         pin!(pair.client_session)
+            .writer
             .abort(ErrorCode::H3_REQUEST_CANCELLED)
             .unwrap();
         let terminated = notify.count();

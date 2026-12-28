@@ -7,8 +7,8 @@ use hatate_wire_web_transport::WT_ALPN_ERROR;
 use nitori_codec::EncodeInto as _;
 
 use super::{
-    End, Live, Role, Session, SessionEnd, SessionEvent, SessionState, Wt, close_session, complete,
-    connect, drive, expect_closed, poll, read_response_head, sends_no_datagrams, terminated,
+    End, Live, Role, Session, SessionEnd, SessionEvent, Wt, close_session, complete, connect,
+    drive, expect_closed, poll, read_response_head, sends_no_datagrams, terminated,
 };
 use crate::common::{
     Locals, SERVER_CONTROL, capsule, close_capsule, data_frame, drain_capsule, frames, wire_headers,
@@ -41,13 +41,14 @@ impl BareServer {
                 .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
-        let mut session = Session::declare(request).unwrap();
+        let session = Session::declare(request).unwrap();
         client.poll_driver();
         let stream = peer.accept_bidirectional().unwrap();
         stream.send.write(&wire_headers(&[(b":status", b"200")]));
-        let head = read_response_head(&[&client], &mut session);
+        let read = read_response_head(&[&client], session);
+        let session = crate::common::running(read.handshake);
+        let head = read.headers.unwrap();
         assert_eq!(head.status().get(), 200);
-        assert_eq!(session.state(), SessionState::Established);
         Self {
             client,
             _peer: peer,

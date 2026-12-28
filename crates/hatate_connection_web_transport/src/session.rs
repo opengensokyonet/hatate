@@ -9,7 +9,6 @@ use hatate_connection::{
     quic::{BidirectionalStream, Metadata, ReceiveError, SendError, StreamId},
 };
 use hatate_wire::error_code::ErrorCode;
-use hatate_wire_web_transport::WT_SESSION_GONE;
 use snafu::{ResultExt as _, Snafu};
 
 use crate::connection::{WebTransportConnection, lend_sessions};
@@ -28,11 +27,11 @@ mod running;
 #[cfg(test)]
 mod tests;
 pub use response::{
-    ForbiddenSessionStatusError, HandshakeError, ReadResponseError, ResponseHeaders,
-    WriteResponseError,
+    ForbiddenSessionStatusError, Handshake, ReadResponse, ReadResponseError, ResponseError,
+    ResponseHeaders, WriteResponseError,
 };
 use running::WriterEnd;
-pub use running::{RunningSession, SessionDriver, SessionReader, SessionWriter, StartSessionError};
+pub use running::{RunningSession, SessionDriver, SessionReader, SessionWriter};
 
 pub use close::{CloseSessionError, RequestDrainError, WriteCloseSessionCapsuleError};
 pub use connect_stream::{ConnectStreamReader, ConnectStreamWriter};
@@ -54,10 +53,10 @@ pin_project_lite::pin_project! {
     ///
     /// # Handshake
     ///
-    /// The session owns both ends of the CONNECT stream. Keep it by value
-    /// and borrow it mutably for each response. A server calls
+    /// The session owns both ends of the CONNECT stream. Each operation owns
+    /// it until it returns a [handshake outcome](Handshake). A server calls
     /// [`Session::write_response`] and a client calls [`Session::read_response`].
-    /// Informational responses leave the session [`SessionState::Declared`].
+    /// [`Handshake::Informational`] returns the session for the next response.
     /// A client can use [`ResponseHeaders`] or a custom builder whose output
     /// implements [`iku_semantics::head::ResponseControl`]. The checked final
     /// status settles the handshake even if the builder fails.
@@ -65,23 +64,22 @@ pin_project_lite::pin_project! {
     /// A valid 2xx response other than 204, 205 or 206 establishes the
     /// session. The request and the accepting response must omit
     /// Content-Length and Content-Type (RFC 9297 §3.2).
-    /// The client reaches [`SessionState::Established`] on reading the
-    /// successful head. The server reaches it when local QUIC accepts the
+    /// The client receives [`Handshake::Established`] on reading the
+    /// successful head. The server receives it when local QUIC accepts the
     /// last byte of the HEADERS frame, without waiting for acknowledgment.
-    /// An interrupted write before that point leaves the session declared.
-    /// Use [`Self::abort`] to end an interrupted exchange.
+    /// Dropping a response future abandons CONNECT, even before the first
+    /// byte. A failed exchange may leave only a [ClosingSession].
     ///
-    /// What waits for establishment ends as on rejection once the final
-    /// response can no longer be exchanged ([`SessionState::Declared`]).
+    /// Once the final response can no longer be exchanged, establishment
+    /// waits end immediately, even while the application holds a
+    /// [`ClosingSession`].
     ///
     /// Other final responses reject the session. A server rejects as soon
     /// as its writer accepts the final status, before encoding the frame.
     /// The Capsule Protocol forbids 204, 205 and 206 (RFC 9297 §3.2).
     /// The session writer refuses to send these statuses. A client receiving
     /// one must treat the response as malformed and abort with H3_MESSAGE_ERROR.
-    /// Only after rejection can the application borrow [`Self::connect_stream`]
-    /// to complete the HTTP exchange. Pin the session for this borrow or
-    /// to call [`Self::finish`] or [`Self::abort`] before startup.
+    /// Only [`RejectedSession::connect_stream`] lends the HTTP exchange.
     ///
     /// # Data streams and datagrams
     ///
@@ -100,9 +98,7 @@ pin_project_lite::pin_project! {
     ///
     /// # Running the session
     ///
-    /// Pass the established session by value to [`Self::start`], choosing
-    /// a [`nitori_sync::Synchronization`]. On failure [`StartSessionError`]
-    /// returns the original session. On success [`RunningSession`] supplies
+    /// A successful handshake returns a [`RunningSession`] with
     /// a [`crate::SharedSession`] plus one driver, one reader and one writer
     /// for CONNECT. Keep polling [`SessionDriver`]
     /// alongside the connection driver. The reader and writer can run in
@@ -294,7 +290,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ConnectReader<S, R> {
 }
 
 /// The two ends of a rejected session's CONNECT stream, borrowed from
-/// [`Session::connect_stream`] for the remainder of the HTTP exchange.
+/// [`RejectedSession::connect_stream`] for the remainder of the HTTP exchange.
 ///
 /// Each operation borrows its handle again. The two handles can be used
 /// independently. Neither can replace or take the end the session owns.
@@ -306,22 +302,107 @@ pub struct ConnectStream<'a, S: WebTransportConnection, R: RequestStreamRole> {
     pub writer: ConnectStreamWriter<'a, S, R>,
 }
 
-/// Why a session cannot start or continue exchanging capsules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Snafu)]
-pub enum InactiveSessionError {
-    /// The final response is incomplete or rejected the session
-    /// ([`SessionState`]). Only established sessions can start exchanging
-    /// capsules ([draft §3.2]).
+/// A rejected CONNECT request. The session slot is already free.
+///
+/// ```compile_fail,E0599
+/// use hatate_connection::Server;
+/// use hatate_connection_web_transport::{RunningSession, WebTransportConnection};
+/// use nitori_sync::RefCellSynchronization;
+/// fn borrow<S: WebTransportConnection + 'static>(mut live: RunningSession<S, Server, RefCellSynchronization>) {
+///     live.connect_stream();
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use hatate_connection::Client;
+/// use hatate_connection_web_transport::{Session, WebTransportConnection};
+/// fn borrow<S: WebTransportConnection>(mut pending: Session<S, Client>) {
+///     pending.connect_stream();
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use hatate_connection::{HttpSend, Server};
+/// use hatate_connection_web_transport::{RejectedSession, WebTransportConnection};
+/// fn replace<S: WebTransportConnection>(mut rejected: RejectedSession<S, Server>, other: HttpSend<S, Server>) {
+///     let mut stream = rejected.connect_stream().unwrap();
+///     core::mem::replace(&mut stream.writer, other);
+/// }
+/// ```
+pub struct RejectedSession<S: WebTransportConnection, R: RequestStreamRole>(Session<S, R>);
+
+impl<S: WebTransportConnection, R: RequestStreamRole> RejectedSession<S, R> {
+    /// Borrows both ends of the CONNECT stream for the rest of the
+    /// response to a rejected request. Use [`finish`](Self::finish) or
+    /// [`abort`](Self::abort) to end the stream.
     ///
-    /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
-    #[snafu(display("the WebTransport session is not established"))]
-    NotEstablished,
-    /// The session was terminated.
-    #[snafu(transparent)]
-    Terminated {
-        /// That it was.
-        source: TerminatedSessionError,
-    },
+    /// Returns `None` if the connection panicked or no longer permits the loan.
+    pub fn connect_stream(&mut self) -> Option<ConnectStream<'_, S, R>> {
+        let session = Pin::new(&mut self.0);
+        if session.end.is_some() || session.phase != SessionState::Rejected {
+            return None;
+        }
+        let stream = session.id;
+        let unavailable = lend_sessions(&session.connection, |loan| match loan {
+            ConnectionLoan::Live(sessions) => sessions.state(stream) != SessionState::Rejected,
+            ConnectionLoan::Ended(ended) => {
+                ended.end == ConnectionEnd::Panicked
+                    || ended.kept.state(stream) != SessionState::Rejected
+            }
+        });
+        if unavailable {
+            return None;
+        }
+        let this = session.project();
+        let ConnectWriter::Open(writer) = this.writer else {
+            return None;
+        };
+        Some(ConnectStream {
+            reader: ConnectStreamReader::new(
+                this.reader.get_mut().reader.as_mut()?,
+                stream,
+                this.connection,
+            ),
+            writer: ConnectStreamWriter::new(writer, stream, this.connection),
+        })
+    }
+
+    /// Submits FIN and ends access to both HTTP components. The receive
+    /// handle stays alive until drop so the peer can still finish its side.
+    /// An incomplete message may prevent a clean finish.
+    pub fn finish(&mut self) -> Result<(), FinishSessionError<SendErrorOf<S>>> {
+        Pin::new(&mut self.0).finish()
+    }
+
+    /// Stops and resets the remaining CONNECT directions with `code`.
+    pub fn abort(mut self, code: ErrorCode) -> Result<(), TerminatedSessionError> {
+        Pin::new(&mut self.0).abort(code)
+    }
+}
+
+/// A failed exchange that still owns the CONNECT ends. Establishment waits
+/// have ended. Finishing, aborting or dropping this value releases the slot
+/// if a rejection did not already release it.
+///
+/// ```compile_fail,E0599
+/// use hatate_connection::Client;
+/// use hatate_connection_web_transport::{ClosingSession, ResponseHeaders, WebTransportConnection};
+/// fn retry<S: WebTransportConnection + 'static>(closing: ClosingSession<S, Client>) {
+///     closing.read_response::<ResponseHeaders>();
+/// }
+/// ```
+pub struct ClosingSession<S: WebTransportConnection, R: RequestStreamRole>(Session<S, R>);
+
+impl<S: WebTransportConnection, R: RequestStreamRole> ClosingSession<S, R> {
+    /// Attempts FIN. An incomplete message may prevent a clean finish.
+    pub fn finish(mut self) -> Result<(), FinishSessionError<SendErrorOf<S>>> {
+        Pin::new(&mut self.0).finish()
+    }
+
+    /// Stops and resets the remaining CONNECT directions with `code`.
+    pub fn abort(mut self, code: ErrorCode) -> Result<(), TerminatedSessionError> {
+        Pin::new(&mut self.0).abort(code)
+    }
 }
 
 /// How the session ended, independently of the handshake state.
@@ -386,18 +467,13 @@ pub enum FinishSessionError<W> {
 ///
 /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SessionState {
+pub(crate) enum SessionState {
     /// The session is waiting for the final response. This includes the
     /// time a server is writing a successful response, until the entire
-    /// HEADERS frame has been handed to QUIC. It stays so when that failed or
-    /// was cancelled.
+    /// HEADERS frame has been handed to QUIC.
     ///
-    /// The session is never established once the write of a head failed on the
-    /// stream or was cancelled after QUIC took part of it, or once a read was
-    /// cancelled inside a frame. What waits for establishment ends then. The
-    /// session keeps its slot until it is aborted, finished or dropped, or until
-    /// another write rejects it. A peer that stops or resets the stream is
-    /// noticed by the next read or write of a head only.
+    /// If a failed exchange leaves only a [`ClosingSession`], the session
+    /// keeps its slot until cleanup. Cancelling the exchange releases it.
     Declared,
     /// The server finished writing or the client read a valid 2xx response
     /// other than 204, 205 or 206.
@@ -422,65 +498,13 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         self.id
     }
 
-    /// The local handshake state. Termination and the end of the connection
-    /// driver leave this state unchanged.
-    pub const fn state(&self) -> SessionState {
-        self.phase
-    }
-
-    /// Borrows both ends of the CONNECT stream for the rest of the
-    /// response to a rejected request. Use [`finish`](Self::finish) or
-    /// [`abort`](Self::abort) to end the stream.
-    ///
-    /// Returns `None` during the handshake, after establishment, after
-    /// termination and if the connection panicked.
-    pub fn connect_stream(self: Pin<&mut Self>) -> Option<ConnectStream<'_, S, R>> {
-        if self.end.is_some() || self.phase != SessionState::Rejected {
-            return None;
-        }
-        let stream = self.id;
-        let unavailable = lend_sessions(&self.connection, |loan| match loan {
-            ConnectionLoan::Live(sessions) => sessions.state(stream) != SessionState::Rejected,
-            ConnectionLoan::Ended(ended) => {
-                ended.end == ConnectionEnd::Panicked
-                    || ended.kept.state(stream) != SessionState::Rejected
-            }
-        });
-        if unavailable {
-            return None;
-        }
-        let this = self.project();
-        let ConnectWriter::Open(writer) = this.writer else {
-            return None;
-        };
-        Some(ConnectStream {
-            reader: ConnectStreamReader::new(
-                this.reader.get_mut().reader.as_mut()?,
-                stream,
-                this.connection,
-            ),
-            writer: ConnectStreamWriter::new(writer, stream, this.connection),
-        })
-    }
-
-    /// Sends FIN on the CONNECT stream before [`Self::start`] and ends
-    /// the session in any handshake state ([draft §6]).
-    ///
-    /// After establishment, FIN alone signals a normal close with code 0
-    /// and an empty message. This endpoint also requests that the peer stop
-    /// sending with WT_SESSION_GONE. To send an explicit close capsule,
-    /// start the session and use [`SessionWriter::close`].
-    ///
-    /// After rejection, complete the HTTP exchange through
-    /// [`Self::connect_stream`] before finishing.
+    /// Ends the CONNECT stream before the handshake completes.
     ///
     /// # Errors
     ///
     /// Returns [`FinishSessionError`] if the session already ended or
     /// [`HttpSend::finish`] failed, including when a server has
     /// sent no final response. A failed finish also ends the session.
-    ///
-    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     pub fn finish(self: Pin<&mut Self>) -> Result<(), FinishSessionError<SendErrorOf<S>>> {
         self.check_not_terminated()?;
         forget(&self.datagram_receiver, self.id);
@@ -491,21 +515,18 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         } else {
             SessionEnd::WriteFailed
         });
-        if *this.phase == SessionState::Established {
-            this.reader.stop(WT_SESSION_GONE);
-        }
         finished.context(finish_session_error::FinishSnafu)
     }
 
-    /// Aborts the CONNECT stream before [`Self::start`] in any handshake
-    /// state ([draft §6]). Resets this endpoint's side and requests that
-    /// the peer stop sending with the same HTTP/3 error code. No capsule
-    /// is written.
+    /// Aborts the CONNECT stream during the handshake ([draft §6]).
+    /// Resets this endpoint's side and requests that the peer stop sending
+    /// with the same HTTP/3 error code. No capsule is written.
     ///
-    /// A client that requires protocol negotiation should abort with
-    /// [`WT_ALPN_ERROR`] if the server selects no protocol or one the
-    /// client did not offer ([draft §3.3]). A server may reject a session
-    /// with H3_REQUEST_REJECTED instead of sending a response.
+    /// A server may reject a session with H3_REQUEST_REJECTED instead of
+    /// sending a response. After establishment, a client that requires
+    /// protocol negotiation should use [`SessionWriter::abort`] with
+    /// [`WT_ALPN_ERROR`] if the server selected no protocol or one the
+    /// client did not offer ([draft §3.3]).
     ///
     /// # Errors
     ///
@@ -534,20 +555,6 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
             Some(end) => Err(TerminatedSessionError { end }),
             None => Ok(()),
         }
-    }
-
-    /// Whether the session reads and writes capsules: it is established,
-    /// and was not terminated.
-    ///
-    /// # Errors
-    ///
-    /// Checks for termination before checking establishment.
-    fn check_active(&self) -> Result<(), InactiveSessionError> {
-        self.check_not_terminated()?;
-        if self.state() != SessionState::Established {
-            return Err(InactiveSessionError::NotEstablished);
-        }
-        Ok(())
     }
 
     /// Sends HTTP datagrams for this session. All clones can send as soon

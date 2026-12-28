@@ -47,7 +47,11 @@ fn verify_released(reason: Target) {
     blocked_bi.send.write(&[0x40, 0x41, 4]);
     let others = [early(c, 12), early(c, 16)];
     let observe = early(c, 0);
-    let observed = complete(&[c, s], pair.server_session.share().accept_unidirectional()).unwrap();
+    let observed = complete(
+        &[c, s],
+        pair.server_session.session.clone().accept_unidirectional(),
+    )
+    .unwrap();
     assert_eq!(observed.id(), observe.stream_id());
     let beyond = early(c, 20);
     settle(c, s);
@@ -92,8 +96,11 @@ fn verify_released(reason: Target) {
         assert_eq!(u.stopped(), None);
     }
     if matches!(reason, Target::Data) {
-        let _accepted =
-            complete(&[c, s], pair.server_session.share().accept_bidirectional()).unwrap();
+        let _accepted = complete(
+            &[c, s],
+            pair.server_session.session.clone().accept_bidirectional(),
+        )
+        .unwrap();
         assert_eq!(target.send.stopped(), None);
     }
 }
@@ -135,7 +142,7 @@ fn check_target(stale: bool, late: bool, bytes: usize, reset: bool) {
     let (c, s) = pair(Locals::default(), local);
     let sessions = establish(&c, &s, "/barrier");
     let server = &sessions.server_session;
-    let barrier = server.datagram_receiver();
+    let barrier = server.session.datagram_receiver();
     let mut target = c.layer.open_bidirectional();
     let other = c.layer.open_bidirectional();
     assert_eq!(target.send.stream_id().get().get(), 4);
@@ -160,7 +167,7 @@ fn check_target(stale: bool, late: bool, bytes: usize, reset: bool) {
         assert_eq!(target.receive.reset_code(), Some(code));
     } else {
         target.send.write(&[0x40, 0x41, 0]);
-        let _stream = complete(&[&c, &s], server.share().accept_bidirectional()).unwrap();
+        let _stream = complete(&[&c, &s], server.session.clone().accept_bidirectional()).unwrap();
     }
     if late {
         queue(b"\x01gone");
@@ -323,18 +330,22 @@ fn lower_stream_datagram_waits_while_its_request_is_still_being_classified() {
         ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
-    let mut session = Session::declare(request).unwrap();
+    let session = Session::declare(request).unwrap();
     assert_eq!(
         poll(pin!(receive(&mut session.datagram_receiver().clone()))),
         Poll::Pending
     );
-    write_response(&[&c, &s], &mut session, response(200));
+    let session = crate::common::running(write_response(&[&c, &s], session, response(200)));
     assert_eq!(
-        poll(pin!(receive(&mut session.datagram_receiver().clone()))),
+        poll(pin!(receive(
+            &mut session.session.datagram_receiver().clone()
+        ))),
         Poll::Ready(Ok(Some(Bytes::from_static(b"lower"))))
     );
     assert_eq!(
-        poll(pin!(receive(&mut session.datagram_receiver().clone()))),
+        poll(pin!(receive(
+            &mut session.session.datagram_receiver().clone()
+        ))),
         Poll::Pending
     );
 }

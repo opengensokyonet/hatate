@@ -148,7 +148,7 @@ impl StreamEndPart<Counted> for Holds {
     fn is_exclusive(&self) -> bool {
         matches!(self.share, Share::Sole)
     }
-    fn needs_driver(&mut self) -> bool {
+    fn needs_driver(&mut self, _: crate::stream_ends::Dropping<Self>) -> bool {
         self.share.settle();
         self.held.is_some() && matches!(self.share, Share::Sole) && self.telling != Telling::Nothing
     }
@@ -158,7 +158,7 @@ impl StreamEndPart<Counted> for Holds {
         driver: Option<&mut ConnectionDriver<Choices>>,
         local: &mut Option<Held>,
     ) {
-        let needed = self.needs_driver();
+        let needed = self.needs_driver(crate::stream_ends::Dropping::new());
         self.share = Share::Released;
         *local = self.held.take();
         let (true, Some(driver), Some(held)) = (needed, driver, local) else {
@@ -637,9 +637,12 @@ fn asking_again_whether_a_component_tells_changes_nothing() {
 
     // Of two copies one is the last, whoever asks first.
     for expected in [[false, true], [false, true]] {
-        let needs = [parts.0.needs_driver(), parts.1.needs_driver()];
+        let needs = [
+            parts.0.needs_driver(crate::stream_ends::Dropping::new()),
+            parts.1.needs_driver(crate::stream_ends::Dropping::new()),
+        ];
         assert_eq!(needs, expected);
-        assert!(parts.needs_driver());
+        assert!(parts.needs_driver(crate::stream_ends::Dropping::new()));
     }
     drop(end(parts));
     assert_eq!(case.borrows(), 1);
@@ -656,7 +659,7 @@ fn nothing_is_told_twice_after_the_components_let_go() {
     let (first, _peer) = case.holds("only", Telling::Plain);
     let mut parts: List![Holds] = list![first];
     super::super::parts::finish_parts::<Counted, _>(&mut parts);
-    assert!(!parts.needs_driver());
+    assert!(!parts.needs_driver(crate::stream_ends::Dropping::new()));
     assert_eq!(case.done().len(), 3);
     super::super::parts::finish_parts::<Counted, _>(&mut parts);
     drop(parts);

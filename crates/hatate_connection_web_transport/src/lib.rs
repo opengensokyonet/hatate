@@ -62,7 +62,7 @@
 //!
 //! Exchange one response head at a time with [`Session::write_response`]
 //! on the server and [`Session::read_response`] on the client. Only a
-//! rejected session lends the HTTP stream through [`Session::connect_stream`].
+//! rejected session lends the HTTP stream through [`RejectedSession::connect_stream`].
 //! Keep the session movable on the success path. Use [`Session::share`] to
 //! give a business task a [`SharedSession`] without sharing the handshake.
 //!
@@ -131,7 +131,8 @@
 //!
 //! # Running a session
 //!
-//! Choose a [`nitori_sync::Synchronization`] when starting the session.
+//! Use [`Session::read_response_with`] or [`Session::write_response_with`] to
+//! select a [`nitori_sync::Synchronization`] other than the single-threaded default.
 //! [`RunningSession`] gives the application a cloneable session for streams
 //! and datagrams, and a driver, a reader and a writer for CONNECT.
 //! Poll [`SessionDriver`] to completion alongside the HTTP/3 connection
@@ -169,12 +170,13 @@
 
 extern crate alloc;
 mod arrivals;
+mod relay;
 mod streams;
 pub use hatate_connection::quic::StreamDirection;
 pub use streams::opening::{OpenError, SharedUnidirectionalStreamError, StreamAccessError};
 pub use streams::{
-    AwaitCommitError, Commitment, Receive, ResetError, Send, SharedSession, StreamError,
-    StreamsEndedError,
+    AwaitCommitError, Commitment, Receive, ResetError, Send, SharedSession, StoppedError,
+    StreamError, StreamsEndedError,
 };
 mod connection;
 mod driver;
@@ -196,15 +198,16 @@ use nitori_driver::id::Numbered;
 
 #[doc(hidden)]
 pub use connection::{SessionNeeds, WebTransportConnection};
+use session::SessionState;
 pub use session::{
-    CapsuleValue, ClientRequirement, CloseSessionError, ConnectStream, ConnectStreamReader,
-    ConnectStreamWriter, DeclareDatagramError, DeclareSessionError, FinishCapsule,
-    FinishSessionError, ForbiddenSessionStatusError, HandshakeError, InactiveSessionError,
-    NextEventError, ReadCapsuleValueError, ReadResponseError, ReceivedClose, RequestDrainError,
-    ResponseHeaders, RunningSession, ServerRequirement, Session, SessionDriver, SessionEnd,
-    SessionEvent, SessionReader, SessionState, SessionWriter, StartSessionError,
-    TerminatedSessionError, UninterpretedCapsule, WriteCapsuleError, WriteCloseSessionCapsuleError,
-    WriteResponseError, WtDatagramReceiver, WtDatagramSender,
+    CapsuleValue, ClientRequirement, CloseSessionError, ClosingSession, ConnectStream,
+    ConnectStreamReader, ConnectStreamWriter, DeclareDatagramError, DeclareSessionError,
+    FinishCapsule, FinishSessionError, ForbiddenSessionStatusError, Handshake, NextEventError,
+    ReadCapsuleValueError, ReadResponse, ReadResponseError, ReceivedClose, RejectedSession,
+    RequestDrainError, ResponseError, ResponseHeaders, RunningSession, ServerRequirement, Session,
+    SessionDriver, SessionEnd, SessionEvent, SessionReader, SessionWriter, TerminatedSessionError,
+    UninterpretedCapsule, WriteCapsuleError, WriteCloseSessionCapsuleError, WriteResponseError,
+    WtDatagramReceiver, WtDatagramSender,
 };
 #[doc(hidden)]
 pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};

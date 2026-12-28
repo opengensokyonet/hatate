@@ -156,6 +156,13 @@ impl<S: WebTransportConnection> Send<S> {
     /// This does not imply that the peer application consumed the bytes.
     /// Cancelling this wait leaves the writer and the requested end intact.
     ///
+    /// # Waker contract
+    ///
+    /// As with [`quic::Committed`], QUIC may wake the
+    /// task while it still holds stream or connection state. The executor
+    /// must not synchronously re-enter this stream or its connection when
+    /// waking or dropping the [`Waker`]. Schedule the task for a later poll.
+    ///
     /// # Errors
     ///
     /// [`AwaitCommitError`] distinguishes an open direction, an unexpected

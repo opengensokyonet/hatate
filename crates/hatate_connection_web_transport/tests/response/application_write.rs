@@ -2,7 +2,7 @@
 //! sending end is lent for just one poll.
 use crate::{
     Rig, SUCCESS,
-    common::{data_frame, poll, response},
+    common::{data_frame, poll},
     grant,
 };
 use core::{
@@ -26,13 +26,8 @@ use nitori_sync::RefCellSynchronization;
 use sakuya_var_int::VarInt;
 use std::{rc::Rc, sync::Arc, task::Wake};
 
-fn ready() -> Rig {
-    let mut rig = Rig::declared();
-    rig.window.borrow_mut().remaining = SUCCESS.len();
-    assert!(matches!(
-        poll(pin!(rig.session.write_response(response(200)))),
-        Poll::Ready(Ok(()))
-    ));
+fn ready() -> crate::Active {
+    let rig = Rig::declared().establish();
     assert_eq!(rig.received.read_available(), SUCCESS);
     rig
 }
@@ -45,7 +40,7 @@ fn kind() -> CapsuleType {
 fn an_unpolled_write_leaves_the_turn_available_but_an_interrupted_one_ends_the_session() {
     for count in 0..6 {
         let rig = ready();
-        let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+        let mut running = rig.session;
         let mut driver = pin!(running.driver);
         assert!(poll(driver.as_mut()).is_pending());
         drop(
@@ -87,7 +82,7 @@ fn an_unpolled_write_leaves_the_turn_available_but_an_interrupted_one_ends_the_s
 #[test]
 fn resuming_a_capsule_one_byte_at_a_time_does_not_replay_a_header_or_payload_byte() {
     let rig = ready();
-    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut running = rig.session;
     let wire = data_frame(b"\x05\x02ab");
     let capsule = Capsule::new(kind(), *b"ab").unwrap();
     let mut current = pin!(running.writer.write_capsule(capsule));
@@ -127,7 +122,7 @@ impl<'a, A: ReceiverAccess<Family: Write<(), Report = ()>>, F: FnOnce()> EncodeO
 #[test]
 fn the_encoder_can_consume_an_event_from_the_same_session() {
     let rig = ready();
-    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut running = rig.session;
     rig.window.borrow_mut().remaining = usize::MAX;
     rig.request
         .write(&data_frame(&crate::common::drain_capsule()));
@@ -150,7 +145,7 @@ fn the_encoder_can_consume_an_event_from_the_same_session() {
 #[test]
 fn dropping_the_resident_during_an_encoder_poll_resets_the_returned_sending_end() {
     let rig = ready();
-    let running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let running = rig.session;
     rig.window.borrow_mut().remaining = usize::MAX;
     let mut writer = running.writer;
     let capsule = Capsule::new(kind(), AfterWrite(|| drop(running.driver))).unwrap();
@@ -170,7 +165,7 @@ fn dropping_the_resident_during_an_encoder_poll_resets_the_returned_sending_end(
 fn unwinding_an_encoder_returns_the_stream_and_cancels_the_write() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let rig = ready();
-    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut running = rig.session;
     rig.window.borrow_mut().remaining = usize::MAX;
     let capsule = Capsule::new(kind(), AfterWrite(|| panic!("application encoder"))).unwrap();
     assert!(
@@ -190,7 +185,7 @@ fn unwinding_an_encoder_returns_the_stream_and_cancels_the_write() {
 #[test]
 fn a_close_already_read_survives_driver_drop_while_the_writer_is_lent() {
     let rig = ready();
-    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut running = rig.session;
     let mut driver = running.driver;
     rig.window.borrow_mut().remaining = usize::MAX;
     let request = &rig.request;
@@ -224,7 +219,7 @@ fn a_close_already_read_survives_driver_drop_while_the_writer_is_lent() {
 #[test]
 fn dropping_the_driver_does_not_replace_an_earlier_read_cancellation() {
     let rig = ready();
-    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut running = rig.session;
     let mut driver = running.driver;
     rig.window.borrow_mut().remaining = usize::MAX;
     rig.request
@@ -259,7 +254,7 @@ fn dropping_the_driver_does_not_replace_an_earlier_read_cancellation() {
 #[test]
 fn returning_the_writer_wakes_the_driver_after_it_saw_the_peers_fin() {
     let rig = ready();
-    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut running = rig.session;
     let mut driver = Pin::new(&mut running.driver);
     rig.window.borrow_mut().remaining = usize::MAX;
     let first = std::sync::Arc::new(crate::common::Signal::default());
@@ -300,7 +295,7 @@ fn a_handed_out_value_observes_the_same_cause_as_the_driver_on_close_cancellatio
     use iku_web_transport::{ApplicationErrorMessage, CloseSession};
     use nitori_io::ReadChunkHostExt as _;
     let rig = ready();
-    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut running = rig.session;
     rig.request
         .write(&data_frame(&crate::common::capsule(5, b"x")));
     let mut driver = Pin::new(&mut running.driver);
@@ -377,7 +372,7 @@ fn writing_a_reply_keeps_the_read_error_that_ended_the_session() {
     use iku_capsule::{EncodePayloadError, EncodeTlvError};
 
     let mut rig = ready();
-    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut running = rig.session;
     rig.window.borrow_mut().remaining = usize::MAX;
     // The next value will be read from the same input after the peer resets the
     // stream. It has not arrived: a QUIC layer may give what arrived before the
@@ -449,7 +444,7 @@ impl Wake for Count {
 #[test]
 fn a_driver_that_is_dropped_while_the_writer_is_lent_does_not_wake_its_task() {
     let rig = ready();
-    let running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let running = rig.session;
     rig.window.borrow_mut().remaining = usize::MAX;
     let mut driver = running.driver;
     let count = Arc::new(Count::default());

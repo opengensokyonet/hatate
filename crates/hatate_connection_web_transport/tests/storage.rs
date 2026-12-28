@@ -15,7 +15,7 @@ use std::{
 #[test]
 fn opening_uses_one_number_even_when_none_of_the_header_fits() {
     let pair = EstablishedPair::new();
-    let h = pair.client_session.share();
+    let h = pair.client_session.session.clone();
     let layer = &pair.client.layer;
     layer.limit_unidirectional_streams(3);
     layer.limit_next_write(0);
@@ -45,7 +45,7 @@ fn opening_uses_one_number_even_when_none_of_the_header_fits() {
 fn a_bidirectional_stream_can_wait_for_the_first_reply_without_writing_a_payload() {
     let pair = EstablishedPair::new();
     pair.server.layer.limit_next_write(0);
-    let h = pair.server_session.share();
+    let h = pair.server_session.session.clone();
     let mut opened = complete(&[&pair.server], h.open_bidirectional()).unwrap();
     let peer = pair.client.layer.accept_bidirectional().unwrap();
     assert_eq!(peer.send.stream_id(), opened.send.id());
@@ -70,7 +70,7 @@ fn a_bidirectional_stream_can_wait_for_the_first_reply_without_writing_a_payload
 fn a_pending_header_survives_fin_and_cancelling_an_acknowledgement_wait() {
     let pair = EstablishedPair::new();
     pair.client.layer.limit_next_write(1);
-    let h = pair.client_session.share();
+    let h = pair.client_session.session.clone();
     let mut send = complete(&[&pair.client], h.open_unidirectional()).unwrap();
     let peer = pair.server.layer.accept_unidirectional().unwrap();
     send.finish().unwrap();
@@ -97,7 +97,7 @@ fn all_terminal_operations_wait_for_the_complete_stream_header() {
     }
     for cause in [Cause::Abandoned, Cause::ApplicationReset, Cause::PeerStop] {
         let pair = EstablishedPair::new();
-        let h = pair.client_session.share();
+        let h = pair.client_session.session.clone();
         pair.client.layer.limit_next_write(0);
         let mut send = complete(&[&pair.client], h.open_unidirectional()).unwrap();
         let mut peer = pair.server.layer.accept_unidirectional().unwrap();

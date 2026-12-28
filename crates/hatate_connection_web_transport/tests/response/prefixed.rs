@@ -27,10 +27,8 @@ impl RequirePrefix for LimitedSend {
 
 #[test]
 fn a_stream_that_cannot_keep_its_header_in_a_reset_is_not_handed_over() {
-    let mut rig = Rig::declared();
-    rig.window.borrow_mut().remaining = SUCCESS.len();
-    complete(&rig.driver, rig.session.write_response(response(200))).unwrap();
-    let streams = rig.session.share();
+    let rig = Rig::declared().establish();
+    let streams = rig.session.session.clone();
     while rig.peer.accept_unidirectional().is_some() {}
     rig.window.borrow_mut().opened.ended = true;
     assert!(matches!(
@@ -65,10 +63,8 @@ fn a_shared_direction_prevents_handoff_before_the_first_write() {
         (true, false, StreamSide::Receive),
         (false, true, StreamSide::Send),
     ] {
-        let mut rig = Rig::declared();
-        rig.window.borrow_mut().remaining = SUCCESS.len();
-        complete(&rig.driver, rig.session.write_response(response(200))).unwrap();
-        let streams = rig.session.share();
+        let rig = Rig::declared().establish();
+        let streams = rig.session.session.clone();
         rig.window.borrow_mut().opened = Held {
             read,
             write,
@@ -88,7 +84,6 @@ fn a_shared_direction_prevents_handoff_before_the_first_write() {
         );
         assert!(peer.receive.read_available().is_empty());
         assert_eq!(peer.receive.sending_handles(), usize::from(write));
-        assert_eq!(rig.session.state(), SessionState::Established);
         rig.window.borrow_mut().opened = Held::default();
         assert_eq!(peer.receive.sending_handles(), 0);
         let next = complete(&rig.driver, streams.open_bidirectional()).unwrap();
@@ -99,10 +94,8 @@ fn a_shared_direction_prevents_handoff_before_the_first_write() {
 
 #[test]
 fn a_shared_sending_direction_cannot_begin_a_unidirectional_header() {
-    let mut rig = Rig::declared();
-    rig.window.borrow_mut().remaining = SUCCESS.len();
-    complete(&rig.driver, rig.session.write_response(response(200))).unwrap();
-    let streams = rig.session.share();
+    let rig = Rig::declared().establish();
+    let streams = rig.session.session.clone();
     while rig.peer.accept_unidirectional().is_some() {}
     rig.window.borrow_mut().opened.write = true;
     let Err(OpenError::Shared { source }) = complete(&rig.driver, streams.open_unidirectional())

@@ -96,6 +96,26 @@ fn an_ordinary_reset_keeps_nothing_reliable() {
 }
 
 #[test]
+fn a_stop_wakes_the_final_size_wait_alone_on_a_headerless_reply() {
+    let (client, server) = memory_layers();
+    let mut request = client.open_bidirectional();
+    let mut reply = shared(server.accept_bidirectional().unwrap().send);
+    let (local, waker) = counting();
+    assert!(
+        reply
+            .poll_final_size(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    write(&mut reply, b"abc").unwrap();
+    assert_eq!(wakes(&local), 0);
+
+    request.receive.stop_sending(GONE);
+    assert_eq!(wakes(&local), 1);
+    assert_eq!(local_size(&mut reply), Poll::Ready(Ok(n(3))));
+    assert_eq!(request.receive.reset_code(), None);
+}
+
+#[test]
 fn the_answer_to_a_stop_ends_the_direction_with_its_size() {
     let (client, server) = memory_layers();
     let mut sender = client.open_unidirectional();

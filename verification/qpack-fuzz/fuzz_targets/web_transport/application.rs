@@ -15,9 +15,9 @@ use hatate_connection::{
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
-    FinishCapsule as _, NextEventError, ReadCapsuleValueError, ReadResponseError, ResponseHeaders,
-    RunningSession, Session, SessionEvent, SessionReader, SessionState, SessionWriter,
-    SharedSession, StreamError,
+    FinishCapsule as _, Handshake, NextEventError, ReadCapsuleValueError, ReadResponseError,
+    ResponseError, ResponseHeaders, RunningSession, Session, SessionEvent, SessionReader,
+    SessionWriter, SharedSession, StreamError,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
@@ -174,7 +174,7 @@ pub async fn server(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
     let session = Session::declare(BidirectionalStream { receive, send });
     let mut session = session.expect("a request for a session");
     accept(session.share(), &common);
-    while session.state() == SessionState::Declared {
+    loop {
         let Some(status) = common.response().await else {
             return;
         };
@@ -182,10 +182,13 @@ pub async fn server(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
             pseudo: PseudoHeaders::Response(allow(StatusCode::new(status).unwrap())),
             fields: FieldSection::new(),
         };
-        let written = session.write_response(head).await;
-        assert_eq!(written.is_err(), status == 204, "{written:?}");
+        session = match session.write_response(head).await {
+            Ok(Handshake::Informational(next)) => next,
+            Ok(outcome) => return settled(outcome, common, Writer::Server).await,
+            Err(ResponseError::Retry { session, .. }) if status == 204 => session,
+            Err(error) => panic!("{error:?}"),
+        };
     }
-    settled(session, common, Writer::Server).await;
 }
 
 pub async fn client(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
@@ -206,36 +209,49 @@ pub async fn client(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
         .expect("a valid head");
     let mut session = Session::declare(request).expect("a request for a session");
     accept(session.share(), &common);
-    while session.state() == SessionState::Declared {
+    loop {
         match session.read_response::<ResponseHeaders>().await {
-            Ok(_) => {}
-            Err(ReadResponseError::Read { .. } | ReadResponseError::ForbiddenField { .. }) => {
+            Ok(response) => match response.handshake {
+                Handshake::Informational(next) => session = next,
+                outcome => return settled(outcome, common, Writer::Client).await,
+            },
+            Err(
+                ResponseError::FinishOnly { .. }
+                | ResponseError::Terminated {
+                    source:
+                        ReadResponseError::Read { .. } | ReadResponseError::ForbiddenField { .. },
+                },
+            ) => {
                 common.outcome.set(Some(Outcome::NoResponse));
                 return;
             }
             Err(error) => panic!("{error:?}"),
         }
     }
-    settled(session, common, Writer::Client).await;
 }
 
 /// The handshake is over.
 async fn settled<R: RequestStreamRole>(
-    session: Session<Connection, R>,
+    outcome: Handshake<Connection, R>,
     common: Rc<Common>,
     writer: fn(SessionWriter<Connection, R, Sync>) -> Writer,
 ) {
-    if session.state() == SessionState::Rejected {
-        drop(session);
+    let Handshake::Established(session) = outcome else {
+        let Handshake::Rejected { status, session } = outcome else {
+            unreachable!("final response")
+        };
+        if matches!(status.get(), 204..=206) {
+            let _ = session.abort(ErrorCode::H3_MESSAGE_ERROR);
+        }
         common.outcome.set(Some(Outcome::Rejected));
         return;
-    }
+    };
     let RunningSession {
         session: _,
         driver,
         reader,
         writer: end,
-    } = session.start::<Sync>().expect("the session is established");
+    } = session;
     *common.writer.borrow_mut() = Some(writer(end));
     common.driving.set(true);
     let shared = common.clone();

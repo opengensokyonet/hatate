@@ -38,6 +38,8 @@ use given_up::GivenUp;
 use heading::{Ending, ResetKind};
 pub(crate) mod opening;
 mod sending;
+mod stopped;
+pub use stopped::StoppedError;
 mod shared;
 type Layer<S> = LayerOf<<S as SharedConnection>::Choices>;
 type Share<S> = StreamShareOf<<S as SharedConnection>::Choices>;

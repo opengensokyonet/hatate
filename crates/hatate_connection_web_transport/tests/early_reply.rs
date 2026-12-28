@@ -6,7 +6,7 @@ use common::{
     settle, write_response,
 };
 use hatate_connection::quic::ResetStream;
-use hatate_connection_web_transport::{Session, SessionState, StreamError};
+use hatate_connection_web_transport::{Session, StreamError};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::StreamErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
@@ -33,8 +33,8 @@ impl Wake for Notified {
 fn a_successful_server_can_send_a_reply_before_the_client_reads_connect() {
     let (c, s) = default_pair();
     let request = request_streams(&c, &s, connect("/early"));
-    let mut client = Session::declare(request.client).unwrap();
-    let mut server = Session::declare(request.server).unwrap();
+    let client = Session::declare(request.client).unwrap();
+    let server = Session::declare(request.server).unwrap();
     let ends = &[&c, &s];
     let mut outgoing = complete(ends, client.share().open_bidirectional()).unwrap();
     assert!(outgoing.receive.header().is_none());
@@ -48,7 +48,7 @@ fn a_successful_server_can_send_a_reply_before_the_client_reads_connect() {
     let streams = server.share();
     let mut accepting = pin!(streams.accept_bidirectional());
     assert!(poll(accepting.as_mut()).is_pending());
-    write_response(ends, &mut server, response(200));
+    let _server = crate::common::running(write_response(ends, server, response(200)));
     let mut incoming = complete(ends, accepting).unwrap();
     let mut data = Vec::new();
     complete(ends, Pin::new(&mut incoming.receive).read_to_end(&mut data)).unwrap();
@@ -59,8 +59,6 @@ fn a_successful_server_can_send_a_reply_before_the_client_reads_connect() {
     )
     .unwrap();
     incoming.send.finish().unwrap();
-    assert_eq!(client.state(), SessionState::Declared);
-    assert_eq!(server.state(), SessionState::Established);
     let mut response_bytes = Vec::new();
     let old = Arc::new(Notified::default());
     let current = Arc::new(Notified::default());
@@ -72,7 +70,7 @@ fn a_successful_server_can_send_a_reply_before_the_client_reads_connect() {
         assert!(response_bytes.is_empty());
         assert!(!signal.0.load(Ordering::Relaxed));
     }
-    assert_eq!(read_response(&c, &s, &mut client), 200);
+    let _client = crate::common::running(read_response(&c, &s, client, 200));
     assert!(current.0.load(Ordering::Relaxed));
     assert!(!old.0.load(Ordering::Relaxed));
     complete(
@@ -87,7 +85,7 @@ fn a_successful_server_can_send_a_reply_before_the_client_reads_connect() {
 fn a_refused_connect_never_releases_data_from_the_reply_half() {
     let (c, s) = default_pair();
     let request = request_streams(&c, &s, connect("/refused"));
-    let mut client = Session::declare(request.client).unwrap();
+    let client = Session::declare(request.client).unwrap();
     // The raw peer writes a response on a client-initiated stream without
     // giving that stream to the server application.
     let mut outgoing = complete(&[&c], client.share().open_bidirectional()).unwrap();
@@ -104,10 +102,9 @@ fn a_refused_connect_never_releases_data_from_the_reply_half() {
     let start = chunk.as_mut().poll(&mut Context::from_waker(&waker));
     assert!(start.is_pending());
     assert!(!signal.0.load(Ordering::Relaxed));
-    let mut server = Session::declare(request.server).unwrap();
-    write_response(&[&c, &s], &mut server, response(403));
-    assert_eq!(read_response(&c, &s, &mut client), 403);
-    assert_eq!(client.state(), SessionState::Rejected);
+    let server = Session::declare(request.server).unwrap();
+    let _server = crate::common::rejected(write_response(&[&c, &s], server, response(403)), 403);
+    let _client = crate::common::rejected(read_response(&c, &s, client, 403), 403);
     assert!(signal.0.load(Ordering::Relaxed));
     assert!(matches!(
         poll(chunk),
@@ -156,7 +153,7 @@ fn normal_eof_and_reset_become_visible_only_after_the_opening_handshake() {
         let (c, s) = default_pair();
         let ends = &[&c, &s];
         let request = request_streams(&c, &s, connect("/terminal"));
-        let mut client = Session::declare(request.client).unwrap();
+        let client = Session::declare(request.client).unwrap();
         let mut stream = complete(&[&c], client.share().open_bidirectional()).unwrap();
         let mut raw = s.layer.accept_bidirectional().unwrap();
         raw.send.write(b"ok");
@@ -168,10 +165,10 @@ fn normal_eof_and_reset_become_visible_only_after_the_opening_handshake() {
         }
         assert!(poll(pin!(stream.receive.skip_unpin(1usize))).is_pending());
         assert!(poll(pin!(at_end(&mut stream.receive))).is_pending());
-        let mut server = Session::declare(request.server).unwrap();
-        write_response(ends, &mut server, response(200));
+        let server = Session::declare(request.server).unwrap();
+        let _server = crate::common::running(write_response(ends, server, response(200)));
         assert!(poll(pin!(at_end(&mut stream.receive))).is_pending());
-        assert_eq!(read_response(&c, &s, &mut client), 200);
+        let _client = crate::common::running(read_response(&c, &s, client, 200));
         assert!(!complete(ends, at_end(&mut stream.receive)).unwrap());
         assert_eq!(
             complete(ends, stream.receive.skip_unpin(1usize)).unwrap(),
@@ -197,8 +194,8 @@ fn a_cancelled_poll_and_a_released_read_half_have_different_lifetimes() {
     let (c, s) = default_pair();
     let ends = &[&c, &s];
     let request = request_streams(&c, &s, connect("/wakes"));
-    let mut client = Session::declare(request.client).unwrap();
-    let mut server = Session::declare(request.server).unwrap();
+    let client = Session::declare(request.client).unwrap();
+    let server = Session::declare(request.server).unwrap();
     let streams = client.share();
     let mut kept = complete(&[&c], streams.open_bidirectional()).unwrap();
     let mut released = complete(&[&c], streams.open_bidirectional()).unwrap();
@@ -219,8 +216,8 @@ fn a_cancelled_poll_and_a_released_read_half_have_different_lifetimes() {
     drop(released.receive);
     assert!(!kept_wake.0.load(Ordering::Relaxed));
     assert!(!released_wake.0.load(Ordering::Relaxed));
-    write_response(ends, &mut server, response(200));
-    assert_eq!(read_response(&c, &s, &mut client), 200);
+    let _server = crate::common::running(write_response(ends, server, response(200)));
+    let _client = crate::common::running(read_response(&c, &s, client, 200));
     let retained = kept_wake.0.load(Ordering::Relaxed);
     let removed = released_wake.0.load(Ordering::Relaxed);
     assert!(retained);

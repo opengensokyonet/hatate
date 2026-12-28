@@ -9,7 +9,7 @@ use hatate_connection::{
     SharedConnection, SharedConnectionDriver, error::ConnectionEnd, test_support::MemoryLayer,
 };
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{ReadResponseError, ResponseHeaders, Session, SessionState};
+use hatate_connection_web_transport::{ReadResponseError, ResponseHeaders, Session};
 use nitori_codec::EncodeInto as _;
 use std::{cell::Cell, pin::pin, rc::Rc, task::Poll};
 
@@ -60,8 +60,8 @@ fn exercise(status: u16, boundary: usize) -> usize {
         ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
-    let mut client = Session::declare(request).unwrap();
-    let mut server = Session::declare(peer).unwrap();
+    let client = Session::declare(request).unwrap();
+    let server = Session::declare(peer).unwrap();
     let mut old = client.datagram_receiver().clone();
     let streams = client.share();
     let other = server.share();
@@ -79,13 +79,13 @@ fn exercise(status: u16, boundary: usize) -> usize {
     assert!(poll(one.as_mut()).is_pending());
     assert!(poll(two.as_mut()).is_pending());
     assert!(poll(receive.as_mut()).is_pending());
-    complete(&ends, server.write_response(response(status))).unwrap();
+    let _remote = complete(&ends, server.write_response(response(status))).unwrap();
 
     stop.set(boundary);
     let read = poll(pin!(client.read_response::<ResponseHeaders>()));
     let left = stop.replace(0);
     let ended = c.handle.end().is_some();
-    let phase = client.state();
+
     let delivered = poll(receive.as_mut());
     if boundary != usize::MAX {
         assert!(ended);
@@ -108,18 +108,27 @@ fn exercise(status: u16, boundary: usize) -> usize {
     }
     match read {
         Poll::Ready(Ok(head)) => {
-            assert_eq!(head.status().get(), status);
+            assert_eq!(head.headers.unwrap().status().get(), status);
             if status == 200 {
-                assert_eq!(phase, SessionState::Established);
+                assert!(matches!(
+                    head.handshake,
+                    hatate_connection_web_transport::Handshake::Established(_)
+                ));
                 assert_eq!(
                     delivered,
                     Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
                 );
             } else if status == 403 {
-                assert_eq!(phase, SessionState::Rejected);
+                assert!(matches!(
+                    head.handshake,
+                    hatate_connection_web_transport::Handshake::Rejected { .. }
+                ));
                 assert_eq!(delivered, Poll::Ready(Ok(None)));
             } else {
-                assert_eq!(phase, SessionState::Declared);
+                assert!(matches!(
+                    head.handshake,
+                    hatate_connection_web_transport::Handshake::Informational(_)
+                ));
                 if ended {
                     assert_eq!(delivered, Poll::Ready(Ok(None)));
                 } else {
@@ -127,12 +136,14 @@ fn exercise(status: u16, boundary: usize) -> usize {
                 }
             }
         }
-        Poll::Ready(Err(ReadResponseError::Read { .. })) => {
+        Poll::Ready(Err(hatate_connection_web_transport::ResponseError::Terminated {
+            source: ReadResponseError::Read { .. },
+        })) => {
             assert_eq!(c.handle.end(), Some(ConnectionEnd::DriverDropped));
-            assert_eq!(phase, SessionState::Declared);
+
             assert_eq!(delivered, Poll::Ready(Ok(None)));
         }
-        other => panic!("unexpected read: {other:?}"),
+        _ => panic!("unexpected read"),
     }
     boundary - left
 }
@@ -197,7 +208,7 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
     )
     .unwrap();
     let stream = peer.accept_bidirectional().unwrap();
-    let mut client = Session::declare(request).unwrap();
+    let client = Session::declare(request).unwrap();
     let mut receiver = client.datagram_receiver().clone();
     let early = peer.open_unidirectional();
     early.write(&[0x40, 0x54, 0, b'k']);
@@ -221,7 +232,11 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
             assert!(matches!(poll(accept.as_mut()), Poll::Ready(Err(_))));
             assert!(matches!(
                 poll(read.as_mut()),
-                Poll::Ready(Err(ReadResponseError::Read { .. }))
+                Poll::Ready(Err(
+                    hatate_connection_web_transport::ResponseError::Terminated {
+                        source: ReadResponseError::Read { .. }
+                    }
+                ))
             ));
             return 0;
         }
@@ -231,7 +246,7 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
         result = poll(read.as_mut());
     }
     let left = stop.replace(0);
-    let phase = client.state();
+
     let observed = poll(incoming.as_mut());
     if boundary != usize::MAX {
         assert_eq!(c.handle.end(), Some(ConnectionEnd::DriverDropped));
@@ -246,18 +261,21 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
         assert_eq!(single.id(), early.stream_id());
     }
     match result {
-        Poll::Ready(Err(ReadResponseError::Build { source: "full" })) => {
-            assert_eq!(phase, SessionState::Established);
+        Poll::Ready(Ok(hatate_connection_web_transport::ReadResponse {
+            headers: Err("full"),
+            handshake: hatate_connection_web_transport::Handshake::Established(_),
+        })) => {
             assert_eq!(
                 observed,
                 Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
             );
         }
-        Poll::Ready(Err(ReadResponseError::Read { .. })) => {
-            assert_eq!(phase, SessionState::Declared);
+        Poll::Ready(Err(hatate_connection_web_transport::ResponseError::Terminated {
+            source: ReadResponseError::Read { .. },
+        })) => {
             assert_eq!(observed, Poll::Ready(Ok(None)));
         }
-        other => panic!("unexpected read: {other:?}"),
+        _ => panic!("unexpected read"),
     }
     boundary - left
 }

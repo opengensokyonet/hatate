@@ -82,3 +82,17 @@ fn a_poll_that_wakes_the_task_of_the_one_before_leaves_it_alone() {
     layer.unwrap().wake();
     assert_eq!((WOKEN.get(), DROPPED.get()), (1, 1));
 }
+
+#[test]
+fn a_cancelled_operation_releases_the_task_even_if_the_layer_keeps_its_copy() {
+    let mut relay = Relay::default();
+    let mut kept = None;
+    poll(&mut relay, |cx| {
+        kept = Some(cx.waker().clone());
+        Poll::Pending
+    });
+    drop(relay);
+    assert_eq!(DROPPED.get(), 1);
+    kept.unwrap().wake();
+    assert_eq!(WOKEN.get(), 0);
+}

@@ -59,9 +59,9 @@ fn four_classes_wait_for_their_own_header_without_blocking_http() {
         let (c, s) = default_pair();
         let sessions = establish(&c, &s, "/session");
         let (sender, streams) = if from_client {
-            (&c, sessions.server_session.share())
+            (&c, sessions.server_session.session.clone())
         } else {
-            (&s, sessions.client_session.share())
+            (&s, sessions.client_session.session.clone())
         };
         let bi = sender.layer.open_bidirectional();
         let uni = sender.layer.open_unidirectional();
@@ -103,9 +103,9 @@ fn four_classes_wait_for_their_own_header_without_blocking_http() {
 
         // Ending the session releases both live streams with the protocol code.
         if from_client {
-            pin!(sessions.server_session).finish().unwrap();
+            pin!(sessions.server_session).writer.finish().unwrap();
         } else {
-            pin!(sessions.client_session).finish().unwrap();
+            pin!(sessions.client_session).writer.finish().unwrap();
         }
         assert_eq!(uni.stopped(), Some(WT_SESSION_GONE));
         assert_eq!(bi.send.stopped(), Some(WT_SESSION_GONE));
@@ -250,7 +250,7 @@ fn a_wt_signal_is_invalid_on_a_control_stream() {
 fn goaway_keeps_the_request_gate_after_classification() {
     let (c, s) = default_pair();
     let sessions = establish(&c, &s, "/session");
-    let streams = sessions.server_session.share();
+    let streams = sessions.server_session.session.clone();
     let slow = c.layer.open_bidirectional();
     slow.send.write(&[0x40]);
     settle(&c, &s);
@@ -304,8 +304,8 @@ fn queued_arrivals_in_both_directions_are_all_delivered_before_node_removal() {
     let (c, s) = default_pair();
     let sessions = establish(&c, &s, "/session");
     let mut batches = [
-        (&c, sessions.server_session.share(), BTreeMap::new()),
-        (&s, sessions.client_session.share(), BTreeMap::new()),
+        (&c, sessions.server_session.session.clone(), BTreeMap::new()),
+        (&s, sessions.client_session.session.clone(), BTreeMap::new()),
     ];
     for (sender, _, opened) in &mut batches {
         for n in 0..24 {
@@ -343,7 +343,7 @@ fn queued_arrivals_in_both_directions_are_all_delivered_before_node_removal() {
 fn accept_follows_header_completion_even_when_stream_ids_are_out_of_order() {
     let (c, s) = default_pair();
     let sessions = establish(&c, &s, "/session");
-    let streams = sessions.server_session.share();
+    let streams = sessions.server_session.session.clone();
     let slow = c.layer.open_bidirectional();
     slow.send.write(&[0x40, 0x41, 0x40]);
     let fast = c.layer.open_bidirectional();
@@ -598,9 +598,11 @@ fn wt_can_follow_another_stream_part_and_precede_datagrams() {
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     complete(&[&server], server.handle.peer_settings(|_| ())).unwrap();
-    let mut session = Session::declare(request).unwrap();
-    complete(&[&server], session.write_response(common::response(200))).unwrap();
-    let streams = session.share();
+    let session = Session::declare(request).unwrap();
+    let session = crate::common::running(
+        complete(&[&server], session.write_response(common::response(200))).unwrap(),
+    );
+    let streams = session.session.clone();
     let bi = client.open_bidirectional();
     let uni = client.open_unidirectional();
     uni.write(&[0x80, 0, 0, 0x54, 0x40, 0, 0x31]);

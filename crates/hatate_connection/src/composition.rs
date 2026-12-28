@@ -454,7 +454,6 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
                 WakePriority::Ordinary,
             )),
             role,
-
             opening: Waiters::new(),
             writes: WaitingWrites::default(),
             released: Kept::new(wakes),

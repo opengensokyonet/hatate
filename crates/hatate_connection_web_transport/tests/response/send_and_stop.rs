@@ -11,7 +11,7 @@ use hatate_connection::{
 };
 use hatate_connection_datagram::SendHttpDatagramError;
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{Session, SessionEnd, SessionState};
+use hatate_connection_web_transport::{Session, SessionEnd};
 use hatate_wire::error_code::ErrorCode;
 use nitori_sync::RefCellSynchronization;
 use std::{
@@ -29,7 +29,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-type ServerSession = Session<InOrder, Server>;
+type ServerSession =
+    hatate_connection_web_transport::RunningSession<InOrder, Server, RefCellSynchronization>;
 #[derive(Default)]
 struct PayloadState {
     borrowed: AtomicBool,
@@ -75,6 +76,7 @@ impl SharedConnection for InOrder {
                 }
                 pin!(session)
                     .as_mut()
+                    .writer
                     .abort(ErrorCode::H3_REQUEST_CANCELLED)
                     .unwrap();
             }
@@ -111,9 +113,10 @@ fn ending_the_session_after_the_senders_loan_leaves_no_submission_outstanding() 
         ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
-    let mut session = Session::declare(request).unwrap();
-    complete(&ends, session.write_response(response(200))).unwrap();
-    let mut sender = session.datagram_sender().clone();
+    let session = Session::declare(request).unwrap();
+    let session =
+        crate::common::running(complete(&ends, session.write_response(response(200))).unwrap());
+    let mut sender = session.session.datagram_sender().clone();
     observer.running.replace(Some(session));
     send(
         &mut sender,
@@ -156,17 +159,12 @@ fn closing_disables_old_senders_before_the_first_byte_and_throughout_the_write()
         Outcome::CancelInsideCapsule,
         Outcome::Complete,
     ] {
-        let mut rig = Rig::declared();
+        let rig = Rig::declared();
         let early = rig.session.datagram_sender().clone();
         let early_copy = early.clone();
-        rig.window.borrow_mut().remaining = SUCCESS.len();
-        assert!(matches!(
-            poll(pin!(rig.session.write_response(response(200)))),
-            Poll::Ready(Ok(()))
-        ));
+        let rig = rig.establish();
         assert_eq!(rig.received.read_available(), SUCCESS);
-        assert_eq!(rig.session.state(), SessionState::Established);
-        let sender = rig.session.datagram_sender().clone();
+        let sender = rig.session.session.datagram_sender().clone();
         let senders = [early, early_copy, sender.clone(), sender];
         for sender in &senders {
             send(&mut sender.clone(), Bytes::from_static(b"before")).unwrap();
@@ -187,7 +185,7 @@ fn closing_disables_old_senders_before_the_first_byte_and_throughout_the_write()
             assert!(poll(pin!(rig.peer.receive_datagram())).is_pending());
         };
 
-        let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+        let mut running = rig.session;
         let mut driver = pin!(running.driver);
         assert!(poll(driver.as_mut()).is_pending());
         let mut written = Vec::new();

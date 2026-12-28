@@ -11,9 +11,7 @@ use hatate_connection::{
     test_support::{MemoryReadError, memory_layers},
 };
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{
-    ClientRequirement, Config, DeclareSessionError, Session, SessionState,
-};
+use hatate_connection_web_transport::{ClientRequirement, Config, DeclareSessionError, Session};
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_web_transport::{WT_BUFFERED_STREAM_REJECTED, WT_SESSION_GONE};
 use nitori_driver::nitori_hetero::list::list;
@@ -119,8 +117,7 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
             Some(ErrorCode::H3_MESSAGE_ERROR)
         );
     } else {
-        let mut session = attempt.unwrap();
-        assert_eq!(session.state(), SessionState::Declared);
+        let session = attempt.unwrap();
         let streams = session.share();
         let mut receiver = session.datagram_receiver().clone();
         let mut other = receiver.clone();
@@ -130,13 +127,16 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
         assert!(poll(d.as_mut()).is_pending());
         assert!(poll(a.as_mut()).is_pending());
         assert!(poll(b.as_mut()).is_pending());
-        write_response(
+        let outcome = write_response(
             &[&server],
-            &mut session,
+            session,
             response(if result == Outcome::Accept { 200 } else { 403 }),
         );
         if result == Outcome::Accept {
-            assert_eq!(session.state(), SessionState::Established);
+            assert!(matches!(
+                outcome,
+                hatate_connection_web_transport::Handshake::Established(_)
+            ));
             assert_eq!(poll(d), Poll::Ready(Ok(Some(Bytes::from_static(b"early")))));
             let Poll::Ready(Ok(mut incoming)) = poll(a) else {
                 panic!("missing single direction")
@@ -158,7 +158,6 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
             assert!(server.handle.end().is_none());
             return;
         }
-        assert_eq!(session.state(), SessionState::Rejected);
         assert_eq!(poll(d), Poll::Ready(Ok(None)));
         assert!(matches!(poll(a), Poll::Ready(Err(_))));
         assert!(matches!(poll(b), Poll::Ready(Err(_))));

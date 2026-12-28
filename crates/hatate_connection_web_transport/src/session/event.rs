@@ -34,8 +34,7 @@ use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
 use super::{
-    InactiveSessionError, MetadataOf, ReceiveErrorOf, SessionCapsuleType, SessionReader,
-    TerminatedSessionError,
+    MetadataOf, ReceiveErrorOf, SessionCapsuleType, SessionReader, TerminatedSessionError,
     running::{Life, Outcome, ReadTurn, Task, Work},
 };
 use nitori_sync::Synchronization;
@@ -160,11 +159,11 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum NextEventError<E> {
-    /// The session is not established, or was terminated.
+    /// The session already ended.
     #[snafu(display("the session reads no capsules"))]
     Inactive {
-        /// Which.
-        source: InactiveSessionError,
+        /// How it ended.
+        source: TerminatedSessionError,
     },
     /// Reading the data stream of the CONNECT stream failed, as
     /// [`DataStreamReader`] fails, the peer resetting the stream included:
@@ -541,9 +540,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                             .map_err(|source| NextEventError::Read { source }),
                         Outcome::Failure(error) => Err(error),
                         Outcome::End(end) => Err(NextEventError::Inactive {
-                            source: InactiveSessionError::Terminated {
-                                source: TerminatedSessionError { end },
-                            },
+                            source: TerminatedSessionError { end },
                         }),
                     })
                 },

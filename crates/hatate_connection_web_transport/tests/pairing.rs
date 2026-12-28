@@ -7,7 +7,7 @@ use common::{
 };
 use hatate_connection::{HeadersFrame, Http, RequestStreamRole};
 use hatate_connection_datagram::Part as DatagramPart;
-use hatate_connection_web_transport::{DeclareSessionError, Session, SessionState};
+use hatate_connection_web_transport::{DeclareSessionError, Session};
 use hatate_wire::error_code::ErrorCode;
 use nitori_codec::EncodeInto as _;
 use std::mem::swap;
@@ -113,10 +113,10 @@ fn the_datagrams_of_another_request_do_not_pair() {
     let [local, _other] = cross_datagrams(local, other.client);
 
     // Nothing was taken of the requests.
-    let mut local = Session::declare(local).unwrap();
-    let mut remote = Session::declare(remote).unwrap();
-    write_response(&ends, &mut remote, response(200));
-    assert_eq!(read_response(&client, &server, &mut local), 200);
+    let local = Session::declare(local).unwrap();
+    let remote = Session::declare(remote).unwrap();
+    let _remote = crate::common::running(write_response(&ends, remote, response(200)));
+    let _local = crate::common::running(read_response(&client, &server, local, 200));
 }
 
 #[test]
@@ -143,16 +143,18 @@ fn equal_ids_and_methods_on_distinct_connections_do_not_pair() {
     assert_eq!(a.client.send.id(), b.client.receive.id());
     let (left, right) = cross_and_restore(a.client, b.client);
     let (first, second) = cross_and_restore(a.server, b.server);
-    let mut left = Session::declare(left).unwrap();
-    let mut right = Session::declare(right).unwrap();
-    let mut first = Session::declare(first).unwrap();
-    let mut second = Session::declare(second).unwrap();
-    write_response(&[&client, &server], &mut first, response(200));
-    write_response(&[&other_client, &other_server], &mut second, response(403));
-    assert_eq!(read_response(&client, &server, &mut left), 200);
-    assert_eq!(read_response(&other_client, &other_server, &mut right), 403);
-    assert_eq!(left.state(), SessionState::Established);
-    assert_eq!(right.state(), SessionState::Rejected);
+    let left = Session::declare(left).unwrap();
+    let right = Session::declare(right).unwrap();
+    let first = Session::declare(first).unwrap();
+    let second = Session::declare(second).unwrap();
+    let _first = crate::common::running(write_response(&[&client, &server], first, response(200)));
+    let _second = crate::common::rejected(
+        write_response(&[&other_client, &other_server], second, response(403)),
+        403,
+    );
+    let _left = crate::common::running(read_response(&client, &server, left, 200));
+    let _right =
+        crate::common::rejected(read_response(&other_client, &other_server, right, 403), 403);
 }
 
 #[test]
@@ -168,8 +170,8 @@ fn opposite_endpoints_have_the_same_id_but_different_roles() {
 fn a_mismatch_cannot_reset_other_requests_or_displace_the_declared_session() {
     let (client, server) = default_pair();
     let active = request_streams(&client, &server, connect("/active"));
-    let mut local = Session::declare(active.client).unwrap();
-    let mut remote = Session::declare(active.server).unwrap();
+    let local = Session::declare(active.client).unwrap();
+    let remote = Session::declare(active.server).unwrap();
     let a = request_streams(&client, &server, connect("/a"));
     let b = request_streams(&client, &server, connect("/b"));
     assert_ne!(a.server.send.id(), b.server.receive.id());
@@ -185,9 +187,8 @@ fn a_mismatch_cannot_reset_other_requests_or_displace_the_declared_session() {
         HeadersFrame(response(404)).encode_into(b.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
-    write_response(&ends, &mut remote, response(200));
-    assert_eq!(read_response(&client, &server, &mut local), 200);
-    assert_eq!(remote.state(), SessionState::Established);
+    let _remote = crate::common::running(write_response(&ends, remote, response(200)));
+    let _local = crate::common::running(read_response(&client, &server, local, 200));
 }
 
 #[test]

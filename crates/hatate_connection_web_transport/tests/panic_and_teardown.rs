@@ -1,6 +1,5 @@
-//! Tests that WebTransport operations after a connection end or panic
-//! preserve `Declared`/`Established` state and return structured outcomes
-//! instead of cascading panics or degrading to `Rejected`.
+//! Operations on declared, established and rejected sessions report the
+//! connection end without cascading panics.
 mod common;
 
 use std::pin::{Pin, pin};
@@ -8,8 +7,8 @@ use std::task::Poll;
 
 use bytes::Bytes;
 use common::{
-    End, EstablishedPair, Sync, Wt, WtSession, connect, default_pair, poll, read_response, receive,
-    request_streams, response, send, settle, write_response,
+    End, EstablishedPair, Wt, connect, default_pair, poll, read_response, receive, request_streams,
+    response, send, settle, write_response,
 };
 use hatate_connection::{
     FinishRequestStreamError, ReadRequestStreamError, RequestStreamRole, SharedConnectionDriver,
@@ -21,8 +20,8 @@ use hatate_connection::{
 };
 use hatate_connection_datagram::SendHttpDatagramError;
 use hatate_connection_web_transport::{
-    CloseSessionError, DeclareSessionError, FinishSessionError, InactiveSessionError,
-    NextEventError, RequestDrainError, Session, SessionEnd, SessionState,
+    CloseSessionError, DeclareSessionError, FinishSessionError, NextEventError, RequestDrainError,
+    Session, SessionEnd,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_web_transport::{ApplicationErrorMessage, CloseSession};
@@ -80,7 +79,6 @@ fn declare_and_session_methods_after_panic_never_cascade() {
     let (client, server) = default_pair();
     let streams = request_streams(&client, &server, connect("/wt"));
     let session = Session::declare(streams.client).unwrap();
-    assert_eq!(session.state(), SessionState::Declared);
 
     // Also keep a second extended CONNECT request to test Session::declare after panic.
     let second = request_streams(&client, &server, connect("/wt2"));
@@ -107,11 +105,8 @@ fn declare_and_session_methods_after_panic_never_cascade() {
         Err(other) => panic!("expected ConnectionEnded(Panicked), got {other:?}"),
     }
 
-    // Declared session keeps Declared state, never leaks connect_stream() after panic,
-    // and reports NotEstablished for capsule operations without panicking.
-    assert_eq!(session.state(), SessionState::Declared);
-    let mut session = pin!(cannot_start(session));
-    assert!(session.as_mut().connect_stream().is_none());
+    // A driver panic ends datagrams even during the handshake.
+    let mut session = pin!(session);
     assert_eq!(
         send(
             &mut session.datagram_sender().clone(),
@@ -131,26 +126,17 @@ fn declare_and_session_methods_after_panic_never_cascade() {
         .as_mut()
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
-    assert_eq!(session.state(), SessionState::Declared);
-}
-
-fn cannot_start<R: RequestStreamRole>(session: WtSession<R>) -> WtSession<R> {
-    let Err(error) = session.start::<Sync>() else {
-        panic!("an unestablished session cannot hand out a reader or writer")
-    };
-    assert_eq!(error.source, InactiveSessionError::NotEstablished);
-    error.session
 }
 
 /// Each operation gets a fresh session. A failed read or write ends it,
 /// so a second operation would only observe its termination reason.
 fn check_established<R: RequestStreamRole, P: RequestStreamRole>(
-    after_end: impl Fn() -> (WtSession<R>, ConnectionEnd, WtSession<P>),
+    after_end: impl Fn() -> (common::Running<R>, ConnectionEnd, common::Running<P>),
 ) {
     // Keep the peer alive while testing each failure. Letting its stream
     // ends drop would introduce a second reason for the operation to fail.
     let (session, expected_end, _peer) = after_end();
-    let mut running = session.start::<Sync>().unwrap();
+    let mut running = session;
     assert_eq!(
         poll(Pin::new(&mut running.driver)),
         Poll::Ready(SessionEnd::ReadFailed)
@@ -165,8 +151,7 @@ fn check_established<R: RequestStreamRole, P: RequestStreamRole>(
     // For a write, let the application take its turn before the driver
     // sees the connection end on the read side.
     let (session, expected_end, _peer) = after_end();
-    assert_eq!(session.state(), SessionState::Established);
-    let mut running = session.start::<Sync>().unwrap();
+    let mut running = session;
     let close = CloseSession::new(0, ApplicationErrorMessage::default());
     match poll(pin!(running.writer.close(&close))) {
         Poll::Ready(Err(CloseSessionError::Write {
@@ -180,8 +165,7 @@ fn check_established<R: RequestStreamRole, P: RequestStreamRole>(
     );
 
     let (session, expected_end, _peer) = after_end();
-    assert_eq!(session.state(), SessionState::Established);
-    let mut running = session.start::<Sync>().unwrap();
+    let mut running = session;
     match poll(pin!(running.writer.request_drain())) {
         Poll::Ready(Err(RequestDrainError::Write {
             source: WriteRequestStreamError::ConnectionEnded { source },
@@ -194,14 +178,7 @@ fn check_established<R: RequestStreamRole, P: RequestStreamRole>(
     );
 
     let (session, expected_end, _peer) = after_end();
-    assert_eq!(session.state(), SessionState::Established);
-    let mut session = pin!(session);
-    assert!(session.as_mut().connect_stream().is_none());
-    check_finish(session.as_mut().finish(), expected_end);
-    assert_eq!(session.state(), SessionState::Established);
-
-    let (session, expected_end, _peer) = after_end();
-    let mut running = session.start::<Sync>().unwrap();
+    let mut running = session;
     check_finish(running.writer.finish(), expected_end);
     assert_eq!(
         poll(Pin::new(&mut running.driver)),
@@ -256,12 +233,14 @@ fn rejected_session_after_closed_and_panicked_preserves_state_and_reports_outcom
     for kind in [EndKind::Closed, EndKind::Panicked] {
         let (client, server) = default_pair();
         let streams = request_streams(&client, &server, connect("/wt"));
-        let mut server_session = Session::declare(streams.server).unwrap();
-        let mut client_session = Session::declare(streams.client).unwrap();
-        write_response(&[&client, &server], &mut server_session, response(404));
-        assert_eq!(read_response(&client, &server, &mut client_session), 404);
-        assert_eq!(client_session.state(), SessionState::Rejected);
-        assert_eq!(server_session.state(), SessionState::Rejected);
+        let server_session = Session::declare(streams.server).unwrap();
+        let client_session = Session::declare(streams.client).unwrap();
+        let server_session = crate::common::rejected(
+            write_response(&[&client, &server], server_session, response(404)),
+            404,
+        );
+        let client_session =
+            crate::common::rejected(read_response(&client, &server, client_session, 404), 404);
 
         let expected_client_end = kind.trigger_on(&client, &server);
         let expected_server_end = match kind {
@@ -278,17 +257,17 @@ fn rejected_session_after_closed_and_panicked_preserves_state_and_reports_outcom
 }
 
 fn check_rejected(
-    session: WtSession<impl RequestStreamRole>,
+    mut session: hatate_connection_web_transport::RejectedSession<
+        common::Shared<common::Wt>,
+        impl RequestStreamRole,
+    >,
     kind: EndKind,
     expected_end: ConnectionEnd,
 ) {
-    assert_eq!(session.state(), SessionState::Rejected);
-    let mut session = pin!(cannot_start(session));
     if matches!(kind, EndKind::Panicked) {
-        assert!(session.as_mut().connect_stream().is_none());
+        assert!(session.connect_stream().is_none());
     } else {
-        assert!(session.as_mut().connect_stream().is_some());
+        assert!(session.connect_stream().is_some());
     }
-    check_finish(session.as_mut().finish(), expected_end);
-    assert_eq!(session.state(), SessionState::Rejected);
+    check_finish(session.finish(), expected_end);
 }

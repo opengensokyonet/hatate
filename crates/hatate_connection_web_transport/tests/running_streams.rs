@@ -2,8 +2,8 @@
 mod common;
 
 use common::{
-    Signal, Sync as Local, bytes, complete, connect, default_pair, drive, establish, poll,
-    read_response, receive, request_streams, response, send, settle,
+    Signal, bytes, complete, connect, default_pair, drive, establish, poll, read_response, receive,
+    request_streams, response, send, settle,
 };
 use hatate_connection_web_transport::{
     OpenError, ReceivedClose, Session, SessionEnd, SessionEvent, StreamError, StreamsEndedError,
@@ -17,8 +17,8 @@ fn handles_from_declaration_gate_each_read_until_its_own_response() {
     let (c, s) = default_pair();
     let ends = [&c, &s];
     let request = request_streams(&c, &s, connect("/early"));
-    let mut client = Session::declare(request.client).unwrap();
-    let mut server = Session::declare(request.server).unwrap();
+    let client = Session::declare(request.client).unwrap();
+    let server = Session::declare(request.server).unwrap();
     let outgoing = client.share();
     let incoming = server.share();
     let opener = outgoing.clone();
@@ -40,7 +40,8 @@ fn handles_from_declaration_gate_each_read_until_its_own_response() {
     let mut accept = pin!(listener.accept_bidirectional());
     assert!(accepted.poll(accept.as_mut()).is_pending());
     assert!(poll(early_datagram.as_mut()).is_pending());
-    complete(&ends, server.write_response(response(200))).unwrap();
+    let server =
+        crate::common::running(complete(&ends, server.write_response(response(200))).unwrap());
     assert_eq!(
         poll(early_datagram),
         Poll::Ready(Ok(Some(bytes::Bytes::from_static(b"first"))))
@@ -59,15 +60,15 @@ fn handles_from_declaration_gate_each_read_until_its_own_response() {
     let readable = Arc::new(Signal::default());
     let mut reply = pin!(early.receive.read_chunk_unpin(NonZeroUsize::MIN));
     assert!(readable.poll(reply.as_mut()).is_pending());
-    assert_eq!(read_response(&c, &s, &mut client), 200);
+    let client = crate::common::running(read_response(&c, &s, client, 200));
     assert!(readable.take());
     let Poll::Ready(Ok(Some(chunk))) = readable.poll(reply.as_mut()) else {
         panic!("the client can now take the reply")
     };
     assert_eq!(bytes(chunk.chunk), b"b");
 
-    let mut client = client.start::<Local>().unwrap();
-    let mut server = server.start::<Local>().unwrap();
+    let mut client = client;
+    let mut server = server;
     complete(
         &ends,
         drive(
@@ -115,10 +116,10 @@ fn finishing_wakes_waiters_releases_queued_streams_and_retires_the_handles() {
     let (c, s) = default_pair();
     let ends = [&c, &s];
     let sessions = establish(&c, &s, "/first");
-    let outgoing = sessions.client_session.share();
-    let incoming = sessions.server_session.share();
-    let mut client = sessions.client_session.start::<Local>().unwrap();
-    let mut server = sessions.server_session.start::<Local>().unwrap();
+    let outgoing = sessions.client_session.session.clone();
+    let incoming = sessions.server_session.session.clone();
+    let mut client = sessions.client_session;
+    let mut server = sessions.server_session;
     let mut opened = complete(&ends, outgoing.open_bidirectional()).unwrap();
     let mut held = complete(&ends, incoming.accept_bidirectional()).unwrap();
     assert_eq!(held.receive.id(), opened.send.id());
@@ -179,8 +180,12 @@ fn finishing_wakes_waiters_releases_queued_streams_and_retires_the_handles() {
     ));
 
     let next = establish(&c, &s, "/next");
-    assert_ne!(next.client_session.id(), outgoing.id());
-    let fresh = complete(&ends, next.client_session.share().open_bidirectional()).unwrap();
+    assert_ne!(next.client_session.session.id(), outgoing.id());
+    let fresh = complete(
+        &ends,
+        next.client_session.session.clone().open_bidirectional(),
+    )
+    .unwrap();
     settle(&c, &s);
     assert!(matches!(
         poll(pin!(outgoing.open_bidirectional())),
@@ -192,7 +197,11 @@ fn finishing_wakes_waiters_releases_queued_streams_and_retires_the_handles() {
         poll(pin!(incoming.accept_bidirectional())),
         Poll::Ready(Err(StreamsEndedError))
     ));
-    let accepted = complete(&ends, next.server_session.share().accept_bidirectional()).unwrap();
+    let accepted = complete(
+        &ends,
+        next.server_session.session.clone().accept_bidirectional(),
+    )
+    .unwrap();
     assert_eq!(accepted.receive.id(), fresh.send.id());
 }
 
@@ -201,16 +210,17 @@ fn the_handshake_owner_can_operate_directly_and_share_only_after_start() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let requests = request_streams(&client, &server, connect("/direct"));
-    let mut local = Session::declare(requests.client).unwrap();
-    let mut remote = Session::declare(requests.server).unwrap();
+    let local = Session::declare(requests.client).unwrap();
+    let remote = Session::declare(requests.server).unwrap();
     let send = complete(&ends, local.open_unidirectional_with(())).unwrap();
     let pair = complete(&ends, remote.open_bidirectional()).unwrap();
     assert!(poll(pin!(local.accept_bidirectional())).is_pending());
-    complete(&ends, remote.write_response(response(200))).unwrap();
-    let received = complete(&ends, remote.accept_unidirectional()).unwrap();
+    let remote =
+        crate::common::running(complete(&ends, remote.write_response(response(200))).unwrap());
+    let received = complete(&ends, remote.session.accept_unidirectional()).unwrap();
     assert_eq!(received.id(), send.id());
-    assert_eq!(read_response(&client, &server, &mut local), 200);
-    let running = local.start::<Local>().unwrap();
+    let local = crate::common::running(read_response(&client, &server, local, 200));
+    let running = local;
     let copy = running.session.clone();
     let reply = complete(&ends, copy.accept_bidirectional()).unwrap();
     assert_eq!(pair.send.id(), reply.receive.id());

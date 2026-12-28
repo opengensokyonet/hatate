@@ -36,8 +36,8 @@ impl Counter {
 fn early_opening_allows_server_access_only_after_establishment() {
     let (c, s) = default_pair();
     let r = request_streams(&c, &s, connect("/declared"));
-    let mut a = Session::declare(r.client).unwrap();
-    let mut b = Session::declare(r.server).unwrap();
+    let a = Session::declare(r.client).unwrap();
+    let b = Session::declare(r.server).unwrap();
     let h = a.share();
     let other = b.share();
     let mut send = complete(&[&c, &s], h.open_unidirectional()).ok().unwrap();
@@ -50,7 +50,7 @@ fn early_opening_allows_server_access_only_after_establishment() {
     let mut waiting = pin!(other.accept_unidirectional());
     settle(&c, &s);
     assert!(poll(waiting.as_mut()).is_pending());
-    write_response(&[&c, &s], &mut b, response(200));
+    let _b = crate::common::running(write_response(&[&c, &s], b, response(200)));
     let mut received = complete(&[&c, &s], waiting).unwrap();
     assert_eq!(
         received.header().unwrap().signal.value.get().value().get(),
@@ -60,15 +60,15 @@ fn early_opening_allows_server_access_only_after_establishment() {
     let mut data = Vec::new();
     complete(&[&c, &s], Pin::new(&mut received).read_to_end(&mut data)).unwrap();
     assert_eq!(data, b"early");
-    assert_eq!(read_response(&c, &s, &mut a), 200);
+    let _a = crate::common::running(read_response(&c, &s, a, 200));
 }
 
 #[test]
 fn both_peers_exchange_payload_and_headers_are_directional() {
     let pair = EstablishedPair::new();
     let (c, s) = (&pair.client, &pair.server);
-    let a = pair.client_session.share();
-    let b = pair.server_session.share();
+    let a = pair.client_session.session.clone();
+    let b = pair.server_session.session.clone();
     for (initiator, peer) in [(&a, &b), (&b, &a)] {
         let mut local = complete(&[c, s], initiator.open_bidirectional())
             .ok()
@@ -105,7 +105,7 @@ fn both_peers_exchange_payload_and_headers_are_directional() {
 fn a_cancelled_open_leaves_the_first_number_and_write_budget_unused() {
     for cut in 0..3 {
         let pair = EstablishedPair::new();
-        let h = pair.client_session.share();
+        let h = pair.client_session.session.clone();
         pair.client.layer.limit_unidirectional_streams(3);
         pair.client.layer.limit_next_write(cut);
         {
@@ -133,7 +133,7 @@ fn a_cancelled_open_leaves_the_first_number_and_write_budget_unused() {
 fn a_rejected_application_write_can_never_overtake_a_pending_header() {
     for cut in 0..3 {
         let pair = EstablishedPair::new();
-        let client = pair.client_session.share();
+        let client = pair.client_session.session.clone();
         pair.client.layer.limit_next_write(cut);
         let signal = Arc::new(Counter::default());
         let waker = Waker::from(signal.clone());
@@ -148,6 +148,7 @@ fn a_rejected_application_write_can_never_overtake_a_pending_header() {
         );
         let before = signal.count();
         pin!(pair.client_session)
+            .writer
             .abort(ErrorCode::H3_REQUEST_CANCELLED)
             .unwrap();
         assert!(signal.count() > before);
@@ -172,7 +173,7 @@ fn a_rejected_application_write_can_never_overtake_a_pending_header() {
 #[test]
 fn opening_in_the_other_order_assigns_a_write_budget_to_the_stream_that_opened_first() {
     let pair = EstablishedPair::new();
-    let handle = pair.server_session.share();
+    let handle = pair.server_session.session.clone();
     pair.server.layer.limit_bidirectional_streams(0);
     pair.server.layer.limit_next_write(1);
     let mut a = pin!(handle.open_bidirectional());
@@ -198,7 +199,7 @@ fn opening_in_the_other_order_assigns_a_write_budget_to_the_stream_that_opened_f
 fn a_wait_for_quic_credit_cannot_create_a_stream_after_termination() {
     let pair = EstablishedPair::new();
     pair.client.layer.limit_bidirectional_streams(1);
-    let handle = pair.client_session.share();
+    let handle = pair.client_session.session.clone();
     let mut waiting = pin!(handle.open_bidirectional());
     let wake = Arc::new(Counter::default());
     let waker = Waker::from(wake.clone());
@@ -210,6 +211,7 @@ fn a_wait_for_quic_credit_cannot_create_a_stream_after_termination() {
     );
     assert_eq!(wake.count(), 0);
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert!(wake.count() > 0);
@@ -221,7 +223,7 @@ fn a_wait_for_quic_credit_cannot_create_a_stream_after_termination() {
 #[test]
 fn reset_preserves_the_header_and_only_the_requested_payload_after_delayed_admission() {
     let pair = EstablishedPair::new();
-    let handle = pair.client_session.share();
+    let handle = pair.client_session.session.clone();
     pair.client.layer.limit_next_write(1);
     let Poll::Ready(Ok(mut app)) = poll(pin!(handle.open_unidirectional())) else {
         panic!("stream credit is available");
@@ -254,6 +256,7 @@ fn reset_preserves_the_header_and_only_the_requested_payload_after_delayed_admis
     app.reset_at(StreamErrorCode::new(30), VarInt::from_u32(1))
         .unwrap();
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert_eq!(raw.reset_code(), Some(code));
@@ -264,7 +267,7 @@ fn reset_preserves_the_header_and_only_the_requested_payload_after_delayed_admis
 #[test]
 fn pending_application_io_wakes_on_session_end_and_cannot_continue() {
     let pair = EstablishedPair::new();
-    let handle = pair.client_session.share();
+    let handle = pair.client_session.session.clone();
     pair.client.layer.limit_next_write(3);
     let mut app = complete(&[&pair.client], handle.open_bidirectional())
         .ok()
@@ -288,6 +291,7 @@ fn pending_application_io_wakes_on_session_end_and_cannot_continue() {
             .is_pending()
     );
     pin!(pair.client_session)
+        .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert!(read.count() > 0 && write.count() > 0);

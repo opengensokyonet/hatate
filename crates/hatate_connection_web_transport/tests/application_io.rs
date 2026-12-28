@@ -549,10 +549,11 @@ impl Rig {
         .unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         complete(&driver, handle.peer_settings(|_| ())).unwrap();
-        let mut session = Session::declare(request).unwrap();
-        complete(&driver, session.write_response(response(200))).unwrap();
-        let streams = session.share();
-        let running = session.start::<common::Sync>().unwrap();
+        let session = Session::declare(request).unwrap();
+        let running = crate::common::running(
+            complete(&driver, session.write_response(response(200))).unwrap(),
+        );
+        let streams = running.session.clone();
         Self {
             local: layer,
             peer,

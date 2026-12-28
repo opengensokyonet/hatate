@@ -20,8 +20,8 @@ use hatate_connection::{
 use hatate_connection_datagram::HttpDatagramControl as _;
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
-    FinishCapsule as _, Receive, ResponseHeaders, RunningSession, Send, Session, SessionEvent,
-    SessionReader, SessionState, SessionWriter, SharedSession,
+    FinishCapsule as _, Handshake, Receive, ResponseHeaders, RunningSession, Send, Session,
+    SessionEvent, SessionReader, SessionWriter, SharedSession,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
@@ -454,19 +454,31 @@ pub async fn request(handle: ConnectionHandle<Connection>, kind: Kind, common: R
                 return;
             };
             accept(session.share(), &common);
-            while session.state() == SessionState::Declared {
-                if session.read_response::<ResponseHeaders>().await.is_err() {
+            loop {
+                let Ok(response) = session.read_response::<ResponseHeaders>().await else {
                     return;
+                };
+                match response.handshake {
+                    Handshake::Informational(next) => session = next,
+                    Handshake::Established(running) => {
+                        return run(running, common, Writer::Client).await;
+                    }
+                    Handshake::Rejected { session, status } => {
+                        if matches!(status.get(), 204..=206) {
+                            let _ =
+                                session.abort(hatate_wire::error_code::ErrorCode::H3_MESSAGE_ERROR);
+                        }
+                        return;
+                    }
                 }
             }
-            run(session, common, Writer::Client).await;
         }
     }
 }
 
 async fn serve_session(request: Request<Server>, choice: u8, common: Rc<Common>) {
     // Another session can be open, or the request lack what it needs.
-    let Ok(mut session) = Session::declare(request) else {
+    let Ok(session) = Session::declare(request) else {
         return;
     };
     accept(session.share(), &common);
@@ -474,35 +486,26 @@ async fn serve_session(request: Request<Server>, choice: u8, common: Rc<Common>)
         return hold(session, &common).await;
     }
     let status = if choice & 0x40 == 0 { 200 } else { 404 };
-    if session
-        .write_response(response(status, choice))
-        .await
-        .is_ok()
+    if let Ok(Handshake::Established(running)) =
+        session.write_response(response(status, choice)).await
     {
-        run(session, common, Writer::Server).await;
+        run(running, common, Writer::Server).await;
     }
 }
 
-/// Runs a session once its handshake is over.
 async fn run<R: RequestStreamRole>(
-    session: Session<Connection, R>,
+    running: RunningSession<Connection, R, Sync>,
     common: Rc<Common>,
     writer: fn(SessionWriter<Connection, R, Sync>) -> Writer,
 ) {
-    if session.state() != SessionState::Established {
-        return;
-    }
-    let mut receiver = session.datagram_receiver().clone();
-    let mut sender = session.datagram_sender().clone();
-    let Ok(RunningSession {
-        session: _,
+    let RunningSession {
+        session,
         driver,
         reader,
         writer: end,
-    }) = session.start::<Sync>()
-    else {
-        return;
-    };
+    } = running;
+    let mut receiver = session.datagram_receiver().clone();
+    let mut sender = session.datagram_sender().clone();
     *common.writer.borrow_mut() = Some(writer(end));
     common.spawner.spawn(async {
         driver.await;
