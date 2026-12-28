@@ -20,8 +20,10 @@ use hatate_connection::{
         TrackRequestStreams,
         stream_ends::{PartStreamEnds, ReceiveStart, SendStart, StreamEndsOf},
     },
-    quic::{DatagramLayer, StreamId},
+    quic::{DatagramLayer, PeerStreamLimit, StreamDirection, StreamId},
 };
+use hatate_wire::Role;
+use hatate_wire_datagram::read_datagram;
 use nitori_call::{LentAccess, call};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds as _, RootOf},
@@ -34,6 +36,7 @@ use nitori_driver::{
     part,
     react::Reaction,
 };
+use nitori_io::Value;
 
 use nitori_driver::nitori_hetero::list::{List0, List1};
 
@@ -142,8 +145,8 @@ where
 /// keeps each for its request stream ([`StreamDatagrams`]), reading the
 /// queue of requests for the streams that wait to be accepted. A datagram that
 /// cannot be read fails the connection with H3_DATAGRAM_ERROR
-/// ([RFC 9297 §2.1]), and the call ends; it ends as well when the layer
-/// ends, which it does when the connection ends.
+/// ([RFC 9297 §2.1]). A valid ID outside the server's advertised stream
+/// count fails it with H3_ID_ERROR. Either failure or layer end ends the call.
 ///
 /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
 #[call]
@@ -155,18 +158,50 @@ pub async fn receive_datagrams<
 ) where
     LayerOf<T::Choices>: DatagramLayer,
 {
-    let layer = host.with(|mut view| {
+    let (layer, role) = host.with(|mut view| {
         let list_pat![_, quic, _, _] = view.needs();
-        quic.layer_mut().clone()
+        (quic.layer_mut().clone(), quic.role())
     });
-    while let Ok(datagram) = layer.receive_datagram().await {
-        let failed = host.with(|mut view| {
-            let list_pat![datagrams, quic, closing, incoming] = view.needs();
-            match datagrams.received(
-                datagram,
+    while let Ok(Value { value, metadata }) = layer.receive_datagram().await {
+        let datagram = match read_datagram(value) {
+            Ok(datagram) => datagram,
+            Err(source) => {
+                host.with(|mut view| {
+                    let list_pat![_, _, closing, _] = view.needs();
+                    closing.fail(ConnectionError::Datagram { source });
+                });
+                return;
+            }
+        };
+        let quarter_stream_id = datagram.quarter_stream_id().get();
+        if role == Role::Server {
+            let Ok(limit) = layer.peer_limit(StreamDirection::Bidirectional) else {
+                return;
+            };
+            if quarter_stream_id.get() >= limit {
+                host.with(|mut view| {
+                    let list_pat![_, _, closing, _] = view.needs();
+                    closing.fail(ConnectionError::DatagramStreamOutOfRange {
+                        quarter_stream_id,
+                        limit,
+                    });
+                });
+                return;
+            }
+        }
+        host.with(|mut view| {
+            let list_pat![datagrams, _, _, incoming] = view.needs();
+            datagrams.received(
+                StreamId::new(quarter_stream_id.stream_id()),
+                Value {
+                    value: datagram.into_payload(),
+                    metadata,
+                },
                 |stream| {
-                    if quic.role() == hatate_wire::Role::Client {
-                        Admission::Unseen
+                    if role == Role::Client {
+                        // A client creates its own requests. No missing record
+                        // can be waiting for a peer stream to arrive.
+                        Admission::Retired
                     } else if incoming.pending(stream) {
                         Admission::Pending
                     } else if incoming.may_arrive(stream) {
@@ -176,17 +211,8 @@ pub async fn receive_datagrams<
                     }
                 },
                 |stream| incoming.reading_ended(stream),
-            ) {
-                Ok(()) => false,
-                Err(source) => {
-                    closing.fail(ConnectionError::Datagram { source });
-                    true
-                }
-            }
+            );
         });
-        if failed {
-            return;
-        }
     }
 }
 

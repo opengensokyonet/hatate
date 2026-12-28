@@ -234,6 +234,15 @@ impl QuicLayer for LimitedLayer {
     }
 }
 
+impl hatate_connection::quic::PeerStreamLimit for LimitedLayer {
+    fn peer_limit(
+        &self,
+        direction: hatate_connection::quic::StreamDirection,
+    ) -> Result<sakuya_var_int::VarInt, Self::Error> {
+        self.inner.peer_limit(direction)
+    }
+}
+
 impl DatagramLayer for LimitedLayer {
     type DatagramMetadata = ();
     type ReceiveDatagram<'a> = <MemoryLayer as DatagramLayer>::ReceiveDatagram<'a>;

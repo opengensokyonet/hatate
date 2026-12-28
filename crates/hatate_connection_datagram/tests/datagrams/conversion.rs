@@ -13,11 +13,9 @@ use super::{complete, default_pair, poll, receive, request_streams, send, settle
 #[test]
 fn a_body_only_reader_cannot_displace_other_requests_early_datagrams() {
     use super::{Config, QueueBounds, configured_pair};
-    use std::num::NonZeroUsize;
     let one = Config {
         unclaimed: QueueBounds {
-            datagrams: NonZeroUsize::MIN,
-            bytes: 1024,
+            bytes: hatate_connection_datagram::DATAGRAM_OVERHEAD + 1,
         },
         ..Config::default()
     };

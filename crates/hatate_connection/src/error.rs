@@ -8,6 +8,7 @@ use hatate_wire::{
     frame::{GoawayId, PushId},
 };
 use hatate_wire_qpack::QpackErrorCode;
+use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
 pub use crate::{
@@ -245,6 +246,20 @@ pub enum ConnectionError {
         /// Why it is.
         source: hatate_wire_datagram::ReadDatagramError,
     },
+    /// A well-formed HTTP Datagram names a stream the client cannot open
+    /// ([RFC 9297 §2.1]).
+    ///
+    /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+    #[snafu(display(
+        "datagram Quarter Stream ID {} is outside the stream limit {limit}",
+        quarter_stream_id.get()
+    ))]
+    DatagramStreamOutOfRange {
+        /// The zero-based ordinal of the client-initiated bidirectional stream.
+        quarter_stream_id: hatate_wire_datagram::QuarterStreamId,
+        /// The number of such streams the server permits.
+        limit: VarInt,
+    },
 }
 
 impl ConnectionError {
@@ -265,6 +280,7 @@ impl ConnectionError {
             Self::DuplicateStream { .. } => ErrorCode::H3_STREAM_CREATION_ERROR,
             Self::LocalStreamClosed { .. } => ErrorCode::H3_CLOSED_CRITICAL_STREAM,
             Self::PushNotAllowed
+            | Self::DatagramStreamOutOfRange { .. }
             | Self::GoawayNotRequestStream { .. }
             | Self::GoawayIncreased { .. }
             | Self::MaxPushIdDecreased { .. } => ErrorCode::H3_ID_ERROR,

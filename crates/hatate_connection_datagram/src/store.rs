@@ -23,6 +23,7 @@ mod queue;
 mod state;
 mod waiters;
 
+pub(crate) use queue::DATAGRAM_OVERHEAD;
 use queue::{Queue, Unclaimed};
 use state::{Automatic, Opened, Place, Side, State, StoredStream};
 pub(crate) use waiters::WaiterKey;

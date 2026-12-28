@@ -49,6 +49,15 @@ impl QuicLayer for Numbering {
     }
 }
 
+impl hatate_connection::quic::PeerStreamLimit for Numbering {
+    fn peer_limit(
+        &self,
+        direction: hatate_connection::quic::StreamDirection,
+    ) -> Result<sakuya_var_int::VarInt, Self::Error> {
+        self.layer.peer_limit(direction)
+    }
+}
+
 impl DatagramLayer for Numbering {
     type DatagramMetadata = u64;
     type ReceiveDatagram<'a> = impl Future<Output = Result<Value<Bytes, u64>, Self::Error>> + 'a;

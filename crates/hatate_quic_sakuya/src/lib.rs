@@ -5,7 +5,10 @@
 //! hatate's [`QuicLayer`](hatate_connection::quic::QuicLayer) through the
 //! capability traits of the handle, so it works for every composition whose
 //! handle has them. [`LayerAdapter::with_datagrams`] is the layer of a
-//! composition with the DATAGRAM extension. Its
+//! composition with the DATAGRAM extension. HTTP Datagrams also require
+//! [the peer stream limit](hatate_connection::quic::PeerStreamLimit).
+//! [Stream credit](hatate_connection::quic::StreamCredit) is forwarded
+//! independently of datagrams. The layer's
 //! [`DefaultShare`](hatate_connection::quic::QuicLayer::DefaultShare) is
 //! [`SyncShare`](nitori_sync::SyncShare): a connection above a composition for
 //! one thread, whose streams cannot be shared so, chooses its own.

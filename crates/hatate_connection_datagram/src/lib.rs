@@ -106,7 +106,10 @@
 //! missing or incomplete ID, or one exceeding 2^60 − 1, fails the
 //! connection with H3_DATAGRAM_ERROR
 //! ([`ConnectionError::Datagram`](hatate_connection::error::ConnectionError::Datagram)).
-//! Datagrams are silently dropped if this endpoint did not send
+//! A server then checks the ID against its advertised bidirectional stream
+//! count. An ID at or above that count fails the connection with H3_ID_ERROR.
+//! A client drops datagrams for unknown streams.
+//! Valid datagrams are silently dropped if this endpoint did not send
 //! SETTINGS_H3_DATAGRAM with the value 1, or the request's receiving side
 //! has closed.
 //!
@@ -120,7 +123,8 @@
 //! stream. To make room, the oldest datagrams are evicted. An oversized payload
 //! is dropped without evicting anything.
 //! [`lost_before_accept`](DatagramReceive::lost_before_accept)
-//! tells how many a request lost before the application was given it.
+//! counts losses before acceptance, including evictions before the stream
+//! itself arrived.
 //!
 //! The first use transfers the waiting datagrams in arrival order to a queue of
 //! the stream, within [`Config::stream_queue`], and so does
@@ -230,8 +234,6 @@ mod store;
 mod streams;
 #[cfg(test)]
 mod tests;
-
-use core::num::NonZeroUsize;
 
 use hatate_connection::{
     ConnectionChoices, LayerOf,
@@ -367,10 +369,10 @@ pub struct Config {
     ///
     /// [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
     pub h3_datagram: Option<H3Datagram>,
-    /// Per-request limits of the queue that a request has once its datagrams are
+    /// Per-request byte budget for the queue that a request has once its datagrams are
     /// used or moved there. An arriving datagram that does not fit is dropped.
     pub stream_queue: QueueBounds,
-    /// Connection-wide limits of the datagrams of all other requests. The oldest
+    /// Connection-wide byte budget for the datagrams of all other requests. The oldest
     /// are dropped to make room for new ones.
     pub unclaimed: QueueBounds,
 }
@@ -386,23 +388,25 @@ impl Default for Config {
     }
 }
 
-/// How many datagrams a queue holds, and how many bytes of payload.
+/// Fixed bytes charged for each HTTP Datagram in either receive queue.
+/// Based on the larger unclaimed entry, including the stream ID, the
+/// `Bytes` handle, the charge and space for two u64s of inline metadata.
+/// Extra storage held by slices or custom metadata is outside this estimate.
+pub const DATAGRAM_OVERHEAD: usize = store::DATAGRAM_OVERHEAD;
+
+/// The total byte budget of one queue. A datagram too large to fit alone
+/// never displaces another. A budget below [`DATAGRAM_OVERHEAD`] holds none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueBounds {
-    /// The most datagrams.
-    pub datagrams: NonZeroUsize,
-    /// The most bytes of their payloads together.
+    /// Payload bytes (excluding the Quarter Stream ID) plus
+    /// [`DATAGRAM_OVERHEAD`] for each datagram, including empty ones.
     pub bytes: usize,
 }
 
 impl Default for QueueBounds {
-    /// 64 datagrams, and 64 KiB.
+    /// 64 KiB, including overhead.
     fn default() -> Self {
-        const DATAGRAMS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
-        Self {
-            datagrams: DATAGRAMS,
-            bytes: 64 * 1024,
-        }
+        Self { bytes: 64 * 1024 }
     }
 }
 

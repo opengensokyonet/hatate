@@ -271,7 +271,8 @@ receives!(DatagramReceive);
 receives!(DatagramReceiver);
 
 impl<S: DatagramConnection> DatagramReceive<S> {
-    /// Number lost before the application accepted this request.
+    /// Number lost from the shared buffer before the application accepted
+    /// this request, including losses before the stream arrived.
     pub fn lost_before_accept(&self) -> u64 {
         with_store(&self.connection, |store, _| {
             store.lost_before_accept(self.stream())

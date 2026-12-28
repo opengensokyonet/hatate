@@ -9,7 +9,7 @@ use super::{
 };
 
 impl<M> DatagramStore<M> {
-    /// How many datagrams wait in the queue of `stream`, and how many bytes,
+    /// How many datagrams wait in the queue of `stream`, and how many payload bytes,
     /// or `None` for a stream that is not kept.
     pub(crate) fn queued(&self, stream: StreamId) -> Option<(usize, usize)> {
         let state = &self.streams.get(&stream)?.state;
@@ -21,7 +21,10 @@ impl<M> DatagramStore<M> {
             | State::SelfManaged {
                 place: Place::Stream(queue),
             }
-            | State::Open { queue, .. } => (queue.iter().count(), queue.bytes()),
+            | State::Open { queue, .. } => (
+                queue.iter().count(),
+                queue.iter().map(|item| item.value.len()).sum(),
+            ),
             State::Automatic(_) | State::SelfManaged { .. } | State::Forbidden { .. } => (0, 0),
         })
     }
@@ -34,10 +37,16 @@ impl<M> DatagramStore<M> {
         }
     }
 
-    /// The streams of the datagrams that wait unclaimed, and their bytes.
+    /// The streams of the datagrams that wait unclaimed, and their payload bytes.
     pub(crate) fn unclaimed(&self) -> (Vec<StreamId>, usize) {
         let streams = self.unclaimed.iter().map(|entry| entry.stream).collect();
-        (streams, self.unclaimed.bytes())
+        (
+            streams,
+            self.unclaimed
+                .iter()
+                .map(|entry| entry.item.value.len())
+                .sum(),
+        )
     }
 
     /// Whether an abort was left for `side` of `stream`, which this takes.

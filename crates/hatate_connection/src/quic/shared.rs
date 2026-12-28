@@ -76,20 +76,34 @@ pub trait Committed {
     ///
     /// It can be called before the direction is ended. It is pending then, and
     /// the end that comes later, through whichever clone, wakes the task once
-    /// it is acknowledged.
+    /// it is acknowledged. Each handle keeps one waker for this wait; polling
+    /// again replaces the earlier waker. The QUIC layer may wake the
+    /// registered waker while borrowed. The waker must not reenter the stream
+    /// end or the underlying connection.
     fn poll_committed(
         &mut self,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Result<CommittedEnd, Self::Error>>;
 }
 
-/// Which peer limit controls creation of an outgoing stream.
+/// Which direction of stream creation a count or credit applies to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StreamDirection {
     /// Only the initiator sends.
     Unidirectional,
     /// Either endpoint sends.
     Bidirectional,
+}
+
+/// The cumulative stream count this endpoint permits the peer to open.
+pub trait PeerStreamLimit: QuicLayer {
+    /// Returns the advertised limit in this direction, at most 2^60.
+    /// Stream ordinals start at zero and must be strictly below it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the layer failure if the layer ended.
+    fn peer_limit(&self, direction: StreamDirection) -> Result<VarInt, Self::Error>;
 }
 
 /// A snapshot or a cancellable wait, neither of which creates a stream.

@@ -118,8 +118,7 @@ fn a_complete_end_moves_the_datagrams_to_a_queue_of_the_stream() {
         |(_, send)| send.part::<crate::Part>().move_to_stream_queue(),
     ] {
         let one = QueueBounds {
-            datagrams: NonZeroUsize::MIN,
-            ..QueueBounds::default()
+            bytes: crate::DATAGRAM_OVERHEAD + 5,
         };
         let pair = Pair::with(
             Config::default(),

@@ -53,8 +53,8 @@ const BLOCKED_STREAMS: usize = 16;
 /// acknowledges nor cancels: 1024 of them, each with its references. One took
 /// 257 octets when it was measured.
 const UNACKNOWLEDGED: usize = 1024 * 288;
-/// What it holds of the datagrams for requests that it does not have yet: 64 of
-/// them with 64 KiB, and a record of each.
+/// What it holds of the datagrams for requests that it does not have yet:
+/// 64 KiB of payload plus per-entry overhead.
 const UNCLAIMED: usize = (64 << 10) + 64 * 512;
 /// With fewer instructions the endpoint does not end the connection because
 /// they pile up. It takes 1024, some of them for the last requests here.

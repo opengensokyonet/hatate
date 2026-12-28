@@ -17,13 +17,14 @@ use nitori_call::{Receiver, ReceiverFamily};
 use nitori_io::{Filled, LentBuffer, Write, WriteLent, WriteLentResult, WriteSegment};
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 use sakuya_connection::{
-    prelude::{self as sakuya, CloseStream as _, ConnectionCloseCause, StreamWrite},
+    prelude::{self as sakuya, CloseStream, StreamSendOptions},
     v1::application_handles::stream::{AllAcknowledgedError, StreamWriter},
 };
 use sakuya_connection_reset_stream_at as reliable;
 use sakuya_stream_v1::{
     connection::LayerEndedError,
     send::{StreamResetError, finish::CloseError, write::WriteError},
+    send_options::SendOptions,
     waker_registration::WakerRegistration,
 };
 use sakuya_var_int::VarInt;
@@ -32,7 +33,7 @@ use snafu::{ResultExt as _, Snafu};
 use crate::codes::{application_code, http3_code, stream_id};
 
 /// A stream's writer as the sending end an HTTP/3 connection writes.
-pub struct SendAdapter<E: StreamWrite> {
+pub struct SendAdapter<E: StreamSendOptions> {
     writer: StreamWriter<E>,
     /// The wait of `poll_committed`, which each clone has for itself.
     committed: Option<WakerRegistration>,
@@ -41,7 +42,7 @@ pub struct SendAdapter<E: StreamWrite> {
     end: Option<Arc<OnceLock<CommittedEnd>>>,
 }
 
-impl<E: StreamWrite> SendAdapter<E> {
+impl<E: StreamSendOptions> SendAdapter<E> {
     pub(crate) const fn new(writer: StreamWriter<E>) -> Self {
         Self {
             writer,
@@ -51,7 +52,7 @@ impl<E: StreamWrite> SendAdapter<E> {
     }
 }
 
-impl<E: StreamWrite> Clone for SendAdapter<E>
+impl<E: StreamSendOptions> Clone for SendAdapter<E>
 where
     StreamWriter<E>: Clone,
 {
@@ -63,7 +64,7 @@ where
     }
 }
 
-impl<E: StreamWrite> core::fmt::Debug for SendAdapter<E>
+impl<E: StreamSendOptions> core::fmt::Debug for SendAdapter<E>
 where
     StreamWriter<E>: core::fmt::Debug,
 {
@@ -78,7 +79,7 @@ where
 /// through it go to the stream together, when it is dropped at the latest. If
 /// the stream ends before that, they are lost though they were reported as
 /// written, and the next write or `finish` tells why.
-impl<E: StreamWrite> ReceiverFamily for SendAdapter<E>
+impl<E: StreamSendOptions> ReceiverFamily for SendAdapter<E>
 where
     StreamWriter<E>: ReceiverFamily,
 {
@@ -88,7 +89,7 @@ where
         Self: 'visit;
 }
 
-impl<E: StreamWrite> Receiver for SendAdapter<E>
+impl<E: StreamSendOptions> Receiver for SendAdapter<E>
 where
     StreamWriter<E>: Receiver<Family = StreamWriter<E>> + ReceiverFamily + Unpin,
 {
@@ -152,78 +153,76 @@ where
     }
 }
 
-type FailureOf<E> =
-    SendStreamError<<E as StreamWrite>::WriteLimitReason, <E as ConnectionCloseCause>::CloseCause>;
-
-impl<E> Write<()> for SendAdapter<E>
+impl<E, O, R, C> Write<O> for SendAdapter<E>
 where
-    E: StreamWrite,
-    StreamWriter<E>: Write<(), Error = WriteError<E::WriteLimitReason, E::CloseCause>>,
-    WriteError<E::WriteLimitReason, E::CloseCause>: core::error::Error + 'static,
-    CloseError<E::CloseCause>: core::error::Error + 'static,
+    E: StreamSendOptions,
+    StreamWriter<E>: Write<O, Error = WriteError<R, C>>,
+    WriteError<R, C>: core::error::Error + 'static,
+    CloseError<C>: core::error::Error + 'static,
 {
-    type Error = FailureOf<E>;
-    type Report = <StreamWriter<E> as Write<()>>::Report;
+    type Error = SendStreamError<R, C>;
+    type Report = <StreamWriter<E> as Write<O>>::Report;
 
     fn poll_write<'visit, Input: Buf + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
         input: &mut Input,
-        options: &(),
+        options: &O,
     ) -> Poll<Result<Option<WriteSegment<Self::Report>>, Self::Error>>
     where
         Self: 'visit,
     {
-        <StreamWriter<E> as Write<()>>::poll_write(host, cx, input, options)
+        <StreamWriter<E> as Write<O>>::poll_write(host, cx, input, options)
             .map(|written| written.context(WriteSnafu))
     }
 }
 
 /// The storage is that of the writer of sakuya.
-impl<E> WriteLent<()> for SendAdapter<E>
+impl<E, O, R, C> WriteLent<O> for SendAdapter<E>
 where
-    E: StreamWrite,
-    StreamWriter<E>: WriteLent<(), Error = WriteError<E::WriteLimitReason, E::CloseCause>>,
-    WriteError<E::WriteLimitReason, E::CloseCause>: core::error::Error + 'static,
-    CloseError<E::CloseCause>: core::error::Error + 'static,
+    E: StreamSendOptions,
+    StreamWriter<E>: WriteLent<O, Error = WriteError<R, C>>,
+    WriteError<R, C>: core::error::Error + 'static,
+    CloseError<C>: core::error::Error + 'static,
 {
-    type Buffer<'l> = <StreamWriter<E> as WriteLent<()>>::Buffer<'l>;
+    type Buffer<'l> = <StreamWriter<E> as WriteLent<O>>::Buffer<'l>;
 
     fn poll_write_lent<'visit, T, A, Fill>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
         wanted: NonZeroUsize,
         fill: Fill,
-    ) -> Poll<WriteLentResult<Self, (), T, A>>
+    ) -> Poll<WriteLentResult<Self, O, T, A>>
     where
         Self: 'visit,
-        Fill: for<'l> FnOnce(&mut LentBuffer<Self::Buffer<'l>>) -> Result<Filled<T, ()>, A>,
+        Fill: for<'l> FnOnce(&mut LentBuffer<Self::Buffer<'l>>) -> Result<Filled<T, O>, A>,
     {
-        <StreamWriter<E> as WriteLent<()>>::poll_write_lent(host, cx, wanted, fill)
+        <StreamWriter<E> as WriteLent<O>>::poll_write_lent(host, cx, wanted, fill)
             .map(|written| written.context(WriteSnafu))
     }
 }
 
-impl<E: StreamWrite + sakuya::StreamIdAccess> StreamIdentity for SendAdapter<E> {
+impl<E: StreamSendOptions + sakuya::StreamIdAccess> StreamIdentity for SendAdapter<E> {
     fn stream_id(&self) -> StreamId {
         stream_id(self.writer.stream_id())
     }
 }
 
-impl<E> FinishSending for SendAdapter<E>
+impl<E, R, C> FinishSending for SendAdapter<E>
 where
-    E: StreamWrite,
-    WriteError<E::WriteLimitReason, E::CloseCause>: core::error::Error + 'static,
-    CloseError<E::CloseCause>: core::error::Error + 'static,
+    E: StreamSendOptions + CloseStream<CloseCause = C>,
+    StreamWriter<E>: Write<(), Error = WriteError<R, C>>,
+    WriteError<R, C>: core::error::Error + 'static,
+    CloseError<C>: core::error::Error + 'static,
 {
-    type Error = FailureOf<E>;
+    type Error = SendStreamError<R, C>;
 
     fn finish(&mut self) -> Result<(), Self::Error> {
         self.writer.close().context(FinishSnafu)
     }
 }
 
-impl<E: StreamWrite + sakuya::ResetStream> ResetStream for SendAdapter<E> {
+impl<E: StreamSendOptions + sakuya::ResetStream> ResetStream for SendAdapter<E> {
     fn reset(&mut self, code: ErrorCode) {
         // It fails when the stream is over, or when it was reset with another
         // code before, which stays. With the same code it takes the place of a
@@ -234,7 +233,7 @@ impl<E: StreamWrite + sakuya::ResetStream> ResetStream for SendAdapter<E> {
 
 impl<E, R, C> PeerStopCode<SendStreamError<R, C>> for SendAdapter<E>
 where
-    E: StreamWrite,
+    E: StreamSendOptions,
     WriteError<R, C>: core::error::Error + 'static,
     CloseError<C>: core::error::Error + 'static,
 {
@@ -243,7 +242,7 @@ where
     }
 }
 
-impl<E: StreamWrite + IsExclusive> IsExclusive for SendAdapter<E> {
+impl<E: StreamSendOptions + IsExclusive> IsExclusive for SendAdapter<E> {
     fn is_exclusive(&self) -> bool {
         self.writer.is_exclusive()
     }
@@ -251,8 +250,8 @@ impl<E: StreamWrite + IsExclusive> IsExclusive for SendAdapter<E> {
 
 impl<R, E, F> IntoShared<R> for SendAdapter<E>
 where
-    E: StreamWrite + IntoShared<R, Shared = F>,
-    F: StreamWrite,
+    E: StreamSendOptions + IntoShared<R, Shared = F>,
+    F: StreamSendOptions,
     StreamWriter<E>: IntoShared<R, Shared = StreamWriter<F>>,
     SendAdapter<F>: SatisfiesShare<R>,
 {
@@ -270,7 +269,7 @@ where
 
 impl<E> ResetStreamAt for SendAdapter<E>
 where
-    E: StreamWrite + reliable::ResetStreamAt,
+    E: StreamSendOptions + reliable::ResetStreamAt,
     reliable::ResetAtError<E::CloseCause>: core::error::Error + 'static,
 {
     type ResetError = reliable::ResetAtError<E::CloseCause>;
@@ -286,10 +285,12 @@ where
 
 impl<E> RequirePrefix for SendAdapter<E>
 where
-    E: StreamWrite + reliable::required_prefix::RequirePrefix,
+    E: StreamSendOptions + reliable::required_prefix::RequirePrefix,
+    E::Parameters: Default + 'static,
+    E::Destination: Default + 'static,
     reliable::required_prefix::PrefixRequirementError<E::CloseCause>: core::error::Error + 'static,
 {
-    type PrefixOptions = ();
+    type PrefixOptions = SendOptions<E::Parameters, E::Destination>;
     type PrefixError = reliable::required_prefix::PrefixRequirementError<E::CloseCause>;
 
     fn require_prefix(&mut self, end: VarInt) -> Result<(), Self::PrefixError> {
@@ -299,7 +300,7 @@ where
 
 impl<E, C> SendAdapter<E>
 where
-    E: StreamWrite<CloseCause = C> + reliable::ResetStreamAt,
+    E: StreamSendOptions + CloseStream<CloseCause = C> + reliable::ResetStreamAt,
 {
     /// Asks sakuya, which knows the end only until the layer ends.
     fn poll_acknowledged_end(
@@ -334,7 +335,7 @@ where
 /// lost with the layer.
 impl<E, C> Committed for SendAdapter<E>
 where
-    E: StreamWrite<CloseCause = C> + reliable::ResetStreamAt,
+    E: StreamSendOptions + CloseStream<CloseCause = C> + reliable::ResetStreamAt,
     LayerEndedError<C>: core::error::Error + 'static,
 {
     type Error = LayerEndedError<C>;
@@ -354,7 +355,7 @@ where
 
 impl<E, C> LocalFinalSize for SendAdapter<E>
 where
-    E: StreamWrite<CloseCause = C> + sakuya::LocalFinalSize,
+    E: StreamSendOptions + sakuya::LocalFinalSize<CloseCause = C>,
     LayerEndedError<C>: core::error::Error + 'static,
 {
     type Error = LayerEndedError<C>;

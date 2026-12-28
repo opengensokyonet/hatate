@@ -17,8 +17,7 @@ fn undecided(pair: &Pair) -> (Ends<Client>, Ends<Server>) {
 
 fn bounds(datagrams: usize) -> QueueBounds {
     QueueBounds {
-        datagrams: NonZeroUsize::new(datagrams).unwrap(),
-        ..QueueBounds::default()
+        bytes: datagrams * crate::DATAGRAM_OVERHEAD + 12,
     }
 }
 
@@ -302,7 +301,7 @@ fn the_datagrams_dropped_before_the_request_was_accepted_are_counted() {
 }
 
 #[test]
-fn what_is_dropped_of_streams_that_are_not_open_is_not_counted() {
+fn early_evictions_accumulate_across_arrival_and_are_released_on_accept() {
     let pair = Pair::with(
         Config::default(),
         Config {
@@ -310,11 +309,48 @@ fn what_is_dropped_of_streams_that_are_not_open_is_not_counted() {
             ..Config::default()
         },
     );
-    // Otherwise the peer could make the counts grow without bound.
-    for quarter in 0..10 {
-        pair.datagram_to_server(quarter, b"unknown");
+    for quarter in 0..32 {
+        // Keep one eligible ordinal as the cumulative limit grows.
+        pair.client
+            .layer
+            .limit_bidirectional_streams(u64::from(quarter) + 1);
+        pair.datagram_to_server(quarter, b"early");
+        pair.datagram_to_server(quarter, b"next");
+        assert_eq!(counted(&pair), 1);
+        let mut request = pair.open();
+        pair.write(&mut request, extended()).unwrap();
+        pair.settle();
+        pair.datagram_to_server(quarter, b"last");
+        let mut server = pair.accept();
+        assert_eq!(counted(&pair), 0);
+        assert_eq!(server.receive.lost_before_accept(), 2);
+        assert_eq!(payload(receive_once!(server.receive)), item(b"last"));
     }
-    assert_eq!(counted(&pair), 0);
+}
+
+#[test]
+fn unknown_client_requests_never_occupy_the_client_buffer_or_loss_table() {
+    let pair = Pair::with(
+        Config {
+            unclaimed: bounds(1),
+            ..Config::default()
+        },
+        Config::default(),
+    );
+    for quarter in 0..64 {
+        pair.datagram_to_client(quarter, b"unknown");
+    }
+    pair.client
+        .shared
+        .driver
+        .borrow_mut()
+        .lend::<Ref<StreamDatagrams<Numbering>>, _>(|datagrams| {
+            assert_eq!(datagrams.counted(), 0);
+            assert_eq!(datagrams.unclaimed(), (vec![], 0));
+        })
+        .unwrap();
+    let first = pair.open();
+    assert_eq!(first.receive.lost_before_accept(), 0);
 }
 
 #[test]

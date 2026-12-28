@@ -1,8 +1,5 @@
 use alloc::{sync::Arc, task::Wake, vec, vec::Vec};
-use core::{
-    num::NonZeroUsize,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use hatate_connection::protocol::{
     RequestAbort,
@@ -69,8 +66,7 @@ fn task() -> (Arc<Task>, Waker) {
 
 fn bounds(datagrams: usize, bytes: usize) -> QueueBounds {
     QueueBounds {
-        datagrams: NonZeroUsize::new(datagrams).unwrap(),
-        bytes,
+        bytes: datagrams * crate::DATAGRAM_OVERHEAD + bytes,
     }
 }
 

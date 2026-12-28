@@ -9,7 +9,6 @@ use hatate_connection::{
     protocol::{RequestAbortHandle, StreamSide},
     quic::{DatagramLayer, StreamId},
 };
-use hatate_wire_datagram::{ReadDatagramError, read_datagram};
 use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 use nitori_io::Value;
 
@@ -22,8 +21,7 @@ mod remains;
 
 pub use remains::StreamDatagramsRemains;
 
-/// Whether the server can still hand a request stream to the application. No
-/// record of the stream is made for a datagram by itself.
+/// Whether the server can still hand a request stream to the application.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Admission {
     Unseen,
@@ -50,15 +48,15 @@ pub struct StreamDatagramsTag;
 /// answers for a request that has no use for datagrams.
 ///
 /// When this endpoint did not send SETTINGS_H3_DATAGRAM with the value 1,
-/// every datagram is dropped once read.
+/// every datagram is dropped after validating its Quarter Stream ID.
 pub struct StreamDatagrams<Y: DatagramLayer> {
     store: DatagramStore<Y::DatagramMetadata>,
-    /// The last request stream the application was given, if any.
+    /// The highest request stream ID given to the application, if any.
     delivered: Option<StreamId>,
-    /// How many datagrams were dropped of each stream that is open and may
-    /// still reach the application. An entry goes when the stream is delivered
-    /// or found to carry something else, so there are no more of them than of
-    /// streams that the peer may have open.
+    /// How many datagrams were dropped of each stream that may still reach
+    /// the application, even before its first stream bytes arrive.
+    /// Only servers keep counts. The advertised stream count bounds the
+    /// ordinals, and delivery or refusal removes the entry permanently.
     lost_before_accept: BTreeMap<StreamId, u64>,
     sent_h3_datagram: bool,
     /// A sender submits a datagram through this layer while it still holds
@@ -125,57 +123,35 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         op(&mut self.store, &mut self.effects)
     }
 
-    /// A datagram the peer sent, whole: kept for its stream, or dropped.
-    /// `admit` tells what is known of a stream that the application was not
-    /// given, and `reading_ended` whether one that it was given was read to
-    /// its end.
-    ///
-    /// # Errors
-    ///
-    /// [`ReadDatagramError`]: the datagram is too short for its Quarter
-    /// Stream ID, or the Quarter Stream ID exceeds 2^60 − 1, which is a
-    /// connection error of type H3_DATAGRAM_ERROR ([RFC 9297 §2.1]).
-    ///
-    /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+    /// A datagram whose Quarter Stream ID was checked and removed.
     pub(crate) fn received(
         &mut self,
+        stream: StreamId,
         datagram: Value<Bytes, Y::DatagramMetadata>,
         admit: impl Fn(StreamId) -> Admission,
         reading_ended: impl FnOnce(StreamId) -> bool,
-    ) -> Result<(), ReadDatagramError> {
-        let Value { value, metadata } = datagram;
-        let datagram = read_datagram(value)?;
+    ) {
         if !self.sent_h3_datagram {
-            // The peer may not send any ([RFC 9297 §2.1.1]).
-            //
-            // [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
-            return Ok(());
+            return;
         }
-        let stream = StreamId::new(datagram.quarter_stream_id().get().stream_id());
-        let delivered = self.delivered;
+        let eligible = |id| match admit(id) {
+            Admission::Pending => true,
+            Admission::Unseen => self.delivered.is_none_or(|last| id > last),
+            Admission::Retired => false,
+        };
         self.store.receive(
             stream,
-            Value {
-                value: datagram.into_payload(),
-                metadata,
-            },
+            datagram,
             || reading_ended(stream),
-            || match admit(stream) {
-                Admission::Pending => true,
-                // A lower one was given to the application, and is not kept
-                // any more.
-                Admission::Unseen => delivered.is_none_or(|id| stream > id),
-                Admission::Retired => false,
-            },
+            || eligible(stream),
             |dropped| {
-                if admit(dropped) == Admission::Pending {
+                if eligible(dropped) {
                     let lost = self.lost_before_accept.entry(dropped).or_default();
                     *lost = lost.saturating_add(1);
                 }
             },
             &mut self.effects,
         );
-        Ok(())
     }
 
     /// The application was given the request stream `stream`.

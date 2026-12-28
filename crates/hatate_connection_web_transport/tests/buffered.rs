@@ -248,12 +248,11 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
     use hatate_connection::quic::DatagramLayer as _;
     use hatate_connection_datagram::{Config as DatagramConfig, QueueBounds};
     use hatate_connection_web_transport::EarlyStreams;
-    use std::{num::NonZeroUsize, task::Poll};
+    use std::task::Poll;
 
     for prefer_declared in [false, true] {
         let one = QueueBounds {
-            datagrams: NonZeroUsize::MIN,
-            bytes: 1,
+            bytes: hatate_connection_datagram::DATAGRAM_OVERHEAD + 1,
         };
         let (c, s) = memory_layers();
         let c = End::<Wt>::new(c, Role::Client, Locals::default().list());

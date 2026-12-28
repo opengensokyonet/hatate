@@ -6,10 +6,7 @@
 //! needs. It has the DATAGRAM and the `reset_stream_at` extension, which
 //! WebTransport needs; a program announces them or not ([`Announce`]).
 
-use core::{
-    num::{NonZeroU32, NonZeroUsize},
-    time::Duration,
-};
+use core::{num::NonZeroU32, time::Duration};
 use std::{
     hash::RandomState,
     net::{IpAddr, SocketAddr},
@@ -211,11 +208,7 @@ pub(crate) type ClientChoices =
 /// The parts of the connections: version 1 and the extensions of WebTransport.
 pub(crate) type Parts = List![v1::Part, datagram::Part, reset_stream_at::Part];
 /// The parts of qlog's writer.
-type QlogWriterParts = List![
-    v1::Part,
-    sakuya_qlog_datagram::Part,
-    sakuya_qlog_reset_stream_at::Part
-];
+type QlogWriterParts = List![v1::Part, datagram::qlog::Part, reset_stream_at::qlog::Part];
 /// The parts of the endpoint.
 pub(crate) type EndpointParts = List![
     v1::Part,
@@ -628,9 +621,6 @@ impl Announce {
     }
 }
 
-/// How many datagrams a queue holds: the runner asks for 200 files at once,
-/// each in a datagram of its own.
-pub(crate) const DATAGRAMS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 /// How many bytes of datagrams a queue holds.
 pub(crate) const DATAGRAM_BYTES: usize = 2 << 20;
 

@@ -33,8 +33,8 @@ pub use final_size::{LargestReceivedOffset, LocalFinalSize, PeerFinalSize, PeerT
 mod shared;
 pub(crate) use shared::SendReport;
 pub use shared::{
-    Committed, CommittedEnd, PrefixOptions, RequirePrefix, ResetError, ResetStreamAt, SharedRead,
-    SharedWrite, StreamCredit, StreamDirection, WtLayer,
+    Committed, CommittedEnd, PeerStreamLimit, PrefixOptions, RequirePrefix, ResetError,
+    ResetStreamAt, SharedRead, SharedWrite, StreamCredit, StreamDirection, WtLayer,
 };
 mod stream;
 pub use stream::{
@@ -311,7 +311,7 @@ pub trait QuicLayer: Clone + 'static {
 /// [RFC 9221 §5.2]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.2
 /// [RFC 9221 §5.3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.3
 /// [RFC 9221 §5.4]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.4
-pub trait DatagramLayer: QuicLayer {
+pub trait DatagramLayer: QuicLayer + PeerStreamLimit {
     /// What the layer tells of a datagram it received besides its payload,
     /// such as whether it came in 0-RTT data; `()` if nothing.
     type DatagramMetadata;

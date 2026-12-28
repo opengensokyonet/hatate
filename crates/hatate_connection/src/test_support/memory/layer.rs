@@ -20,7 +20,8 @@ use super::{
 };
 use crate::quic::{
     BidirectionalStream, CloseReason, ConnectionClose, DatagramFrameLimits, DatagramLayer,
-    LayerEnd, QuicLayer, ResetStreamAtLayer, SendDatagramError, StreamDirection, StreamId,
+    LayerEnd, PeerStreamLimit, QuicLayer, ResetStreamAtLayer, SendDatagramError, StreamDirection,
+    StreamId,
 };
 
 /// The ends of a pair, 0 the client and 1 the server.
@@ -702,6 +703,22 @@ impl QuicLayer for MemoryLayer {
             },
             |world, end| &mut world.ending[end],
         )
+    }
+}
+
+impl PeerStreamLimit for MemoryLayer {
+    fn peer_limit(&self, direction: StreamDirection) -> Result<VarInt, MemoryLayerError> {
+        let world = lock(&self.world);
+        if Self::over(&world, self.end) {
+            return Err(MemoryLayerError);
+        }
+        let peer = 1 - self.end;
+        let limit = match direction {
+            StreamDirection::Bidirectional => world.bidirectional_limit[peer],
+            StreamDirection::Unidirectional => world.unidirectional_limit[peer],
+        };
+        // The test controls accept any u64, but QUIC allows at most 2^60.
+        Ok(VarInt::new(limit.unwrap_or(u64::MAX).min(1 << 60)).expect("2^60 fits"))
     }
 }
 

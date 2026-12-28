@@ -1,7 +1,7 @@
 //! The established layer.
 use hatate_connection::quic::{
-    BidirectionalStream, CloseReason, ConnectionClose, LayerEnd, QuicLayer, ReceiveStream,
-    ResetStreamAt, ResetStreamAtLayer, SendStream,
+    BidirectionalStream, CloseReason, ConnectionClose, LayerEnd, PeerStreamLimit, QuicLayer,
+    ReceiveStream, ResetStreamAt, ResetStreamAtLayer, SendStream, StreamCredit, StreamDirection,
 };
 use hatate_wire::error_code::ErrorCode;
 use nitori_sync::{IsExclusive, SyncShare};
@@ -20,6 +20,9 @@ use sakuya_stream_v1::connection::{
     ApplicationImmediateClose, CloseReason as SakuyaCloseReason, ImmediateClose,
     LayerEnd as SakuyaLayerEnd, LayerEndedError, TransportImmediateClose,
 };
+
+use sakuya_var_int::VarInt;
+use sakuya_wire_v1::stream_id::Directionality;
 
 use crate::{codes::http3_code, mapped::Mapped, receive::ReceiveAdapter, send::SendAdapter};
 
@@ -189,6 +192,44 @@ where
     }
 }
 
+fn directionality(direction: StreamDirection) -> Directionality {
+    match direction {
+        StreamDirection::Bidirectional => Directionality::Bidirectional,
+        StreamDirection::Unidirectional => Directionality::Unidirectional,
+    }
+}
+
+impl<L, D> PeerStreamLimit for LayerAdapter<L, D>
+where
+    Self: QuicLayer<Error = Failure<L>>,
+    L: sakuya_connection::prelude::PeerStreamLimit,
+{
+    fn peer_limit(&self, direction: StreamDirection) -> Result<VarInt, Self::Error> {
+        self.layer
+            .peer_limit(directionality(direction))
+            .map(Into::into)
+    }
+}
+
+impl<L, D> StreamCredit for LayerAdapter<L, D>
+where
+    Self: QuicLayer<Error = Failure<L>>,
+    L: sakuya_connection::prelude::StreamCredit,
+{
+    type WaitForCredit<'a>
+        = L::WaitForCredit
+    where
+        Self: 'a;
+
+    fn can_open(&self, direction: StreamDirection) -> Result<bool, Self::Error> {
+        self.layer.can_open(directionality(direction))
+    }
+
+    fn wait_for_credit(&self, direction: StreamDirection) -> Self::WaitForCredit<'_> {
+        self.layer.wait_for_credit(directionality(direction))
+    }
+}
+
 /// Only for a composition that announces `reset_stream_at` itself.
 impl<L, D> ResetStreamAtLayer for LayerAdapter<L, D>
 where
@@ -204,7 +245,6 @@ where
 mod tests {
     use bytes::Bytes;
     use sakuya_stream_v1::connection::AbortCause;
-    use sakuya_var_int::VarInt;
     use sakuya_wire_v1::{
         application_error::ApplicationErrorCode, transport_error::TransportErrorCode,
     };

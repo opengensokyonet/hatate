@@ -141,8 +141,8 @@ fn only_losses_of_streams_that_were_not_delivered_are_told() {
         (3, b"c"),
         // Pushes out both.
         (1, b"dddd"),
-        (3, b"too long"),
-        (1, b"too long"),
+        (3, &[0; crate::DATAGRAM_OVERHEAD + 5]),
+        (1, &[0; crate::DATAGRAM_OVERHEAD + 5]),
     ] {
         store.receive(
             stream(quarter),
@@ -155,7 +155,7 @@ fn only_losses_of_streams_that_were_not_delivered_are_told() {
     }
     assert_eq!(lost, [2, 3, 3].map(stream));
     assert_eq!(waiting(&store, stream(1)), [0]);
-    assert_eq!(store.unclaimed.bytes(), 4);
+    assert_eq!(store.unclaimed.bytes(), crate::DATAGRAM_OVERHEAD + 4);
 }
 
 #[test]

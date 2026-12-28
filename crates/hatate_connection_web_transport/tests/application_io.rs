@@ -440,6 +440,15 @@ impl<K> Write<HeaderOptions> for Tracked<K> {
         polled
     }
 }
+impl hatate_connection::quic::PeerStreamLimit for MarkedLayer {
+    fn peer_limit(
+        &self,
+        direction: hatate_connection::quic::StreamDirection,
+    ) -> Result<sakuya_var_int::VarInt, Self::Error> {
+        self.0.peer_limit(direction)
+    }
+}
+
 impl DatagramLayer for MarkedLayer {
     type DatagramMetadata = ();
     type ReceiveDatagram<'a> = <MemoryLayer as DatagramLayer>::ReceiveDatagram<'a>;

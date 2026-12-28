@@ -11,15 +11,17 @@ use bytes::BufMut as _;
 use hatate_connection::quic::{
     FinishSending as _, PeerStopCode, SendError, StopSending as _, WtLayer,
 };
+use hatate_quic_sakuya::ReceiveAdapter;
 use hatate_wire::error_code::ErrorCode;
-use nitori_call::Receiver;
-use nitori_io::{Filled, LentOutcome, Write, WriteLent};
+use nitori_call::{Receiver, ReceiverFamily};
+use nitori_io::{Filled, LentOutcome, Read, Skip, Write, WriteLent};
 use nitori_sync::{IntoShared, SyncShare};
 
 use crate::{
+    Options,
     endpoints::{locked, owned},
     ends::open,
-    quic_layer, read_to_end, run,
+    options, quic_layer, read_to_end, run,
 };
 
 const CODE: ErrorCode = ErrorCode::H3_REQUEST_CANCELLED;
@@ -102,9 +104,43 @@ where
     }
 }
 
+// Require the actual inner view and native Skip, independently of ReadChunk.
+fn skip_prefix<E>(reader: &mut ReceiveAdapter<E>)
+where
+    E: Receiver<Family = E>
+        + ReceiverFamily
+        + Skip<Count = usize, Error: std::error::Error + 'static>
+        + Unpin,
+{
+    let view: E::ReceiverView<'_> = Pin::new(reader).view();
+    let mut view = pin!(view);
+    let cx = &mut Context::from_waker(Waker::noop());
+    let skipped = ReceiveAdapter::<E>::poll_skip(view.as_mut(), cx, 2usize);
+    assert!(matches!(skipped, Poll::Ready(Ok(Some(2)))));
+    let mut byte = [0];
+    let read = ReceiveAdapter::<E>::poll_read(view.as_mut(), cx, &mut &mut byte[..]);
+    assert!(matches!(read, Poll::Ready(Ok(Some(_)))));
+    assert_eq!(byte, [b'c']);
+}
+
+#[test]
+fn reads_and_skips_use_the_reader_view() {
+    run(true, async {
+        let pair = owned::in_memory().await;
+        let client = quic_layer(&pair.client.layer);
+        let server = quic_layer(&pair.server.layer);
+        let (mut sending, mut receiving) = open(&client, &server, None, b"abcd").await;
+        sending.finish().unwrap();
+        skip_prefix(&mut receiving);
+        let (rest, end) = read_to_end(receiving).await;
+        end.unwrap();
+        assert_eq!(rest, b"d");
+    });
+}
+
 async fn check<C, S>(client: C, server: S)
 where
-    C: WtLayer<SyncShare, SendStream: Receiver<Family: WriteLent<()>>>,
+    C: WtLayer<SyncShare, SendStream: Receiver<Family: WriteLent<()> + WriteLent<Options>>>,
     S: WtLayer<SyncShare>,
     C::SendStream: PeerStopCode<SendError<C>>,
 {
@@ -145,6 +181,39 @@ where
     sending.finish().unwrap();
     let (bytes, end) = read_to_end(receiving).await;
     assert_eq!(bytes, b"start, first, second");
+    assert!(end.is_ok());
+
+    // Explicit writes and loans share one view, even across option changes.
+    let (mut sending, receiving) = open(&client, &server, None, b"start").await;
+    {
+        let mut view = pin!(Pin::new(&mut sending).view());
+        let cx = &mut Context::from_waker(Waker::noop());
+        let mut first = &b"first"[..];
+        let written = <<C::SendStream as Receiver>::Family as Write<Options>>::poll_write(
+            view.as_mut(),
+            cx,
+            &mut first,
+            &options(1),
+        );
+        assert!(matches!(written, Poll::Ready(Ok(Some(_)))));
+        assert!(first.is_empty());
+        let lent = <<C::SendStream as Receiver>::Family as WriteLent<Options>>::poll_write_lent(
+            view.as_mut(),
+            cx,
+            ROOM,
+            |buffer| {
+                buffer.buffer().put_slice(b"second");
+                Ok::<_, !>(Filled {
+                    value: (),
+                    options: options(5),
+                })
+            },
+        );
+        assert!(matches!(lent, Poll::Ready(Ok(Some(LentOutcome::Kept(_))))));
+    }
+    sending.finish().unwrap();
+    let (bytes, end) = read_to_end(receiving).await;
+    assert_eq!(bytes, b"startfirstsecond");
     assert!(end.is_ok());
 
     // and tells why it lends none

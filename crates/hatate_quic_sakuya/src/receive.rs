@@ -2,16 +2,16 @@
 use core::{
     num::NonZeroUsize,
     pin::Pin,
-    task::{Context, Poll, ready},
+    task::{Context, Poll},
 };
 
-use bytes::{Buf as _, BufMut};
+use bytes::BufMut;
 use hatate_connection::quic::{
     AbortReading, LargestReceivedOffset, PeerFinalSize, PeerResetCode, PeerTermination,
     ResetReceived, StopSending, StreamId, StreamIdentity,
 };
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
-use nitori_call::{Receiver, family_receiver};
+use nitori_call::{Receiver, ReceiverFamily};
 use nitori_io::{ChunkSegment, Min, Read, ReadChunk, ReadSegment, Skip};
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 use sakuya_connection::prelude::{self as sakuya, RemoteTermination};
@@ -36,7 +36,23 @@ impl<E> ReceiveAdapter<E> {
     }
 }
 
-family_receiver!(impl [E] for ReceiveAdapter<E>);
+impl<E: ReceiverFamily> ReceiverFamily for ReceiveAdapter<E> {
+    type ReceiverView<'v>
+        = E::ReceiverView<'v>
+    where
+        Self: 'v;
+}
+
+impl<E: Receiver + Unpin> Receiver for ReceiveAdapter<E> {
+    type Family = ReceiveAdapter<E::Family>;
+
+    fn view<'v>(self: Pin<&'v mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'v>
+    where
+        Self::Family: 'v,
+    {
+        Pin::new(&mut self.get_mut().reader).view()
+    }
+}
 
 /// A read from a stream fails: the reader's own failure, which has the same
 /// meaning.
@@ -67,14 +83,12 @@ impl<X: core::error::Error + 'static> ErrorCodeOf<ErrorCode> for ReceiveStreamEr
     }
 }
 
-type FamilyOf<E> = <E as Receiver>::Family;
-
 impl<E> Read for ReceiveAdapter<E>
 where
-    E: Receiver<Family: Read<Error: core::error::Error + 'static>> + Unpin,
+    E: Read<Error: core::error::Error + 'static>,
 {
-    type Error = ReceiveStreamError<<FamilyOf<E> as Read>::Error>;
-    type Metadata = <FamilyOf<E> as Read>::Metadata;
+    type Error = ReceiveStreamError<<E as Read>::Error>;
+    type Metadata = <E as Read>::Metadata;
 
     fn poll_read<'visit, Output: BufMut + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
@@ -84,18 +98,15 @@ where
     where
         Self: 'visit,
     {
-        let this = host.get_pin_mut().get_mut();
-        let view = core::pin::pin!(Pin::new(&mut this.reader).view());
-        <FamilyOf<E> as Read>::poll_read(view, cx, destination)
-            .map_err(|source| ReceiveStreamError { source })
+        E::poll_read(host, cx, destination).map_err(|source| ReceiveStreamError { source })
     }
 }
 
 impl<E> ReadChunk for ReceiveAdapter<E>
 where
-    E: Receiver<Family: ReadChunk<Error: core::error::Error + 'static>> + Unpin,
+    E: ReadChunk<Error: core::error::Error + 'static>,
 {
-    type Chunk = <FamilyOf<E> as ReadChunk>::Chunk;
+    type Chunk = <E as ReadChunk>::Chunk;
 
     fn poll_read_chunk<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
@@ -105,18 +116,13 @@ where
     where
         Self: 'visit,
     {
-        let this = host.get_pin_mut().get_mut();
-        let view = core::pin::pin!(Pin::new(&mut this.reader).view());
-        <FamilyOf<E> as ReadChunk>::poll_read_chunk(view, cx, maximum)
-            .map_err(|source| ReceiveStreamError { source })
+        E::poll_read_chunk(host, cx, maximum).map_err(|source| ReceiveStreamError { source })
     }
 }
 
-/// Takes a chunk and drops it, which copies nothing. To skip nothing is an
-/// empty read, which reports a failure that was told before.
 impl<E> Skip for ReceiveAdapter<E>
 where
-    E: Receiver<Family: ReadChunk<Error: core::error::Error + 'static>> + Unpin,
+    E: Skip<Count = usize, Error: core::error::Error + 'static>,
 {
     type Count = usize;
 
@@ -128,13 +134,7 @@ where
     where
         Self: 'visit,
     {
-        let Some(maximum) = NonZeroUsize::new(maximum.min(usize::MAX)) else {
-            let mut nothing: &mut [u8] = &mut [];
-            ready!(Self::poll_read(host, cx, &mut nothing))?;
-            return Poll::Ready(Ok(Some(0)));
-        };
-        Self::poll_read_chunk(host, cx, maximum)
-            .map_ok(|given| given.map(|segment| segment.chunk.remaining()))
+        E::poll_skip(host, cx, maximum).map_err(|source| ReceiveStreamError { source })
     }
 }
 

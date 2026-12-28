@@ -249,8 +249,7 @@ fn a_loss_between_dispatch_and_accept_keeps_no_payload_but_still_counts() {
     for oversized in [false, true] {
         let config = Config {
             unclaimed: QueueBounds {
-                datagrams: core::num::NonZeroUsize::MIN,
-                bytes: 1,
+                bytes: crate::DATAGRAM_OVERHEAD + 1,
             },
             ..Config::default()
         };
@@ -399,8 +398,7 @@ fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction()
     for discard in [false, true] {
         let local = Config {
             unclaimed: QueueBounds {
-                datagrams: core::num::NonZeroUsize::MIN,
-                bytes: 8,
+                bytes: crate::DATAGRAM_OVERHEAD + 8,
             },
             ..Config::default()
         };
@@ -474,8 +472,7 @@ fn a_non_request_gives_back_an_eviction_mark_and_unclaimed_capacity() {
     for refused_before_read in [true, false] {
         let (client, shared) = server(Config {
             unclaimed: crate::QueueBounds {
-                datagrams: core::num::NonZeroUsize::MIN,
-                bytes: 3,
+                bytes: crate::DATAGRAM_OVERHEAD + 3,
             },
             ..Config::default()
         });

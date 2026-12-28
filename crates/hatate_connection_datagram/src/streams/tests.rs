@@ -1,8 +1,5 @@
 use alloc::{vec, vec::Vec};
-use core::{
-    num::NonZeroUsize,
-    task::{Poll, Waker},
-};
+use core::task::{Poll, Waker};
 
 use bytes::Bytes;
 use hatate_connection::{
@@ -86,8 +83,7 @@ impl StreamDatagrams<MemoryLayer> {
 
 fn bounds(datagrams: usize, bytes: usize) -> QueueBounds {
     QueueBounds {
-        datagrams: NonZeroUsize::new(datagrams).unwrap(),
-        bytes,
+        bytes: datagrams * crate::DATAGRAM_OVERHEAD + bytes,
     }
 }
 
@@ -113,15 +109,6 @@ fn stream(quarter: u32) -> StreamId {
     StreamId::new(VarInt::from_u32(4 * quarter))
 }
 
-/// A datagram for the stream with the Quarter Stream ID `quarter`, below 64,
-/// carrying `payload`.
-fn datagram(quarter: u8, payload: &[u8]) -> Value<Bytes, ()> {
-    assert!(quarter < 64, "one byte holds the Quarter Stream ID");
-    let mut bytes = vec![quarter];
-    bytes.extend_from_slice(payload);
-    received(bytes)
-}
-
 /// A datagram as the layer gives it.
 fn received(value: impl Into<Bytes>) -> Value<Bytes, ()> {
     Value {
@@ -131,9 +118,12 @@ fn received(value: impl Into<Bytes>) -> Value<Bytes, ()> {
 }
 
 fn receive(datagrams: &mut Datagrams, quarter: u8, payload: &[u8]) {
-    datagrams
-        .received(datagram(quarter, payload), |_| Admission::Unseen, |_| false)
-        .unwrap();
+    datagrams.received(
+        stream(quarter.into()),
+        received(Bytes::copy_from_slice(payload)),
+        |_| Admission::Unseen,
+        |_| false,
+    );
 }
 
 fn payloads(datagrams: &Datagrams, quarter: u32) -> Vec<Vec<u8>> {
@@ -197,8 +187,8 @@ fn a_closed_receiving_side_takes_no_more_and_keeps_its_queue() {
 
 #[test]
 fn a_full_stream_queue_drops_the_datagram_that_comes() {
-    // By the count.
-    let mut datagrams = kept(bounds(2, 100), QueueBounds::default());
+    // With equal-sized entries.
+    let mut datagrams = kept(bounds(2, 2), QueueBounds::default());
     datagrams.deliver(stream(0));
     datagrams.open(stream(0)).unwrap();
     for payload in [b"1", b"2", b"3"] {
@@ -207,7 +197,7 @@ fn a_full_stream_queue_drops_the_datagram_that_comes() {
     assert_eq!(payloads(&datagrams, 0), [b"1".to_vec(), b"2".to_vec()]);
 
     // By the bytes.
-    let mut datagrams = kept(bounds(10, 5), QueueBounds::default());
+    let mut datagrams = kept(bounds(2, 5), QueueBounds::default());
     datagrams.deliver(stream(0));
     datagrams.open(stream(0)).unwrap();
     for payload in [&b"abc"[..], b"def", b"gh"] {
@@ -218,26 +208,26 @@ fn a_full_stream_queue_drops_the_datagram_that_comes() {
 
 #[test]
 fn a_full_unclaimed_buffer_drops_the_oldest() {
-    // By the count.
-    let mut datagrams = kept(QueueBounds::default(), bounds(2, 100));
+    // With equal-sized entries.
+    let mut datagrams = kept(QueueBounds::default(), bounds(2, 2));
     for quarter in 1..=3 {
         receive(&mut datagrams, quarter, b"x");
     }
     assert_eq!(datagrams.unclaimed(), (vec![stream(2), stream(3)], 2));
 
     // By the bytes, and one larger than the bound is dropped itself.
-    let mut datagrams = kept(QueueBounds::default(), bounds(10, 5));
+    let mut datagrams = kept(QueueBounds::default(), bounds(2, 5));
     receive(&mut datagrams, 1, b"ab");
     receive(&mut datagrams, 2, b"cd");
     receive(&mut datagrams, 3, b"efg");
     assert_eq!(datagrams.unclaimed(), (vec![stream(2), stream(3)], 5));
-    receive(&mut datagrams, 4, b"too long");
+    receive(&mut datagrams, 4, &[0; crate::DATAGRAM_OVERHEAD + 6]);
     assert_eq!(datagrams.unclaimed(), (vec![stream(2), stream(3)], 5));
 }
 
 #[test]
 fn moving_unclaimed_datagrams_drops_those_over_the_stream_queue() {
-    let mut datagrams = kept(bounds(2, 100), QueueBounds::default());
+    let mut datagrams = kept(bounds(2, 2), QueueBounds::default());
     for payload in [b"1", b"2", b"3"] {
         receive(&mut datagrams, 0, payload);
     }
@@ -264,48 +254,6 @@ fn without_the_setting_sent_every_datagram_is_dropped() {
     receive(&mut datagrams, 1, b"b");
     assert_eq!(datagrams.queued(stream(0)), Some((0, 0)));
     assert_eq!(datagrams.unclaimed(), (Vec::new(), 0));
-    // A datagram that cannot be read is still an error.
-    assert!(
-        datagrams
-            .received(received(&[0x40][..]), |_| Admission::Unseen, |_| false)
-            .is_err()
-    );
-}
-
-#[test]
-fn a_datagram_that_cannot_be_read_is_an_error() {
-    let mut datagrams = default_kept();
-    // Too short for its Quarter Stream ID.
-    assert!(
-        datagrams
-            .received(received(Bytes::new()), |_| Admission::Unseen, |_| false)
-            .is_err()
-    );
-    assert!(
-        datagrams
-            .received(received(&[0x40][..]), |_| Admission::Unseen, |_| false)
-            .is_err()
-    );
-    // 2^60, one over the largest Quarter Stream ID.
-    assert!(
-        datagrams
-            .received(
-                received(&[0xd0, 0, 0, 0, 0, 0, 0, 0][..]),
-                |_| Admission::Unseen,
-                |_| false
-            )
-            .is_err()
-    );
-    // 2^60 − 1 is read.
-    assert!(
-        datagrams
-            .received(
-                received(&[0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff][..]),
-                |_| Admission::Unseen,
-                |_| false
-            )
-            .is_ok()
-    );
 }
 
 #[test]
@@ -413,37 +361,35 @@ fn a_datagram_of_a_stream_waiting_to_be_accepted_waits_unclaimed() {
     datagrams.deliver(stream(2));
     datagrams.open(stream(2)).unwrap();
     // The stream 1 waits in the queue of requests, behind the stream 2.
-    datagrams
-        .received(
-            datagram(1, b"a"),
-            |waiting| {
-                if waiting == stream(1) {
-                    Admission::Pending
-                } else {
-                    Admission::Unseen
-                }
-            },
-            |_| false,
-        )
-        .unwrap();
+    datagrams.received(
+        stream(1),
+        received(&b"a"[..]),
+        |waiting| {
+            if waiting == stream(1) {
+                Admission::Pending
+            } else {
+                Admission::Unseen
+            }
+        },
+        |_| false,
+    );
     assert_eq!(datagrams.unclaimed(), (vec![stream(1)], 1));
     datagrams.deliver(stream(1));
     datagrams.open(stream(1)).unwrap();
     assert_eq!(payloads(&datagrams, 1), [b"a".to_vec()]);
     // One that does not wait is dropped.
-    datagrams
-        .received(
-            datagram(0, b"b"),
-            |waiting| {
-                if waiting == stream(1) {
-                    Admission::Pending
-                } else {
-                    Admission::Unseen
-                }
-            },
-            |_| false,
-        )
-        .unwrap();
+    datagrams.received(
+        stream(0),
+        received(&b"b"[..]),
+        |waiting| {
+            if waiting == stream(1) {
+                Admission::Pending
+            } else {
+                Admission::Unseen
+            }
+        },
+        |_| false,
+    );
     assert_eq!(datagrams.unclaimed(), (Vec::new(), 0));
 }
 
@@ -464,17 +410,18 @@ fn undecided_delivery_preserves_the_shared_buffer_and_its_limits() {
         (vec![stream(1), stream(0), stream(1)], 3)
     );
     // A single oversized payload cannot evict any of the existing entries.
-    receive(&mut datagrams, 0, b"large");
+    receive(&mut datagrams, 0, &[0; 2 * crate::DATAGRAM_OVERHEAD + 5]);
     assert_eq!(
         datagrams.unclaimed(),
         (vec![stream(1), stream(0), stream(1)], 3)
     );
     // The byte limit now forces eviction through the last pending entry.
-    receive(&mut datagrams, 0, b"full");
-    assert_eq!(datagrams.unclaimed(), (vec![stream(0)], 4));
+    let full = [1; 2 * crate::DATAGRAM_OVERHEAD + 4];
+    receive(&mut datagrams, 0, &full);
+    assert_eq!(datagrams.unclaimed(), (vec![stream(0)], full.len()));
     assert_eq!(datagrams.queued(stream(0)), Some((0, 0)));
     datagrams.open(stream(0)).unwrap();
-    assert_eq!(payloads(&datagrams, 0), [b"full".to_vec()]);
+    assert_eq!(payloads(&datagrams, 0), [full.to_vec()]);
 }
 
 #[test]
@@ -514,14 +461,14 @@ fn the_first_use_moves_only_the_selected_stream_once() {
 }
 
 #[test]
-fn undecided_transfer_drops_new_entries_that_exceed_either_stream_limit() {
+fn undecided_transfer_drops_new_entries_that_exceed_the_stream_budget() {
     let mut datagrams = kept(bounds(2, 3), QueueBounds::default());
     datagrams.deliver(stream(0));
     for payload in [&b"ab"[..], b"cd", b"", b"x"] {
         receive(&mut datagrams, 0, payload);
     }
     // "cd" exceeds the byte limit. The empty entry fits and fills the
-    // final slot, so "x" exceeds the count even though one byte remains.
+    // budget except for one byte, too little for another entry.
     datagrams.open(stream(0)).unwrap();
     assert_eq!(payloads(&datagrams, 0), [b"ab".to_vec(), Vec::new()]);
     assert_eq!(datagrams.queued(stream(0)), Some((2, 2)));
@@ -580,24 +527,29 @@ fn undecided_a_notice_survives_eviction_after_a_request_is_taken() {
 }
 
 #[test]
-fn undecided_an_eviction_remembers_only_dispatched_requests_until_acceptance() {
+fn evictions_remember_unseen_and_pending_requests_until_delivery_or_refusal() {
     let mut datagrams = kept(bounds(1, 1), bounds(1, 1));
     for quarter in 0..32 {
-        datagrams
-            .received(
-                datagram(quarter, b"aa"),
-                |id| {
-                    if id == stream(7) {
-                        Admission::Pending
-                    } else {
-                        Admission::Unseen
-                    }
-                },
-                |_| false,
-            )
-            .unwrap();
+        datagrams.received(
+            stream(quarter),
+            received(&b"a"[..]),
+            |id| {
+                if id == stream(7) {
+                    Admission::Pending
+                } else {
+                    Admission::Unseen
+                }
+            },
+            |_| false,
+        );
     }
-    assert_eq!(datagrams.lost_before_accept.len(), 1);
+    assert_eq!(datagrams.counted(), 31);
+    for quarter in 0..32 {
+        if quarter != 7 {
+            datagrams.refused(stream(quarter));
+        }
+    }
+    assert_eq!(datagrams.counted(), 1);
     datagrams.deliver(stream(7));
     assert!(datagrams.lost_before_accept.is_empty());
     assert_eq!(datagrams.store().lost_before_accept(stream(7)), 1);

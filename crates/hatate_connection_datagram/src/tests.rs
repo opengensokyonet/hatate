@@ -4,7 +4,6 @@ use alloc::{boxed::Box, rc::Rc, sync::Arc, task::Wake, vec};
 use core::{
     cell::{Cell, RefCell},
     future::Future,
-    num::NonZeroUsize,
     pin::{Pin, pin},
     sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Waker},

@@ -19,7 +19,7 @@ use hatate_connection::{
     quic::{BidirectionalStream, DatagramLayer as _, StreamId},
     test_support::{MemoryLayer, memory_layers},
 };
-use hatate_wire::Role;
+use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::{H3_DATAGRAM_ERROR, H3Datagram};
 use hatate_wire_extended_connect::EnableConnectProtocol;
 use iku_semantics::{
@@ -257,6 +257,81 @@ fn datagrams_are_dropped_by_an_endpoint_that_did_not_send_the_setting_with_one()
 }
 
 #[test]
+fn the_server_checks_stream_ordinals_before_the_datagram_setting() {
+    for enabled in [true, false] {
+        for (limit, quarter) in [(0, 0), (2, 1), (2, 2), (2, 3)] {
+            let (client, shared) = server(Config {
+                h3_datagram: Some(H3Datagram::new(enabled)),
+                ..Config::default()
+            });
+            client.limit_bidirectional_streams(limit);
+            client.send_datagram(datagram(quarter, b"early")).unwrap();
+            let result = settle(&mut shared.borrow_mut());
+            if u64::from(quarter) < limit {
+                assert_eq!(result, None);
+                assert_eq!(kept(&shared, stream(1)).1.len(), usize::from(enabled));
+                continue;
+            }
+            let Some(ConnectionEnd::Failed { error }) = result else {
+                panic!("out-of-range stream accepted");
+            };
+            assert_eq!(error.code(), ErrorCode::H3_ID_ERROR);
+            assert_eq!(client.closed(), Some((false, ErrorCode::H3_ID_ERROR)));
+            let ConnectionError::DatagramStreamOutOfRange {
+                quarter_stream_id,
+                limit: reported,
+            } = error
+            else {
+                panic!("wrong failure: {error:?}");
+            };
+            assert_eq!(quarter_stream_id.get().get(), u64::from(quarter));
+            assert_eq!(reported.get(), limit);
+        }
+    }
+}
+
+#[test]
+fn the_full_quic_stream_count_includes_the_last_ordinal() {
+    use hatate_connection::quic::{PeerStreamLimit as _, StreamDirection::*};
+    let (client, layer) = memory_layers();
+    assert_eq!(layer.peer_limit(Bidirectional).unwrap().get(), 1 << 60);
+    client.limit_unidirectional_streams(3);
+    assert_eq!(layer.peer_limit(Unidirectional).unwrap().get(), 3);
+    layer.reject_zero_rtt();
+    assert!(layer.peer_limit(Bidirectional).is_err());
+
+    let (client, shared) = server(Config::default());
+    client
+        .send_datagram(Bytes::from_static(&[
+            0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ]))
+        .unwrap();
+    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(kept(&shared, stream(0)).1[0].get().get(), (1 << 62) - 4);
+}
+
+#[test]
+fn a_queued_datagram_cannot_turn_layer_end_into_an_id_error() {
+    use hatate_connection::quic::{CloseReason, ConnectionClose, LayerEnd, QuicLayer as _};
+    let (client, shared) = server(Config::default());
+    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    client.limit_bidirectional_streams(0);
+    client.send_datagram(datagram(0, b"queued")).unwrap();
+    client.close(ErrorCode::H3_NO_ERROR);
+    assert!(matches!(
+        settle(&mut shared.borrow_mut()),
+        Some(ConnectionEnd::LayerEnded {
+            end: LayerEnd::ConnectionClosed {
+                reason: CloseReason::Peer(ConnectionClose::Application {
+                    code: ErrorCode::H3_NO_ERROR,
+                    ..
+                })
+            }
+        })
+    ));
+}
+
+#[test]
 fn a_malformed_datagram_fails_the_connection_with_h3_datagram_error() {
     for malformed in [
         // Too short for its Quarter Stream ID.
@@ -264,7 +339,11 @@ fn a_malformed_datagram_fails_the_connection_with_h3_datagram_error() {
         // 2^60.
         &[0xd0, 0, 0, 0, 0, 0, 0, 0],
     ] {
-        let (client, shared) = server(Config::default());
+        let (client, shared) = server(Config {
+            h3_datagram: None,
+            ..Config::default()
+        });
+        client.limit_bidirectional_streams(0);
         client
             .send_datagram(Bytes::copy_from_slice(malformed))
             .unwrap();

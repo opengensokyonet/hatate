@@ -12,10 +12,7 @@ use hatate_quic_sakuya::{DatagramHandles, LayerAdapter};
 use hatate_wire::Role;
 use nitori_hetero::list::list;
 
-use crate::{
-    composition::{DATAGRAM_BYTES, DATAGRAMS},
-    dial, listen,
-};
+use crate::{composition::DATAGRAM_BYTES, dial, listen};
 
 /// The layer with datagrams of an established layer of sakuya.
 type Layer<L> = LayerAdapter<L, DatagramHandles<L>>;
@@ -50,7 +47,6 @@ macro_rules! http3 {
                 layer: $layer,
             ) -> (ConnectionHandle<$shared>, SharedConnectionDriver<$shared>) {
                 let queue = QueueBounds {
-                    datagrams: DATAGRAMS,
                     bytes: DATAGRAM_BYTES,
                 };
                 let shared = Arc::new(Mutex::new(ConnectionDriver::<Self>::with_settings(

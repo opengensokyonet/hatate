@@ -18,7 +18,7 @@ use hatate_connection_web_transport::Session;
 use hatate_wire::frame::GoawayId;
 use hatate_wire_web_transport::{WT_BUFFERED_STREAM_REJECTED, WT_SESSION_GONE};
 use sakuya_var_int::VarInt;
-use std::{num::NonZeroUsize, pin::pin, task::Poll};
+use std::{pin::pin, task::Poll};
 
 fn early(peer: &End<Wt>, id: u64) -> MemorySendStream {
     let w = peer.layer.open_unidirectional();
@@ -136,8 +136,7 @@ fn check_datagrams(stale: bool, late: bool, bytes: usize) {
 fn check_target(stale: bool, late: bool, bytes: usize, reset: bool) {
     let mut local = Locals::default();
     local.datagram.unclaimed = QueueBounds {
-        datagrams: NonZeroUsize::new(2).unwrap(),
-        bytes,
+        bytes: 2 * hatate_connection_datagram::DATAGRAM_OVERHEAD + bytes,
     };
     let (c, s) = pair(Locals::default(), local);
     let sessions = establish(&c, &s, "/barrier");

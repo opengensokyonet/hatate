@@ -92,8 +92,7 @@ fn what_was_lost_before_is_still_told() {
         Config::default(),
         Config {
             unclaimed: QueueBounds {
-                datagrams: NonZeroUsize::MIN,
-                ..QueueBounds::default()
+                bytes: crate::DATAGRAM_OVERHEAD + 5,
             },
             ..Config::default()
         },

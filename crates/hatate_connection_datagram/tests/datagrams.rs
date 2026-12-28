@@ -25,7 +25,6 @@ use std::{
     cell::{Cell, RefCell},
     fmt::Debug,
     future::Future,
-    num::NonZeroUsize,
     pin::{Pin, pin},
     rc::Rc,
     sync::{
@@ -533,8 +532,7 @@ fn an_early_datagram_waits_for_acceptance_and_a_receiver() {
 fn a_full_stream_queue_drops_the_datagram_that_comes() {
     let two = Config {
         stream_queue: QueueBounds {
-            datagrams: NonZeroUsize::new(2).unwrap(),
-            bytes: 64 * 1024,
+            bytes: 2 * hatate_connection_datagram::DATAGRAM_OVERHEAD + 6,
         },
         ..Config::default()
     };

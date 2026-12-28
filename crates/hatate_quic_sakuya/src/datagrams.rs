@@ -58,7 +58,7 @@ impl<L: Datagrams> LayerAdapter<L, DatagramHandles<L>> {
 impl<L, C> DatagramLayer for LayerAdapter<L, DatagramHandles<L>>
 where
     Self: QuicLayer<Error = LayerEndedError<C>>,
-    L: Datagrams<CloseCause = C>,
+    L: Datagrams<CloseCause = C> + sakuya_connection::prelude::PeerStreamLimit,
     DatagramWriter<L::SendCapability>: Clone,
 {
     /// What the side reads of a datagram: a server, whether it came in 0-RTT.

@@ -5,6 +5,7 @@
 
 mod bad_network;
 mod close_reasons;
+mod credit;
 mod endpoints;
 mod ends;
 mod views;
@@ -59,13 +60,22 @@ use nitori_sync::RefCellSynchronization;
 use sakuya_connection::prelude::*;
 use sakuya_connection_datagram::application::Datagrams;
 use sakuya_endpoint_v1::config::BindingDeclarations;
-use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
+use sakuya_stream_v1::{
+    connection::{CloseReason, ImmediateClose},
+    send_options::{SendOptions, destination::AnyActiveLinkPath, urgency::Urgency},
+};
 use sakuya_udp_tokio::{UdpBinding, UdpBindingConfig, UdpBindingRequest, UdpLinkDriver};
 use sakuya_var_int::VarInt;
 use tokio::{
     task::{JoinHandle, LocalSet, spawn_local},
     time::timeout,
 };
+
+type Options = SendOptions<Urgency, AnyActiveLinkPath>;
+
+fn options(urgency: u8) -> Options {
+    SendOptions::new(Urgency::new(urgency).unwrap(), AnyActiveLinkPath)
+}
 
 /// The layer of a connection of sakuya that HTTP/3 runs on.
 type Layer<C> = LayerAdapter<Established<C>, DatagramHandles<Established<C>>>;
@@ -539,8 +549,11 @@ async fn session(connected: Connected) {
             .unwrap();
         assert_eq!(datagram.value, "ping");
 
-        let mut stream = session.open_unidirectional().await.unwrap();
-        stream.write_all_unpin(&b"finished"[..], ()).await.unwrap();
+        let mut stream = session.open_unidirectional_with(options(0)).await.unwrap();
+        stream
+            .write_all_unpin(&b"finished"[..], options(6))
+            .await
+            .unwrap();
         stream.finish().unwrap();
         assert_eq!(stream.all_data_committed().await.unwrap(), Commitment::Fin);
 
@@ -665,7 +678,11 @@ fn stop_sending_wakes_an_idle_webtransport_reply_without_a_stream_header() {
         let http = Http3Client::start(quic_layer(&client.layer));
         let serving = Http3Server::start(quic_layer(&server.layer));
         let (local, remote) = tokio::join!(open_session(&http), accept_session(&serving));
-        let mut opened = local.session.open_bidirectional().await.unwrap();
+        let mut opened = local
+            .session
+            .open_bidirectional_with(options(1))
+            .await
+            .unwrap();
         let mut accepted = remote.session.accept_bidirectional().await.unwrap();
         assert_eq!(accepted.send.id(), opened.receive.id());
 

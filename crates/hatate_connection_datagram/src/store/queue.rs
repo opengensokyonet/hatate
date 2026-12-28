@@ -7,11 +7,9 @@ use nitori_io::Value;
 
 use crate::QueueBounds;
 
-/// Datagrams in the order they came, with the bytes of their payloads.
-///
-/// Both bounds hold at once: the bytes of the payloads are counted, and what an
-/// entry takes besides them, which is the same for each and has the metadata of
-/// the datagram inline, is bounded by the count of the entries.
+pub(crate) const DATAGRAM_OVERHEAD: usize = size_of::<Queued<Unclaimed<[u64; 2]>>>();
+
+/// FIFO entries with the sum of their charges.
 pub(super) struct Queue<E> {
     entries: VecDeque<Queued<E>>,
     bytes: usize,
@@ -19,8 +17,8 @@ pub(super) struct Queue<E> {
 
 struct Queued<E> {
     entry: E,
-    /// The bytes of its payload.
-    len: usize,
+    /// Payload plus fixed overhead, retained across transfers.
+    charge: usize,
 }
 
 /// A datagram that waits in what all requests of the connection share.
@@ -41,33 +39,29 @@ impl<E> Queue<E> {
         self.entries.is_empty()
     }
 
-    /// Whether a payload of `len` bytes fits within `bounds` as well.
-    fn fits(&self, bounds: QueueBounds, len: usize) -> bool {
-        self.entries.len() < bounds.datagrams.get()
-            && self
-                .bytes
-                .checked_add(len)
-                .is_some_and(|bytes| bytes <= bounds.bytes)
+    fn fits(&self, bounds: QueueBounds, charge: usize) -> bool {
+        self.bytes
+            .checked_add(charge)
+            .is_some_and(|bytes| bytes <= bounds.bytes)
     }
 
-    fn push(&mut self, entry: E, len: usize) {
-        self.bytes += len;
-        self.entries.push_back(Queued { entry, len });
+    /// Called only after checking the complete charge against the budget.
+    fn push(&mut self, entry: E, charge: usize) {
+        self.entries.push_back(Queued { entry, charge });
+        self.bytes += charge;
     }
 
-    /// Adds `entry` with `len` bytes of payload if it fits within `bounds`,
-    /// and drops it otherwise: whether it was added.
     pub(super) fn push_if_fits(&mut self, bounds: QueueBounds, entry: E, len: usize) -> bool {
-        let fits = self.fits(bounds, len);
-        if fits {
-            self.push(entry, len);
+        if let Some(charge) = len.checked_add(DATAGRAM_OVERHEAD)
+            && self.fits(bounds, charge)
+        {
+            self.push(entry, charge);
+            return true;
         }
-        fits
+        false
     }
 
-    /// Adds `entry` with `len` bytes of payload, and gives `lost` the oldest
-    /// until it fits within `bounds`; one that does not fit even alone is
-    /// given to `lost` itself.
+    /// Reject an oversized entry before evicting any older ones.
     pub(super) fn push_dropping_oldest(
         &mut self,
         bounds: QueueBounds,
@@ -75,23 +69,32 @@ impl<E> Queue<E> {
         len: usize,
         mut lost: impl FnMut(E),
     ) {
-        if len > bounds.bytes {
+        let Some(charge) = len
+            .checked_add(DATAGRAM_OVERHEAD)
+            .filter(|&n| n <= bounds.bytes)
+        else {
             lost(entry);
             return;
+        };
+        // Even an empty payload has a positive charge. Once empty, the
+        // queue necessarily fits the entry.
+        while !self.fits(bounds, charge) {
+            lost(self.pop_front().expect("an empty queue fits the entry"));
         }
-        // An empty queue fits the entry, so this ends before it runs out.
-        while !self.fits(bounds, len)
-            && let Some(oldest) = self.pop_front()
-        {
-            lost(oldest);
-        }
-        self.push(entry, len);
+        self.push(entry, charge);
     }
 
     pub(super) fn pop_front(&mut self) -> Option<E> {
-        let Queued { entry, len } = self.entries.pop_front()?;
-        self.bytes -= len;
+        let Queued { entry, charge } = self.entries.pop_front()?;
+        self.bytes -= charge;
+        self.release_if_empty();
         Some(entry)
+    }
+
+    fn release_if_empty(&mut self) {
+        if self.is_empty() {
+            self.clear();
+        }
     }
 
     /// Drops the datagrams, and the room they took.
@@ -125,8 +128,10 @@ impl<M> Queue<Unclaimed<M>> {
         bounds: QueueBounds,
     ) -> Queue<Value<Bytes, M>> {
         let mut claimed = Queue::new();
-        self.extract(stream, |item, len| {
-            claimed.push_if_fits(bounds, item, len);
+        self.extract(stream, |item, charge| {
+            if claimed.fits(bounds, charge) {
+                claimed.push(item, charge);
+            }
         });
         claimed
     }
@@ -141,7 +146,7 @@ impl<M> Queue<Unclaimed<M>> {
         self.entries.retain(|queued| {
             let kept = keep(queued.entry.stream);
             if !kept {
-                self.bytes -= queued.len;
+                self.bytes -= queued.charge;
             }
             kept
         });
@@ -155,17 +160,11 @@ impl<M> Queue<Unclaimed<M>> {
         }
         for queued in core::mem::take(&mut self.entries) {
             if queued.entry.stream == stream {
-                self.bytes -= queued.len;
-                take(queued.entry.item, queued.len);
+                self.bytes -= queued.charge;
+                take(queued.entry.item, queued.charge);
             } else {
                 self.entries.push_back(queued);
             }
-        }
-    }
-
-    fn release_if_empty(&mut self) {
-        if self.is_empty() {
-            self.clear();
         }
     }
 }
