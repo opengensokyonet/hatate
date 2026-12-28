@@ -6,9 +6,7 @@ use nitori_sync::IsExclusive;
 use sakuya_var_int::VarInt;
 
 use super::*;
-use crate::{
-    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _, connection::with_store,
-};
+use crate::connection::with_store;
 
 /// The payload of a datagram that tells when it is dropped, whose first byte is
 /// the Quarter Stream ID 0.
@@ -96,7 +94,11 @@ fn a_datagram_is_noted_without_a_receiver() {
         assert!(
             matches!(
                 pair.complete(HeadersFrame(response(200)).encode_into(&mut writer)),
-                Err(WriteRequestStreamError::DatagramWithoutSemantics)
+                Err(WriteRequestStreamError::RequestAborted {
+                    source: hatate_connection::RequestAbortedError {
+                        reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                    }
+                })
             ),
             "{id:?}"
         );
@@ -133,9 +135,9 @@ fn a_complete_end_lets_go_in_one_borrow() {
     let mut client = pair.open();
     pair.write(&mut client, extended()).unwrap();
     let BidirectionalStream { receive, send } = pair.accept_stream();
-    let mut receive = receive.into_inner();
+    let mut receive = receive;
     let (waiting, waker) = task();
-    assert!(receive_once!(receive, &waker).is_pending());
+    assert!(receive_once!(receive.part_mut::<crate::Part>(), &waker).is_pending());
     drop(waker);
     assert_eq!(pair.server.borrows(|| drop(receive)), 1);
     pair.settle();
@@ -152,8 +154,8 @@ fn a_complete_end_drops_what_waits_unless_a_copy_can_take_it() {
         let pair = Pair::new();
         let mut client = pair.open();
         pair.write(&mut client, extended()).unwrap();
-        let mut receive = pair.accept_stream().receive.into_inner();
-        let copy = copied.then(|| receive.share_receiver());
+        let mut receive = pair.accept_stream().receive;
+        let copy = copied.then(|| receive.part_mut::<crate::Part>().share_receiver());
         let count = kept_by_server(&pair);
         assert_eq!(pair.server.borrows(|| drop(receive)), 1);
         // The end closed the receiving side, but what came before stays.
@@ -188,12 +190,12 @@ fn accepted(pair: &Pair) -> (Ends<Client>, Stream<Server>) {
 /// Exchanges the components for datagrams of two streams.
 fn exchange_datagrams(one: &mut Stream<Server>, other: &mut Stream<Server>) {
     swap(
-        one.receive.get_mut().part_end_mut::<crate::Part>(),
-        other.receive.get_mut().part_end_mut::<crate::Part>(),
+        one.receive.part_mut::<crate::Part>(),
+        other.receive.part_mut::<crate::Part>(),
     );
     swap(
-        one.send.get_mut().part_end_mut::<crate::Part>(),
-        other.send.get_mut().part_end_mut::<crate::Part>(),
+        one.send.part_mut::<crate::Part>(),
+        other.send.part_mut::<crate::Part>(),
     );
 }
 
@@ -221,7 +223,7 @@ fn each_component_of_a_mixed_end_lets_go_on_its_own_connection() {
     let mut send = Some(mixed.send);
     assert_eq!(borrows(&mut || drop(send.take())), (1, 1));
     // The datagrams of the first connection are still there to receive.
-    let datagrams = other_mixed.receive.get_mut().part_end_mut::<crate::Part>();
+    let datagrams = other_mixed.receive.part_mut::<crate::Part>();
     assert_eq!(payload(receive_once!(datagrams)), item(b"kept"));
     assert_eq!(kept(), [false, false]);
     drop(other_mixed);

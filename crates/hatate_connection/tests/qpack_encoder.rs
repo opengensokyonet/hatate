@@ -72,10 +72,14 @@ fn first_insert_then_increment_then_dynamic_hit_and_section_ack() {
                     received.push(read_spy_head(&mut reader).await);
                     read_spy_end(&mut reader).await;
                     HeadersFrame(&response_headers(200, &[]))
-                        .encode_into(&mut writer)
+                        .encode_into(writer.part_mut::<hatate_connection::Http>())
                         .await
                         .unwrap();
-                    writer.finish().unwrap();
+                    writer
+                        .take::<hatate_connection::Http>()
+                        .value
+                        .finish()
+                        .unwrap();
                 }
             }),
             Box::pin(async {
@@ -88,8 +92,11 @@ fn first_insert_then_increment_then_dynamic_hit_and_section_ack() {
                     send: mut w1,
                 } = client.open_request().await.unwrap();
                 stream_ids.push(w1.id());
-                HeadersFrame(&req1).encode_into(&mut w1).await.unwrap();
-                w1.finish().unwrap();
+                HeadersFrame(&req1)
+                    .encode_into(w1.part_mut::<hatate_connection::Http>())
+                    .await
+                    .unwrap();
+                w1.take::<hatate_connection::Http>().value.finish().unwrap();
                 let _ = read_spy_head(&mut r1).await;
                 read_spy_end(&mut r1).await;
 
@@ -102,8 +109,11 @@ fn first_insert_then_increment_then_dynamic_hit_and_section_ack() {
                     send: mut w2,
                 } = client.open_request().await.unwrap();
                 stream_ids.push(w2.id());
-                HeadersFrame(&req2).encode_into(&mut w2).await.unwrap();
-                w2.finish().unwrap();
+                HeadersFrame(&req2)
+                    .encode_into(w2.part_mut::<hatate_connection::Http>())
+                    .await
+                    .unwrap();
+                w2.take::<hatate_connection::Http>().value.finish().unwrap();
                 let _ = read_spy_head(&mut r2).await;
                 read_spy_end(&mut r2).await;
             }),
@@ -225,10 +235,10 @@ fn section_acknowledgment_releases_reference_so_subsequent_insert_can_evict() {
                     server_seen.push(read_spy_head(&mut r).await);
                     read_spy_end(&mut r).await;
                     HeadersFrame(&response_headers(200, &[]))
-                        .encode_into(&mut w)
+                        .encode_into(w.part_mut::<hatate_connection::Http>())
                         .await
                         .unwrap();
-                    w.finish().unwrap();
+                    w.take::<hatate_connection::Http>().value.finish().unwrap();
                 }
             }),
             Box::pin(async {
@@ -241,8 +251,11 @@ fn section_acknowledgment_releases_reference_so_subsequent_insert_can_evict() {
                         send: mut w,
                     } = client.open_request().await.unwrap();
                     ids.push(w.id());
-                    HeadersFrame(req).encode_into(&mut w).await.unwrap();
-                    w.finish().unwrap();
+                    HeadersFrame(req)
+                        .encode_into(w.part_mut::<hatate_connection::Http>())
+                        .await
+                        .unwrap();
+                    w.take::<hatate_connection::Http>().value.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;
                     read_spy_end(&mut r).await;
                     for _ in 0..10 {
@@ -331,10 +344,14 @@ fn zero_blocked_streams_concurrent_requests_never_block_and_later_hit_dynamic_ta
                     server_received.push(read_spy_head(&mut reader).await);
                     read_spy_end(&mut reader).await;
                     HeadersFrame(&response_headers(200, &[]))
-                        .encode_into(&mut writer)
+                        .encode_into(writer.part_mut::<hatate_connection::Http>())
                         .await
                         .unwrap();
-                    writer.finish().unwrap();
+                    writer
+                        .take::<hatate_connection::Http>()
+                        .value
+                        .finish()
+                        .unwrap();
                 }
             }),
             Box::pin(async {
@@ -354,8 +371,11 @@ fn zero_blocked_streams_concurrent_requests_never_block_and_later_hit_dynamic_ta
                             send: mut w,
                         } = c.open_request().await.unwrap();
                         ids.borrow_mut().push(w.id());
-                        HeadersFrame(&req).encode_into(&mut w).await.unwrap();
-                        w.finish().unwrap();
+                        HeadersFrame(&req)
+                            .encode_into(w.part_mut::<hatate_connection::Http>())
+                            .await
+                            .unwrap();
+                        w.take::<hatate_connection::Http>().value.finish().unwrap();
                         let _ = read_spy_head(&mut r).await;
                         read_spy_end(&mut r).await;
                     }));
@@ -380,8 +400,11 @@ fn zero_blocked_streams_concurrent_requests_never_block_and_later_hit_dynamic_ta
                             send: mut w,
                         } = c.open_request().await.unwrap();
                         ids.borrow_mut().push(w.id());
-                        HeadersFrame(&req).encode_into(&mut w).await.unwrap();
-                        w.finish().unwrap();
+                        HeadersFrame(&req)
+                            .encode_into(w.part_mut::<hatate_connection::Http>())
+                            .await
+                            .unwrap();
+                        w.take::<hatate_connection::Http>().value.finish().unwrap();
                         let _ = read_spy_head(&mut r).await;
                         read_spy_end(&mut r).await;
                     }));
@@ -499,8 +522,11 @@ fn sensitive_and_custom_never_roundtrip_and_preserve_existing_dynamic_entries() 
                     } else {
                         response_headers(200, &[])
                     };
-                    HeadersFrame(&reply).encode_into(&mut w).await.unwrap();
-                    w.finish().unwrap();
+                    HeadersFrame(&reply)
+                        .encode_into(w.part_mut::<hatate_connection::Http>())
+                        .await
+                        .unwrap();
+                    w.take::<hatate_connection::Http>().value.finish().unwrap();
                 }
             }),
             Box::pin(async {
@@ -510,10 +536,10 @@ fn sensitive_and_custom_never_roundtrip_and_preserve_existing_dynamic_entries() 
                 } = client.open_request().await.unwrap();
                 ids.push(w0.id());
                 HeadersFrame(&req_sensitive)
-                    .encode_into(&mut w0)
+                    .encode_into(w0.part_mut::<hatate_connection::Http>())
                     .await
                     .unwrap();
-                w0.finish().unwrap();
+                w0.take::<hatate_connection::Http>().value.finish().unwrap();
                 client_seen_resp = Some(read_spy_head(&mut r0).await);
                 read_spy_end(&mut r0).await;
 
@@ -526,8 +552,11 @@ fn sensitive_and_custom_never_roundtrip_and_preserve_existing_dynamic_entries() 
                         send: mut w,
                     } = client.open_request().await.unwrap();
                     ids.push(w.id());
-                    HeadersFrame(req).encode_into(&mut w).await.unwrap();
-                    w.finish().unwrap();
+                    HeadersFrame(req)
+                        .encode_into(w.part_mut::<hatate_connection::Http>())
+                        .await
+                        .unwrap();
+                    w.take::<hatate_connection::Http>().value.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;
                     read_spy_end(&mut r).await;
                     if idx == 0 {
@@ -625,10 +654,10 @@ fn no_insert_does_not_insert_but_reuses_existing_dynamic_entry() {
                     received.push(read_spy_head(&mut r).await);
                     read_spy_end(&mut r).await;
                     HeadersFrame(&response_headers(200, &[]))
-                        .encode_into(&mut w)
+                        .encode_into(w.part_mut::<hatate_connection::Http>())
                         .await
                         .unwrap();
-                    w.finish().unwrap();
+                    w.take::<hatate_connection::Http>().value.finish().unwrap();
                 }
             }),
             Box::pin(async {
@@ -641,8 +670,11 @@ fn no_insert_does_not_insert_but_reuses_existing_dynamic_entry() {
                         send: mut w,
                     } = client.open_request().await.unwrap();
                     ids.push(w.id());
-                    HeadersFrame(req).encode_into(&mut w).await.unwrap();
-                    w.finish().unwrap();
+                    HeadersFrame(req)
+                        .encode_into(w.part_mut::<hatate_connection::Http>())
+                        .await
+                        .unwrap();
+                    w.take::<hatate_connection::Http>().value.finish().unwrap();
                     let _ = read_spy_head(&mut r).await;
                     read_spy_end(&mut r).await;
                     if idx < 2 {

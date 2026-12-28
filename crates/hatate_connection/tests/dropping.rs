@@ -74,7 +74,7 @@ fn a_server_that_rejects_the_request_resets_the_stream_with_h3_request_rejected(
         &mut [&mut played.driver],
         vec![Box::pin(async {
             // There is no method that rejects: both ends are given the code.
-            let (mut reader, writer) = accept(&handle).await;
+            let (reader, writer) = accept(&handle).await;
             reader.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
             writer.reset(ErrorCode::H3_REQUEST_REJECTED);
         })],

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
 use bytes::Buf;
-use nitori_driver::nitori_hetero::list::{List0, List2};
+use nitori_driver::nitori_hetero::list::{List0, List1};
 use nitori_io::ReadChunkExt as _;
 
 use super::*;
@@ -45,8 +45,8 @@ pub(crate) mod written;
 type Receive<R> = HttpReceive<Shared, R>;
 type Send<R> = HttpSend<Shared, R>;
 /// An end of the HTTP component and one with nothing to give.
-type ComposedReceive<R> = ReceiveEnd<Shared, R, List2<Receive<R>, (), List0>>;
-type ComposedSend<R> = SendEnd<Shared, R, List2<Send<R>, (), List0>>;
+type ComposedReceive<R> = ReceiveEnd<Shared, R, List1<Receive<R>, List0>>;
+type ComposedSend<R> = SendEnd<Shared, R, List1<Send<R>, List0>>;
 
 /// What the peer of an `HttpSend` has: it reads what was written.
 struct Written {
@@ -112,11 +112,11 @@ impl Rig {
 }
 
 fn composed_receive<R: RequestStreamRole>(http: Receive<R>) -> ComposedReceive<R> {
-    ReceiveEnd::from_parts(List2(http, (), List0))
+    ReceiveEnd::from_parts(List1(http, List0))
 }
 
 fn composed_send<R: RequestStreamRole>(http: Send<R>) -> ComposedSend<R> {
-    SendEnd::from_parts(List2(http, (), List0))
+    SendEnd::from_parts(List1(http, List0))
 }
 
 fn most() -> NonZeroUsize {
@@ -124,16 +124,15 @@ fn most() -> NonZeroUsize {
 }
 
 /// Reads the next frame, a DATA frame to its end.
-async fn next<E>(
-    reader: &mut RequestStreamReader<E>,
-) -> Result<Seen, receive::ReadErrorOf<receive::ConnectionOf<E>>>
+async fn next<S: crate::SharedConnection, R: RequestStreamRole>(
+    reader: &mut HttpReceive<S, R>,
+) -> Result<Seen, receive::ReadErrorOf<S>>
 where
-    E: HttpReceiveEnd,
-    Headers: CollectHeaders<receive::ConnectionOf<E>> + BuildHeaders<Output = Headers, Error = !>,
+    Headers: CollectHeaders<S> + BuildHeaders<Output = Headers, Error = !>,
 {
     match reader.next_frame::<Headers>().await? {
         Some(RequestStreamFrame::Headers(received)) => {
-            let Ok(headers) = received.headers;
+            let Ok(headers) = received;
             Ok(Seen::Headers(headers))
         }
         Some(RequestStreamFrame::Data(mut payload)) => {

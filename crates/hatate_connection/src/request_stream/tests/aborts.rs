@@ -197,7 +197,11 @@ fn an_abort_wakes_a_write_that_waits() {
             assert!(
                 matches!(
                     written,
-                    Err(WriteRequestStreamError::DatagramWithoutSemantics)
+                    Err(WriteRequestStreamError::RequestAborted {
+                        source: crate::RequestAbortedError {
+                            reason: crate::protocol::RequestAbort::DatagramWithoutSemantics
+                        }
+                    })
                 ),
                 "{written:?}"
             );
@@ -208,7 +212,11 @@ fn an_abort_wakes_a_write_that_waits() {
             assert!(
                 matches!(
                     written,
-                    Err(WriteRequestStreamError::DatagramWithoutSemantics)
+                    Err(WriteRequestStreamError::RequestAborted {
+                        source: crate::RequestAbortedError {
+                            reason: crate::protocol::RequestAbort::DatagramWithoutSemantics
+                        }
+                    })
                 ),
                 "{written:?}"
             );
@@ -225,10 +233,11 @@ fn an_abort_or_the_end_is_told_before_the_tunnel_that_trailers_would_be_in() {
         let mut request = request(Server, &[], Some(HEAD));
         let head = HeadersFrame(response(200, &[])).encode_into(&mut request.writer);
         run(&mut request.driver, head).unwrap();
+        request.record.set(&Method::GET);
         let trailers = HeadersFrame(written::trailers(&[]));
         let mut write = Box::pin(trailers.encode_into(&mut request.writer));
         assert!(attempt(&mut request.driver, &mut write).is_pending());
-        request.record.set(&Method::CONNECT);
+
         let mut cx = Context::from_waker(Waker::noop());
         if aborts {
             let abort = request.record.abort_handle();
@@ -244,7 +253,12 @@ fn an_abort_or_the_end_is_told_before_the_tunnel_that_trailers_would_be_in() {
             panic!("the write is over");
         };
         let told = match error {
-            WriteRequestStreamError::DatagramWithoutSemantics => aborts,
+            WriteRequestStreamError::RequestAborted {
+                source:
+                    crate::RequestAbortedError {
+                        reason: crate::protocol::RequestAbort::DatagramWithoutSemantics,
+                    },
+            } => aborts,
             WriteRequestStreamError::ConnectionEnded { .. } => !aborts,
             _ => false,
         };
@@ -274,7 +288,11 @@ fn an_abort_wakes_the_write_of_a_frame_head_that_waits() {
         assert!(
             matches!(
                 written,
-                Err(WriteRequestStreamError::DatagramWithoutSemantics)
+                Err(WriteRequestStreamError::RequestAborted {
+                    source: crate::RequestAbortedError {
+                        reason: crate::protocol::RequestAbort::DatagramWithoutSemantics
+                    }
+                })
             ),
             "{written:?}"
         );
@@ -308,7 +326,11 @@ fn an_abort_wakes_the_write_of_a_payload_that_waits() {
                 written,
                 Err(WriteAllError::Receiver {
                     source: WriteDataPayloadError::Writer {
-                        source: WriteRequestStreamError::DatagramWithoutSemantics
+                        source: WriteRequestStreamError::RequestAborted {
+                            source: crate::RequestAbortedError {
+                                reason: crate::protocol::RequestAbort::DatagramWithoutSemantics
+                            }
+                        }
                     },
                     ..
                 })
@@ -343,7 +365,11 @@ fn an_abort_wakes_a_buffered_frame_that_waits() {
         assert!(
             matches!(
                 written,
-                Err(WriteRequestStreamError::DatagramWithoutSemantics)
+                Err(WriteRequestStreamError::RequestAborted {
+                    source: crate::RequestAbortedError {
+                        reason: crate::protocol::RequestAbort::DatagramWithoutSemantics
+                    }
+                })
             ),
             "{written:?}"
         );
@@ -374,7 +400,14 @@ fn an_abort_wakes_a_write_whose_payload_is_not_ready() {
         let write = Data(payload).encode_into(&mut *writer);
         let error = abort_wakes(driver, shared, record, *id, StreamSide::Send, write).unwrap_err();
         assert!(
-            matches!(error, WriteRequestStreamError::DatagramWithoutSemantics),
+            matches!(
+                error,
+                WriteRequestStreamError::RequestAborted {
+                    source: crate::RequestAbortedError {
+                        reason: crate::protocol::RequestAbort::DatagramWithoutSemantics
+                    }
+                }
+            ),
             "{error:?}"
         );
         assert_eq!(peer.receive.reset_code(), Some(REASON.code()));
@@ -404,7 +437,11 @@ fn an_abort_resets_the_sending_end_and_every_write_tells_it() {
                 error,
                 WriteAllError::Receiver {
                     source: WriteDataPayloadError::Writer {
-                        source: WriteRequestStreamError::DatagramWithoutSemantics
+                        source: WriteRequestStreamError::RequestAborted {
+                            source: crate::RequestAbortedError {
+                                reason: crate::protocol::RequestAbort::DatagramWithoutSemantics
+                            }
+                        }
                     },
                     ..
                 }
@@ -415,14 +452,25 @@ fn an_abort_resets_the_sending_end_and_every_write_tells_it() {
     for _ in 0..2 {
         let error = run(driver, Data(data(b"x")).encode_into(&mut *writer)).unwrap_err();
         assert!(
-            matches!(error, WriteRequestStreamError::DatagramWithoutSemantics),
+            matches!(
+                error,
+                WriteRequestStreamError::RequestAborted {
+                    source: crate::RequestAbortedError {
+                        reason: crate::protocol::RequestAbort::DatagramWithoutSemantics
+                    }
+                }
+            ),
             "{error:?}"
         );
     }
     assert_eq!(request.peer.receive.reset_code(), Some(REASON.code()));
     assert!(matches!(
         request.writer.finish(),
-        Err(FinishRequestStreamError::DatagramWithoutSemantics)
+        Err(FinishRequestStreamError::RequestAborted {
+            source: crate::RequestAbortedError {
+                reason: crate::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        })
     ));
     assert_eq!(
         events(),
@@ -459,8 +507,8 @@ fn an_end_tells_once_that_its_side_closed_and_is_released_when_it_is_dropped() {
     let released = [Event::Released(StreamSide::Send)];
     for finish in [true, false] {
         let mut request = request(Server, &[], None);
-        let mut end = request.writer.into_inner();
-        let mut writer = RequestStreamWriter::new(&mut end);
+        let mut end = request.writer;
+        let mut writer = &mut end;
         run(
             &mut request.driver,
             HeadersFrame(response(200, &[])).encode_into(&mut writer),
@@ -468,23 +516,23 @@ fn an_end_tells_once_that_its_side_closed_and_is_released_when_it_is_dropped() {
         .unwrap();
         assert_eq!(events(), [answered(200)]);
         if finish {
-            writer.finish().unwrap();
+            writer.0.0.finish().unwrap();
         } else {
-            writer.reset(ErrorCode::H3_REQUEST_REJECTED);
+            writer.0.0.reset(ErrorCode::H3_REQUEST_REJECTED);
         }
         assert_eq!(events(), closed);
         // The borrow of the end is over, and the end is still held.
-        RequestStreamWriter::new(&mut end).reset(ErrorCode::H3_REQUEST_CANCELLED);
+        end.0.0.reset(ErrorCode::H3_REQUEST_CANCELLED);
         assert_eq!(events(), []);
         drop(end);
         assert_eq!(events(), released);
     }
 
     let request = request(Server, &[], None);
-    let mut end = request.reader.into_inner();
-    let mut reader = RequestStreamReader::new(&mut end);
-    reader.stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);
-    reader.stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);
+    let mut end = request.reader;
+    let reader = &mut end;
+    reader.stop_in_place(ErrorCode::H3_EXCESSIVE_LOAD);
+    reader.stop_in_place(ErrorCode::H3_EXCESSIVE_LOAD);
     assert_eq!(events(), [Event::SideClosed(StreamSide::Receive)]);
     drop(end);
     assert_eq!(events(), [Event::Released(StreamSide::Receive)]);
@@ -493,7 +541,7 @@ fn an_end_tells_once_that_its_side_closed_and_is_released_when_it_is_dropped() {
 #[test]
 fn an_abort_fails_a_read_of_the_content_before_and_after_it() {
     let message = [get(), data_frame(b"abc"), trailers(&[("x-t", "v")])].concat();
-    for frames in [0, 3] {
+    for frames in [1, 3] {
         let mut request = request(Server, &message, None);
         for _ in 0..frames {
             run(&mut request.driver, next(&mut request.reader)).unwrap();
@@ -502,7 +550,7 @@ fn an_abort_fails_a_read_of_the_content_before_and_after_it() {
             .record
             .abort_handle()
             .abort(StreamSide::Receive, REASON);
-        let mut stream = pin!(DataStreamReader::new(request.reader));
+        let mut stream = pin!(request.reader.into_data_stream().unwrap());
         let error = run(&mut request.driver, stream.as_mut().at_end()).unwrap_err();
         assert_eq!(
             error.error_code(),

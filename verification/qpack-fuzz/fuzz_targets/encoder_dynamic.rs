@@ -1,6 +1,6 @@
 //! Fuzz the dynamic QPACK encoder and decoder end-to-end over public APIs
 //! (`ConnectionDriver`, `MemoryLayer`, `ConnectionConfig`, `DynamicTablePolicy`,
-//! `ConnectionHandle`, `RequestStreamWriter`, and `RequestStreamReader`):
+//! `ConnectionHandle`, `HttpSend`, and `HttpReceive`):
 //! drives arbitrary three-state `FieldIndexing` (`Allow`, `NoInsert`, `Never`),
 //! multi-stream requests, 1xx/final responses, trailers, acknowledgments, and
 //! early stream resets/cancellations, verifying zero protocol failures and
@@ -20,9 +20,9 @@ use std::{
 use bytes::Bytes;
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, DynamicTablePolicy, Headers,
-    HeadersFrame, InsertCandidate, LayerChoices, NameListPolicy, PseudoHeaders, QpackConfig,
-    ReceiveEnd, ReferenceCandidate, RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader,
-    RequestStreamWriter, SendEnd, SharedConnectionDriver,
+    HeadersFrame, HttpReceive, HttpSend, InsertCandidate, LayerChoices, NameListPolicy,
+    PseudoHeaders, QpackConfig, ReferenceCandidate, RequestPseudoHeaders, RequestStreamFrame,
+    SharedConnectionDriver,
     error::ConnectionEnd,
     quic::{BidirectionalStream, StreamId},
     test_support::{MemoryLayer, memory_layers},
@@ -139,15 +139,15 @@ enum ServerSendStage {
 
 struct ClientSideStream {
     id: StreamId,
-    reader: Option<RequestStreamReader<ReceiveEnd<Shared, hatate_connection::Client>>>,
-    writer: Option<RequestStreamWriter<SendEnd<Shared, hatate_connection::Client>>>,
+    reader: Option<HttpReceive<Shared, hatate_connection::Client>>,
+    writer: Option<HttpSend<Shared, hatate_connection::Client>>,
     send_stage: ClientSendStage,
 }
 
 struct ServerSideStream {
     id: StreamId,
-    reader: Option<RequestStreamReader<ReceiveEnd<Shared, hatate_connection::Server>>>,
-    writer: Option<RequestStreamWriter<SendEnd<Shared, hatate_connection::Server>>>,
+    reader: Option<HttpReceive<Shared, hatate_connection::Server>>,
+    writer: Option<HttpSend<Shared, hatate_connection::Server>>,
     send_stage: ServerSendStage,
 }
 
@@ -372,8 +372,8 @@ fuzz_target!(|data: &[u8]| {
                     expected.entry(id).or_default();
                     client_streams.push(ClientSideStream {
                         id,
-                        reader: Some(receive),
-                        writer: Some(send),
+                        reader: Some(receive.into_only()),
+                        writer: Some(send.into_only()),
                         send_stage: ClientSendStage::Head,
                     });
                 }
@@ -388,8 +388,8 @@ fuzz_target!(|data: &[u8]| {
                     expected.entry(id).or_default();
                     server_streams.push(ServerSideStream {
                         id,
-                        reader: Some(receive),
-                        writer: Some(send),
+                        reader: Some(receive.into_only()),
+                        writer: Some(send.into_only()),
                         send_stage: ServerSendStage::Head,
                     });
                 }
@@ -472,7 +472,7 @@ fuzz_target!(|data: &[u8]| {
                 }
                 let drop_reader = match pin!(reader.next_frame::<Headers>()).poll(&mut cx) {
                     Poll::Ready(Ok(Some(RequestStreamFrame::Headers(got)))) => {
-                        let Ok(got) = got.headers;
+                        let Ok(got) = got;
                         let want = exp.s2c.pop_front().expect("checked non-empty");
                         assert_eq!(got, want, "client decoded mismatched response headers");
                         false
@@ -510,7 +510,7 @@ fuzz_target!(|data: &[u8]| {
                 }
                 let drop_reader = match pin!(reader.next_frame::<Headers>()).poll(&mut cx) {
                     Poll::Ready(Ok(Some(RequestStreamFrame::Headers(got)))) => {
-                        let Ok(got) = got.headers;
+                        let Ok(got) = got;
                         let want = exp.c2s.pop_front().expect("checked non-empty");
                         assert_eq!(got, want, "server decoded mismatched request headers");
                         false

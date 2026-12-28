@@ -22,7 +22,7 @@ fn pair(limit: usize) -> (End<Wt>, End<Wt>) {
         End::new(
             server,
             Role::Server,
-            list![
+            hatate_connection::protocol::PartLocals(list![
                 (),
                 Default::default(),
                 Default::default(),
@@ -33,7 +33,7 @@ fn pair(limit: usize) -> (End<Wt>, End<Wt>) {
                     },
                     ..Config::default()
                 }
-            ],
+            ]),
         ),
     )
 }
@@ -245,9 +245,7 @@ fn establishment_returns_the_entire_early_budget_before_the_first_accept() {
 fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
     use bytes::Bytes;
     use hatate_connection::quic::DatagramLayer as _;
-    use hatate_connection_datagram::{
-        Config as DatagramConfig, HttpDatagramReceiveComponent as _, QueueBounds,
-    };
+    use hatate_connection_datagram::{Config as DatagramConfig, QueueBounds};
     use hatate_connection_web_transport::EarlyStreams;
     use std::{num::NonZeroUsize, task::Poll};
 
@@ -261,7 +259,7 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
         let s = End::<Wt>::new(
             s,
             Role::Server,
-            list![
+            hatate_connection::protocol::PartLocals(list![
                 (),
                 Default::default(),
                 DatagramConfig {
@@ -276,7 +274,7 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
                     },
                     ..Default::default()
                 }
-            ],
+            ]),
         );
         let first = request_streams(&c, &s, connect("/one"));
         let mut second = request_streams(&c, &s, connect("/two"));
@@ -308,7 +306,11 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
             full(&newer);
             assert_eq!(older.stopped(), None);
         }
-        let mut other = second.server.receive.get_mut().share_receiver();
+        let mut other = second
+            .server
+            .receive
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_receiver();
         assert_eq!(
             poll(pin!(receive(&mut other))),
             Poll::Ready(Ok(Some(Bytes::from_static(b"d"))))

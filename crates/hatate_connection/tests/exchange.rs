@@ -220,7 +220,7 @@ fn informational_responses_come_before_the_final_one_and_are_all_given() {
                 .encode_into(&mut writer)
                 .await
                 .unwrap();
-            assert!(!writer.http().final_response_reached());
+            assert!(!writer.final_response_reached());
             // HTTP/3 has no 101; the writer is as it was.
             let refused = HeadersFrame(&response_headers(101, &[]))
                 .encode_into(&mut writer)
@@ -233,7 +233,7 @@ fn informational_responses_come_before_the_final_one_and_are_all_given() {
                 .encode_into(&mut writer)
                 .await
                 .unwrap();
-            assert!(writer.http().final_response_reached());
+            assert!(writer.final_response_reached());
             writer.finish().unwrap();
         }),
         Box::pin(async {
@@ -476,7 +476,7 @@ fn a_request_the_server_rejects_is_a_reset_stream_to_the_client() {
         Box::pin(async {
             // There is no method that rejects: the server stops the request
             // and resets the response with the code.
-            let (mut reader, writer) = accept(&server).await;
+            let (reader, writer) = accept(&server).await;
             reader.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
             writer.reset(ErrorCode::H3_REQUEST_REJECTED);
             done.set(true);

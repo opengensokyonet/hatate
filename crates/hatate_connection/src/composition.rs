@@ -34,8 +34,7 @@ use crate::{
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     protocol::{
-        PartDriverArgs, PartListStart, PartLocals, SettingList, StartedParts, TrackRequestStreams,
-        start_parts,
+        PartDriverArgs, PartLocals, SettingList, StartedParts, TrackRequestStreams, start_parts,
         streams::{NotRequest, StreamReady},
     },
     qpack_table::{QpackTables, QpackTablesOf},
@@ -70,8 +69,8 @@ pub(crate) mod tests;
 pub(crate) use qpack::EncodeHeadersError;
 pub(crate) use teardown::EndedOutside;
 use teardown::{Kept, Tree};
+pub(crate) use waiting_writes::WaitingWriteKey;
 use waiting_writes::WaitingWrites;
-pub(crate) use waiting_writes::{WaitingWriteKey, WriteWaitsFor};
 
 /// What a task of the application waits for on a handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,8 +340,6 @@ pub struct ConnectionDriver<T: ConnectionComposition> {
     /// The settings the protocol parts put in this endpoint's SETTINGS.
     local_settings: hatate_wire::settings::set::Settings<SettingList<T>>,
     role: Role,
-    /// The waker of the last poll of the driving future.
-    outer: Option<Waker>,
     /// The waits of the application for the connection to end, after the layer
     /// ended while they opened a request stream.
     opening: Waiters,
@@ -369,16 +366,23 @@ impl<T: ConnectionComposition> Unpin for ConnectionDriver<T> {}
 
 impl<T: ConnectionComposition> Drop for ConnectionDriver<T> {
     fn drop(&mut self) {
+        // Keep the driving task through tree destruction. A waiting task
+        // may panic there, and dropping the driving task may also panic.
+        if let Tree::Running(driver) = &mut self.tree {
+            let _ = driver.with_deferred_wake(&mut self.released.outer);
+        }
         // Woken and dropped as `released` is dropped, after the tree.
         self.opening.wake_all(&mut self.released.wakes);
         self.released.wakes.wake_all(self.writes.take());
-        if let Some(outer) = self.outer.take() {
-            self.released.wakes.discard(outer);
-        }
     }
 }
 
 impl<T: ConnectionComposition> ConnectionDriver<T> {
+    /// Returns the defaults for every part. Use [`PartLocals::part_mut`]
+    /// to configure one part before calling [`Self::with_settings`].
+    pub fn default_locals() -> PartLocals<T> {
+        PartLocals::default()
+    }
     /// A connection of an endpoint in `role` on `layer` with default
     /// [`ConnectionConfig`], which opens its control and QPACK streams and
     /// accepts the peer's when first polled.
@@ -397,12 +401,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         role: Role,
         config: ConnectionConfig<T::Choices>,
     ) -> Self {
-        Self::with_settings(
-            layer,
-            role,
-            config,
-            <T::Protocol as PartListStart>::default_locals(),
-        )
+        Self::with_settings(layer, role, config, Self::default_locals())
     }
 
     /// Start a connection with the parameters of its protocol parts.
@@ -455,7 +454,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
                 WakePriority::Ordinary,
             )),
             role,
-            outer: None,
+
             opening: Waiters::new(),
             writes: WaitingWrites::default(),
             released: Kept::new(wakes),
@@ -738,35 +737,6 @@ pub(crate) enum RequestLayerError {
     },
 }
 
-#[cfg(test)]
-impl<T: ConnectionComposition> ConnectionDriver<T> {
-    /// The request stream queued first, without waiting, as the application
-    /// takes it over.
-    pub(crate) fn take_request(&mut self) -> Option<AcceptedRequest<T>> {
-        let mut key = None;
-        let polled = self.poll_request(&mut key, &Context::from_waker(Waker::noop()));
-        if let Some(key) = key {
-            self.waits_no_more(WaitsFor::Request, key);
-        }
-        match polled {
-            Poll::Ready(Ok(request)) => Some(request),
-            Poll::Ready(Err(_)) | Poll::Pending => None,
-        }
-    }
-
-    /// Whether the node of the request stream `id` is in the tree.
-    pub(crate) fn request_node_live(&mut self, id: StreamId) -> bool
-    where
-        T::Driver: Composition<Root = Connection<T>>
-            + nitori_driver::driver::OperationView<RequestStream<T>>,
-    {
-        let at = KeyAddress::<Connection<T>, Connection<T>>::child::<RequestStream<T>, _>(id);
-        self.enter_driver(|driver| driver.operate(&at, |_| ()))
-            .flatten()
-            .is_some()
-    }
-}
-
 impl<T: ConnectionComposition> Future for ConnectionDriver<T> {
     type Output = ConnectionEnd;
 
@@ -776,12 +746,12 @@ impl<T: ConnectionComposition> Future for ConnectionDriver<T> {
     ///
     /// When polled again after it completed.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
-        self.get_mut().direct(|this| this.drive(cx))
+        self.get_mut().direct(|this| this.drive(cx.waker().clone()))
     }
 }
 
 impl<T: ConnectionComposition> ConnectionDriver<T> {
-    fn drive(&mut self, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
+    pub(crate) fn drive(&mut self, waker: Waker) -> Poll<ConnectionEnd> {
         let this = self;
         assert!(!this.completed, "a connection is not polled after it ended");
         if this.unwound {
@@ -789,19 +759,18 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         }
         let driver = match &mut this.tree {
             Tree::Ended(outside) => {
+                this.released.wakes.discard(waker);
                 this.completed = true;
                 return Poll::Ready(outside.end.clone());
             }
             Tree::Running(driver) => driver,
         };
-        match &mut this.outer {
-            Some(outer) => this.released.wakes.replace(outer, cx.waker()),
-            outer @ None => *outer = Some(cx.waker().clone()),
-        }
         // Until the driver returns.
         this.unwound = true;
         this.released.wakes.set_driving(true);
-        let polled = Pin::new(driver).poll(cx);
+        let polled = driver
+            .with_deferred_wake(&mut this.released.outer)
+            .poll(waker);
         this.released.wakes.set_driving(false);
         this.unwound = false;
         match polled {

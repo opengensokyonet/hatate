@@ -55,12 +55,12 @@ impl End {
             layer,
             role,
             ConnectionConfig::default(),
-            list![
+            hatate_connection::protocol::PartLocals(list![
                 (),
                 hatate_connection_extended_connect::Settings::default(),
                 hatate_connection_datagram::Config::default(),
                 crate::Config::default(),
-            ],
+            ]),
         )));
         Self {
             driver: RefCell::new(SharedConnectionDriver::new(shared.clone())),
@@ -115,9 +115,19 @@ fn request(ends: &[End; 2]) -> (Request<Connection, Client>, Request<Connection,
     let [client, server] = ends;
     complete(ends, client.handle.peer_settings(|_| ())).unwrap();
     let mut opened = complete(ends, client.handle.open_request()).unwrap();
-    complete(ends, HeadersFrame(connect()).encode_into(&mut opened.send)).unwrap();
+    complete(
+        ends,
+        HeadersFrame(connect()).encode_into(opened.send.part_mut::<hatate_connection::Http>()),
+    )
+    .unwrap();
     let mut accepted = complete(ends, server.handle.accept_request()).unwrap();
-    let head = complete(ends, accepted.receive.next_frame::<Headers>());
+    let head = complete(
+        ends,
+        accepted
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
     (opened, accepted)
 }

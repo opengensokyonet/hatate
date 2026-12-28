@@ -27,11 +27,10 @@ use endpoints::{
 };
 use hatate_connection::{
     Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http,
-    LayerChoices, PseudoHeaders, Removed, RequestPseudoHeaders, RequestStreamFrame,
-    RequestStreamReader, RequestStreamWriter, Server, SharedConnectionDriver, error::ConnectionEnd,
-    quic::BidirectionalStream,
+    LayerChoices, PseudoHeaders, Removed, RequestPseudoHeaders, RequestStreamFrame, Server,
+    SharedConnectionDriver, error::ConnectionEnd, quic::BidirectionalStream,
 };
-use hatate_connection_datagram::{DatagramLimitsAccess as _, DatagramReceiveTag, DatagramSendTag};
+use hatate_connection_datagram::DatagramLimitsAccess as _;
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     Commitment, ReceivedClose, ResponseHeaders, Session, SessionEnd, SessionEvent,
@@ -128,12 +127,12 @@ macro_rules! http3 {
                     layer,
                     $role,
                     config,
-                    list![
+                    hatate_connection::protocol::PartLocals(list![
                         (),
                         hatate_connection_extended_connect::Settings::default(),
                         datagrams,
                         hatate_connection_web_transport::Config::default(),
-                    ],
+                    ]),
                 )));
                 let driver = SharedConnectionDriver::new(shared.clone());
                 assert_send(&driver);
@@ -275,26 +274,54 @@ async fn request(connected: Connected) {
             mut receive,
             mut send,
         } = http.accept_request().await.unwrap();
-        let head = receive.next_frame::<Headers>().await.unwrap();
+        let head = receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await
+            .unwrap();
         let Some(RequestStreamFrame::Headers(head)) = head else {
             panic!("a request starts with its headers");
         };
-        assert_eq!(head.headers.unwrap(), get());
-        HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
-        Data(answer()).encode_into(&mut send).await.unwrap();
-        send.finish().unwrap();
+        assert_eq!(head.unwrap(), get());
+        HeadersFrame(ok())
+            .encode_into(send.part_mut::<hatate_connection::Http>())
+            .await
+            .unwrap();
+        Data(answer())
+            .encode_into(send.part_mut::<hatate_connection::Http>())
+            .await
+            .unwrap();
+        send.take::<hatate_connection::Http>()
+            .value
+            .finish()
+            .unwrap();
     };
     exchange(connected, serve, async |http| {
         let BidirectionalStream {
             mut receive,
             mut send,
         } = http.open_request().await.unwrap();
-        HeadersFrame(get()).encode_into(&mut send).await.unwrap();
-        send.finish().unwrap();
-        let head = receive.next_frame::<Headers>().await.unwrap();
+        HeadersFrame(get())
+            .encode_into(send.part_mut::<hatate_connection::Http>())
+            .await
+            .unwrap();
+        send.take::<hatate_connection::Http>()
+            .value
+            .finish()
+            .unwrap();
+        let head = receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await
+            .unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         let mut received = Vec::new();
-        while let Some(frame) = receive.next_frame::<Headers>().await.unwrap() {
+        while let Some(frame) = receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await
+            .unwrap()
+        {
             let RequestStreamFrame::Data(mut payload) = frame else {
                 panic!("an answer goes on with its content");
             };
@@ -315,23 +342,27 @@ async fn request(connected: Connected) {
 async fn datagrams(connected: Connected) {
     let serve = async |http: Http3Handle<Http3Server>| {
         let BidirectionalStream { mut receive, send } = http.accept_request().await.unwrap();
-        let head = receive.next_frame::<Headers>().await.unwrap();
+        let head = receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await
+            .unwrap();
         let Some(RequestStreamFrame::Headers(head)) = head else {
             panic!("a request starts with its headers");
         };
-        assert_eq!(head.headers.unwrap(), connect_with("connect-udp"));
+        assert_eq!(head.unwrap(), connect_with("connect-udp"));
         // datagrams may be sent once the client announced that it takes them
         http.peer_settings(|_| ()).await.unwrap();
         let Removed {
             value: mut arrived,
             rest,
-        } = receive.into_inner().take::<DatagramReceiveTag, _>();
-        let mut receive = RequestStreamReader::new(rest);
+        } = receive.take::<hatate_connection_datagram::Part>();
+        let mut receive = rest.into_only();
         let Removed {
             value: mut sender,
             rest,
-        } = send.into_inner().take::<DatagramSendTag, _>();
-        let mut send = RequestStreamWriter::new(rest);
+        } = send.take::<hatate_connection_datagram::Part>();
+        let mut send = rest.into_only();
         HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
         let echo = async {
             while let Some(datagram) = arrived.receive_item_unpin().await.unwrap() {
@@ -351,13 +382,13 @@ async fn datagrams(connected: Connected) {
         let Removed {
             value: mut arrived,
             rest,
-        } = receive.into_inner().take::<DatagramReceiveTag, _>();
-        let mut receive = RequestStreamReader::new(rest);
+        } = receive.take::<hatate_connection_datagram::Part>();
+        let mut receive = rest.into_only();
         let Removed {
             value: mut sender,
             rest,
-        } = send.into_inner().take::<DatagramSendTag, _>();
-        let mut send = RequestStreamWriter::new(rest);
+        } = send.take::<hatate_connection_datagram::Part>();
+        let mut send = rest.into_only();
         HeadersFrame(connect_with("connect-udp"))
             .encode_into(&mut send)
             .await
@@ -397,7 +428,12 @@ async fn datagrams(connected: Connected) {
 /// Accepts the request of the client, and establishes a session on it.
 async fn accept_session(http: &Http3Handle<Http3Server>) -> SessionOf<Http3Server, Server> {
     let mut request = http.accept_request().await.unwrap();
-    let head = request.receive.next_frame::<Headers>().await.unwrap();
+    let head = request
+        .receive
+        .part_mut::<hatate_connection::Http>()
+        .next_frame::<Headers>()
+        .await
+        .unwrap();
     assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
     // the session takes what the client announced, which may arrive later
     http.peer_settings(|_| ()).await.unwrap();
@@ -412,7 +448,7 @@ async fn open_session(http: &Http3Handle<Http3Client>) -> SessionOf<Http3Client,
     http.peer_settings(|_| ()).await.unwrap();
     let mut request = http.open_request().await.unwrap();
     HeadersFrame(connect_with("webtransport-h3"))
-        .encode_into(&mut request.send)
+        .encode_into(request.send.part_mut::<hatate_connection::Http>())
         .await
         .unwrap();
     let mut session = Session::declare(request).unwrap();

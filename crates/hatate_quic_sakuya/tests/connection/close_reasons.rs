@@ -49,13 +49,22 @@ fn a_request_tells_the_code_the_peer_closed_with() {
             mut receive,
             mut send,
         } = http.open_request().await.unwrap();
-        HeadersFrame(get()).encode_into(&mut send).await.unwrap();
-        send.finish().unwrap();
+        HeadersFrame(get())
+            .encode_into(send.part_mut::<hatate_connection::Http>())
+            .await
+            .unwrap();
+        send.take::<hatate_connection::Http>()
+            .value
+            .finish()
+            .unwrap();
         // the server closes instead of answering
         let code = ErrorCode::H3_EXCESSIVE_LOAD;
         connected.server.connection.close(Http3Close { code });
 
-        let failed = receive.next_frame::<Headers>().await;
+        let failed = receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await;
         let Err(ReadRequestStreamError::ConnectionEnded { source }) = failed else {
             panic!("the request fails with the connection");
         };

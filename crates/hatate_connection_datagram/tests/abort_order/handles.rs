@@ -36,18 +36,16 @@ fn answered() -> (Case, Stream<Server>, MemoryBidirectionalStream) {
     let (mut case, mut stream, peer) = responding(64);
     complete(
         &mut case.driver,
-        HeadersFrame(ok()).encode_into(&mut stream.send),
+        HeadersFrame(ok()).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert_eq!(shares(&peer), (2, 2));
     (case, stream, peer)
 }
 
-fn raw_receive(
-    stream: RequestStreamReader<ReceiveEnd<Shared, Server>>,
-) -> RequestReceiveStream<Shared> {
-    match stream.into_stream() {
-        Some(ReleasedReceiveStream::Frames(frames)) => frames.into_io(),
+fn raw_receive(stream: ReceiveEnd<Shared, Server>) -> RequestReceiveStream<Shared> {
+    match stream.take::<hatate_connection::Http>().value.into_stream() {
+        Ok(ReleasedReceiveStream::Frames(frames)) => frames.into_io(),
         _ => panic!("the reader is in its stream"),
     }
 }
@@ -61,15 +59,28 @@ fn nothing_is_kept_of_an_end_that_the_reader_or_the_writer_is_done_with() {
     assert_eq!(shares(&peer), (0, 0));
 
     let (_case, stream, peer) = answered();
-    stream.send.finish().unwrap();
+    stream
+        .send
+        .take::<hatate_connection::Http>()
+        .value
+        .finish()
+        .unwrap();
     assert_eq!(shares(&peer), (2, 0));
 
     let (_case, stream, peer) = answered();
-    stream.send.reset(CODE);
+    stream
+        .send
+        .take::<hatate_connection::Http>()
+        .value
+        .reset(CODE);
     assert_eq!(shares(&peer), (2, 0));
 
-    let (_case, mut stream, peer) = answered();
-    stream.receive.stop_sending(CODE);
+    let (_case, stream, peer) = answered();
+    stream
+        .receive
+        .take::<hatate_connection::Http>()
+        .value
+        .stop_sending(CODE);
     assert_eq!(shares(&peer), (0, 2));
 }
 
@@ -77,7 +88,11 @@ fn nothing_is_kept_of_an_end_that_the_reader_or_the_writer_is_done_with() {
 fn nothing_is_kept_of_an_end_that_was_given_up_and_is_dropped() {
     let (_case, stream, peer) = answered();
     let receive = raw_receive(stream.receive);
-    let send = stream.send.into_send_stream().unwrap();
+    let send = stream
+        .send
+        .take::<hatate_connection::Http>()
+        .value
+        .into_stream();
     assert_eq!(shares(&peer), (2, 2));
     drop(receive);
     assert_eq!(shares(&peer), (0, 2));
@@ -106,7 +121,11 @@ fn a_sending_end_that_was_given_up_closes_when_it_ends() {
     ];
     for end in ends {
         let (_case, stream, peer) = answered();
-        let mut send = stream.send.into_send_stream().unwrap();
+        let mut send = stream
+            .send
+            .take::<hatate_connection::Http>()
+            .value
+            .into_stream();
         end(&mut send);
         assert_eq!(shares(&peer), (2, 1));
     }
@@ -134,8 +153,14 @@ fn a_task_that_panics_as_one_end_is_aborted_does_not_keep_the_other() {
             }
         };
         let (reader, writer) = (waker(reader_panics), waker(writer_panics));
-        let mut read = pin!(stream.receive.next_frame::<Headers>());
-        let mut write = pin!(HeadersFrame(ok()).encode_into(&mut stream.send));
+        let mut read = pin!(
+            stream
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        );
+        let mut write =
+            pin!(HeadersFrame(ok()).encode_into(stream.send.part_mut::<hatate_connection::Http>()));
         let polled = read.as_mut().poll(&mut Context::from_waker(&reader));
         assert!(polled.is_pending());
         let polled = write.as_mut().poll(&mut Context::from_waker(&writer));

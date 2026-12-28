@@ -33,7 +33,7 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
     let server = End::<Wt>::new(
         layer,
         Role::Server,
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             Default::default(),
             Default::default(),
@@ -44,7 +44,7 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
                 },
                 ..Default::default()
             }
-        ],
+        ]),
     );
     server.poll_driver();
     let mut settings = CLIENT_CONTROL;
@@ -79,7 +79,13 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
     }
     let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&[&server], request.receive.next_frame::<Headers>()),
+        complete(
+            &[&server],
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     if split < settings.len() {

@@ -72,8 +72,8 @@ fn the_session_handles_early_hints_and_lends_the_stream_only_after_rejection() {
         complete(&ends, Data(*b"!").encode_into(&mut writer)).unwrap();
         remote.as_mut().finish().unwrap();
         {
-            let mut data = reader.data_stream();
-            complete(&ends, Pin::new(&mut data).read_to_end(&mut body)).unwrap();
+            let mut data = std::pin::pin!(reader.data_stream().unwrap());
+            complete(&ends, data.as_mut().read_to_end(&mut body)).unwrap();
         }
         assert_eq!(body, b"not found!");
         assert_eq!(local.state(), SessionState::Rejected);
@@ -124,7 +124,8 @@ impl Rejected {
         let mut request = complete(&[&client], client.handle.open_request()).unwrap();
         complete(
             &[&client],
-            HeadersFrame(connect("/session")).encode_into(&mut request.send),
+            HeadersFrame(connect("/session"))
+                .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         let mut session = Session::declare(request).unwrap();
@@ -157,7 +158,7 @@ fn the_reader_goes_on_where_an_earlier_loan_left_the_content() {
     let mut body = Vec::new();
     {
         let mut reader = session.as_mut().connect_stream().unwrap().reader;
-        let mut data = reader.data_stream();
+        let mut data = std::pin::pin!(reader.data_stream().unwrap());
         for _ in 0..2 {
             let maximum = NonZeroUsize::new(3).unwrap();
             let chunk = complete(&[&client], data.read_chunk_unpin(maximum)).unwrap();
@@ -168,20 +169,20 @@ fn the_reader_goes_on_where_an_earlier_loan_left_the_content() {
     {
         // One octet of the second frame is there.
         let mut reader = session.as_mut().connect_stream().unwrap().reader;
-        let mut data = reader.data_stream();
+        let mut data = std::pin::pin!(reader.data_stream().unwrap());
         complete(&[&client], data.read_exact_unpin(&mut body, 1)).unwrap();
     }
     assert_eq!(body, b"not f");
     stream.send.write(rest);
     stream.send.end();
     let mut reader = session.as_mut().connect_stream().unwrap().reader;
-    let mut data = reader.data_stream();
+    let mut data = std::pin::pin!(reader.data_stream().unwrap());
     complete(&[&client], data.read_to_end_unpin(&mut body)).unwrap();
     assert_eq!(body, b"not found");
 }
 
 #[test]
-fn a_frame_read_goes_on_in_the_head_of_a_frame_that_a_read_of_bytes_left() {
+fn a_dropped_body_with_a_partial_frame_header_interrupts_frame_reads() {
     for lends_again in [false, true] {
         let Rejected {
             client,
@@ -196,7 +197,7 @@ fn a_frame_read_goes_on_in_the_head_of_a_frame_that_a_read_of_bytes_left() {
         stream.send.write(first);
         {
             let mut body = Vec::new();
-            let mut data = reader.data_stream();
+            let mut data = std::pin::pin!(reader.data_stream().unwrap());
             stays_pending(&[&client], pin!(data.read_to_end_unpin(&mut body)));
         }
         if lends_again {
@@ -204,19 +205,10 @@ fn a_frame_read_goes_on_in_the_head_of_a_frame_that_a_read_of_bytes_left() {
         }
         stream.send.write(rest);
         stream.send.end();
-        let frame = complete(&[&client], reader.next_frame::<Headers>()).unwrap();
-        let Some(RequestStreamFrame::Data(mut payload)) = frame else {
-            panic!("expected the DATA frame")
-        };
-        let mut body = Vec::new();
-        complete(&[&client], payload.read_to_end(&mut body)).unwrap();
-        assert_eq!(body, b"missing");
-        assert!(
-            complete(&[&client], reader.next_frame::<Headers>())
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(stream.send.stopped(), None);
+        assert!(matches!(
+            complete(&[&client], reader.next_frame::<Headers>()),
+            Err(hatate_connection::ReadRequestStreamError::Interrupted)
+        ));
     }
 }
 
@@ -256,4 +248,33 @@ fn pending_handshakes_do_not_lend_either_end() {
     assert_eq!(read_response(&client, &server, &mut local), 103);
     assert!(pin!(local).connect_stream().is_none());
     assert!(pin!(remote).connect_stream().is_none());
+}
+
+#[test]
+fn a_data_payload_returns_the_same_connect_loan() {
+    let Rejected {
+        client,
+        _peer,
+        stream,
+        session,
+    } = Rejected::new();
+    stream.send.write(&data_frame(b"body"));
+    stream.send.end();
+    let mut session = pin!(session);
+    let mut reader = session.as_mut().connect_stream().unwrap().reader;
+    let id = reader.id();
+    let Some(RequestStreamFrame::Data(payload)) =
+        complete(&[&client], reader.next_frame::<Headers>()).unwrap()
+    else {
+        panic!("expected a DATA frame")
+    };
+    let loan: &mut hatate_connection_web_transport::ConnectStreamReader<'_, _, _> =
+        payload.into_reader();
+    assert_eq!(loan.id(), id);
+    assert!(
+        complete(&[&client], loan.next_frame::<Headers>())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(session.state(), SessionState::Rejected);
 }

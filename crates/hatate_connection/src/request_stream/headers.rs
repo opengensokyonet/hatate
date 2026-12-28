@@ -1,5 +1,5 @@
 //! Writing a HEADERS frame.
-use core::{pin::pin, task::Poll};
+use core::pin::pin;
 
 use hatate_wire::Role;
 use iku_semantics::{
@@ -14,7 +14,7 @@ use super::{
     checks::{self, Stage, request_facts},
     noting::send_failure,
     send::{
-        FrameSink, HttpSend, HttpSendSource, SendErrorOf, Step, WriteErrorOf, poll_stream,
+        FrameSink, HttpSendSource, SendErrorOf, SendState, Step, WriteErrorOf, poll_stream,
         with_http,
     },
 };
@@ -32,20 +32,17 @@ use crate::{
 };
 
 /// A HEADERS frame with the head or the trailers `H`, encoded into a
-/// [`RequestStreamWriter`](super::RequestStreamWriter).
+/// [`HttpSend`](super::HttpSend).
 ///
 /// The headers are checked before QPACK encodes them, and nothing is written
 /// if they break a rule. Encoding again after a write that was dropped before
 /// the stream took an octet starts from the same QPACK state. So does encoding
-/// another one while such a write still waits, which is interrupted then.
+/// another frame after the first completes. A competing write instead returns
+/// [`WriteRequestStreamError::WriteBusy`] before checking the input.
 ///
-/// A server may answer before it read the request. If the request turns out to
-/// be a CONNECT request, trailers after a successful response are refused
-/// ([`WriteRequestStreamError::HeadersInTunnel`]). A write of them that waits
-/// for the stream to take a first octet looks at the request again when it is
-/// polled next, but reading the request does not wake it. Trailers of which the
-/// stream took an octet before are written to their end, and the client of a
-/// CONNECT request fails the connection for them.
+/// A server may answer before it knows the request. After a successful
+/// response, trailers require a known method that did not establish a tunnel.
+/// Non-tunnel responses with status 204 or 304 also forbid trailers.
 #[derive(Clone, Copy, Debug)]
 pub struct HeadersFrame<H>(pub H);
 
@@ -54,8 +51,6 @@ pub struct HeadersFrame<H>(pub H);
 pub(super) struct Section<S: SharedConnection> {
     shared: Option<S>,
     id: StreamId,
-    /// Which one it is of the sections of the stream ([`LastSection`]).
-    number: u64,
     /// The section, if it refers to the dynamic table.
     token: Option<SectionToken>,
     /// Whether the peer may read an octet of the frame. It may then decode the
@@ -76,20 +71,6 @@ impl<S: SharedConnection> Drop for Section<S> {
         steps.run(|| drop(shared));
         steps.finish();
     }
-}
-
-/// The section that was encoded last for a stream.
-///
-/// The decoder of the peer acknowledges the sections of a stream in the order
-/// in which it reads them, and the encoder counts on that being the order in
-/// which they were encoded. So one that was not written is given up before the
-/// next one is encoded, and is not written after that.
-#[derive(Debug, Default)]
-pub(super) struct LastSection {
-    /// How many sections were encoded, which is the number of the last one.
-    number: u64,
-    /// The section, if it refers to the dynamic table and was not written yet.
-    unwritten: Option<SectionToken>,
 }
 
 /// The headers of `H` with all their lines, checked against the message.
@@ -143,13 +124,14 @@ where
 
     fn encode_on(self, io: &'x mut A) -> Self::EncodingOn {
         async move {
-            // Dropped last: the other writes are woken once the section is
-            // given up.
             let (mut waiting, prepared) = with_http(io, |http| {
+                let mut waiting = http.waiting();
+                if !waiting.claim() {
+                    return Err(http.refused(WriteRequestStreamError::WriteBusy));
+                }
                 let checked = http.check(self.0)?;
                 http.accept(&checked)?;
-                http.encode(checked)
-                    .map(|prepared| (http.waiting(), prepared))
+                http.encode(checked).map(|prepared| (waiting, prepared))
             })
             .await?;
             let Prepared {
@@ -161,18 +143,6 @@ where
             let mut operation = Some(EncodeOperation::new(frame));
             let mut call = pin!(CallSlot::<FrameSink<S>, _>::new());
             poll_stream(io, &mut waiting, |http, waiting, cx| {
-                if http.last_section.number != section.number {
-                    return Poll::Ready(Err(http.failed(SendFailure::Abandoned)));
-                }
-                // The request may have become known while the frame waited. If
-                // another write is inside a frame, that comes first.
-                if !section.taken
-                    && http.step == Step::Ready
-                    && checks::in_tunnel(stage, &http.request)
-                {
-                    let refused = WriteRequestStreamError::HeadersInTunnel;
-                    return Poll::Ready(Err(http.refused(refused)));
-                }
                 let taken = &mut section.taken;
                 http.poll_frame::<_, WriteErrorOf<S>>(cx, stage, taken, waiting, |view, cx| {
                     call.as_mut().poll_with(view, cx, |_| operation.take())
@@ -189,7 +159,7 @@ where
     }
 }
 
-impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
+impl<S: SharedConnection, R: RequestStreamRole> SendState<S, R> {
     /// Takes all the lines of `headers`, and checks them against the message.
     pub(super) fn check<H: IntoHeaders>(
         &mut self,
@@ -217,6 +187,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         });
         // The request may have been aborted before the server said so.
         turned_away.map_err(|failure| self.refused(failure))?;
+        checks::before_headers(stage, &self.request).map_err(|failure| self.refused(failure))?;
         // All the lines are taken before the section is checked, so that a
         // late invalid one causes no insertion in the QPACK table.
         let Headers { pseudo, fields } = headers.into_headers();
@@ -268,8 +239,8 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         }
     }
 
-    /// Encodes headers with QPACK, and gives up the section that was encoded
-    /// before if nothing of it was written.
+    /// Encodes the checked headers with QPACK. The section owns the
+    /// rollback of its references until the stream takes the first octet.
     pub(super) fn encode<H: IntoHeaders>(
         &mut self,
         Checked {
@@ -283,24 +254,16 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
             PseudoHeaders::Request(pseudo) => Some(request_facts(pseudo, &headers.fields)),
             PseudoHeaders::Response(_) | PseudoHeaders::Trailers => None,
         };
-        // Before it is encoded: the write of the other one ends even if this
-        // fails.
-        self.last_section.number += 1;
-        let number = self.last_section.number;
-        let given_up = self.last_section.unwritten.take();
         // It gives the references back also if a task that is woken as the
         // connection is given back panics.
         let mut section = Section {
             shared: Some(self.connection.shared().clone()),
             id,
-            number,
+
             token: None,
             taken: false,
         };
         let encoded = self.connection.shared().operate(|driver| {
-            if let Some(token) = given_up {
-                driver.rollback_headers(id, token);
-            }
             let (frame, token) = driver.encode_headers(id, headers)?;
             section.token = token;
             if let Some(facts) = &facts {
@@ -325,7 +288,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
                 }
             })
         })?;
-        self.last_section.unwritten = section.token;
+
         Ok(Prepared {
             frame,
             section,
@@ -350,7 +313,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
                 }
                 self.stage = next;
                 self.step = Step::Ready;
-                self.last_section.unwritten = None;
+
                 Ok(())
             }
             Err(error) => {

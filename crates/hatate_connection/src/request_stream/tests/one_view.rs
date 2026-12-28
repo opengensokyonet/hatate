@@ -123,7 +123,7 @@ fn a_poll_of_a_whole_frame_makes_one_view_of_the_stream() {
         views: views.clone(),
     };
     let http = HttpSend::<_, Server>::new(shared, send, RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(http);
+    let mut writer = http;
     let mut cx = Context::from_waker(Waker::noop());
 
     // Both frames have a head and a payload, which are several writes.

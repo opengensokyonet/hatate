@@ -11,13 +11,10 @@ use bytes::{Buf as _, Bytes};
 use hatate_wire::Role;
 use nitori_call::DirectAccess;
 use nitori_codec::EncodeInto as _;
-use nitori_driver::nitori_hetero::list::{List0, List2};
+use nitori_driver::nitori_hetero::list::{List0, List1};
 use nitori_io::{ReadChunkExt as _, calls::WriteAllExt as _};
 
-use super::{
-    super::{receive::ConnectionOf, send::SendConnectionOf, *},
-    most,
-};
+use super::{super::*, most};
 use crate::{
     BuildHeaders, ConnectionDriver, Headers, LayerChoices, ReceiveEnd, SendEnd, Server,
     SharedConnection, SharedConnectionDriver,
@@ -31,7 +28,6 @@ use crate::{
 };
 
 type Shared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
-type CompositionOf<W> = <SendConnectionOf<W> as SharedConnection>::Composition;
 
 #[derive(Debug)]
 struct Failed;
@@ -43,35 +39,31 @@ struct Message<B: BuildHeaders> {
 }
 
 /// Reads the head, the content as one stream, and what is left by frames.
-async fn read_message<E, B>(end: E) -> Result<Message<B>, Failed>
+async fn read_message<S: SharedConnection, R: crate::RequestStreamRole, B>(
+    end: HttpReceive<S, R>,
+) -> Result<Message<B>, Failed>
 where
-    E: HttpReceiveEnd,
-    B: CollectHeaders<ConnectionOf<E>>,
+    B: CollectHeaders<S>,
 {
     let mut message = Message {
         heads: Vec::new(),
         content: Vec::new(),
     };
-    let mut reader = RequestStreamReader::new(end);
+    let mut reader = end;
     match reader.next_frame::<B>().await.map_err(|_| Failed)? {
-        Some(RequestStreamFrame::Headers(received)) => message.heads.push(received.headers),
+        Some(RequestStreamFrame::Headers(received)) => message.heads.push(received),
         _ => return Err(Failed),
     }
-    let mut stream = core::pin::pin!(DataStreamReader::new(reader));
+    let mut stream = core::pin::pin!(reader.data_stream().map_err(|_| Failed)?);
     while let Some(segment) = nitori_io::ReadChunkHostExt::read_chunk(stream.as_mut(), most())
         .await
         .map_err(|_| Failed)?
     {
         message.content.extend_from_slice(segment.chunk.chunk());
     }
-    while let Some(frame) = stream
-        .as_mut()
-        .next_frame::<B>()
-        .await
-        .map_err(|_| Failed)?
-    {
+    while let Some(frame) = reader.next_frame::<B>().await.map_err(|_| Failed)? {
         match frame {
-            RequestStreamFrame::Headers(received) => message.heads.push(received.headers),
+            RequestStreamFrame::Headers(received) => message.heads.push(received),
             RequestStreamFrame::Data(mut payload) => {
                 while let Some(segment) = payload.read_chunk(most()).await.map_err(|_| Failed)? {
                     message.content.extend_from_slice(segment.chunk.chunk());
@@ -83,14 +75,18 @@ where
 }
 
 /// Writes a head, a whole DATA frame, and one written head first.
-async fn write_message<W, H, P>(end: W, headers: H, whole: P, rest: Bytes) -> Result<(), Failed>
+async fn write_message<S: SharedConnection, R: crate::RequestStreamRole, H, P>(
+    end: HttpSend<S, R>,
+    headers: H,
+    whole: P,
+    rest: Bytes,
+) -> Result<(), Failed>
 where
-    W: HttpSendEnd,
     H: IntoHeaders,
-    Selected<CompositionOf<W>>: SendRequest<H::Request>,
-    Data<P>: for<'x> nitori_codec::EncodeOn<&'x mut RequestStreamWriter<W>>,
+    Selected<S::Composition>: SendRequest<H::Request>,
+    Data<P>: for<'x> nitori_codec::EncodeOn<&'x mut HttpSend<S, R>>,
 {
-    let mut writer = RequestStreamWriter::new(end);
+    let mut writer = end;
     HeadersFrame(headers)
         .encode_into(&mut writer)
         .await
@@ -110,28 +106,30 @@ where
 }
 
 /// The future of [`read_message`] is `Send` for every end.
-fn sends_read<E, B>(end: E) -> impl Future<Output = Result<Message<B>, Failed>> + Send
+fn sends_read<S: SendSharedConnection, R: crate::RequestStreamRole, B>(
+    end: HttpReceive<S, R>,
+) -> impl Future<Output = Result<Message<B>, Failed>> + Send
 where
-    E: HttpReceiveEnd<Family: LendHttpReceive<Connection: SendSharedConnection>> + Send,
-    B: CollectHeaders<ConnectionOf<E>> + BuildHeaders<Output: Send, Error: Send>,
+    HttpReceive<S, R>: Send,
+    B: CollectHeaders<S> + BuildHeaders<Output: Send, Error: Send>,
 {
-    read_message::<E, B>(end)
+    read_message::<S, R, B>(end)
 }
 
 /// The future of [`write_message`] is `Send` for every end.
-fn sends_write<W, H, P>(
-    end: W,
+fn sends_write<S: SendSharedConnection, R: crate::RequestStreamRole, H, P>(
+    end: HttpSend<S, R>,
     headers: H,
     whole: P,
     rest: Bytes,
 ) -> impl Future<Output = Result<(), Failed>> + Send
 where
-    W: HttpSendEnd<Family: LendHttpSend<Connection: SendSharedConnection>> + Send,
+    HttpSend<S, R>: Send,
     H: IntoHeaders + Send,
     P: Send,
-    Selected<CompositionOf<W>>: SendRequest<H::Request>,
+    Selected<S::Composition>: SendRequest<H::Request>,
     Data<P>: for<'x> nitori_codec::EncodeOn<
-            &'x mut RequestStreamWriter<W>,
+            &'x mut HttpSend<S, R>,
             EncodingOn: Send,
             Encoded: Send,
             Error: Send,
@@ -175,18 +173,20 @@ fn generic_code_exchanges_a_message_through_composed_ends() {
     let accepted = own.accept_bidirectional().expect("the stream is opened");
     let id = accepted.receive.stream_id();
     let request = RequestRecord::new();
-    let receive = ReceiveEnd::<_, Server, _>::from_parts(List2(
+    let receive = ReceiveEnd::<_, Server, _>::from_parts(List1(
         HttpReceive::<_, Server>::unread(shared.clone(), id, accepted.receive, request.clone()),
-        (),
         List0,
     ));
-    let send = SendEnd::<_, Server, _>::from_parts(List2(
+    let send = SendEnd::<_, Server, _>::from_parts(List1(
         HttpSend::<_, Server>::new(shared, accepted.send, request),
-        (),
         List0,
     ));
 
-    let message = run(&mut driver, sends_read::<_, Headers>(receive)).unwrap();
+    let message = run(
+        &mut driver,
+        sends_read::<_, _, Headers>(receive.into_only()),
+    )
+    .unwrap();
     assert_eq!(message.heads.len(), 2);
     assert!(message.heads.iter().all(Result::is_ok));
     assert_eq!(message.content, b"abcd");
@@ -195,7 +195,7 @@ fn generic_code_exchanges_a_message_through_composed_ends() {
     let rest = Bytes::from_static(b"defg");
     run(
         &mut driver,
-        sends_write(send, response(200, &[]), whole, rest),
+        sends_write(send.into_only(), response(200, &[]), whole, rest),
     )
     .unwrap();
     let written = stream.receive.read_available();

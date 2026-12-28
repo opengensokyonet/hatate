@@ -157,10 +157,8 @@ mod composed {
 pub(super) use composed::Tracked;
 
 pub(super) type Connection = Rc<RefCell<ConnectionDriver<Tracked>>>;
-pub(super) type Reader<R> =
-    RequestStreamReader<ReceiveEnd<Connection, R, List2<HttpReceive<Connection, R>, (), List0>>>;
-pub(super) type Writer<R> =
-    RequestStreamWriter<SendEnd<Connection, R, List2<HttpSend<Connection, R>, (), List0>>>;
+pub(super) type Reader<R> = HttpReceive<Connection, R>;
+pub(super) type Writer<R> = HttpSend<Connection, R>;
 
 pub(super) const REASON: RequestAbort = RequestAbort::DatagramWithoutSemantics;
 
@@ -248,12 +246,7 @@ fn deliver<R: RequestStreamRole>(
     shared.operate(|driver| driver.request_delivered(id, kept, &record));
     let receive = HttpReceive::unread(shared.clone(), id, receive, record.clone());
     let send = HttpSend::new(shared.clone(), send, record.clone());
-    (
-        RequestStreamReader::new(ReceiveEnd::from_parts(List2(receive, (), List0))),
-        RequestStreamWriter::new(SendEnd::from_parts(List2(send, (), List0))),
-        record,
-        peer,
-    )
+    (receive, send, record, peer)
 }
 
 impl<R: RequestStreamRole> Request<R> {

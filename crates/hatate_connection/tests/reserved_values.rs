@@ -143,9 +143,11 @@ fn a_server_that_lets_go_of_a_request_sends_the_reserved_code_of_its_policy() {
         Some(ErrorCode::from(ReservedValue::nth(0)))
     );
     // A code of the application is sent as it is.
-    let (raw, mut ends) = accepted.remove(0);
-    ends.receive.stop_sending(ErrorCode::H3_NO_ERROR);
-    drop(ends.receive);
+    let (raw, ends) = accepted.remove(0);
+    ends.receive
+        .take::<hatate_connection::Http>()
+        .value
+        .stop_sending(ErrorCode::H3_NO_ERROR);
     assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_NO_ERROR));
     settle(&shared);
     assert_eq!(asked.get(), 2);

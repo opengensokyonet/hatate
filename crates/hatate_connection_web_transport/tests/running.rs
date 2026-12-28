@@ -78,7 +78,8 @@ fn an_unclaimed_capsule_survives_a_cancelled_wait_but_abandoning_it_ends_the_ses
             let data = capsule(5, value);
             complete(
                 &ends,
-                Data(DirectAccess(&data[..])).encode_into(&mut streams.client.send),
+                Data(DirectAccess(&data[..]))
+                    .encode_into(streams.client.send.part_mut::<hatate_connection::Http>()),
             )
             .unwrap();
             assert!(poll(driver.as_mut()).is_pending());
@@ -126,7 +127,8 @@ fn a_reader_keeps_one_value_while_the_writer_sends_a_drain_and_the_driver_handle
     let data = capsule(5, b"abc");
     complete(
         &ends,
-        Data(DirectAccess(&data[..data.len() - 2])).encode_into(&mut streams.client.send),
+        Data(DirectAccess(&data[..data.len() - 2]))
+            .encode_into(streams.client.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert!(resident.poll(driver.as_mut()).is_pending());
@@ -146,7 +148,11 @@ fn a_reader_keeps_one_value_while_the_writer_sends_a_drain_and_the_driver_handle
         assert!(application.poll(next.as_mut()).is_pending());
         assert!(resident.take());
         assert!(resident.poll(driver.as_mut()).is_pending());
-        complete(&ends, Data(*b"bc").encode_into(&mut streams.client.send)).unwrap();
+        complete(
+            &ends,
+            Data(*b"bc").encode_into(streams.client.send.part_mut::<hatate_connection::Http>()),
+        )
+        .unwrap();
         assert!(resident.take());
         assert!(resident.poll(driver.as_mut()).is_pending());
         assert!(application.take());
@@ -158,10 +164,17 @@ fn a_reader_keeps_one_value_while_the_writer_sends_a_drain_and_the_driver_handle
     let rest = [drain_capsule(), close_capsule(9, b"done")].concat();
     complete(
         &ends,
-        Data(DirectAccess(&rest[..])).encode_into(&mut streams.client.send),
+        Data(DirectAccess(&rest[..]))
+            .encode_into(streams.client.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
-    streams.client.send.finish().unwrap();
+    streams
+        .client
+        .send
+        .take::<hatate_connection::Http>()
+        .value
+        .finish()
+        .unwrap();
     loan.finish();
     assert!(resident.take());
     assert!(resident.poll(driver.as_mut()).is_pending());

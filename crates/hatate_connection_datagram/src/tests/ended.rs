@@ -5,9 +5,7 @@ use hatate_connection::{
 };
 
 use super::*;
-use crate::{
-    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _, connection::lend_datagrams,
-};
+use crate::connection::lend_datagrams;
 
 const CODE: ErrorCode = ErrorCode::H3_NO_ERROR;
 

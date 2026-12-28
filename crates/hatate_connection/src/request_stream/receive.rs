@@ -1,6 +1,6 @@
 //! The receiving component of a request stream, and the capability of an end
 //! to lend it.
-use core::{marker::PhantomData, pin::Pin};
+use core::marker::PhantomData;
 use nitori_codec::Poisonable;
 
 use hatate_wire::{
@@ -12,7 +12,10 @@ use hatate_wire::{
         kind::RequestStreamKind,
     },
 };
-use nitori_call::{Receiver, ReceiverFamily};
+use nitori_call::{
+    AccessPlan, AtHand, Direct, DirectAccess, Lent, ProvideAccess, ReceiverFamily, ViewLoan,
+    ViewProjection, project_access,
+};
 
 use super::{
     Marker,
@@ -65,7 +68,26 @@ pub(super) type First<S> =
 /// progress of a read is in the read itself: one dropped inside a frame head
 /// or a field section leaves the component abandoned
 /// ([`ReadRequestStreamError::Interrupted`]).
-pub struct HttpReceive<S: SharedConnection, R: RequestStreamRole> {
+///
+/// A borrower cannot take the underlying stream.
+///
+/// ```compile_fail,E0507
+/// use hatate_connection::{HttpReceive, Server, SharedConnection};
+/// fn take<S: SharedConnection>(component: &mut HttpReceive<S, Server>) {
+///     component.into_stream();
+/// }
+/// ```
+pub struct HttpReceive<S: SharedConnection, R: RequestStreamRole>(
+    pub(super) DirectAccess<ReceiveState<S, R>>,
+);
+impl<S: SharedConnection, R: RequestStreamRole> core::fmt::Debug for HttpReceive<S, R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HttpReceive")
+            .field("id", &self.id())
+            .finish_non_exhaustive()
+    }
+}
+pub(super) struct ReceiveState<S: SharedConnection, R: RequestStreamRole> {
     connection: ConnectionHandle<S>,
     pub(super) id: StreamId,
     pub(super) request: RequestRecord,
@@ -73,12 +95,23 @@ pub struct HttpReceive<S: SharedConnection, R: RequestStreamRole> {
     pub(super) stage: Stage,
     /// The octets of the DATA frames so far, as their lengths say.
     received: u64,
+    pub(super) data_use: DataUse,
     /// What was left of the DATA frame that was given when the stream was given
     /// up inside it.
     pub(super) left: Option<u64>,
     _role: PhantomData<R>,
     pub(super) cancellation: CancelOnDrop<S>,
     pub(super) given_up: GivenUp<S>,
+}
+
+/// Who may consume the remaining DATA. A canceled skip is reversible only
+/// if the payload cursor has not moved.
+#[derive(Clone, Copy)]
+pub(super) enum DataUse {
+    Frame,
+    Stream,
+    Skipping(u64),
+    Incomplete,
 }
 
 /// What the component has of its stream.
@@ -153,7 +186,7 @@ pub(super) fn left_of_data<T: ConnectionComposition>(
 }
 
 /// Nothing of it is pinned structurally.
-impl<S: SharedConnection, R: RequestStreamRole> Unpin for HttpReceive<S, R> {}
+impl<S: SharedConnection, R: RequestStreamRole> Unpin for ReceiveState<S, R> {}
 
 impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     /// The component that takes the stream of `start`.
@@ -193,7 +226,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     }
 
     fn with_input(shared: S, id: StreamId, input: Input<S>, request: RequestRecord) -> Self {
-        Self {
+        Self(DirectAccess(ReceiveState {
             cancellation: CancelOnDrop::new(shared.clone(), id),
             connection: ConnectionHandle::new(shared),
             id,
@@ -201,12 +234,14 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
             input,
             stage: Stage::Head,
             received: 0,
+            data_use: DataUse::Frame,
             left: None,
             _role: PhantomData,
             given_up: GivenUp::new(),
-        }
+        }))
     }
-
+}
+impl<S: SharedConnection, R: RequestStreamRole> ReceiveState<S, R> {
     pub(super) const fn connection(&self) -> &ConnectionHandle<S> {
         &self.connection
     }
@@ -253,8 +288,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
         Some(reason)
     }
 
-    /// The same inside a read of the stream, which finds no stream then and
-    /// tells the reason with [`read_failed`](Self::read_failed).
+    /// Stop for a pending abort and preserve its cause until a read reports it.
     pub(super) fn abort_in_read(&mut self) {
         if let Some(reason) = self.aborted() {
             self.input = Input::Aborted(reason);
@@ -348,6 +382,22 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
         if let Some(reason) = self.aborted() {
             return Err(ReadRequestStreamError::aborted(reason));
         }
+        let remaining = self.remaining_data();
+        if let DataUse::Skipping(before) = self.data_use
+            && remaining != Some(before)
+        {
+            // A previous frame read was canceled after discarding body bytes.
+            self.data_use = DataUse::Incomplete;
+        }
+        if let Some(left @ 1..) = remaining {
+            match self.data_use {
+                DataUse::Stream => return Err(ReadRequestStreamError::UnreadDataPayload),
+                DataUse::Frame => self.data_use = DataUse::Skipping(left),
+                DataUse::Skipping(_) | DataUse::Incomplete => {}
+            }
+        } else if matches!(self.data_use, DataUse::Stream) {
+            self.data_use = DataUse::Frame;
+        }
         let head = match &mut self.input {
             Input::Unread(_) => return Ok(Next::First),
             Input::Frames {
@@ -389,6 +439,9 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
         &mut self,
         advanced: Advanced<S>,
     ) -> Result<Option<Head>, ReadErrorOf<S>> {
+        if matches!(self.data_use, DataUse::Skipping(_)) {
+            self.data_use = DataUse::Frame
+        }
         match advanced {
             None => Err(self.no_stream()),
             Some(Err(error)) => Err(self.read_failed(error.into())),
@@ -449,6 +502,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
         let received = self.received.saturating_add(length);
         if let Content::Message {
             announced: Some(announced),
+            ..
         } = content
             && received > announced
         {
@@ -477,6 +531,10 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
             }
             Stage::Trailers => FrameOrderError::FrameAfterTrailers,
             Stage::Content(Content::Tunnel) => FrameOrderError::FrameInTunnel,
+            Stage::Content(Content::Message {
+                forbid_trailers: true,
+                ..
+            }) => return Err(self.malformed(MalformedMessageError::TrailersForbidden)),
             Stage::Content(content @ Content::Message { .. }) => {
                 return match self.mismatch(content) {
                     Some(source) => Err(self.malformed(source)),
@@ -501,6 +559,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
         match content {
             Content::Message {
                 announced: Some(announced),
+                ..
             } if announced != self.received => Some(MalformedMessageError::ContentLengthMismatch {
                 announced,
                 received: self.received,
@@ -555,61 +614,27 @@ pub struct HttpReceiveSource<S, R>(Marker<(S, R)>);
 /// An `HttpReceive` lent to one poll. What it holds is private: it is
 /// passed on to the frames of this crate, and gives no access to the stream.
 ///
-/// Code that is generic over the end gets the view:
-///
-/// ```
-/// use core::pin::Pin;
-/// use hatate_connection::{HttpReceiveView, LendHttpReceive};
-/// use nitori_call::Receiver;
-///
-/// fn lent<E: Receiver<Family: LendHttpReceive> + Unpin>(
-///     end: &mut E,
-/// ) -> HttpReceiveView<
-///     '_,
-///     <E::Family as LendHttpReceive>::Connection,
-///     <E::Family as LendHttpReceive>::Role,
-/// > {
-///     <E::Family as LendHttpReceive>::http_receive(Pin::new(end).view())
-/// }
-/// ```
-///
-/// It cannot exchange the components of two ends under their frames:
+/// The underlying component stays private.
 ///
 /// ```compile_fail,E0616
-/// use core::pin::Pin;
-/// use hatate_connection::LendHttpReceive;
-/// use nitori_call::Receiver;
-///
-/// fn exchange<E: Receiver<Family: LendHttpReceive> + Unpin>(one: &mut E, other: &mut E) {
-///     let one = <E::Family as LendHttpReceive>::http_receive(Pin::new(one).view());
-///     let other = <E::Family as LendHttpReceive>::http_receive(Pin::new(other).view());
-///     core::mem::swap(one.http, other.http);
+/// use hatate_connection::{HttpReceiveView, RequestStreamRole, SharedConnection};
+/// fn exchange<S:SharedConnection,R:RequestStreamRole>(one:HttpReceiveView<'_,S,R>,other:HttpReceiveView<'_,S,R>) {
+///     core::mem::swap(one.http,other.http);
 /// }
 /// ```
 ///
-/// Nor can it be kept and lent on by an end of the application, which would
-/// take the stream from a holder that lends the view of an access only:
+/// A holder cannot shorten the lifetime of a saved view to lend it again.
 ///
-/// ```compile_fail
-/// use core::pin::Pin;
-/// use hatate_connection::{HttpReceiveView, RequestStreamRole, SharedConnection};
-/// use nitori_call::Receiver;
-///
-/// struct Kept<'k, S: SharedConnection, R: RequestStreamRole>(Option<HttpReceiveView<'k, S, R>>);
-///
-/// impl<S: SharedConnection, R: RequestStreamRole> Receiver for Kept<'_, S, R> {
-///     type Family = hatate_connection::HttpReceiveSource<S, R>;
-///
-///     fn view<'v>(self: Pin<&'v mut Self>) -> HttpReceiveView<'v, S, R>
-///     where
-///         Self::Family: 'v,
-///     {
-///         self.get_mut().0.take().unwrap()
-///     }
+/// ```compile_fail,E0597
+/// use hatate_connection::{HttpReceiveView, Server, SharedConnection};
+/// fn lend<'v, S: SharedConnection>(_: &'v (), _: HttpReceiveView<'v, S, Server>) {}
+/// fn reuse<S: SharedConnection + 'static>(view: HttpReceiveView<'static, S, Server>) {
+///     let loan = ();
+///     lend(&loan, view);
 /// }
 /// ```
 pub struct HttpReceiveView<'v, S: SharedConnection, R: RequestStreamRole> {
-    pub(super) http: &'v mut HttpReceive<S, R>,
+    pub(super) http: &'v mut ReceiveState<S, R>,
     /// Keeps a view from being shortened to the borrow of another end.
     _invariant: Marker<&'v ()>,
 }
@@ -621,59 +646,51 @@ impl<S: SharedConnection, R: RequestStreamRole> ReceiverFamily for HttpReceiveSo
         Self: 'v;
 }
 
-impl<S: SharedConnection, R: RequestStreamRole> Receiver for HttpReceive<S, R> {
+struct Project;
+impl<S: SharedConnection, R: RequestStreamRole> ViewProjection<Lent<Direct<ReceiveState<S, R>>>>
+    for Project
+{
+    type State = [(); 0];
     type Family = HttpReceiveSource<S, R>;
-
-    fn view<'v>(self: Pin<&'v mut Self>) -> HttpReceiveView<'v, S, R>
+    fn project<'v>(
+        view: ViewLoan<'v, Direct<ReceiveState<S, R>>>,
+        _: &'v mut [(); 0],
+    ) -> HttpReceiveView<'v, S, R>
     where
+        Lent<Direct<ReceiveState<S, R>>>: 'v,
         Self::Family: 'v,
     {
         HttpReceiveView {
-            http: self.get_mut(),
+            http: view
+                .project(|access| access.into_pin().get_pin_mut())
+                .get_mut(),
             _invariant: PhantomData,
         }
     }
 }
-
-/// The family of a receiving end that has an [`HttpReceive`], and lends it.
-///
-/// The families of the ends of this crate have it. Code that is generic over
-/// the end names it to fix the role of the end or to bound its connection, for
-/// example `E: HttpReceiveEnd<Family: LendHttpReceive<Role = Server>>`. An
-/// application implements it for the family of an end of its own that wraps
-/// one of these, by passing on the view of the inner end; a
-/// [`RequestStreamReader`](crate::RequestStreamReader) then reads through it.
-pub trait LendHttpReceive: ReceiverFamily {
-    /// The connection of the stream.
-    type Connection: SharedConnection;
-    /// The role of this endpoint.
-    type Role: RequestStreamRole;
-
-    /// The component, out of the view of the end.
-    fn http_receive<'v>(
-        view: Self::ReceiverView<'v>,
-    ) -> HttpReceiveView<'v, Self::Connection, Self::Role>
-    where
-        Self: 'v;
-}
-
-impl<S: SharedConnection, R: RequestStreamRole> LendHttpReceive for HttpReceiveSource<S, R> {
-    type Connection = S;
-    type Role = R;
-
-    fn http_receive<'v>(view: HttpReceiveView<'v, S, R>) -> HttpReceiveView<'v, S, R>
-    where
-        Self: 'v,
-    {
-        view
+impl<S: SharedConnection, R: RequestStreamRole> ProvideAccess for HttpReceive<S, R> {
+    type AccessFamily = HttpReceiveSource<S, R>;
+    type Lentness = AtHand;
+    fn access_plan<'a>(
+        &'a mut self,
+    ) -> impl AccessPlan<'a, Family = Self::AccessFamily, Lentness = AtHand> {
+        project_access::<_, Project>(&mut self.0, &mut [])
     }
 }
-
-/// A receiving end that lends its [`HttpReceive`], or a borrow of one.
-pub trait HttpReceiveEnd: Receiver<Family: LendHttpReceive> + Unpin {}
-impl<E: Receiver<Family: LendHttpReceive> + Unpin> HttpReceiveEnd for E {}
-
-/// The connection of the end `E`.
-pub(super) type ConnectionOf<E> = <<E as Receiver>::Family as LendHttpReceive>::Connection;
-/// The role of the end `E`.
-pub(super) type RoleOf<E> = <<E as Receiver>::Family as LendHttpReceive>::Role;
+impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
+    /// Stops the peer with the given code and cancels outstanding QPACK work.
+    pub fn stop_sending(mut self, code: ErrorCode) {
+        self.stop_in_place(code)
+    }
+    pub(super) fn stop_in_place(&mut self, code: ErrorCode) {
+        let state = &mut self.0.0;
+        state.abort_in_read();
+        if !matches!(state.input, Input::Aborted(_)) {
+            state.stop(code);
+        }
+    }
+    #[doc(hidden)]
+    pub const fn defer_stops(&mut self) {
+        self.0.0.defer_stops()
+    }
+}

@@ -10,12 +10,10 @@ use common::{
     wire_connect, write_raw, write_response,
 };
 use hatate_connection::{
-    Data, DataStreamReader, HeadersFrame, RequestStreamFrame, RequestStreamReader,
-    RequestStreamWriter, quic::DatagramLayer as _, test_support::memory_layers,
+    Data, HeadersFrame, RequestStreamFrame, quic::DatagramLayer as _, test_support::memory_layers,
 };
 use hatate_connection_datagram::{
-    HttpDatagramControl as _, HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
-    NoDatagramSemanticsError, StopReceivingDatagrams as _,
+    HttpDatagramControl as _, NoDatagramSemanticsError, StopReceivingDatagrams as _,
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
@@ -27,11 +25,16 @@ use nitori_sync::IsExclusive as _;
 
 fn shared<R: hatate_connection::RequestStreamRole>(request: Request<Wt, R>) -> Request<Wt, R> {
     let id = request.send.id();
-    let Err(DeclareSessionError::SharedRequest { mut request }) = Session::declare(request) else {
+    let Err(DeclareSessionError::SharedRequest { request }) = Session::declare(request) else {
         panic!("expected the shared request back")
     };
     assert_eq!(request.send.id(), id);
-    assert!(request.send.http().is_paired_with(request.receive.http()));
+    assert!(
+        request
+            .send
+            .part::<hatate_connection::Http>()
+            .is_paired_with(request.receive.part::<hatate_connection::Http>())
+    );
     request
 }
 
@@ -41,16 +44,18 @@ fn already_open<R: hatate_connection::RequestStreamRole>(
     request: Request<Wt, R>,
 ) -> Request<Wt, R> {
     let id = request.send.id();
-    let Err(DeclareSessionError::DatagramsDeclined {
-        mut request,
-        source,
-    }) = Session::declare(request)
+    let Err(DeclareSessionError::DatagramsDeclined { request, source }) = Session::declare(request)
     else {
         panic!("expected the request back, whose datagrams were used")
     };
     assert_eq!(source, DeclareDatagramError::AlreadyOpen);
     assert_eq!(request.send.id(), id);
-    assert!(request.send.http().is_paired_with(request.receive.http()));
+    assert!(
+        request
+            .send
+            .part::<hatate_connection::Http>()
+            .is_paired_with(request.receive.part::<hatate_connection::Http>())
+    );
     request
 }
 
@@ -68,24 +73,30 @@ fn unused_copies_keep_the_queue_and_allow_an_immediate_retry() {
     // Only the client sender and the server receiver have external users.
     let mut local = streams.client;
     let mut remote = streams.server;
-    let sender = local.send.get_mut().share_sender();
-    let receiver = remote.receive.get_mut().share_receiver();
+    let sender = local
+        .send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
+    let receiver = remote
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     queue(b"\x00queued");
     settle(&client, &server);
-    assert!(local.receive.get_ref().is_exclusive());
-    assert!(!local.send.get_ref().is_exclusive());
-    assert!(!remote.receive.get_ref().is_exclusive());
-    assert!(remote.send.get_ref().is_exclusive());
+    assert!(local.receive.is_exclusive());
+    assert!(!local.send.is_exclusive());
+    assert!(!remote.receive.is_exclusive());
+    assert!(remote.send.is_exclusive());
     let local = shared(local);
     let remote = shared(remote);
     queue(b"\x00after");
     settle(&client, &server);
 
     drop(sender);
-    assert!(local.send.get_ref().is_exclusive());
+    assert!(local.send.is_exclusive());
     let mut local = Session::declare(local).unwrap();
     drop(receiver);
-    assert!(remote.receive.get_ref().is_exclusive());
+    assert!(remote.receive.is_exclusive());
     let mut remote = Session::declare(remote).unwrap();
     write_response(&ends, &mut remote, response(200));
     assert_eq!(read_response(&client, &server, &mut local), 200);
@@ -103,8 +114,16 @@ fn copies_that_sent_or_received_leave_the_datagrams_to_the_application() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let mut streams = request_streams(&client, &server, connect("/session"));
-    let mut sender = streams.client.send.get_mut().share_sender();
-    let mut receiver = streams.server.receive.get_mut().share_receiver();
+    let mut sender = streams
+        .client
+        .send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
+    let mut receiver = streams
+        .server
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     send(&mut sender, Bytes::from_static(b"first")).unwrap();
     let received = complete(&ends, receive(&mut receiver)).unwrap().unwrap();
     assert_eq!(bytes(received), b"first");
@@ -129,7 +148,11 @@ fn a_receive_that_waited_and_was_dropped_is_a_use() {
 
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server, connect("/session"));
-    let mut receiver = streams.server.receive.get_mut().share_receiver();
+    let mut receiver = streams
+        .server
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     assert!(poll(pin!(receive(&mut receiver))).is_pending());
     drop(receiver);
     already_open(streams.server);
@@ -145,11 +168,20 @@ fn the_server_does_not_stop_or_reset_a_shared_request_for_missing_settings_or_su
     raw.send.write(&wire_connect());
     let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&[&server], request.receive.next_frame::<Headers>()),
+        complete(
+            &[&server],
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
 
-    let sender = request.send.get_mut().share_sender();
+    let sender = request
+        .send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     let request = shared(request);
     assert_eq!(raw.send.stopped(), None);
     assert_eq!(raw.receive.reset_code(), None);
@@ -162,7 +194,10 @@ fn the_server_does_not_stop_or_reset_a_shared_request_for_missing_settings_or_su
     let control = peer.open_unidirectional();
     control.write(&CLIENT_CONTROL);
     complete(&[&server], server.handle.peer_settings(|_| ())).unwrap();
-    let sender = request.send.get_mut().share_sender();
+    let sender = request
+        .send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     let request = shared(request);
     assert_eq!(raw.send.stopped(), None);
     assert_eq!(raw.receive.reset_code(), None);
@@ -183,16 +218,27 @@ fn a_shared_request_is_not_reset_for_exceeding_the_session_limit() {
     let first = request_streams(&client, &server, connect("/active"));
     let active = Session::declare(first.server).unwrap();
     let mut second = request_streams(&client, &server, connect("/second"));
-    let receiver = second.server.receive.get_mut().share_receiver();
+    let receiver = second
+        .server
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let mut request = shared(second.server);
     let ends = [&client, &server];
     complete(
         &ends,
-        HeadersFrame(response(103)).encode_into(&mut request.send),
+        HeadersFrame(response(103)).encode_into(request.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert!(matches!(
-        complete(&ends, second.client.receive.next_frame::<Headers>()),
+        complete(
+            &ends,
+            second
+                .client
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     drop(receiver);
@@ -200,7 +246,14 @@ fn a_shared_request_is_not_reset_for_exceeding_the_session_limit() {
         Session::declare(request),
         Err(DeclareSessionError::ExcessiveSession)
     ));
-    let read = complete(&ends, second.client.receive.next_frame::<Headers>());
+    let read = complete(
+        &ends,
+        second
+            .client
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     assert_eq!(reset_code(read), ErrorCode::H3_REQUEST_REJECTED);
     assert_eq!(active.state(), SessionState::Declared);
 }
@@ -209,15 +262,27 @@ fn a_shared_request_is_not_reset_for_exceeding_the_session_limit() {
 fn a_final_response_already_read_takes_precedence_over_a_shared_receiver() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server, connect("/late"));
-    let receiver = streams.client.receive.get_mut().share_receiver();
+    let receiver = streams
+        .client
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let ends = [&client, &server];
     complete(
         &ends,
-        HeadersFrame(response(404)).encode_into(&mut streams.server.send),
+        HeadersFrame(response(404))
+            .encode_into(streams.server.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert!(matches!(
-        complete(&ends, streams.client.receive.next_frame::<Headers>()),
+        complete(
+            &ends,
+            streams
+                .client
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     assert!(matches!(
@@ -232,7 +297,11 @@ fn a_mismatch_connection_end_and_wrong_request_form_all_precede_sharing() {
     let (client, server) = default_pair();
     let mut first = request_streams(&client, &server, get());
     let mut second = request_streams(&client, &server, get());
-    let sender = first.client.send.get_mut().share_sender();
+    let sender = first
+        .client
+        .send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     let Err(DeclareSessionError::NotExtendedConnect { request }) = Session::declare(first.client)
     else {
         panic!("expected the wrong request form")
@@ -262,12 +331,20 @@ fn a_datagram_denial_is_not_a_final_response() {
         let req = request_streams(&client, &server, connect("/denied"));
         let request = req.server;
         if use_sender {
-            request.send.get_ref().forbid_datagrams().unwrap();
+            request
+                .send
+                .part::<hatate_connection_datagram::Part>()
+                .forbid_datagrams()
+                .unwrap();
         } else {
-            request.receive.get_ref().forbid_datagrams().unwrap();
+            request
+                .receive
+                .part::<hatate_connection_datagram::Part>()
+                .forbid_datagrams()
+                .unwrap();
         }
-        assert!(request.receive.get_ref().is_exclusive());
-        assert!(request.send.get_ref().is_exclusive());
+        assert!(request.receive.is_exclusive());
+        assert!(request.send.is_exclusive());
         let Err(DeclareSessionError::DatagramsDeclined {
             source,
             mut request,
@@ -276,11 +353,12 @@ fn a_datagram_denial_is_not_a_final_response() {
             panic!("the session should report the datagram decision, not a final response")
         };
         assert_eq!(source, NoDatagramSemanticsError.into());
-        assert!(request.receive.get_ref().is_exclusive() && request.send.get_ref().is_exclusive());
+        assert!(request.receive.is_exclusive() && request.send.is_exclusive());
         // No data was sent on this request. It can still carry an ordinary response.
         complete(
             &[&client, &server],
-            HeadersFrame(response(403)).encode_into(&mut request.send),
+            HeadersFrame(response(403))
+                .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         assert!(matches!(
@@ -324,8 +402,21 @@ fn a_datagram_abort_stops_the_next_body_operation_even_inside_a_frame() {
             } else {
                 b"ab".as_slice()
             };
-            complete(&ends, Data(payload).encode_into(&mut streams.client.send)).unwrap();
-            let mut reader = pin!(DataStreamReader::new(streams.server.receive));
+            complete(
+                &ends,
+                Data(payload)
+                    .encode_into(streams.client.send.part_mut::<hatate_connection::Http>()),
+            )
+            .unwrap();
+            let mut reader = pin!(
+                streams
+                    .server
+                    .receive
+                    .take::<hatate_connection::Http>()
+                    .value
+                    .into_data_stream()
+                    .unwrap()
+            );
             let mut data = reader.as_mut();
             let first = complete(&ends, data.read_chunk_unpin(NonZeroUsize::MIN))
                 .unwrap()
@@ -357,13 +448,19 @@ fn a_datagram_abort_stops_the_next_body_operation_even_inside_a_frame() {
             assert!(
                 matches!(
                     result,
-                    Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+                    Poll::Ready(Err(ReadRequestStreamError::RequestAborted {
+                        source: hatate_connection::RequestAbortedError {
+                            reason:
+                                hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                        }
+                    }))
                 ),
                 "{op:?}, waiting for header {wait_for_header}: {result:?}"
             );
             let Err(WriteRequestStreamError::Stream { source }) = complete(
                 &ends,
-                Data(b"more".as_slice()).encode_into(&mut streams.client.send),
+                Data(b"more".as_slice())
+                    .encode_into(streams.client.send.part_mut::<hatate_connection::Http>()),
             ) else {
                 panic!("the body reader did not stop the peer");
             };
@@ -399,13 +496,18 @@ fn a_datagram_abort_stops_reads_of_a_borrowed_data_payload() {
         let mut streams = request_streams(&client, &server, get());
         complete(
             &ends,
-            Data(b"ab".as_slice()).encode_into(&mut streams.client.send),
+            Data(b"ab".as_slice())
+                .encode_into(streams.client.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         let mut reader = streams.server.receive;
-        let Some(RequestStreamFrame::Data(mut payload)) =
-            complete(&ends, reader.next_frame::<Headers>()).unwrap()
-        else {
+        let Some(RequestStreamFrame::Data(mut payload)) = complete(
+            &ends,
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        )
+        .unwrap() else {
             panic!("expected a DATA payload");
         };
         let first = complete(&ends, payload.read_chunk(NonZeroUsize::MIN))
@@ -418,7 +520,12 @@ fn a_datagram_abort_stops_reads_of_a_borrowed_data_payload() {
             .send_datagram(Bytes::from_static(b"\x00no semantics"))
             .unwrap();
         settle(&client, &server);
-        let mut peer = streams.client.send.into_send_stream().unwrap();
+        let mut peer = streams
+            .client
+            .send
+            .take::<hatate_connection::Http>()
+            .value
+            .into_stream();
         let result = match op {
             Operation::Read => {
                 let mut out = [0; 1];
@@ -433,7 +540,11 @@ fn a_datagram_abort_stops_reads_of_a_borrowed_data_payload() {
         );
         assert!(matches!(
             result,
-            Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+            Poll::Ready(Err(ReadRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }))
         ));
         assert!(matches!(
             poll(pin!(payload.remaining_len())),
@@ -444,7 +555,13 @@ fn a_datagram_abort_stops_reads_of_a_borrowed_data_payload() {
             Poll::Ready(Err(ReadRequestStreamError::Failed))
         ));
         assert_eq!(stop_code(&mut peer), Some(H3_DATAGRAM_ERROR));
-        assert!(reader.into_stream().is_none());
+        assert!(
+            reader
+                .take::<hatate_connection::Http>()
+                .value
+                .into_stream()
+                .is_err()
+        );
     }
 }
 
@@ -459,12 +576,21 @@ fn a_waiting_frame_payload_checks_the_abort_before_consuming_new_bytes() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server, get());
     assert_eq!(streams.client.send.id().get().get(), 0);
-    let mut peer = streams.client.send.into_send_stream().unwrap();
+    let mut peer = streams
+        .client
+        .send
+        .take::<hatate_connection::Http>()
+        .value
+        .into_stream();
     // A DATA header with one byte outstanding.
     write_raw(&mut peer, &[0, 1]);
     let Some(RequestStreamFrame::Data(mut payload)) = complete(
         &[&client, &server],
-        streams.server.receive.next_frame::<Headers>(),
+        streams
+            .server
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
     )
     .unwrap() else {
         panic!("expected a DATA payload");
@@ -483,7 +609,11 @@ fn a_waiting_frame_payload_checks_the_abort_before_consuming_new_bytes() {
         settle(&client, &server);
         assert!(matches!(
             wake.poll(read.as_mut()),
-            Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+            Poll::Ready(Err(ReadRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }))
         ));
     }
     assert!(matches!(
@@ -494,7 +624,11 @@ fn a_waiting_frame_payload_checks_the_abort_before_consuming_new_bytes() {
     assert!(matches!(
         complete(
             &[&client, &server],
-            streams.server.receive.next_frame::<Headers>()
+            streams
+                .server
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
         ),
         Err(ReadRequestStreamError::Failed)
     ));
@@ -512,8 +646,18 @@ fn a_partial_data_header_cannot_delay_a_new_abort_on_either_read_path() {
         let (client, server) = default_pair();
         let streams = request_streams(&client, &server, get());
         assert_eq!(streams.client.send.id().get().get(), 0);
-        let mut reader = pin!(DataStreamReader::new(streams.server.receive));
-        let mut peer = streams.client.send.into_send_stream().unwrap();
+        let mut rx = streams
+            .server
+            .receive
+            .take::<hatate_connection::Http>()
+            .value;
+        let mut reader = Box::pin(rx.data_stream().unwrap());
+        let mut peer = streams
+            .client
+            .send
+            .take::<hatate_connection::Http>()
+            .value
+            .into_stream();
         // DATA, followed by the first byte of a two-byte Length.
         write_raw(&mut peer, &[0, 0x40]);
         {
@@ -527,14 +671,19 @@ fn a_partial_data_header_cannot_delay_a_new_abort_on_either_read_path() {
         settle(&client, &server);
 
         let next = if resume_as_frames {
-            poll(pin!(reader.as_mut().next_frame::<Headers>())).map_ok(drop)
+            drop(reader);
+            poll(pin!(rx.next_frame::<Headers>())).map_ok(drop)
         } else {
             let mut data = reader.as_mut();
             poll(pin!(data.read_chunk_unpin(NonZeroUsize::MIN))).map_ok(drop)
         };
         assert!(matches!(
             next,
-            Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+            Poll::Ready(Err(ReadRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }))
         ));
         assert_eq!(stop_code(&mut peer), Some(H3_DATAGRAM_ERROR));
     }
@@ -546,7 +695,10 @@ fn an_explicit_stop_rules_out_a_declaration_and_preserves_the_backlog() {
     let ends = [&client, &server];
     let mut req = request_streams(&client, &server, connect("/already-stopped"));
     let mut request = req.server;
-    let old = request.receive.get_mut().share_receiver();
+    let old = request
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let queue = |payload| {
         client
             .layer
@@ -559,19 +711,29 @@ fn an_explicit_stop_rules_out_a_declaration_and_preserves_the_backlog() {
     queue(b"\x00after");
     settle(&client, &server);
     drop(old);
-    assert!(request.receive.get_ref().is_exclusive());
+    assert!(request.receive.is_exclusive());
 
     // The declaration leaves the backlog and the stop as they are.
     let mut request = already_open(request);
-    let mut receiver = request.receive.get_mut().share_receiver();
+    let mut receiver = request
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     assert_eq!(
         complete(&ends, receive(&mut receiver)),
         Ok(Some(Bytes::from_static(b"before")))
     );
     assert_eq!(complete(&ends, receive(&mut receiver)), Ok(None));
-    let mut reverse = req.client.receive.get_mut().share_receiver();
+    let mut reverse = req
+        .client
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     send(
-        &mut request.send.get_mut().share_sender(),
+        &mut request
+            .send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender(),
         Bytes::from_static(b"reply"),
     )
     .unwrap();
@@ -595,15 +757,29 @@ fn a_drain_rules_out_a_declaration_and_does_not_close_sending() {
     };
     queue(b"\x00old");
     settle(&client, &server);
-    request.receive.get_ref().drain().unwrap();
+    request
+        .receive
+        .part::<hatate_connection_datagram::Part>()
+        .drain()
+        .unwrap();
     let mut request = already_open(request);
     queue(b"\x00late");
     settle(&client, &server);
-    let mut receiver = request.receive.get_mut().share_receiver();
+    let mut receiver = request
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     assert_eq!(complete(&ends, receive(&mut receiver)), Ok(None));
-    let mut reverse = req.client.receive.get_mut().share_receiver();
+    let mut reverse = req
+        .client
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     send(
-        &mut request.send.get_mut().share_sender(),
+        &mut request
+            .send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender(),
         Bytes::from_static(b"reply"),
     )
     .unwrap();
@@ -624,20 +800,40 @@ fn a_request_that_the_application_answers_for_can_still_be_declared() {
 
     type Decision = fn(&common::Request<common::Wt, Server>) -> Result<(), DatagramControlError>;
     let decisions: [Decision; 4] = [
-        |ends| ends.receive.get_ref().move_to_stream_queue(),
-        |ends| ends.send.get_ref().move_to_stream_queue(),
-        |ends| ends.receive.get_ref().disable_fallback(),
-        |ends| ends.send.get_ref().disable_fallback(),
+        |ends| {
+            ends.receive
+                .part::<hatate_connection_datagram::Part>()
+                .move_to_stream_queue()
+        },
+        |ends| {
+            ends.send
+                .part::<hatate_connection_datagram::Part>()
+                .move_to_stream_queue()
+        },
+        |ends| {
+            ends.receive
+                .part::<hatate_connection_datagram::Part>()
+                .disable_fallback()
+        },
+        |ends| {
+            ends.send
+                .part::<hatate_connection_datagram::Part>()
+                .disable_fallback()
+        },
     ];
     for decide in decisions {
         let (client, server) = default_pair();
         let mut req = request_streams(&client, &server, connect("/previous"));
         let request = req.server;
-        let mut sender = req.client.send.get_mut().share_sender();
+        let mut sender = req
+            .client
+            .send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender();
         send(&mut sender, Bytes::from_static(b"before")).unwrap();
         settle(&client, &server);
         decide(&request).unwrap();
-        assert!(request.receive.get_ref().is_exclusive());
+        assert!(request.receive.is_exclusive());
         let mut wt = Session::declare(request).unwrap();
         assert_eq!(wt.state(), SessionState::Declared);
         let mut receiver = wt.datagram_receiver().clone();
@@ -658,12 +854,16 @@ fn closed_datagrams_leave_the_stream_but_no_datagrams_for_a_session() {
     let (client, server) = default_pair();
     let req = request_streams(&client, &server, connect("/no-datagrams"));
     let request = req.server;
-    request.send.get_ref().close_datagrams().unwrap();
-    assert!(request.receive.get_ref().is_exclusive() && request.send.get_ref().is_exclusive());
+    request
+        .send
+        .part::<hatate_connection_datagram::Part>()
+        .close_datagrams()
+        .unwrap();
+    assert!(request.receive.is_exclusive() && request.send.is_exclusive());
     let mut request = already_open(request);
     complete(
         &[&client, &server],
-        HeadersFrame(response(403)).encode_into(&mut request.send),
+        HeadersFrame(response(403)).encode_into(request.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     let next = request_streams(&client, &server, connect("/next"));
@@ -676,12 +876,26 @@ fn earlier_datagram_decisions_precede_external_copies_but_not_the_final_response
         let (client, server) = default_pair();
         let req = request_streams(&client, &server, connect("/still-shared"));
         let mut request = req.server;
-        let rx = request.receive.get_mut().share_receiver();
-        let tx = request.send.get_mut().share_sender();
+        let rx = request
+            .receive
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_receiver();
+        let tx = request
+            .send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender();
         if closed {
-            request.receive.get_ref().close_datagrams().unwrap();
+            request
+                .receive
+                .part::<hatate_connection_datagram::Part>()
+                .close_datagrams()
+                .unwrap();
         } else {
-            request.receive.get_ref().forbid_datagrams().unwrap();
+            request
+                .receive
+                .part::<hatate_connection_datagram::Part>()
+                .forbid_datagrams()
+                .unwrap();
         }
         let Err(DeclareSessionError::DatagramsDeclined {
             mut request,
@@ -695,12 +909,11 @@ fn earlier_datagram_decisions_precede_external_copies_but_not_the_final_response
             (false, DeclareDatagramError::WithoutSemantics { .. })
                 | (true, DeclareDatagramError::AlreadyOpen)
         ));
-        assert!(
-            !request.receive.get_ref().is_exclusive() && !request.send.get_ref().is_exclusive()
-        );
+        assert!(!request.receive.is_exclusive() && !request.send.is_exclusive());
         complete(
             &[&client, &server],
-            HeadersFrame(response(403)).encode_into(&mut request.send),
+            HeadersFrame(response(403))
+                .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         assert!(matches!(
@@ -709,44 +922,4 @@ fn earlier_datagram_decisions_precede_external_copies_but_not_the_final_response
         ));
         drop((tx, rx));
     }
-}
-
-/// The application has the stream, and can still use it.
-#[test]
-fn a_request_whose_stream_was_taken_is_shared() {
-    let (client, server) = default_pair();
-    let ends = [&client, &server];
-
-    let mut streams = request_streams(&client, &server, connect("/a"));
-    let taken = RequestStreamReader::new(streams.server.receive.get_mut()).into_stream();
-    assert!(taken.is_some());
-    assert!(!streams.server.receive.get_ref().is_exclusive());
-    assert!(streams.server.send.get_ref().is_exclusive());
-    let mut remote = shared(streams.server);
-    // The other end was left as it was.
-    complete(
-        &ends,
-        HeadersFrame(response(404)).encode_into(&mut remote.send),
-    )
-    .unwrap();
-
-    let mut streams = request_streams(&client, &server, connect("/b"));
-    let taken = RequestStreamWriter::new(streams.client.send.get_mut()).into_send_stream();
-    assert!(taken.is_some());
-    let taken = RequestStreamWriter::new(streams.server.send.get_mut()).into_send_stream();
-    assert!(taken.is_some());
-    assert!(!streams.client.send.get_ref().is_exclusive());
-    assert!(!streams.server.send.get_ref().is_exclusive());
-    shared(streams.client);
-    shared(streams.server);
-
-    // A client that gave the stream of the response away reads none.
-    let mut streams = request_streams(&client, &server, connect("/c"));
-    let taken = RequestStreamReader::new(streams.client.receive.get_mut()).into_stream();
-    assert!(taken.is_some());
-    assert!(!streams.client.receive.get_ref().is_exclusive());
-    assert!(matches!(
-        Session::declare(streams.client),
-        Err(DeclareSessionError::FinalResponseReached { .. })
-    ));
 }

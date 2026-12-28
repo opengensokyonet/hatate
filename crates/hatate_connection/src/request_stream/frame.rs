@@ -8,23 +8,21 @@ use hatate_wire::{
 };
 use nitori_call::{ProvideAccess, ReceiverAccess};
 use nitori_codec::{
-    DecodeFrom, DecodeOn,
-    staged::{KeepsIo, MapIo},
+    DecodeOn,
+    staged::{MapIo, MaybeKeepsIo, MaybeMapIo},
 };
 
 use super::{
-    CollectHeaders, RequestStreamReader,
+    CollectHeaders, HttpReceive,
     lend::{Frames, with_http, with_stream},
-    receive::{
-        ConnectionOf, HttpReceiveEnd, HttpReceiveSource, MetaOf, Next, ReadErrorOf, RoleOf, Seen,
-    },
+    receive::{HttpReceiveSource, MetaOf, Next, ReadErrorOf, Seen},
     section::{BuiltBy, Settled, read_section},
 };
 use crate::{BuildHeaders, RequestStreamRole, SharedConnection, origins::ReadsOf};
 
 /// A frame that carries a message: HEADERS or DATA.
 ///
-/// Decoded from a [`RequestStreamReader`] as `Option<FrameOf<B, _>>`, which is
+/// Decoded from a [`HttpReceive`] as `Option<FrameOf<B, _>>`, which is
 /// `None` when the message ended. Reserved and unknown frames are skipped,
 /// also when nothing but them is left of the stream. A read dropped while it
 /// waits for a frame to begin loses nothing. One dropped inside a frame head
@@ -36,43 +34,6 @@ pub enum RequestStreamFrame<P, D> {
     Headers(P),
     /// Content.
     Data(D),
-}
-
-/// A HEADERS frame that was read, with the reader `R` it was read from.
-pub struct ReceivedHeaders<B: BuildHeaders, R> {
-    /// What the builder made. If it failed, the frame is consumed all the
-    /// same, and the reader reads the next one.
-    pub headers: Result<B::Output, B::Error>,
-    reader: R,
-}
-
-impl<B: BuildHeaders, R> ReceivedHeaders<B, R> {
-    /// The reader, past this frame.
-    pub fn into_reader(self) -> R {
-        self.reader
-    }
-}
-
-impl<B: BuildHeaders<Output: fmt::Debug, Error: fmt::Debug>, R> fmt::Debug
-    for ReceivedHeaders<B, R>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReceivedHeaders")
-            .field("headers", &self.headers)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<B: BuildHeaders, R> MapIo for ReceivedHeaders<B, R> {
-    type Io = R;
-    type With<U> = ReceivedHeaders<B, U>;
-
-    fn map_io<U>(self, f: impl FnOnce(R) -> U) -> ReceivedHeaders<B, U> {
-        ReceivedHeaders {
-            headers: self.headers,
-            reader: f(self.reader),
-        }
-    }
 }
 
 /// The payload of a DATA frame, read from the reader `R`: an access that
@@ -117,14 +78,13 @@ impl<R, M> MapIo for DataPayload<R, M> {
     }
 }
 
-impl<P: MapIo, D: MapIo<Io = P::Io>> MapIo for RequestStreamFrame<P, D> {
-    type Io = P::Io;
-    type With<U> = RequestStreamFrame<P::With<U>, D::With<U>>;
-
-    fn map_io<U>(self, f: impl FnOnce(P::Io) -> U) -> Self::With<U> {
+impl<H, D: MapIo> MaybeMapIo for RequestStreamFrame<H, D> {
+    type Io = D::Io;
+    type With<U> = RequestStreamFrame<H, D::With<U>>;
+    fn maybe_map_io<U>(self, f: impl FnOnce(D::Io) -> U) -> Self::With<U> {
         match self {
-            Self::Headers(headers) => RequestStreamFrame::Headers(headers.map_io(f)),
-            Self::Data(payload) => RequestStreamFrame::Data(payload.map_io(f)),
+            Self::Headers(h) => RequestStreamFrame::Headers(h),
+            Self::Data(d) => RequestStreamFrame::Data(d.map_io(f)),
         }
     }
 }
@@ -156,31 +116,9 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpFamily for HttpReceiveSource
 /// A frame read from the reader `R`, or a borrow of one, whose head the
 /// builder `B` takes.
 pub type FrameOf<B, R> = RequestStreamFrame<
-    ReceivedHeaders<B, R>,
+    BuiltBy<B>,
     DataPayload<R, <<R as ProvideAccess>::AccessFamily as HttpFamily>::Metadata>,
 >;
-
-/// The next frame read from a reader held by value, which is given back when
-/// the message ended.
-#[derive(Debug)]
-pub enum NextFrame<F, R> {
-    /// A frame, which has the reader.
-    Frame(F),
-    /// The message ended.
-    Ended(R),
-}
-
-impl<F: MapIo> MapIo for NextFrame<F, F::Io> {
-    type Io = F::Io;
-    type With<U> = NextFrame<F::With<U>, U>;
-
-    fn map_io<U>(self, f: impl FnOnce(F::Io) -> U) -> Self::With<U> {
-        match self {
-            Self::Frame(frame) => NextFrame::Frame(frame.map_io(f)),
-            Self::Ended(io) => NextFrame::Ended(f(io)),
-        }
-    }
-}
 
 /// A frame that was read, without the reader.
 pub(super) enum Decoded<B: BuildHeaders, M> {
@@ -189,11 +127,9 @@ pub(super) enum Decoded<B: BuildHeaders, M> {
 }
 
 impl<B: BuildHeaders, M> Decoded<B, M> {
-    fn attach<R>(self, reader: R) -> RequestStreamFrame<ReceivedHeaders<B, R>, DataPayload<R, M>> {
+    fn attach<R>(self, reader: R) -> RequestStreamFrame<BuiltBy<B>, DataPayload<R, M>> {
         match self {
-            Self::Headers(headers) => {
-                RequestStreamFrame::Headers(ReceivedHeaders { headers, reader })
-            }
+            Self::Headers(headers) => RequestStreamFrame::Headers(headers),
             Self::Data(header) => RequestStreamFrame::Data(DataPayload { io: reader, header }),
         }
     }
@@ -259,61 +195,50 @@ where
     }))
 }
 
-// `Option` is not of this crate, so the reader has to be named: a
-// `RequestStreamReader` held by value, and a borrow of one.
+// Option is foreign, so each implementation names its local reader.
+// The codec infers the builder from the output. The inherent method also
+// supports collectors with a separate output type.
 macro_rules! optional_frame {
-    ([$($lifetimes:tt)*] $reader:ty) => {
-        impl<$($lifetimes)*, E, B> DecodeOn<&'x mut $reader> for Option<FrameOf<B, $reader>>
+    ([$($lt:lifetime),+] $reader:ty) => {
+        impl<$($lt,)+ S: SharedConnection, R: RequestStreamRole, B, E> DecodeOn<&'x mut $reader>
+            for Option<RequestStreamFrame<Result<B, E>, DataPayload<$reader, MetaOf<S>>>>
         where
-            E: HttpReceiveEnd,
-            B: CollectHeaders<ConnectionOf<E>>,
+            B: CollectHeaders<S, Output = B, Error = E>,
         {
-            type Error = ReadErrorOf<ConnectionOf<E>>;
-            type Decoded = Option<KeepsIo<FrameOf<B, $reader>>>;
+            type Error = ReadErrorOf<S>;
+            type Decoded = MaybeKeepsIo<Self>;
             type DecodingOn = impl Future<Output = Result<Self::Decoded, Self::Error>>;
 
             fn decode_on(io: &'x mut $reader) -> Self::DecodingOn {
                 async move {
-                    let frame = next_frame::<_, ConnectionOf<E>, RoleOf<E>, B>(io).await?;
-                    Ok(frame.map(|frame| KeepsIo::new(|io| frame.attach(io))))
+                    let frame = next_frame::<_, S, R, B>(io).await?;
+                    Ok(MaybeKeepsIo::new(|io| frame.map(|frame| frame.attach(io))))
                 }
             }
         }
     };
 }
-optional_frame!(['x] RequestStreamReader<E>);
-optional_frame!(['x, 'r] &'r mut RequestStreamReader<E>);
+optional_frame!(['x] HttpReceive<S, R>);
+optional_frame!(['x, 'r] &'r mut HttpReceive<S, R>);
 
-impl<'x, A, S, R, B> DecodeOn<&'x mut A>
-    for NextFrame<RequestStreamFrame<ReceivedHeaders<B, A>, DataPayload<A, MetaOf<S>>>, A>
-where
-    S: SharedConnection,
-    R: RequestStreamRole,
-    A: ReceiverAccess<Family = HttpReceiveSource<S, R>>,
-    B: CollectHeaders<S>,
-{
-    type Error = ReadErrorOf<S>;
-    type Decoded = KeepsIo<Self>;
-    type DecodingOn = impl Future<Output = Result<KeepsIo<Self>, Self::Error>>;
-
-    fn decode_on(io: &'x mut A) -> Self::DecodingOn {
-        async move {
-            let frame = next_frame::<A, S, R, B>(io).await?;
-            Ok(KeepsIo::new(|io| match frame {
-                Some(frame) => NextFrame::Frame(frame.attach(io)),
-                None => NextFrame::Ended(io),
-            }))
-        }
-    }
-}
-
-impl<E: HttpReceiveEnd> RequestStreamReader<E> {
-    /// Decodes the next frame from this reader, or `None` when the message
-    /// ended: `Option::<FrameOf<B, &mut Self>>::decode_from(self)`.
-    pub fn next_frame<B: CollectHeaders<ConnectionOf<E>>>(
+impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
+    /// Reads the next frame. Local builder failures consume only the HEADERS frame.
+    pub async fn next_frame<B: CollectHeaders<S>>(
         &mut self,
-    ) -> impl Future<Output = Result<Option<FrameOf<B, &mut Self>>, ReadErrorOf<ConnectionOf<E>>>>
-    {
-        Option::<FrameOf<B, &mut Self>>::decode_from(self)
+    ) -> Result<Option<FrameOf<B, &mut Self>>, ReadErrorOf<S>> {
+        let frame = next_frame::<_, S, R, B>(self).await?;
+        Ok(frame.map(|frame| frame.attach(self)))
+    }
+    /// Reads a frame with an infallible header collector.
+    pub async fn next_frame_infallible<B: CollectHeaders<S, Error = !>>(
+        &mut self,
+    ) -> Result<
+        Option<RequestStreamFrame<B::Output, DataPayload<&mut Self, MetaOf<S>>>>,
+        ReadErrorOf<S>,
+    > {
+        Ok(self.next_frame::<B>().await?.map(|frame| match frame {
+            RequestStreamFrame::Headers(Ok(headers)) => RequestStreamFrame::Headers(headers),
+            RequestStreamFrame::Data(data) => RequestStreamFrame::Data(data),
+        }))
     }
 }

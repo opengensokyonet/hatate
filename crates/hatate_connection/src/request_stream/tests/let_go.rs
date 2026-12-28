@@ -15,7 +15,6 @@ use std::{
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::Receiver as _;
 use nitori_codec::EncodeInto as _;
-use nitori_driver::id::{False, True};
 use nitori_io::{ReadChunkHostExt as _, Write as _};
 use sakuya_var_int::VarInt;
 
@@ -35,11 +34,12 @@ use crate::{
     request_stream::tests::written::response,
     state::KeptRequestEnds,
     stream_ends::{
-        StreamEndCapabilities, StreamEndPart, finish_part,
+        StreamEndPart, finish_part,
         tests::{Choices, Counted, Log, connection, handle},
     },
     unwinding::Steps,
 };
+use nitori_driver::nitori_hetero::list::List2;
 
 pub(super) type Receives<T> = HttpReceive<Counted<T>, Server>;
 type Sends<T> = HttpSend<Counted<T>, Server>;
@@ -82,7 +82,7 @@ where
     fn beside(&self, log: &Log<&'static str>) -> Beside<Counted<T>> {
         Beside {
             connection: handle(&self.connection),
-            stream: self.receive.id,
+            stream: self.receive.id(),
             held: true,
             log: log.clone(),
         }
@@ -99,20 +99,15 @@ struct Beside<S: SharedConnection> {
 
 impl<S: SharedConnection> Unpin for Beside<S> {}
 
-impl<S: SharedConnection> StreamEndCapabilities for Beside<S> {
-    type ProvidesReceiveItem = False;
-    type ProvidesSendItem = False;
-    type HasConnection = True;
-}
-
 impl<S: SharedConnection> StreamEndPart<S> for Beside<S> {
+    type Part = crate::Http;
     type LocalDrop = Option<Log<&'static str>>;
 
-    fn connection(&self) -> Option<&ConnectionHandle<S>> {
-        Some(&self.connection)
+    fn connection(&self) -> &ConnectionHandle<S> {
+        &self.connection
     }
-    fn stream_id(&self) -> Option<StreamId> {
-        Some(self.stream)
+    fn stream_id(&self) -> StreamId {
+        self.stream
     }
     fn is_exclusive(&self) -> bool {
         true
@@ -122,6 +117,7 @@ impl<S: SharedConnection> StreamEndPart<S> for Beside<S> {
     }
     fn prepare_in_driver(
         &mut self,
+        _: crate::stream_ends::Dropping<Self>,
         driver: Option<&mut ConnectionDriver<S::Composition>>,
         local: &mut Option<Log<&'static str>>,
     ) {
@@ -169,7 +165,6 @@ enum Before {
     Complete,
     /// The application stopped the one side and reset the other.
     GivenUp,
-    HandedOut,
 }
 
 impl Before {
@@ -179,24 +174,20 @@ impl Before {
         Headers: CollectHeaders<Counted<T>>,
         Selected<T>: SendRequest<<Headers as IntoHeaders>::Request>,
     {
-        let mut reader = RequestStreamReader::new(&mut case.receive);
-        let mut writer = RequestStreamWriter::new(&mut case.send);
+        let reader = &mut case.receive;
+        let mut writer = &mut case.send;
         match self {
             Self::Nothing => {}
             Self::Complete => {
                 case.peer.send.end();
-                assert!(matches!(ready(next(&mut reader)), Ok(Seen::Headers(_))));
-                assert!(matches!(ready(next(&mut reader)), Ok(Seen::End)));
+                assert!(matches!(ready(next(reader)), Ok(Seen::Headers(_))));
+                assert!(matches!(ready(next(reader)), Ok(Seen::End)));
                 ready(HeadersFrame(response(200, &[])).encode_into(&mut writer)).unwrap();
-                writer.finish().unwrap();
+                writer.0.0.finish().unwrap();
             }
             Self::GivenUp => {
-                reader.stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);
-                writer.reset(ErrorCode::H3_REQUEST_REJECTED);
-            }
-            Self::HandedOut => {
-                assert!(reader.into_stream().is_some());
-                assert!(writer.into_send_stream().is_some());
+                reader.stop_in_place(ErrorCode::H3_EXCESSIVE_LOAD);
+                writer.0.0.reset(ErrorCode::H3_REQUEST_REJECTED);
             }
         }
     }
@@ -232,8 +223,18 @@ where
 
     let ends = case();
     let count = [
-        borrows(&ends.connection, receive_end(ends.receive, ())),
-        borrows(&ends.connection, send_end(ends.send, ())),
+        borrows(
+            &ends.connection,
+            ReceiveEnd::<_, Server, _>::from_parts(nitori_driver::nitori_hetero::list::list![
+                ends.receive
+            ]),
+        ),
+        borrows(
+            &ends.connection,
+            SendEnd::<_, Server, _>::from_parts(nitori_driver::nitori_hetero::list::list![
+                ends.send
+            ]),
+        ),
     ];
     assert_eq!(count, expected, "{before:?}");
 
@@ -253,7 +254,7 @@ where
 #[test]
 fn an_end_borrows_the_connection_only_to_cancel_where_no_part_tracks_requests() {
     assert_borrows::<Choices>(Before::Nothing, [1, 0]);
-    for before in [Before::Complete, Before::GivenUp, Before::HandedOut] {
+    for before in [Before::Complete, Before::GivenUp] {
         assert_borrows::<Choices>(before, [0, 0]);
     }
 }
@@ -263,7 +264,6 @@ fn an_end_borrows_the_connection_once_unless_its_stream_was_handed_out() {
     for before in [Before::Nothing, Before::Complete, Before::GivenUp] {
         assert_borrows::<Tracked>(before, [1, 1]);
     }
-    assert_borrows::<Tracked>(Before::HandedOut, [0, 0]);
 }
 
 #[test]
@@ -276,8 +276,24 @@ fn an_abort_that_is_due_is_carried_out_in_the_same_borrow() {
         if ended {
             case.connection.with(ConnectionDriver::abandon);
         }
-        assert_eq!(borrows(&case.connection, receive_end(case.receive, ())), 1);
-        assert_eq!(borrows(&case.connection, send_end(case.send, ())), 1);
+        assert_eq!(
+            borrows(
+                &case.connection,
+                ReceiveEnd::<_, Server, _>::from_parts(nitori_driver::nitori_hetero::list::list![
+                    case.receive
+                ])
+            ),
+            1
+        );
+        assert_eq!(
+            borrows(
+                &case.connection,
+                SendEnd::<_, Server, _>::from_parts(nitori_driver::nitori_hetero::list::list![
+                    case.send
+                ])
+            ),
+            1
+        );
         // The end of the connection comes before an abort.
         let codes = if ended {
             [ErrorCode::H3_NO_ERROR, ErrorCode::H3_REQUEST_CANCELLED]
@@ -334,9 +350,13 @@ fn the_stream_is_stopped_and_reset_while_nothing_borrows_the_connection() {
             assert!(read.as_mut().poll(&mut cx).is_pending());
         }
         if composed {
-            drop(receive_end(case.receive, ()));
+            drop(ReceiveEnd::<_, Server, _>::from_parts(
+                nitori_driver::nitori_hetero::list::list![case.receive],
+            ));
             assert_eq!(WOKEN.take(), [false]);
-            drop(send_end(case.send, ()));
+            drop(SendEnd::<_, Server, _>::from_parts(
+                nitori_driver::nitori_hetero::list::list![case.send],
+            ));
         } else {
             drop(case.receive);
             assert_eq!(WOKEN.take(), [false]);
@@ -362,7 +382,7 @@ impl Case<Tracked> {
     /// from the call that ends the direction.
     fn with_a_waiter_that_panics(side: StreamSide) -> Self {
         let mut case = Self::new();
-        let mut writer = RequestStreamWriter::new(&mut case.send);
+        let mut writer = &mut case.send;
         ready(HeadersFrame(response(200, &[])).encode_into(&mut writer)).unwrap();
         case.peer.receive.read_available();
         let waker = Waker::from(Arc::new(Panics));
@@ -398,16 +418,16 @@ fn assert_closed_with_panic(side: StreamSide, ends: impl FnOnce()) {
 #[test]
 fn a_side_closes_though_ending_its_stream_unwinds() {
     let receives: [fn(&mut Receives<Tracked>); 2] = [
-        |receive| receive.stop(ErrorCode::H3_NO_ERROR),
-        |receive| drop(receive.interrupted()),
+        |receive| receive.0.0.stop(ErrorCode::H3_NO_ERROR),
+        |receive| drop(receive.0.0.interrupted()),
     ];
     for ends in receives {
         let mut case = Case::with_a_waiter_that_panics(StreamSide::Receive);
         assert_closed_with_panic(StreamSide::Receive, || ends(&mut case.receive));
     }
     let sends: [fn(&mut Sends<Tracked>); 2] = [
-        |send| send.reset(ErrorCode::H3_REQUEST_CANCELLED),
-        |send| drop(send.finish()),
+        |send| send.0.0.reset(ErrorCode::H3_REQUEST_CANCELLED),
+        |send| drop(send.0.0.finish()),
     ];
     for (ends, code) in sends
         .into_iter()
@@ -425,9 +445,7 @@ fn a_side_closes_though_ending_its_stream_unwinds() {
 #[test]
 fn a_side_closes_though_ending_a_stream_that_was_handed_out_unwinds() {
     let case = Case::with_a_waiter_that_panics(StreamSide::Receive);
-    let Some(ReleasedReceiveStream::Unread(mut stream)) =
-        RequestStreamReader::new(case.receive).into_stream()
-    else {
+    let Ok(ReleasedReceiveStream::Unread(mut stream)) = case.receive.into_stream() else {
         panic!("nothing was read of the stream");
     };
     events();
@@ -448,9 +466,7 @@ fn a_side_closes_though_ending_a_stream_that_was_handed_out_unwinds() {
     ];
     for ends in sends {
         let case = Case::with_a_waiter_that_panics(StreamSide::Send);
-        let mut stream = RequestStreamWriter::new(case.send)
-            .into_send_stream()
-            .unwrap();
+        let mut stream = case.send.into_stream();
         assert_closed_with_panic(StreamSide::Send, || ends(&mut stream));
         drop(stream);
         assert_eq!(events(), [Event::Released(StreamSide::Send)]);
@@ -531,14 +547,15 @@ fn a_connection_that_cannot_be_borrowed_does_not_keep_the_streams() {
 
 #[test]
 fn a_component_lets_go_once() {
+    use crate::request_stream::let_go::TEST_DROP_KEY;
     let mut case = Case::<Tracked>::new();
     case.connection.borrows.take();
-    finish_part::<Counted<Tracked>, _>(&mut case.receive);
-    finish_part::<Counted<Tracked>, _>(&mut case.send);
+    finish_part::<Counted<Tracked>, _>(&mut case.receive, TEST_DROP_KEY);
+    finish_part::<Counted<Tracked>, _>(&mut case.send, TEST_DROP_KEY);
     assert_eq!(case.connection.borrows.take(), 2);
     assert_eq!(events().len(), 4);
-    finish_part::<Counted<Tracked>, _>(&mut case.receive);
-    finish_part::<Counted<Tracked>, _>(&mut case.send);
+    finish_part::<Counted<Tracked>, _>(&mut case.receive, TEST_DROP_KEY);
+    finish_part::<Counted<Tracked>, _>(&mut case.send, TEST_DROP_KEY);
     drop((case.receive, case.send));
     assert_eq!(case.connection.borrows.take(), 0);
     assert_eq!(events(), []);

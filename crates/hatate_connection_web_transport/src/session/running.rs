@@ -133,7 +133,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
             });
         }
         let session = self.share();
-        let ConnectReader::Handshake {
+        let ConnectReader {
             reader: Some(mut reader),
         } = self.reader
         else {
@@ -268,7 +268,7 @@ pub(super) enum ReadTurn<M> {
     Offered(CapsuleHeader<CapsuleType, M>),
     Drain(CapsuleHeader<CapsuleType, M>),
     // A blocked application read can ask the resident for the next frame
-    // ([`Task::NextFrame`]).
+    // ([`Task::AdvanceData`]).
     Taken,
 }
 
@@ -321,7 +321,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
     pub(super) fn done(&mut self, result: Outcome<S>) {
         self.life = Life::Done(result);
         for task in [
-            Task::NextFrame,
+            Task::AdvanceData,
             Task::Reading,
             Task::Writing,
             Task::Resident,
@@ -374,6 +374,8 @@ struct Later<'a, S: WebTransportConnection + 'static, R: RequestStreamRole> {
     held: Option<HeldWakes<'a, S>>,
     /// The tree of a session that ended, to drop.
     tree: Option<Resident<S, R>>,
+    notify_driver: bool,
+    outer: nitori_driver::driver::OuterWake,
     wakes: Wakes,
 }
 
@@ -388,24 +390,34 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             connect: GivenUpConnect::new(),
             held: None,
             tree: None,
+            notify_driver: false,
+            outer: nitori_driver::driver::OuterWake::new(),
             wakes: Wakes::of_connection(),
         };
-        let output = self.state.with(|state| catch(|| op(state, &mut later)));
-        if let Some(mut tree) = later.tree.take() {
-            // The waker that the resident call left in the tree does nothing
-            // once the tree is gone.
-            later.wakes.wake_all(tree.take_outer());
-        }
+        let mut result = None;
+        self.state
+            .with(|state| result = Some(catch(|| op(state, &mut later))));
+        let output = result.expect("session state visited once");
         let Later {
             connect,
             held,
             tree,
+            notify_driver,
+            mut outer,
             wakes,
         } = later;
         let mut steps = Steps::new();
         steps.run(|| drop(connect));
         steps.run(|| drop(held));
-        steps.run(|| drop(tree));
+        if let Some(mut tree) = tree {
+            // Only an external operation needs to schedule the last poll.
+            // A completed poll or dropped driver just retires its waker.
+            if notify_driver {
+                steps.run(|| tree.end(&mut outer));
+            }
+            steps.run(|| drop(tree));
+        }
+        steps.run(|| outer.notify());
         steps.run(|| drop(wakes));
         steps.finish_with(output)
     }
@@ -467,11 +479,12 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> State<S, R> {
         action: impl FnOnce(&mut Work<S, R>) -> T,
     ) -> Result<T, &mut Outcome<S>> {
         if let Self::Running(driver) = self {
-            let result = driver.lend(|work| {
+            let result = driver.lend(&mut later.outer, |work| {
                 let value = action(work);
                 let finished = if !work.polling()
                     && let Life::Done(out) = &mut work.life
                 {
+                    later.notify_driver = work.driven;
                     let out = out.take();
                     let reader = match out.end() {
                         SessionEnd::LocallyClosed if work.driven => {
@@ -526,9 +539,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             this.closing = None;
             return Poll::Ready(SessionEnd::LocallyClosed);
         }
+        let mut waker = Some(cx.waker().clone());
         let ended = this.session.with_connection(|state, later| {
             if let State::Running(driver) = state {
-                driver.advance(cx, &mut later.wakes);
+                driver.advance(&mut waker, &mut later.outer);
                 let _ = state.visit(later, |work| {
                     if matches!(work.life, Life::Done(_)) && work.polling() {
                         // The last poll to return must wake the task that
@@ -537,10 +551,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                     }
                 });
             }
-            if let Some(waker) = later.tree.as_mut().and_then(Resident::take_outer) {
-                // This poll tells its task that the session ended.
-                later.wakes.discard(waker);
-            }
+            later.notify_driver = false;
             match state {
                 State::Running(_) => Poll::Pending,
                 State::Ended { outcome, reader } => Poll::Ready((outcome.end(), reader.take())),
@@ -576,17 +587,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 };
                 work.interrupt(Outcome::End(cause), WT_SESSION_GONE);
             });
-            let outer = match state {
-                State::Running(driver) => driver.take_outer(),
-                State::Ended { reader, .. } => {
-                    if let Some(reader) = reader.take() {
-                        later.connect.stop(*reader);
-                    }
-                    later.tree.as_mut().and_then(Resident::take_outer)
-                }
-            };
-            if let Some(waker) = outer {
-                later.wakes.discard(waker);
+            if let State::Ended { reader, .. } = state
+                && let Some(reader) = reader.take()
+            {
+                later.connect.stop(*reader);
             }
         });
     }

@@ -17,9 +17,7 @@ use hatate_connection::{
     quic::{DatagramFrameLimits, QuicLayer},
     test_support::{MemoryLayer, MemoryLayerError, memory_layers},
 };
-use hatate_connection_datagram::{
-    Config as DatagramConfig, HttpDatagramReceiveComponent as _, SendHttpDatagramError,
-};
+use hatate_connection_datagram::{Config as DatagramConfig, SendHttpDatagramError};
 use hatate_connection_extended_connect::{ConnectProtocolExt, Headers};
 use hatate_connection_web_transport::{
     ClientRequirement, DeclareSessionError, ServerRequirement, Session, SessionState, Settings,
@@ -188,7 +186,11 @@ fn a_server_resets_a_second_session_with_h3_request_rejected() {
     ));
     let read = complete(
         &[&client, &server],
-        second.client.receive.next_frame::<Headers>(),
+        second
+            .client
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
     );
     assert_eq!(reset_code(read), ErrorCode::H3_REQUEST_REJECTED);
 }
@@ -294,7 +296,11 @@ fn server_finds_missing(client: Locals, prepare: impl FnOnce(&End<Wt>)) -> Clien
     };
     let read = complete(
         &[&client, &server],
-        streams.client.receive.next_frame::<Headers>(),
+        streams
+            .client
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
     );
     assert_eq!(reset_code(read), ErrorCode::H3_MESSAGE_ERROR);
     requirement
@@ -409,12 +415,28 @@ fn a_server_that_did_not_send_its_own_settings_declares_no_session() {
         let ends = [&client, &server];
         complete(
             &ends,
-            HeadersFrame(response(501)).encode_into(&mut request.send),
+            HeadersFrame(response(501))
+                .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
-        let read = complete(&ends, streams.client.receive.next_frame::<Headers>());
+        let read = complete(
+            &ends,
+            streams
+                .client
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
         assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
-        assert!(streams.client.send.finish().is_ok());
+        assert!(
+            streams
+                .client
+                .send
+                .take::<hatate_connection::Http>()
+                .value
+                .finish()
+                .is_ok()
+        );
     }
 }
 
@@ -443,7 +465,14 @@ fn a_server_declares_a_session_only_once_the_client_settings_arrived() {
     let raw = peer.open_bidirectional();
     raw.send.write(&wire_connect());
     let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
-    let head = complete(&[&server], request.receive.next_frame::<Headers>()).unwrap();
+    let head = complete(
+        &[&server],
+        request
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    )
+    .unwrap();
     assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
 
     let Err(DeclareSessionError::SettingsPending { request }) = Session::declare(request) else {
@@ -499,12 +528,17 @@ fn a_request_of_another_scheme_than_https_is_not_a_session() {
         (streams.server, streams.client) = (refused, request);
         complete(
             &[&client, &server],
-            HeadersFrame(response(400)).encode_into(&mut streams.server.send),
+            HeadersFrame(response(400))
+                .encode_into(streams.server.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         let head = complete(
             &[&client, &server],
-            streams.client.receive.next_frame::<Headers>(),
+            streams
+                .client
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
         )
         .unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
@@ -529,11 +563,19 @@ fn a_request_with_a_host_field_instead_of_the_authority_is_not_a_session() {
     let ends = [&client, &server];
     complete(
         &ends,
-        HeadersFrame(response(400)).encode_into(&mut streams.server.send),
+        HeadersFrame(response(400))
+            .encode_into(streams.server.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert!(matches!(
-        complete(&ends, streams.client.receive.next_frame::<Headers>()),
+        complete(
+            &ends,
+            streams
+                .client
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
 }
@@ -566,8 +608,10 @@ fn cancelling_the_connect_head_does_not_allow_a_client_to_declare() {
         let mut request = complete(&[&client], client.handle.open_request()).unwrap();
         let peer = server.layer.accept_bidirectional().unwrap();
         {
-            let write =
-                std::pin::pin!(HeadersFrame(connect("/session")).encode_into(&mut request.send));
+            let write = std::pin::pin!(
+                HeadersFrame(connect("/session"))
+                    .encode_into(request.send.part_mut::<hatate_connection::Http>())
+            );
             assert!(common::poll(write).is_pending());
         }
         assert_eq!(peer.receive.read_available().len(), accepted);
@@ -590,7 +634,8 @@ fn a_session_is_declared_before_the_final_response() {
     let mut streams = request_streams(&client, &server, connect("/session"));
     complete(
         &[&client, &server],
-        HeadersFrame(response(200)).encode_into(&mut streams.server.send),
+        HeadersFrame(response(200))
+            .encode_into(streams.server.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     // The server keeps the two ends it is given back, so that the client
@@ -603,7 +648,11 @@ fn a_session_is_declared_before_the_final_response() {
     };
     let read = complete(
         &[&client, &server],
-        streams.client.receive.next_frame::<Headers>(),
+        streams
+            .client
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
     )
     .unwrap();
     assert!(matches!(read, Some(RequestStreamFrame::Headers(_))));
@@ -621,15 +670,26 @@ fn a_failed_final_response_write_already_rules_out_a_declaration() {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server, connect("/session"));
         let id = streams.server.send.id();
-        let _receiver =
-            already_receiving.then(|| streams.server.receive.get_mut().share_receiver());
+        let _receiver = already_receiving.then(|| {
+            streams
+                .server
+                .receive
+                .part_mut::<hatate_connection_datagram::Part>()
+                .share_receiver()
+        });
         // The writer takes the final status before it tries to write the
         // HEADERS frame. STOP_SENDING makes that write fail.
         let code = ErrorCode::H3_REQUEST_CANCELLED;
-        streams.client.receive.stop_sending(code);
+        streams
+            .client
+            .receive
+            .take::<hatate_connection::Http>()
+            .value
+            .stop_sending(code);
         let result = complete(
             &[&client, &server],
-            HeadersFrame(response(200)).encode_into(&mut streams.server.send),
+            HeadersFrame(response(200))
+                .encode_into(streams.server.send.part_mut::<hatate_connection::Http>()),
         );
         let Err(WriteRequestStreamError::Stream { source }) = result else {
             panic!("expected the peer to stop the response");
@@ -651,12 +711,17 @@ fn an_informational_response_still_allows_both_roles_to_declare() {
     let mut streams = request_streams(&client, &server, connect("/session"));
     complete(
         &[&client, &server],
-        HeadersFrame(response(103)).encode_into(&mut streams.server.send),
+        HeadersFrame(response(103))
+            .encode_into(streams.server.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     let read = complete(
         &[&client, &server],
-        streams.client.receive.next_frame::<Headers>(),
+        streams
+            .client
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
     )
     .unwrap();
     assert!(matches!(read, Some(RequestStreamFrame::Headers(_))));

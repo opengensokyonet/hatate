@@ -73,7 +73,7 @@ fn an_unread_reader_that_is_dropped_stops_the_peer_with_the_code_of_a_client() {
 fn an_unread_reader_stopped_stops_the_peer_with_the_code_given() {
     let mut rig = Rig::new();
     let (mut reader, raw) = rig.http_unread_reader_on(Client, &[]);
-    reader.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
+    reader.stop_in_place(ErrorCode::H3_REQUEST_REJECTED);
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_REJECTED));
     assert!(matches!(
         rig.run(read_frame(&mut reader)),
@@ -85,7 +85,7 @@ fn an_unread_reader_stopped_stops_the_peer_with_the_code_given() {
 fn an_unread_reader_gives_up_the_raw_stream_without_stopping_the_peer() {
     let mut rig = Rig::new();
     let (reader, raw) = rig.http_unread_reader_on(Client, &response("200", &[]));
-    let Some(ReleasedReceiveStream::Unread(mut receive)) = reader.into_stream() else {
+    let Ok(ReleasedReceiveStream::Unread(mut receive)) = reader.into_stream() else {
         panic!("the raw stream");
     };
     assert_eq!(raw.stopped(), None);
@@ -106,7 +106,7 @@ fn an_unread_reader_gives_up_the_raw_stream_without_stopping_the_peer() {
 }
 
 #[test]
-fn an_unread_reader_whose_first_read_was_dropped_inside_the_head_gives_none() {
+fn an_unread_reader_whose_first_read_was_dropped_inside_the_head_cannot_be_released() {
     let mut rig = Rig::new();
     // The Type of a HEADERS frame, and not its Length.
     let (mut reader, raw) = rig.http_unread_reader_on(Client, &[0x01]);
@@ -114,12 +114,15 @@ fn an_unread_reader_whose_first_read_was_dropped_inside_the_head_gives_none() {
         let mut next = Box::pin(read_frame(&mut reader));
         assert!(rig.waits(&mut next));
     }
-    assert!(reader.into_stream().is_none());
+    assert!(matches!(
+        reader.into_stream(),
+        Err(crate::IntoStreamError::Interrupted)
+    ));
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_CANCELLED));
 }
 
 #[test]
-fn a_reader_whose_later_read_was_dropped_inside_a_head_gives_none() {
+fn a_reader_whose_later_read_was_dropped_inside_a_head_cannot_be_released() {
     let mut rig = Rig::new();
     let (mut reader, raw) = rig.http_reader_on(Server, &[get(), vec![0x00]].concat());
     rig.run(read_frame(&mut reader)).unwrap();
@@ -127,16 +130,22 @@ fn a_reader_whose_later_read_was_dropped_inside_a_head_gives_none() {
         let mut next = Box::pin(read_frame(&mut reader));
         assert!(rig.waits(&mut next));
     }
-    assert!(reader.into_stream().is_none());
+    assert!(matches!(
+        reader.into_stream(),
+        Err(crate::IntoStreamError::Interrupted)
+    ));
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_NO_ERROR));
 }
 
 #[test]
-fn a_reader_that_has_nothing_to_give_up_gives_none() {
+fn a_reader_that_has_nothing_to_give_up_cannot_be_released() {
     let mut rig = Rig::new();
     let (mut reader, _raw) = rig.http_unread_reader_on(Client, &[]);
-    reader.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
-    assert!(reader.into_stream().is_none());
+    reader.stop_in_place(ErrorCode::H3_REQUEST_REJECTED);
+    assert!(matches!(
+        reader.into_stream(),
+        Err(crate::IntoStreamError::Failed)
+    ));
 }
 
 #[test]
@@ -178,12 +187,8 @@ fn the_method_of_the_request_is_taken_from_the_slot_when_the_first_frame_is_read
     let id = opened.receive.stream_id();
     let raw = opened.peer_send;
     raw.end();
-    let mut reader = Reader::<Client>::new(Receive::unread(
-        rig.shared.clone(),
-        id,
-        opened.receive,
-        slot.clone(),
-    ));
+    let mut reader =
+        Receive::<Client>::unread(rig.shared.clone(), id, opened.receive, slot.clone());
     slot.set(&Method::HEAD);
     assert!(matches!(
         rig.run(read_frame(&mut reader)).unwrap(),
@@ -191,4 +196,17 @@ fn the_method_of_the_request_is_taken_from_the_slot_when_the_first_frame_is_read
     ));
     // A response to HEAD has no content, whatever its Content-Length says.
     assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
+}
+
+#[test]
+fn a_finished_message_distinguishes_fin_from_a_failed_stream() {
+    let mut rig = Rig::new();
+    let (mut reader, peer) = rig.http_reader_on(Server, &get());
+    peer.end();
+    rig.run(read_frame(&mut reader)).unwrap();
+    assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
+    assert!(matches!(
+        reader.into_stream(),
+        Err(crate::IntoStreamError::Ended)
+    ));
 }

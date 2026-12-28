@@ -465,7 +465,13 @@ fn a_blocked_response_lets_go_of_a_waker_outside_the_connection() {
     let peer = client.layer.open_bidirectional();
     peer.send.write(&wire_connect());
     let mut request = complete(&ends, server.handle.accept_request()).unwrap();
-    let head = complete(&ends, request.receive.next_frame::<Headers>());
+    let head = complete(
+        &ends,
+        request
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
     peer.receive.limit_new_response(1);
     let mut session = Session::declare(request).unwrap();

@@ -29,17 +29,14 @@ use bytes::{Buf as _, Bytes};
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http, LayerChoices,
     OpenRequestError, QpackConfig, ReadRequestStreamError, ReceiveEnd, Removed, RequestStreamFrame,
-    RequestStreamReader, RequestStreamWriter, SendEnd, SharedConnectionDriver,
-    WriteRequestStreamError,
+    SendEnd, SharedConnectionDriver, WriteRequestStreamError,
     error::ConnectionEnd,
     quic::{
         BidirectionalStream, CloseReason, ConnectionClose, LayerEnd, PeerResetCode as _,
         PeerStopCode as _, QuicLayer, SendDatagramError,
     },
 };
-use hatate_connection_datagram::{
-    DatagramReceiveTag, DatagramSendTag, HttpDatagramControl as _, SendHttpDatagramError,
-};
+use hatate_connection_datagram::{HttpDatagramControl as _, SendHttpDatagramError};
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     ReadResponseError, ResponseHeaders, RunningSession, Session, SessionEnd, SessionEvent,
@@ -149,7 +146,11 @@ macro_rules! read_content {
                 }
                 _ => Ending::of(None, &error),
             };
-            let mut payload = match $receive.next_frame::<Headers>().await {
+            let mut payload = match $receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+            {
                 Ok(Some(RequestStreamFrame::Data(payload))) => payload,
                 Ok(Some(_)) => break Ending::Failed("another frame".into()),
                 Ok(None) if read == content.len() => break Ending::Whole,
@@ -188,7 +189,10 @@ macro_rules! write_content {
             }
             length = length * 5 % 20_011;
             let piece = content.split_to(length.min(content.len()));
-            match Data(piece).encode_into(&mut $send).await {
+            match Data(piece)
+                .encode_into($send.part_mut::<hatate_connection::Http>())
+                .await
+            {
                 Ok(()) => {}
                 Err(WriteRequestStreamError::Payload {
                     source: WriteAllError::Receiver { source, .. },
@@ -219,9 +223,12 @@ macro_rules! failed_write {
 /// Writes the headers `$head`, `$content` and the end of a message.
 macro_rules! write_message {
     ($layer:ty, $send:expr, $head:expr, $content:expr) => {{
-        match HeadersFrame($head).encode_into(&mut $send).await {
+        match HeadersFrame($head)
+            .encode_into($send.part_mut::<hatate_connection::Http>())
+            .await
+        {
             Ok(()) => match write_content!($layer, $send, $content) {
-                Ending::Whole => match $send.finish() {
+                Ending::Whole => match $send.take::<hatate_connection::Http>().value.finish() {
                     Ok(()) => Ending::Whole,
                     Err(hatate_connection::FinishRequestStreamError::Stream { source }) => {
                         let code = <$layer as QuicLayer>::SendStream::stop_code(&source.source);

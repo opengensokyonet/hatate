@@ -1,46 +1,26 @@
-//! The two ends of a request stream that the application holds
-//! ([`ReceiveEnd`], [`SendEnd`]), each made of one component for each
-//! protocol part of the connection.
-//!
-//! - `parts`: the components, and what is done when the application lets go
-//!   of them.
-//! - `capability`: borrowing a component and taking it out.
-//! - `find`: which component an end forwards to.
-//! - `items`: receiving and sending items through an end, and its view.
-use core::{fmt, marker::PhantomData, pin::Pin};
-
-use nitori_call::{Receiver, ReceiverFamily};
+//! Request stream ends group the components supplied by protocol parts.
+use core::{fmt, marker::PhantomData};
+use nitori_driver::nitori_hetero::list::List1;
 use nitori_sync::IsExclusive;
-
-mod capability;
-mod find;
-mod items;
+mod component;
 mod parts;
-
 #[cfg(test)]
 pub(crate) mod tests;
-
-pub use capability::{LookupBy, MatchCapability, Removed, SplitHeadAnd, SplitHeadAndBy, TakeBy};
-pub use parts::{
-    HasConnectionPart, StreamEndCapabilities, StreamEndPart, StreamEndParts, finish_part,
-};
-
-pub(crate) use items::{First, StreamEndView};
+use component::Pair;
+pub use component::{Component, Removed, Split};
 use parts::finish_parts;
+pub use parts::{Dropping, HasConnectionPart, StreamEndPart, StreamEndParts, finish_part};
 
 use crate::{
     ConnectionComposition, ConnectionHandle, RequestStreamRole, SharedConnection,
-    protocol::stream_ends::{
-        FindPartEnd, PartListStreamEnds, PartStreamEnds, ReceiveOf, ReceiveParts, ReceiveStart,
-        SendOf, SendParts, SendStart,
-    },
+    protocol::stream_ends::{PartListStreamEnds, ReceiveParts, ReceiveStart, SendParts, SendStart},
     quic::{StreamId, StreamIdentity},
 };
 
 /// The receiving end of a request stream of the connection `S`, held by an
 /// endpoint in the role `R`.
 ///
-/// It is made of the components `P`, one for each protocol part of the
+/// It contains the components `P` supplied by the parts of the
 /// connection. A component can be [taken out](Self::take), which leaves an end
 /// with the others. Dropping an end lets go of all its components, for which
 /// it borrows the connection at most once. A component that was exchanged for
@@ -54,6 +34,39 @@ use crate::{
 ///
 /// fn handle<S: SharedConnection, R: RequestStreamRole>(end: &ReceiveEnd<S, R, List0>) {
 ///     end.connection_handle();
+/// }
+/// ```
+///
+/// Mutable borrows require different parts.
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::{Http, HttpReceive, ReceiveEnd, Server, SharedConnection};
+/// use nitori_driver::nitori_hetero::list::List1;
+/// fn duplicate<S: SharedConnection>(end: &mut ReceiveEnd<S, Server, List1<HttpReceive<S, Server>>>) {
+///     end.split_mut::<Http, Http>();
+/// }
+/// ```
+///
+/// Both parts must occur in the current list.
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::{Http, HttpReceive, ReceiveEnd, Server, SharedConnection};
+/// use nitori_driver::nitori_hetero::list::List1;
+/// #[derive(nitori_driver::id::Numbered)]
+/// struct Absent;
+/// fn missing<S: SharedConnection>(end: &mut ReceiveEnd<S, Server, List1<HttpReceive<S, Server>>>) {
+///     end.split_mut::<Http, Absent>();
+/// }
+/// ```
+///
+/// Taking the only component requires a singleton.
+///
+/// ```compile_fail,E0599
+/// use hatate_connection::{HttpReceive, ReceiveEnd, Server, SharedConnection};
+/// use hatate_connection::protocol::stream_ends::StreamEndPart;
+/// use nitori_driver::nitori_hetero::list::List2;
+/// fn multiple<S: SharedConnection, C: StreamEndPart<S>>(end: ReceiveEnd<S, Server, List2<HttpReceive<S, Server>, C>>) {
+///     end.into_only();
 /// }
 /// ```
 pub struct ReceiveEnd<
@@ -81,19 +94,14 @@ pub struct SendEnd<
     _role: PhantomData<R>,
 }
 
-/// The family of [`ReceiveEnd`]: the capabilities it forwards to its
-/// components.
-pub struct ReceiveEndFamily<S, R, P>(Marker<(S, R, P)>);
-
-/// The family of [`SendEnd`]: the capabilities it forwards to its components.
-pub struct SendEndFamily<S, R, P>(Marker<(S, R, P)>);
-
-/// Of a type that names `T` and holds none.
-type Marker<T> = PhantomData<fn(T) -> T>;
-
-/// What both ends have.
 macro_rules! stream_end {
-    ($end:ident $family:ident $start:ident $make:ident $of:ident $find:ident $find_mut:ident $into:ident) => {
+    ($end:ident $start:ident $make:ident) => {
+        impl<S: SharedConnection, R: RequestStreamRole, C: StreamEndPart<S>> $end<S, R, List1<C>> {
+            /// Takes the sole component. Multiple components must be taken explicitly.
+            pub fn into_only(self) -> C {
+                self.into_parts().0
+            }
+        }
         impl<S: SharedConnection, R: RequestStreamRole> $end<S, R> {
             /// The end with the component of every protocol part.
             pub(crate) fn new(start: &mut $start<S>) -> Self {
@@ -103,49 +111,7 @@ macro_rules! stream_end {
                     >>::$make::<S, R>(start),
                 )
             }
-
-            /// The component of the protocol part `Q`. Only a complete end has
-            /// this. Not stable.
-            #[doc(hidden)]
-            pub fn part_end<Q>(&self) -> &$of<S::Composition, Q, S, R>
-            where
-                Q: PartStreamEnds<S::Composition>,
-                <S::Composition as ConnectionComposition>::Protocol: FindPartEnd<S::Composition, Q>,
-            {
-                <<S::Composition as ConnectionComposition>::Protocol as FindPartEnd<
-                    S::Composition,
-                    Q,
-                >>::$find::<S, R>(self.parts())
-            }
-
-            /// The same, to change it. Not stable.
-            #[doc(hidden)]
-            pub fn part_end_mut<Q>(&mut self) -> &mut $of<S::Composition, Q, S, R>
-            where
-                Q: PartStreamEnds<S::Composition>,
-                <S::Composition as ConnectionComposition>::Protocol: FindPartEnd<S::Composition, Q>,
-            {
-                <<S::Composition as ConnectionComposition>::Protocol as FindPartEnd<
-                    S::Composition,
-                    Q,
-                >>::$find_mut::<S, R>(self.parts_mut())
-            }
-
-            /// The same by value. The other components are dropped, each on its
-            /// own. Not stable.
-            #[doc(hidden)]
-            pub fn into_part_end<Q>(self) -> $of<S::Composition, Q, S, R>
-            where
-                Q: PartStreamEnds<S::Composition>,
-                <S::Composition as ConnectionComposition>::Protocol: FindPartEnd<S::Composition, Q>,
-            {
-                <<S::Composition as ConnectionComposition>::Protocol as FindPartEnd<
-                    S::Composition,
-                    Q,
-                >>::$into::<S, R>(self.into_parts())
-            }
         }
-
         impl<S: SharedConnection, R: RequestStreamRole, P: StreamEndParts<S>> $end<S, R, P> {
             pub(crate) const fn from_parts(parts: P) -> Self {
                 Self {
@@ -170,29 +136,48 @@ macro_rules! stream_end {
                 self.parts.take().expect("the end has its components")
             }
 
-            /// Takes the component with the capability `Tag` out. The rest is
-            /// an end with the other components.
-            pub fn take<Tag, I>(self) -> Removed<P::Item, $end<S, R, P::Rest>>
+            /// Borrows the component supplied by Q.
+            pub fn part<Q>(&self) -> &P::Item
             where
-                P: TakeBy<Tag, I, Rest: StreamEndParts<S>>,
+                P: Component<S, Q>,
             {
-                let Removed { value, rest } = self.into_parts().take_by();
+                self.parts().part()
+            }
+            /// Borrows the component supplied by Q exclusively.
+            pub fn part_mut<Q>(&mut self) -> &mut P::Item
+            where
+                P: Component<S, Q>,
+            {
+                self.parts_mut().part_mut()
+            }
+            /// Removes Q's component and returns the remaining end.
+            pub fn take<Q>(self) -> Removed<P::Item, $end<S, R, P::Rest>>
+            where
+                P: Component<S, Q>,
+            {
+                let Removed { value, rest } = self.into_parts().remove();
                 Removed {
                     value,
                     rest: $end::from_parts(rest),
                 }
             }
-
-            /// Borrows the first component together with the one that has the
-            /// capability `Tag`, so that one task can wait on both.
-            pub fn split_head_and_mut<Tag, I>(&mut self) -> SplitHeadAnd<'_, P::Head, P::Other>
+            /// Borrows two distinct components in the order requested.
+            pub fn split_mut<A, B>(
+                &mut self,
+            ) -> Split<&mut <P as Component<S, A>>::Item, &mut <P as Component<S, B>>::Item>
             where
-                P: SplitHeadAndBy<Tag, I>,
+                P: Component<S, A>
+                    + Component<S, B>
+                    + Pair<
+                        <P as Component<S, A>>::Index,
+                        <P as Component<S, B>>::Index,
+                        A = <P as Component<S, A>>::Item,
+                        B = <P as Component<S, B>>::Item,
+                    >,
             {
-                self.parts_mut().split_head_and_mut()
+                self.parts_mut().pair()
             }
         }
-
         impl<S: SharedConnection, R: RequestStreamRole, P: HasConnectionPart<S>> $end<S, R, P> {
             /// The connection of the stream.
             pub fn connection_handle(&self) -> &ConnectionHandle<S> {
@@ -246,62 +231,7 @@ macro_rules! stream_end {
                 f.debug_struct(stringify!($end)).finish_non_exhaustive()
             }
         }
-
-        impl<S, R, P, Tag, I> LookupBy<Tag, I> for $end<S, R, P>
-        where
-            S: SharedConnection,
-            R: RequestStreamRole,
-            P: StreamEndParts<S> + LookupBy<Tag, I>,
-        {
-            type Item = P::Item;
-            fn get_by(&self) -> &P::Item {
-                self.parts().get_by()
-            }
-            fn get_by_mut(&mut self) -> &mut P::Item {
-                self.parts_mut().get_by_mut()
-            }
-        }
-
-        impl<S, R, P, Tag, I> TakeBy<Tag, I> for $end<S, R, P>
-        where
-            S: SharedConnection,
-            R: RequestStreamRole,
-            P: StreamEndParts<S> + TakeBy<Tag, I, Rest: StreamEndParts<S>>,
-        {
-            type Item = P::Item;
-            type Rest = $end<S, R, P::Rest>;
-            fn take_by(self) -> Removed<P::Item, Self::Rest> {
-                self.take()
-            }
-        }
-
-        impl<S, R, P> ReceiverFamily for $family<S, R, P>
-        where
-            S: SharedConnection,
-            R: RequestStreamRole,
-            P: StreamEndParts<S>,
-        {
-            type ReceiverView<'v>
-                = StreamEndView<'v, P>
-            where
-                Self: 'v;
-        }
-
-        impl<S, R, P> Receiver for $end<S, R, P>
-        where
-            S: SharedConnection,
-            R: RequestStreamRole,
-            P: StreamEndParts<S>,
-        {
-            type Family = $family<S, R, P>;
-            fn view<'v>(self: Pin<&'v mut Self>) -> StreamEndView<'v, P>
-            where
-                Self::Family: 'v,
-            {
-                StreamEndView::new(self.get_mut().parts_mut())
-            }
-        }
     };
 }
-stream_end!(ReceiveEnd ReceiveEndFamily ReceiveStart receive ReceiveOf receive receive_mut into_receive);
-stream_end!(SendEnd SendEndFamily SendStart send SendOf send send_mut into_send);
+stream_end!(ReceiveEnd ReceiveStart receive);
+stream_end!(SendEnd SendStart send);

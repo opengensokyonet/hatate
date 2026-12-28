@@ -44,7 +44,14 @@ fn post_base_field_and_name_retain_evicted_instruction_sources() {
 
         drive(SharedConnectionDriver::new(shared), async {
             let mut incoming = handle.accept_request().await.unwrap();
-            let full = built(incoming.receive.next_frame::<Full<Source>>().await.unwrap());
+            let full = built(
+                incoming
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Full<Source>>()
+                    .await
+                    .unwrap(),
+            );
             assert_eq!(full.start.prefix.metadata.0, [4, 0x82]);
             let [indexed, named] = full.lines.as_slice() else {
                 panic!("expected one indexed field and one referenced name")

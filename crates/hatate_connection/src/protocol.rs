@@ -306,9 +306,26 @@ macro_rules! part_list_settings {
 for_list_shapes!(part_list_settings);
 
 /// The parameters of the parts of the composition `T`, in the order of the
-/// parts: the type of the list the host gives to
+/// parts. Start with [`ConnectionDriver::default_locals`](crate::ConnectionDriver::default_locals),
+/// configure individual parts with [`Self::part_mut`], and pass the result to
 /// [`ConnectionDriver::with_settings`](crate::ConnectionDriver::with_settings).
-pub type PartLocals<T> = <<T as ConnectionComposition>::Protocol as PartListStart>::Locals;
+pub struct PartLocals<T: ConnectionComposition>(pub <T::Protocol as PartListStart>::Locals);
+impl<T: ConnectionComposition> PartLocals<T> {
+    /// Borrows the configuration of `P` exclusively. The protocol determines the slot.
+    pub fn part_mut<P: PartStart, I>(&mut self) -> &mut P::Local
+    where
+        T::Protocol: positions::Position<positions::ByNumber<P>, Index = I>
+            + positions::ListSlot<I, Item = P>,
+        <T::Protocol as PartListStart>::Locals: positions::ListSlot<I, Item = P::Local>,
+    {
+        positions::ListSlot::<I>::slot_mut(&mut self.0)
+    }
+}
+impl<T: ConnectionComposition> Default for PartLocals<T> {
+    fn default() -> Self {
+        Self(T::Protocol::default_locals())
+    }
+}
 
 /// A setting of the composition `T` as the SETTINGS frame holds it.
 pub(crate) type FrameSetting<T> =
@@ -341,7 +358,7 @@ pub(crate) fn start_parts<T: ConnectionComposition>(
     role: Role,
 ) -> StartedParts<T> {
     let mut parameters = Vec::new();
-    let driver_args = T::Protocol::local_parameters(locals, role, &mut parameters);
+    let driver_args = T::Protocol::local_parameters(locals.0, role, &mut parameters);
     let mut table = Settings::new();
     let frame = parameters
         .into_iter()

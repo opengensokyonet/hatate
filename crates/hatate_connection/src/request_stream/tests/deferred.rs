@@ -13,7 +13,7 @@ use nitori_call::Receiver as _;
 use nitori_io::Write as _;
 
 use super::{
-    let_go::{Case, Receives, panic_of, receive_end},
+    let_go::{Case, Receives, panic_of},
     scripted::ready,
     tracked::{Event, REASON, Tracked, events, panic_at},
     *,
@@ -65,7 +65,7 @@ impl Cause {
     /// Has the component give its stream up, and gives the code that the peer
     /// is to be stopped with.
     fn gives_up(self, case: &mut Case<Tracked>) -> ErrorCode {
-        let mut reader = RequestStreamReader::new(&mut case.receive);
+        let reader = &mut case.receive;
         let (code, reads) = match self {
             Self::Aborted => {
                 let abort = case.record.abort_handle();
@@ -77,17 +77,17 @@ impl Cause {
                 (ErrorCode::H3_MESSAGE_ERROR, true)
             }
             Self::Stopped => {
-                reader.stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);
+                reader.stop_in_place(ErrorCode::H3_EXCESSIVE_LOAD);
                 (ErrorCode::H3_EXCESSIVE_LOAD, false)
             }
             Self::Interrupted => {
                 case.peer.send.write(&[0x00]);
-                assert!(poll(&mut Box::pin(next(&mut reader))).is_pending());
+                assert!(poll(&mut Box::pin(next(reader))).is_pending());
                 (ErrorCode::H3_NO_ERROR, true)
             }
         };
         if reads {
-            let error = ready(next(&mut reader)).unwrap_err();
+            let error = ready(next(reader)).unwrap_err();
             let told = match self {
                 Self::Interrupted => matches!(error, ReadRequestStreamError::Interrupted),
                 _ => error.error_code() == Some(code),
@@ -102,7 +102,7 @@ impl Cause {
 fn deferring() -> Case<Tracked> {
     let mut case = Case::<Tracked>::new();
     case.receive.defer_stops();
-    let head = ready(next(&mut RequestStreamReader::new(&mut case.receive)));
+    let head = ready(next(&mut case.receive));
     assert!(matches!(head, Ok(Seen::Headers(_))), "{head:?}");
     events();
     case
@@ -110,7 +110,9 @@ fn deferring() -> Case<Tracked> {
 
 fn let_go(receive: Receives<Tracked>, composed: bool) {
     if composed {
-        drop(receive_end(receive, ()));
+        drop(ReceiveEnd::<_, crate::Server, _>::from_parts(
+            nitori_driver::nitori_hetero::list::list![receive],
+        ));
     } else {
         drop(receive);
     }
@@ -161,7 +163,7 @@ fn a_deferred_stream_that_failed_does_not_stop_the_peer() {
         } else {
             case.peer.send.end();
         }
-        let error = ready(next(&mut RequestStreamReader::new(&mut case.receive))).unwrap_err();
+        let error = ready(next(&mut case.receive)).unwrap_err();
         let told = match error {
             ReadRequestStreamError::Stream { .. } => reset,
             ReadRequestStreamError::Truncated => !reset,
@@ -188,7 +190,9 @@ fn a_deferred_stream_is_stopped_before_the_panic_of_a_part_goes_on() {
         let code = Cause::Stopped.gives_up(&mut case);
         panic_at(RELEASED);
         let told = if composed {
-            panic_of(receive_end(case.receive, ()))
+            panic_of(ReceiveEnd::<_, crate::Server, _>::from_parts(
+                nitori_driver::nitori_hetero::list::list![case.receive],
+            ))
         } else {
             panic_of(case.receive)
         };

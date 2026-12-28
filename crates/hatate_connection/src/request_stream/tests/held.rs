@@ -31,7 +31,7 @@ fn past_head(
 ) -> (Receive<Server>, MemorySendStream) {
     let bytes = [&*request_with(lines), rest].concat();
     let (mut http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
-    let head = rig.run(next(&mut RequestStreamReader::new(&mut http)));
+    let head = rig.run(next(&mut http));
     assert!(matches!(head, Ok(Seen::Headers(_))), "{head:?}");
     (http, peer)
 }
@@ -44,19 +44,19 @@ fn a_component_goes_on_out_of_its_end() {
     let (http, peer) = rig.http_receive(Server, &bytes, &record);
     let id = http.id();
     let mut end: ReceiveEnd<Shared, Server> = ReceiveEnd::from_parts(List1(http, List0));
-    let head = rig.run(next(&mut RequestStreamReader::new(&mut end)));
+    let head = rig.run(next(end.part_mut::<Http>()));
     assert!(matches!(head, Ok(Seen::Headers(_))), "{head:?}");
 
-    let mut http = end.into_part_end::<Http>();
+    let mut http = end.into_only();
     assert_eq!(http.id(), id);
     assert_eq!(peer.stopped(), None);
-    let data = rig.run(next(&mut RequestStreamReader::new(&mut http)));
+    let data = rig.run(next(&mut http));
     assert_eq!(data.unwrap(), Seen::Data(b"ab".to_vec()));
 
     let (http, written) = rig.http_send(Server, &record);
     let id = http.id();
     let end: SendEnd<Shared, Server> = SendEnd::from_parts(List1(http, List0));
-    let http = end.into_part_end::<Http>();
+    let http = end.into_only();
     assert_eq!(http.id(), id);
     assert_eq!(written.peer.reset_code(), None);
 }
@@ -140,7 +140,7 @@ fn a_read_that_gives_the_stream_up_stops_the_peer_only_when_dropped() {
             assert!(written.is_pending());
 
             let error = loop {
-                match rig.run(next(&mut RequestStreamReader::new(&mut http))) {
+                match rig.run(next(&mut http)) {
                     Ok(Seen::Data(data)) => assert_eq!(data, b"a"),
                     Ok(other) => panic!("{other:?}"),
                     Err(error) => break error,
@@ -152,9 +152,9 @@ fn a_read_that_gives_the_stream_up_stops_the_peer_only_when_dropped() {
             assert_eq!(woken.0.load(Ordering::Relaxed), usize::from(!defers));
 
             // The holder finds no stream to stop, and the code stays.
-            RequestStreamReader::new(&mut http).stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
+            http.stop_in_place(ErrorCode::H3_REQUEST_CANCELLED);
             assert_eq!(peer.stopped(), stopped.filter(|_| !defers));
-            let error = rig.run(next(&mut RequestStreamReader::new(&mut http)));
+            let error = rig.run(next(&mut http));
             assert!(matches!(error, Err(ReadError::Failed)), "{error:?}");
             drop(http);
             assert_eq!(peer.stopped(), stopped);
@@ -183,10 +183,28 @@ fn a_peer_that_is_done_or_broke_the_connection_is_not_stopped_later() {
         } else {
             peer.end();
         }
-        while let Ok(seen) = rig.run(next(&mut RequestStreamReader::new(&mut http))) {
+        while let Ok(seen) = rig.run(next(&mut http)) {
             assert_ne!(seen, Seen::End);
         }
         drop(http);
         assert_eq!(peer.stopped(), None);
     }
+}
+
+#[test]
+fn asking_for_content_before_the_head_does_not_consume_the_message() {
+    let mut rig = Rig::new();
+    let bytes = [get(), data_frame(b"body")].concat();
+    let (mut http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
+    peer.end();
+    let cx = &mut Context::from_waker(Waker::noop());
+    let end = Content::poll_at_end(Pin::new(&mut http.content_view()), cx);
+    assert!(matches!(end, Poll::Ready(Err(ReadError::HeadPending))));
+    assert_eq!(peer.stopped(), None);
+    assert!(matches!(rig.run(next(&mut http)), Ok(Seen::Headers(_))));
+    assert_eq!(
+        rig.run(next(&mut http)).unwrap(),
+        Seen::Data(b"body".to_vec())
+    );
+    assert_eq!(rig.run(next(&mut http)).unwrap(), Seen::End);
 }

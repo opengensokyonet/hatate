@@ -1,76 +1,16 @@
-//! The components in the ends of a stream: how they are found, and what a
-//! complete end forwards to them.
+//! Borrow, split and remove HTTP and datagram components.
+use super::*;
+use crate::DatagramSender;
+use crate::{DatagramLimitsAccess, StopReceivingDatagrams};
 use hatate_connection::{
-    LookupBy, SplitHeadAnd,
-    protocol::stream_ends::{ReceiveParts, SendParts, StreamEndCapabilities},
+    Split,
+    protocol::stream_ends::{ReceiveParts, SendParts},
 };
 use nitori_call::Receiver;
-use nitori_driver::{
-    id::{False, True},
-    nitori_hetero::list::{List2, List4},
-};
+use nitori_driver::nitori_hetero::list::List2;
 use nitori_io::{ReceiveItem, SendItem};
-
-use super::*;
-use crate::{
-    DatagramLimitsAccess, HttpDatagramReceiveComponent, HttpDatagramSendComponent,
-    LookupDatagramReceive, LookupDatagramSend, StopReceivingDatagrams, TakeDatagramReceive,
-    TakeDatagramSend,
-};
-
-/// Copies the receiver of an end that has one.
-fn copy_receiver<E: LookupDatagramReceive<I>, I>(
-    end: &mut E,
-) -> <E::Item as HttpDatagramReceiveComponent>::ReceiverCopy {
-    end.get_by_mut().share_receiver()
-}
-
-fn copy_sender<E: LookupDatagramSend<I>, I>(
-    end: &mut E,
-) -> <E::Item as HttpDatagramSendComponent>::SenderCopy {
-    end.get_by_mut().share_sender()
-}
-
-fn take_receiver<E: TakeDatagramReceive<I>, I>(end: E) -> Removed<E::Item, E::Rest> {
-    end.take_by()
-}
-
-fn take_sender<E: TakeDatagramSend<I>, I>(end: E) -> Removed<E::Item, E::Rest> {
-    end.take_by()
-}
-
 #[test]
-fn the_components_are_found_by_what_they_do() {
-    let pair = Pair::new();
-    let (_client, server) = pair.request(extended());
-    let id = server.id;
-    let mut receiving = List3((), (), server.receive, List0);
-    let mut sending = List3((), (), server.send, List0);
-    let mut receiver = copy_receiver(&mut receiving);
-    let sender = copy_sender(&mut sending);
-    pair.datagram_to_server(0, b"one");
-    assert_eq!(payload(receive_once!(receiver)), item(b"one"));
-    assert!(sender.limits().unwrap().is_some());
-    assert_eq!(
-        LookupBy::<DatagramReceiveTag, _>::get_by(&receiving).stream(),
-        id
-    );
-    assert_eq!(
-        LookupBy::<DatagramSendTag, _>::get_by(&sending).stream(),
-        id
-    );
-
-    // Taking them out leaves them as they are.
-    let Removed { value, rest } = take_receiver(receiving);
-    assert_eq!(value.stream(), id);
-    let _: List2<(), (), List0> = rest;
-    let Removed { value, .. } = take_sender(sending);
-    assert_eq!(value.stream(), id);
-}
-
-/// What the complete ends of a stream can do with datagrams, whatever the role.
-#[test]
-fn the_complete_ends_have_the_operations_of_the_components() {
+fn only_the_components_supply_datagram_operations() {
     fn controls<E: HttpDatagramControl>() {}
     fn stops<E: StopReceivingDatagrams<Error = NoDatagramSemanticsError>>() {}
     fn limits<E, C: DatagramLimitsAccess>()
@@ -99,44 +39,26 @@ fn the_complete_ends_have_the_operations_of_the_components() {
     }
     fn same<A>(_: fn(A) -> A, _: fn(A) -> A) {}
 
-    fn each<R: RequestStreamRole>() {
-        type Receiving<R> = ReceiveEnd<Counted, R>;
-        type Sending<R> = SendEnd<Counted, R>;
-        controls::<Receiving<R>>();
-        controls::<Sending<R>>();
-        stops::<Receiving<R>>();
-        limits::<Sending<R>, DatagramSend<Counted>>();
-    }
-    each::<Client>();
-    each::<Server>();
-    receives::<ReceiveEnd<Counted, Server>>();
-    sends::<SendEnd<Counted, Server>, DatagramSend<Counted>>();
-
-    // Besides HTTP/3, only this part puts something there.
+    controls::<DatagramReceive<Counted>>();
+    controls::<DatagramSend<Counted>>();
+    stops::<DatagramReceive<Counted>>();
+    limits::<DatagramSend<Counted>, DatagramSender<Counted>>();
+    receives::<DatagramReceive<Counted>>();
+    sends::<DatagramSend<Counted>, DatagramSender<Counted>>();
     same::<ReceiveParts<Counted, Server>>(
-        |parts| parts,
-        |parts: List4<HttpReceive<Counted, Server>, (), DatagramReceive<Counted>, (), List0>| parts,
+        |a| a,
+        |a: List2<HttpReceive<Counted, Server>, DatagramReceive<Counted>>| a,
     );
     same::<SendParts<Counted, Client>>(
-        |parts| parts,
-        |parts: List4<HttpSend<Counted, Client>, (), DatagramSend<Counted>, (), List0>| parts,
+        |a| a,
+        |a: List2<HttpSend<Counted, Client>, DatagramSend<Counted>>| a,
     );
 }
-
-#[test]
-fn each_component_says_which_items_it_exchanges() {
-    fn receives<C: StreamEndCapabilities<ProvidesReceiveItem = True, ProvidesSendItem = False>>() {}
-    fn sends<C: StreamEndCapabilities<ProvidesReceiveItem = False, ProvidesSendItem = True>>() {}
-    receives::<DatagramReceive<Counted>>();
-    sends::<DatagramSend<Counted>>();
-}
-
-/// A request whose ends the server has complete.
 fn complete_ends(pair: &Pair) -> (Ends<Client>, ServerEnds) {
     let mut client = pair.open();
     pair.write(&mut client, extended()).unwrap();
     let BidirectionalStream { receive, send } = pair.accept_stream();
-    (client, (receive.into_inner(), send.into_inner()))
+    (client, (receive, send))
 }
 
 type ServerEnds = (ReceiveEnd<Counted, Server>, SendEnd<Counted, Server>);
@@ -174,15 +96,26 @@ fn a_complete_end_controls_the_datagrams_of_its_request() {
             }
         }
     }
-    check(|(receive, send)| (receive, send));
-    check(|(receive, send)| (send, receive));
+    check(|(receive, send)| {
+        (
+            receive.take::<crate::Part>().value,
+            send.take::<crate::Part>().value,
+        )
+    });
+    check(|(receive, send)| {
+        (
+            send.take::<crate::Part>().value,
+            receive.take::<crate::Part>().value,
+        )
+    });
 }
 
 #[test]
 fn a_complete_end_moves_the_datagrams_to_a_queue_of_the_stream() {
     for moves in [
-        (|(receive, _)| receive.move_to_stream_queue()) as fn(&ServerEnds) -> _,
-        |(_, send)| send.move_to_stream_queue(),
+        (|(receive, _)| receive.part::<crate::Part>().move_to_stream_queue())
+            as fn(&ServerEnds) -> _,
+        |(_, send)| send.part::<crate::Part>().move_to_stream_queue(),
     ] {
         let one = QueueBounds {
             datagrams: NonZeroUsize::MIN,
@@ -201,7 +134,10 @@ fn a_complete_end_moves_the_datagrams_to_a_queue_of_the_stream() {
         moves(&ends).unwrap();
         // Otherwise this would take its place.
         pair.datagram_to_server(1, b"other");
-        assert_eq!(payload(receive_once!(ends.0)), item(b"one"));
+        assert_eq!(
+            payload(receive_once!(*ends.0.part_mut::<crate::Part>())),
+            item(b"one")
+        );
     }
 }
 
@@ -210,10 +146,11 @@ fn a_complete_receiving_end_receives_and_stops() {
     for drain in [false, true] {
         let pair = Pair::new();
         let (_client, (mut receive, _send)) = complete_ends(&pair);
+        let receive = receive.part_mut::<crate::Part>();
         for payload in [b"1", b"2", b"3"] {
             pair.datagram_to_server(0, payload);
         }
-        let Poll::Ready(Ok(Some(first))) = receive_once!(receive) else {
+        let Poll::Ready(Ok(Some(first))) = receive_once!(*receive) else {
             panic!("a datagram waits");
         };
         assert_eq!((first.value, first.metadata), (item(b"1"), 1));
@@ -222,10 +159,10 @@ fn a_complete_receiving_end_receives_and_stops() {
         } else {
             receive.stop_receiving().unwrap();
             pair.datagram_to_server(0, b"late");
-            assert_eq!(payload(receive_once!(receive)), item(b"2"));
-            assert_eq!(payload(receive_once!(receive)), item(b"3"));
+            assert_eq!(payload(receive_once!(*receive)), item(b"2"));
+            assert_eq!(payload(receive_once!(*receive)), item(b"3"));
         }
-        assert_eq!(receive_once!(receive), Poll::Ready(Ok(None)));
+        assert_eq!(receive_once!(*receive), Poll::Ready(Ok(None)));
     }
 }
 
@@ -233,9 +170,8 @@ fn a_complete_receiving_end_receives_and_stops() {
 fn a_complete_sending_end_sends_and_tells_the_limits() {
     let pair = Pair::new();
     let (mut client, (_receive, mut send)) = complete_ends(&pair);
-    let component = LookupBy::<DatagramSendTag, _>::get_by(&send)
-        .limits()
-        .unwrap();
+    let component = send.part::<crate::Part>().limits().unwrap();
+    let send = send.part_mut::<crate::Part>();
     assert!(component.is_some());
     assert_eq!(send.limits(), Ok(component));
     send.sync_send_unpin(item(b"back"), ()).unwrap();
@@ -252,7 +188,10 @@ fn a_component_is_used_beside_the_frames_of_its_end() {
     let pair = Pair::new();
     let (_client, (mut receive, _send)) = complete_ends(&pair);
     pair.datagram_to_server(0, b"early");
-    let SplitHeadAnd { head, other } = receive.split_head_and_mut::<DatagramReceiveTag, _>();
+    let Split {
+        first: head,
+        second: other,
+    } = receive.split_mut::<Http, crate::Part>();
     let mut datagram = pin!(other.receive_item_unpin());
     assert_eq!(payload(poll(datagram.as_mut())), item(b"early"));
     assert_eq!(head.id(), StreamId::new(0_u32.into()));

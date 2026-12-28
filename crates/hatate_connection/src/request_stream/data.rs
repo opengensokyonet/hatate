@@ -29,20 +29,19 @@ use super::{
     checks::{self, Stage},
     noting::var_int_failure,
     send::{
-        FrameSink, HttpSend, HttpSendSource, HttpSendView, SendErrorOf, Step, WriteErrorOf,
+        FrameSink, HttpSendSource, HttpSendView, SendErrorOf, SendState, Step, WriteErrorOf,
         poll_stream, with_http,
     },
 };
 use crate::{
     RequestStreamRole, SharedConnection, WriteRequestStreamError,
-    composition::WriteWaitsFor,
     message::{Interrupted as _, SendFailure, SendFamily, connection_ended},
     request_record::RequestRecord,
-    waiting::WaitingWrite,
+    waiting::{WaitingWrite, WriteClaim},
 };
 
 /// The head of a DATA frame of `len` octets, encoded into a
-/// [`RequestStreamWriter`](super::RequestStreamWriter), which gives the
+/// [`HttpSend`](super::HttpSend), which gives the
 /// [`DataPayloadSink`] that its payload is written to.
 #[derive(Clone, Copy, Debug)]
 pub struct DataFrameHead {
@@ -51,7 +50,7 @@ pub struct DataFrameHead {
 }
 
 /// A DATA frame with the payload `P`, encoded into a
-/// [`RequestStreamWriter`](super::RequestStreamWriter). The payload becomes an
+/// [`HttpSend`](super::HttpSend). The payload becomes an
 /// access ([`IntoReceiverAccess`]) before the order of the frames is checked,
 /// and tells its length before anything is written.
 ///
@@ -106,9 +105,12 @@ pub(super) struct Begun<S: SharedConnection> {
     pub(super) stage: Stage,
 }
 
-impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
+impl<S: SharedConnection, R: RequestStreamRole> SendState<S, R> {
     /// Whether a DATA frame may begin, and where it does.
     pub(super) fn begin_data<L, E>(&mut self) -> Result<Begun<S>, WriteErrorOf<S, L, E>> {
+        if self.request.writing() && (self.step != Step::Ready || self.stage == Stage::Head) {
+            return Err(self.refused(WriteRequestStreamError::WriteBusy));
+        }
         self.ready::<WriteErrorOf<S, L, E>>()?;
         if let Some(ended) = connection_ended(self.connection.shared()) {
             return Err(ended.into());
@@ -126,7 +128,10 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         &mut self,
         length: u64,
     ) -> Result<(Begun<S>, VarInt), WriteErrorOf<S>> {
-        let begun = self.begin_data()?;
+        let mut begun = self.begin_data()?;
+        if !begun.waiting.claim() {
+            return Err(self.refused(WriteRequestStreamError::WriteBusy));
+        }
         let length = VarInt::new(length).map_err(|_| {
             self.refused(WriteRequestStreamError::PayloadTooLong {
                 length: length.into(),
@@ -185,13 +190,12 @@ where
                 })
             })
             .await?;
-            Ok(KeepsIo::new(|io| DataPayloadSink {
-                io,
-                missing: MissingPayload {
-                    request,
-                    octets: length.get(),
-                },
-            }))
+            let missing = MissingPayload {
+                request,
+                octets: length.get(),
+                claim: (length.get() != 0).then(|| waiting.take_claim()),
+            };
+            Ok(KeepsIo::new(|io| DataPayloadSink { io, missing }))
         }
     }
 }
@@ -217,6 +221,7 @@ struct MissingPayload {
     /// The request of the frame, which no other stream has.
     request: RequestRecord,
     octets: u64,
+    claim: Option<WriteClaim>,
 }
 
 impl<W> DataPayloadSink<W> {
@@ -275,7 +280,7 @@ pub struct DataPayloadSource<S, R>(Marker<(S, R)>);
 
 /// The view of [`DataPayloadSource`].
 pub struct DataPayloadView<'v, S: SharedConnection, R: RequestStreamRole> {
-    http: &'v mut HttpSend<S, R>,
+    http: &'v mut SendState<S, R>,
     missing: &'v mut MissingPayload,
 }
 
@@ -304,7 +309,7 @@ impl<S: SharedConnection, R: RequestStreamRole> ViewProjection<Lent<HttpSendSour
     {
         fn http<'a, S: SharedConnection, R: RequestStreamRole>(
             view: Pin<&'a mut HttpSendView<'_, S, R>>,
-        ) -> Pin<&'a mut HttpSend<S, R>> {
+        ) -> Pin<&'a mut SendState<S, R>> {
             Pin::new(&mut *view.get_mut().http)
         }
         DataPayloadView {
@@ -348,6 +353,7 @@ impl<S: SharedConnection, R: RequestStreamRole> Write<()> for DataPayloadSource<
             return Poll::Ready(Err(WriteDataPayloadError::NotInFrame));
         }
         if let Some(reason) = http.aborted() {
+            missing.claim = None;
             return Poll::Ready(Err(WriteDataPayloadError::Writer {
                 source: WriteRequestStreamError::aborted(reason),
             }));
@@ -373,6 +379,8 @@ impl<S: SharedConnection, R: RequestStreamRole> Write<()> for DataPayloadSource<
         };
         // This is what stays if the stream unwinds, fails or takes nothing:
         // what it has of these octets is not known then.
+        // The claim also ends if polling the stream unwinds.
+        let claim = missing.claim.take();
         let before = core::mem::replace(&mut http.step, Step::InFrame);
         let written = {
             let stream = pin!(Pin::new(stream).view());
@@ -380,6 +388,7 @@ impl<S: SharedConnection, R: RequestStreamRole> Write<()> for DataPayloadSource<
         };
         let Poll::Ready(written) = written else {
             http.step = before;
+            missing.claim = claim;
             return Poll::Pending;
         };
         let written = written.map_err(|source| WriteDataPayloadError::Writer {
@@ -387,6 +396,9 @@ impl<S: SharedConnection, R: RequestStreamRole> Write<()> for DataPayloadSource<
         })?;
         if let Some(segment) = &written {
             missing.octets -= segment.count.get() as u64;
+            if missing.octets != 0 {
+                missing.claim = claim;
+            }
             http.step = NonZeroU64::new(missing.octets)
                 .map_or(Step::Ready, |remaining| Step::InPayload { remaining });
         }
@@ -442,7 +454,7 @@ where
                         if !waiting.is_for(http.id, &http.request) {
                             return Poll::Ready(Err(WriteRequestStreamError::Interrupted));
                         }
-                        http.waits(WriteWaitsFor::Length, &mut waiting, cx)
+                        http.waits(&mut waiting, cx)
                     }),
                 })
                 .await?
@@ -470,6 +482,12 @@ where
                     .await;
                 }
             };
+            if !waiting.claim() {
+                return poll_stream(io, &mut waiting, |http, _, _| {
+                    Poll::Ready(Err(http.refused(WriteRequestStreamError::WriteBusy)))
+                })
+                .await;
+            }
             let mut operation = Some(EncodeOperation::new(frame));
             let mut call = pin!(CallSlot::<FrameSink<S>, _>::new());
             let mut taken = false;

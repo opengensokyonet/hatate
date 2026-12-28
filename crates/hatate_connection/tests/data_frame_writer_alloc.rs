@@ -61,15 +61,18 @@ fn writing_through_a_unit_write_buffer_allocates_nothing() {
         send: mut writer,
     } = accepted.expect("the request");
     let head = response_headers(200, &[]);
-    let mut write = Box::pin(HeadersFrame(&head).encode_into(&mut writer));
+    let mut write =
+        Box::pin(HeadersFrame(&head).encode_into(writer.part_mut::<hatate_connection::Http>()));
     let Poll::Ready(Ok(())) = poll_once(&mut write) else {
         panic!("the head of the response is written");
     };
     drop(write);
     // The in-memory stream keeps what it was written in a queue that grows:
     // grow it first, so that writing the content does not.
-    let mut warm =
-        Box::pin(Data(nitori_call::DirectAccess(&[0u8; 2 * CONTENT][..])).encode_into(&mut writer));
+    let mut warm = Box::pin(
+        Data(nitori_call::DirectAccess(&[0u8; 2 * CONTENT][..]))
+            .encode_into(writer.part_mut::<hatate_connection::Http>()),
+    );
     let Poll::Ready(Ok(())) = poll_once(&mut warm) else {
         panic!("the warm-up frame is written");
     };
@@ -81,7 +84,15 @@ fn writing_through_a_unit_write_buffer_allocates_nothing() {
         .collect();
     let before = ALLOCATIONS.load(Relaxed);
     {
-        let mut buffer = pin!(UnitWriteBuffer::new(writer.data_frame_writer(), [0u8; 16]).unwrap());
+        let mut buffer = pin!(
+            UnitWriteBuffer::new(
+                writer
+                    .part_mut::<hatate_connection::Http>()
+                    .data_frame_writer(),
+                [0u8; 16]
+            )
+            .unwrap()
+        );
         let mut written = pin!(buffer.as_mut().write_all(&content[..], ()));
         let Poll::Ready(Ok(())) = poll_once(&mut written) else {
             panic!("the content is written");

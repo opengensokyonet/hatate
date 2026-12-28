@@ -25,7 +25,7 @@ use super::{
     fault::{Breach, Fault, SectionFault, without_source},
     lend::{HasHttpReceive, poll_stream, with_stream},
     receive::{
-        At, HttpReceive, HttpReceiveSource, Input, MetaOf, ReadErrorOf, Stage, StreamErrorOf,
+        At, HttpReceiveSource, Input, MetaOf, ReadErrorOf, ReceiveState, Stage, StreamErrorOf,
     },
 };
 use crate::{
@@ -115,7 +115,7 @@ where
     .await
 }
 
-impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
+impl<S: SharedConnection, R: RequestStreamRole> ReceiveState<S, R> {
     /// Waits until the dynamic table has the insertions that `prefix` asks
     /// for, or the peer resets the stream, or the request is aborted, which
     /// wakes what waits for a reset.
@@ -282,7 +282,7 @@ struct SectionSource<S, R>(Marker<(S, R)>);
 
 /// `None` for the component of another stream.
 struct SectionView<'v, S: SharedConnection, R: RequestStreamRole>(
-    Option<&'v mut HttpReceive<S, R>>,
+    Option<&'v mut ReceiveState<S, R>>,
 );
 
 impl<S: SharedConnection, R: RequestStreamRole> ReceiverFamily for SectionSource<S, R> {

@@ -4,17 +4,16 @@
 //! - `error`: why it fails.
 use nitori_sync::IsExclusive as _;
 
+use hatate_connection::protocol::stream_ends::{Component, ReceiveParts, SendParts};
 use hatate_connection::{
-    ConnectionEnded, Http, HttpReceive, HttpSend, LayerOf, ReceiveEnd, RequestStreamReader,
-    RequestStreamRole, RequestStreamWriter, SendEnd, SharedConnection,
+    ConnectionEnded, Http, HttpReceive, HttpSend, LayerOf, ReceiveEnd, RequestStreamRole, SendEnd,
+    SharedConnection,
     error::ConnectionEndedError,
     protocol::stream_ends::StreamEndPart as _,
     quic::{BidirectionalStream, DatagramLayer as _, QuicLayer, ResetStreamAtLayer as _},
 };
-use hatate_connection_datagram::{
-    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _, Part as DatagramPart,
-    ProtocolLoan, Takeover,
-};
+use hatate_connection_datagram::{DatagramReceive, DatagramSend};
+use hatate_connection_datagram::{Part as DatagramPart, ProtocolLoan, Takeover};
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::H3Datagram;
 use hatate_wire_extended_connect::EnableConnectProtocol;
@@ -36,7 +35,13 @@ mod error;
 use error::declare_session_error;
 pub use error::{ClientRequirement, DeclareDatagramError, DeclareSessionError, ServerRequirement};
 
-impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
+impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R>
+where
+    ReceiveParts<S, R>: Component<S, Http, Item = HttpReceive<S, R>>
+        + Component<S, DatagramPart, Item = DatagramReceive<S>>,
+    SendParts<S, R>: Component<S, Http, Item = HttpSend<S, R>>
+        + Component<S, DatagramPart, Item = DatagramSend<S>>,
+{
     /// Declares that the request on `request`, an extended CONNECT request,
     /// is a WebTransport session, before its final response: a server once
     /// its reader read the head of the request, a client once its writer
@@ -123,16 +128,16 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         // other holder is dropped with the rest of each end.
         let stream = ends.send_http().id();
         let connection = ends.send_http().connection_handle().clone();
-        let receiver = ends.receive.part_end_mut::<DatagramPart>().share_receiver();
-        let sender = ends.send.part_end_mut::<DatagramPart>().share_sender();
+        let receiver = ends.receive.part_mut::<DatagramPart>().share_receiver();
+        let sender = ends.send.part_mut::<DatagramPart>().share_sender();
         let Ends { receive, send } = ends;
         let mut session = Self {
             id: stream,
             connection,
-            reader: ConnectReader::Handshake {
-                reader: Some(receive.into_part_end::<Http>()),
+            reader: ConnectReader {
+                reader: Some(receive.take::<Http>().value),
             },
-            writer: ConnectWriter::Open(send.into_part_end::<Http>()),
+            writer: ConnectWriter::Open(send.take::<Http>().value),
             end: None,
             phase: SessionState::Declared,
             datagram_sender: WtDatagramSender::new(sender, stream),
@@ -152,27 +157,30 @@ struct Ends<S: WebTransportConnection, R: RequestStreamRole> {
     send: SendEnd<S, R>,
 }
 
-impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R> {
+impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R>
+where
+    ReceiveParts<S, R>: Component<S, Http, Item = HttpReceive<S, R>>
+        + Component<S, DatagramPart, Item = DatagramReceive<S>>,
+    SendParts<S, R>: Component<S, Http, Item = HttpSend<S, R>>
+        + Component<S, DatagramPart, Item = DatagramSend<S>>,
+{
     fn of(BidirectionalStream { receive, send }: Request<S, R>) -> Self {
-        Self {
-            receive: receive.into_inner(),
-            send: send.into_inner(),
-        }
+        Self { receive, send }
     }
 
     fn into_request(self) -> Request<S, R> {
         BidirectionalStream {
-            receive: RequestStreamReader::new(self.receive),
-            send: RequestStreamWriter::new(self.send),
+            receive: self.receive,
+            send: self.send,
         }
     }
 
     fn receive_http(&self) -> &HttpReceive<S, R> {
-        self.receive.part_end::<Http>()
+        self.receive.part::<Http>()
     }
 
     fn send_http(&self) -> &HttpSend<S, R> {
-        self.send.part_end::<Http>()
+        self.send.part::<Http>()
     }
 
     /// Checks the request, and takes the session of the connection and the
@@ -183,9 +191,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R> {
             return Err(Refusal::MismatchedRequest);
         }
         let stream = send.id();
-        let own = (Some(send.connection_handle().identity()), Some(stream));
-        let receiver = self.receive.part_end::<DatagramPart>();
-        let sender = self.send.part_end::<DatagramPart>();
+        let own = (Some(send.connection_handle().identity()), stream);
+        let receiver = self.receive.part::<DatagramPart>();
+        let sender = self.send.part::<DatagramPart>();
         if (receiver.connection_identity(), receiver.stream_id()) != own
             || (sender.connection_identity(), sender.stream_id()) != own
         {
@@ -378,8 +386,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Ends<S, R> {
     /// Resets the stream and stops the peer from sending on it, with `code`.
     fn abort(self, code: ErrorCode) {
         let Self { receive, send } = self;
-        RequestStreamReader::new(receive.into_part_end::<Http>()).stop_sending(code);
-        RequestStreamWriter::new(send.into_part_end::<Http>()).reset(code);
+        receive.take::<Http>().value.stop_sending(code);
+        send.take::<Http>().value.reset(code);
     }
 }
 

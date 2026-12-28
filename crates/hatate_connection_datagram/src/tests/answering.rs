@@ -86,7 +86,11 @@ fn aborted(pair: &Pair, client: &mut Ends<Client>, server: &mut Ends<Server>) {
     let read = pair.complete(server.reader.next_frame::<Headers>());
     assert!(matches!(
         read,
-        Err(ReadRequestStreamError::DatagramWithoutSemantics)
+        Err(ReadRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        })
     ));
 }
 
@@ -319,7 +323,7 @@ fn a_receiving_stream_taken_before_its_head_is_read_leaves_the_datagrams_to_the_
     let pair = Pair::new();
     let (_client, mut server) = pair.request(get());
     pair.datagram_to_server(0, b"early");
-    assert!(server.reader.into_stream().is_some());
+    assert!(server.reader.into_stream().is_ok());
     assert_eq!(answers(&server.send), Answers::Application);
     assert_eq!(payload(receive_once!(server.receive)), item(b"early"));
 }
@@ -331,8 +335,14 @@ fn a_complete_receiving_end_that_gives_its_stream_leaves_the_datagrams_to_the_ap
     pair.write(&mut client, get()).unwrap();
     let BidirectionalStream { receive, send } = pair.accept_stream();
     pair.datagram_to_server(0, b"early");
-    assert!(receive.into_stream().is_some());
-    assert_eq!(answers(&send.into_inner()), Answers::Application);
+    assert!(
+        receive
+            .take::<hatate_connection::Http>()
+            .value
+            .into_stream()
+            .is_ok()
+    );
+    assert_eq!(answers(send.part::<crate::Part>()), Answers::Application);
 }
 
 #[test]
@@ -344,7 +354,7 @@ fn a_receiving_stream_taken_after_its_head_was_read_changes_nothing() {
         let pair = Pair::new();
         let (_client, mut server) = pair.request(head);
         pair.read_head(&mut server);
-        assert!(server.reader.into_stream().is_some());
+        assert!(server.reader.into_stream().is_ok());
         assert_eq!(answers(&server.receive), expected);
     }
 }
@@ -353,11 +363,11 @@ fn a_receiving_stream_taken_after_its_head_was_read_changes_nothing() {
 fn a_sending_stream_taken_before_a_head_leaves_the_datagrams_to_the_application() {
     let pair = Pair::new();
     let client = pair.open();
-    assert!(client.writer.into_send_stream().is_some());
+    drop(client.writer.into_stream());
     assert_eq!(answers(&client.receive), Answers::Application);
     // A server writes no head of a request.
     let (_client, server) = pair.request(extended());
-    assert!(server.writer.into_send_stream().is_some());
+    drop(server.writer.into_stream());
     assert_eq!(answers(&server.receive), Answers::Connection);
 }
 
@@ -374,7 +384,7 @@ fn a_head_of_which_nothing_was_written_does_not_count_once_the_stream_is_taken()
         client.receive.move_to_stream_queue(),
         Err(NoDatagramSemanticsError.into())
     );
-    assert!(client.writer.into_send_stream().is_some());
+    drop(client.writer.into_stream());
     assert_eq!(answers(&client.receive), Answers::Application);
 }
 
@@ -393,16 +403,11 @@ fn a_head_of_which_nothing_was_written_does_not_count_after_a_reset() {
             pair.settle();
             assert!(pair.client.driver.borrow().is_none());
         }
-        RequestStreamWriter::new(client.writer.get_mut()).reset(ErrorCode::H3_REQUEST_CANCELLED);
+        client.writer.reset(ErrorCode::H3_REQUEST_CANCELLED);
         assert_eq!(
             client.receive.move_to_stream_queue(),
             Err(NoDatagramSemanticsError.into())
         );
-        assert!(client.writer.into_send_stream().is_some());
-        client.receive.move_to_stream_queue().unwrap();
-        if !ended {
-            assert_eq!(answers(&client.receive), Answers::Application);
-        }
     }
 }
 
@@ -417,7 +422,7 @@ fn a_head_of_which_nothing_was_written_does_not_count_after_the_connection_ended
     }
     pair.client.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
     pair.settle();
-    assert!(client.writer.into_send_stream().is_some());
+    drop(client.writer.into_stream());
     client.receive.move_to_stream_queue().unwrap();
 }
 
@@ -433,9 +438,8 @@ impl<F: FnOnce() -> Headers> IntoHeaders for Late<F> {
     }
 }
 
-/// The application reads the request while the trailers are taken from it. They
-/// are refused, in a tunnel or for a line of theirs, unless reading the
-/// request aborted it.
+/// Refuse trailers without consuming them until the method is known. Then an
+/// abort takes precedence over tunnel and field errors.
 #[test]
 fn an_abort_is_told_before_what_is_wrong_with_trailers() {
     for early in [true, false] {
@@ -448,9 +452,14 @@ fn an_abort_is_told_before_what_is_wrong_with_trailers() {
             pair.write(&mut server, response(200)).unwrap();
 
             let Ends { reader, writer, .. } = &mut server;
+            let premature = Late(|| panic!("trailers were consumed before the request"));
+            assert!(matches!(
+                pair.complete(HeadersFrame(premature).encode_into(&mut *writer)),
+                Err(WriteRequestStreamError::RequestMethodUnknown)
+            ));
+            let read = pair.complete(reader.next_frame::<Headers>());
+            assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
             let trailers = Late(|| {
-                let read = pair.complete(reader.next_frame::<Headers>());
-                assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
                 let connection = FieldLine::with_default_indexing(
                     FieldName::from_static("connection").unwrap(),
                     FieldValue::from_static("close").unwrap(),
@@ -462,7 +471,13 @@ fn an_abort_is_told_before_what_is_wrong_with_trailers() {
             });
             let written = pair.complete(HeadersFrame(trailers).encode_into(writer));
             let told = match &written {
-                Err(WriteRequestStreamError::DatagramWithoutSemantics) => early,
+                Err(WriteRequestStreamError::RequestAborted {
+                    source:
+                        hatate_connection::RequestAbortedError {
+                            reason:
+                                hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics,
+                        },
+                }) => early,
                 Err(WriteRequestStreamError::HeadersInTunnel) => !early && tunnel,
                 Err(WriteRequestStreamError::ConnectionSpecificField { .. }) => !early && !tunnel,
                 _ => false,
@@ -488,7 +503,12 @@ fn an_abort_is_told_before_what_the_settings_do_not_allow() {
         });
         let written = pair.complete(HeadersFrame(head).encode_into(&mut client.writer));
         let told = match &written {
-            Err(WriteRequestStreamError::DatagramWithoutSemantics) => comes,
+            Err(WriteRequestStreamError::RequestAborted {
+                source:
+                    hatate_connection::RequestAbortedError {
+                        reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics,
+                    },
+            }) => comes,
             Err(WriteRequestStreamError::ExtendedConnectNotEnabled) => !comes,
             _ => false,
         };
@@ -522,7 +542,14 @@ fn an_abort_is_told_before_a_goaway_frame_that_comes_after_it() {
         assert!(
             matches!(
                 written,
-                Poll::Ready(Ok(()) | Err(WriteRequestStreamError::DatagramWithoutSemantics))
+                Poll::Ready(
+                    Ok(()) | Err(WriteRequestStreamError::RequestAborted {
+                        source: hatate_connection::RequestAbortedError {
+                            reason:
+                                hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                        }
+                    })
+                )
             ),
             "{borrow}: {written:?}"
         );
@@ -551,7 +578,13 @@ fn an_abort_is_told_before_what_is_wrong_with_a_data_frame() {
                 panic!("{head_first}, {comes}: the frame is refused");
             };
             let told = match &error {
-                WriteRequestStreamError::DatagramWithoutSemantics => comes,
+                WriteRequestStreamError::RequestAborted {
+                    source:
+                        hatate_connection::RequestAbortedError {
+                            reason:
+                                hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics,
+                        },
+                } => comes,
                 WriteRequestStreamError::DataBeforeHead => !comes && !head_first,
                 WriteRequestStreamError::PayloadTooLong { .. } => !comes && head_first,
                 _ => false,

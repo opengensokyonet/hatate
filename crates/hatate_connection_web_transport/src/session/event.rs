@@ -375,7 +375,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
         match &mut self.read {
             ReadTurn::Offered(_) | ReadTurn::Drain(_) => return Poll::Pending,
             ReadTurn::Taken => {
-                if self.waits.waits(Task::NextFrame) {
+                if self.waits.waits(Task::AdvanceData) {
                     debug_assert_ne!(self.unread, VarInt::ZERO);
                     let mut content = self.reader.content();
                     let mut view = Pin::new(&mut content);
@@ -390,7 +390,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
                         Err(source) => Err(source),
                     };
                     match end {
-                        Ok(false) => self.waits.wake(Task::NextFrame),
+                        Ok(false) => self.waits.wake(Task::AdvanceData),
                         Ok(true) => {
                             self.interrupt(
                                 Outcome::Failure(NextEventError::Truncated),

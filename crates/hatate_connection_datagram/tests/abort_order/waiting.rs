@@ -167,14 +167,32 @@ fn a_read_that_waits_for_a_frame_is_woken() {
         for _ in 0..heads {
             read_head(&mut case, &mut stream);
         }
-        let read = aborted(&mut case, stream.receive.next_frame::<Headers>());
+        let read = aborted(
+            &mut case,
+            stream
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
         assert!(
-            matches!(read, Err(ReadRequestStreamError::DatagramWithoutSemantics)),
+            matches!(
+                read,
+                Err(ReadRequestStreamError::RequestAborted {
+                    source: hatate_connection::RequestAbortedError {
+                        reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                    }
+                })
+            ),
             "{bytes:?}"
         );
         assert_both_aborted(&peer);
         assert!(matches!(
-            poll(stream.receive.next_frame::<Headers>()),
+            poll(
+                stream
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>()
+            ),
             Poll::Ready(Err(ReadRequestStreamError::Failed))
         ));
     }
@@ -184,10 +202,20 @@ fn a_read_that_waits_for_a_frame_is_woken() {
 fn a_read_that_waits_for_the_dynamic_table_is_woken() {
     // A field section that refers to an entry the encoder has not sent.
     let (mut case, mut stream, peer) = requesting(&[1, 3, 2, 0, 0x80]);
-    let read = aborted(&mut case, stream.receive.next_frame::<Headers>());
+    let read = aborted(
+        &mut case,
+        stream
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     assert!(matches!(
         read,
-        Err(ReadRequestStreamError::DatagramWithoutSemantics)
+        Err(ReadRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        })
     ));
     assert_both_aborted(&peer);
 }
@@ -197,7 +225,13 @@ fn a_read_or_a_skip_that_waits_in_a_payload_is_woken() {
     for operation in 0..3 {
         let (mut case, mut stream, peer) = requesting(&[1, 3, 0, 0, 0xd9, 0, 5, b'h']);
         read_head(&mut case, &mut stream);
-        let frame = complete(&mut case.driver, stream.receive.next_frame::<Headers>());
+        let frame = complete(
+            &mut case.driver,
+            stream
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
         let Ok(Some(RequestStreamFrame::Data(mut payload))) = frame else {
             panic!("expected DATA");
         };
@@ -214,7 +248,11 @@ fn a_read_or_a_skip_that_waits_in_a_payload_is_woken() {
         };
         assert!(matches!(
             failure,
-            Err(ReadRequestStreamError::DatagramWithoutSemantics)
+            Err(ReadRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            })
         ));
         assert_both_aborted(&peer);
         // The payload still says what it read.
@@ -230,16 +268,24 @@ fn a_read_of_the_data_stream_that_waits_is_woken() {
         let bytes = [&[1, 3, 0, 0, 0xd9, 0, 1, b'a'][..], more].concat();
         let (mut case, mut stream, peer) = requesting(&bytes);
         read_head(&mut case, &mut stream);
-        let mut reader = pin!(DataStreamReader::new(stream.receive));
-        let frame = complete(&mut case.driver, reader.as_mut().next_frame::<Headers>());
+        let mut reader = stream.receive.take::<hatate_connection::Http>().value;
+        let frame = complete(&mut case.driver, reader.next_frame::<Headers>());
         assert!(matches!(frame, Ok(Some(RequestStreamFrame::Data(_)))));
+        let mut reader = pin!(reader.into_data_stream().unwrap());
         let mut data = reader.as_mut();
         let Poll::Ready(Ok(Some(_))) = poll(data.as_mut().read_chunk(MOST)) else {
             panic!("expected an octet");
         };
         let read = aborted(&mut case, data.as_mut().read_chunk(MOST));
         assert!(
-            matches!(read, Err(ReadRequestStreamError::DatagramWithoutSemantics)),
+            matches!(
+                read,
+                Err(ReadRequestStreamError::RequestAborted {
+                    source: hatate_connection::RequestAbortedError {
+                        reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                    }
+                })
+            ),
             "{more:?}"
         );
         assert_both_aborted(&peer);
@@ -251,15 +297,26 @@ fn a_write_that_waits_for_room_is_woken() {
     // Part of the HEADERS frame of the response fits.
     for room in [0, 2] {
         let (mut case, mut stream, peer) = responding(room);
-        let written = aborted(&mut case, HeadersFrame(ok()).encode_into(&mut stream.send));
+        let written = aborted(
+            &mut case,
+            HeadersFrame(ok()).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
+        );
         assert!(matches!(
             written,
-            Err(WriteRequestStreamError::DatagramWithoutSemantics)
+            Err(WriteRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            })
         ));
         assert_both_aborted(&peer);
         assert!(matches!(
-            poll(HeadersFrame(ok()).encode_into(&mut stream.send)),
-            Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+            poll(HeadersFrame(ok()).encode_into(stream.send.part_mut::<hatate_connection::Http>())),
+            Poll::Ready(Err(WriteRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }))
         ));
     }
     // All of it, and part of the DATA frame.
@@ -268,11 +325,14 @@ fn a_write_that_waits_for_room_is_woken() {
             let (mut case, mut stream, peer) = responding(room);
             complete(
                 &mut case.driver,
-                HeadersFrame(ok()).encode_into(&mut stream.send),
+                HeadersFrame(ok()).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
             )
             .unwrap();
             if buffered {
-                let sink = stream.send.data_frame_writer();
+                let sink = stream
+                    .send
+                    .part_mut::<hatate_connection::Http>()
+                    .data_frame_writer();
                 let mut buffer = pin!(UnitWriteBuffer::new(sink, [0_u8; 5]).unwrap());
                 let written = aborted(
                     &mut case,
@@ -280,16 +340,28 @@ fn a_write_that_waits_for_room_is_woken() {
                 );
                 assert!(written.is_err());
             } else {
-                let written = aborted(&mut case, Data(*b"hello").encode_into(&mut stream.send));
+                let written = aborted(
+                    &mut case,
+                    Data(*b"hello").encode_into(stream.send.part_mut::<hatate_connection::Http>()),
+                );
                 assert!(matches!(
                     written,
-                    Err(WriteRequestStreamError::DatagramWithoutSemantics)
+                    Err(WriteRequestStreamError::RequestAborted {
+                        source: hatate_connection::RequestAbortedError {
+                            reason:
+                                hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                        }
+                    })
                 ));
             }
             assert_both_aborted(&peer);
             assert!(matches!(
-                poll(Data(*b"x").encode_into(&mut stream.send)),
-                Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+                poll(Data(*b"x").encode_into(stream.send.part_mut::<hatate_connection::Http>())),
+                Poll::Ready(Err(WriteRequestStreamError::RequestAborted {
+                    source: hatate_connection::RequestAbortedError {
+                        reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                    }
+                }))
             ));
         }
     }
@@ -302,16 +374,20 @@ fn a_write_that_waits_for_its_payload_is_woken() {
         let (mut case, mut stream, peer) = responding(64);
         complete(
             &mut case.driver,
-            HeadersFrame(ok()).encode_into(&mut stream.send),
+            HeadersFrame(ok()).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         let written = aborted(
             &mut case,
-            Data(silent(length)).encode_into(&mut stream.send),
+            Data(silent(length)).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
         );
         assert!(matches!(
             written,
-            Err(WriteRequestStreamError::DatagramWithoutSemantics)
+            Err(WriteRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            })
         ));
         assert_both_aborted(&peer);
     }
@@ -434,12 +510,18 @@ fn a_waiting_end_of_a_request_with_semantics_is_not_disturbed() {
     let mut case = Case::new(Role::Client);
     let (stream, peer) = case.open_undecided(case.shared.clone());
     let mut reader = stream.receive;
-    let mut receiver = reader.get_mut().share_receiver();
+    let mut receiver = reader
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     assert!(poll(receiver.receive_item_unpin()).is_pending());
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
     {
-        let mut read = pin!(reader.next_frame::<Headers>());
+        let mut read = pin!(
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        );
         let mut cx = Context::from_waker(&waker);
         assert!(read.as_mut().poll(&mut cx).is_pending());
         case.receive_datagram();

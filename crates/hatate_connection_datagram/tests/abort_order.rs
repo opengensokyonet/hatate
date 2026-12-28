@@ -10,18 +10,15 @@ use std::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, DataStreamReader,
-    HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
-    RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole,
-    RequestStreamWriter, SendEnd, SharedConnection, SharedConnectionDriver,
+    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http,
+    LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd, RequestPseudoHeaders,
+    RequestStreamFrame, RequestStreamRole, SendEnd, SharedConnection, SharedConnectionDriver,
     WriteRequestStreamError,
     error::ConnectionEnd,
     quic::{BidirectionalStream, DatagramLayer as _},
     test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
 };
-use hatate_connection_datagram::{
-    Config, DatagramReceiveTag, HttpDatagramControl as _, HttpDatagramReceiveComponent as _, Part,
-};
+use hatate_connection_datagram::{Config, HttpDatagramControl as _, Part};
 use hatate_connection_extended_connect::Headers;
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::H3_DATAGRAM_ERROR;
@@ -42,8 +39,7 @@ hatate_connection::composition!(
     [Http, hatate_connection_extended_connect::Part, Part]
 );
 type Shared = Rc<RefCell<ConnectionDriver<Datagrams>>>;
-type Stream<R, S = Shared> =
-    BidirectionalStream<RequestStreamReader<ReceiveEnd<S, R>>, RequestStreamWriter<SendEnd<S, R>>>;
+type Stream<R, S = Shared> = BidirectionalStream<ReceiveEnd<S, R>, SendEnd<S, R>>;
 
 // HEADERS with a static QPACK section for :status 200.
 const OK: &[u8] = &[1, 3, 0, 0, 0xd9];
@@ -100,7 +96,11 @@ impl Case {
             layer,
             role,
             ConnectionConfig::default(),
-            list![(), Default::default(), Config::default()],
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                Default::default(),
+                Config::default()
+            ]),
         )));
         let handle = ConnectionHandle::new(shared.clone());
         let mut driver = SharedConnectionDriver::new(shared.clone());
@@ -161,7 +161,7 @@ impl Case {
         };
         complete(
             &mut self.driver,
-            HeadersFrame(head).encode_into(&mut stream.send),
+            HeadersFrame(head).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         (stream, self.peer.accept_bidirectional().unwrap())
@@ -190,14 +190,31 @@ impl Case {
             First::Neither => {}
             First::Read => {
                 assert!(matches!(
-                    poll(stream.receive.next_frame::<Headers>()),
-                    Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+                    poll(
+                        stream
+                            .receive
+                            .part_mut::<hatate_connection::Http>()
+                            .next_frame::<Headers>()
+                    ),
+                    Poll::Ready(Err(ReadRequestStreamError::RequestAborted {
+                        source: hatate_connection::RequestAbortedError {
+                            reason:
+                                hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                        }
+                    }))
                 ));
             }
             First::Write => {
                 assert!(matches!(
-                    poll(Data(*b"x").encode_into(&mut stream.send)),
-                    Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+                    poll(
+                        Data(*b"x").encode_into(stream.send.part_mut::<hatate_connection::Http>())
+                    ),
+                    Poll::Ready(Err(WriteRequestStreamError::RequestAborted {
+                        source: hatate_connection::RequestAbortedError {
+                            reason:
+                                hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                        }
+                    }))
                 ));
             }
         }
@@ -223,14 +240,14 @@ impl Case {
         assert_eq!(signals(), aborted);
         if !matches!(first, First::Read) {
             assert!(matches!(
-                poll(stream.receive.next_frame::<Headers>()),
+                poll(stream.receive.part_mut::<hatate_connection::Http>().next_frame::<Headers>()),
                 Poll::Ready(Err(ReadRequestStreamError::ConnectionEnded { source }))
                     if source.end == cause
             ));
         }
         if !matches!(first, First::Write) {
             assert!(matches!(
-                poll(Data(*b"x").encode_into(&mut stream.send)),
+                poll(Data(*b"x").encode_into(stream.send.part_mut::<hatate_connection::Http>())),
                 Poll::Ready(Err(WriteRequestStreamError::ConnectionEnded { source }))
                     if source.end == cause
             ));
@@ -245,7 +262,13 @@ where
     S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
 {
     assert!(matches!(
-        complete(&mut case.driver, stream.receive.next_frame::<Headers>(),),
+        complete(
+            &mut case.driver,
+            stream
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
 }
@@ -268,7 +291,7 @@ fn an_end_that_did_not_report_its_abort_reports_the_end_of_the_connection() {
             };
             complete(
                 &mut server.driver,
-                HeadersFrame(head).encode_into(&mut accepted.send),
+                HeadersFrame(head).encode_into(accepted.send.part_mut::<hatate_connection::Http>()),
             )
             .unwrap();
             server.check_teardown(accepted, peer, first, end);
@@ -290,8 +313,11 @@ fn a_release_after_an_abort_leaves_its_code() {
     peer.send.write(OK);
     read_head(&mut client, &mut stream);
     let BidirectionalStream { receive, send } = stream;
-    let receive = receive.into_inner();
-    receive.forbid_datagrams().unwrap();
+    let receive = receive;
+    receive
+        .part::<hatate_connection_datagram::Part>()
+        .forbid_datagrams()
+        .unwrap();
     assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     drop((receive, send));
@@ -314,7 +340,7 @@ mod waiting;
 // another owner drop its driver before the reader can borrow it again.
 mod closing {
     use super::*;
-    use hatate_connection::{BuildHeaders, ReceivedHeaders};
+    use hatate_connection::BuildHeaders;
     use iku_semantics::field::FieldLine;
 
     type Request = Sum2<RequestPseudoHeaders, ExtendedConnect>;
@@ -381,7 +407,12 @@ mod closing {
             }
             peer.send.write(OK);
             *running.borrow_mut() = Some(case.driver);
-            let read = poll(stream.receive.next_frame::<Head>());
+            let read = poll(
+                stream
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Head>(),
+            );
             assert!(running.borrow().is_none());
             assert_eq!(
                 ConnectionHandle::new(case.shared).end(),
@@ -391,14 +422,11 @@ mod closing {
             // No abort was requested before the driver was released.
             assert!(matches!(
                 read,
-                Poll::Ready(Ok(Some(RequestStreamFrame::Headers(ReceivedHeaders {
-                    headers: Ok(()),
-                    ..
-                }))))
+                Poll::Ready(Ok(Some(RequestStreamFrame::Headers(Ok(())))))
             ));
             assert_eq!(peer.send.stopped(), None);
             assert!(matches!(
-                poll(Data(*b"x").encode_into(&mut stream.send)),
+                poll(Data(*b"x").encode_into(stream.send.part_mut::<hatate_connection::Http>())),
                 Poll::Ready(Err(WriteRequestStreamError::ConnectionEnded { source }))
                     if source.end == ConnectionEnd::DriverDropped
             ));

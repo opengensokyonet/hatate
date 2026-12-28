@@ -9,11 +9,8 @@ use nitori_io::{calls::SendError, prelude::*};
 use nitori_sync::IsExclusive;
 
 use super::*;
-use crate::{
-    DatagramControlError, DatagramReceiveTag, DatagramSendTag, HttpDatagramReceiveComponent as _,
-    HttpDatagramSendComponent as _, NoDatagramSemanticsError, QueueBounds, SendHttpDatagramError,
-};
-use hatate_connection::{LookupBy, Removed};
+use crate::{DatagramControlError, NoDatagramSemanticsError, QueueBounds, SendHttpDatagramError};
+use hatate_connection::Removed;
 
 /// `CONNECT https://x/` with `:protocol` "u", which nothing here knows: the
 /// connection decides nothing about it before its final response.
@@ -41,7 +38,7 @@ fn extended_server(config: Config) -> (MemoryLayer, Shared<Both>) {
         server,
         Role::Server,
         ConnectionConfig::default(),
-        list![(), Default::default(), config],
+        hatate_connection::protocol::PartLocals(list![(), Default::default(), config]),
     );
     (client, Rc::new(RefCell::new(driver)))
 }
@@ -71,21 +68,25 @@ fn undecided_datagrams_survive_copies_and_a_server_response() {
     } = accept(&shared);
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
     assert!(matches!(
-        poll(pin!(reader.next_frame::<ExtendedHeaders>())),
+        poll(pin!(
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<ExtendedHeaders>()
+        )),
         Poll::Ready(Ok(Some(_)))
     ));
-    let mut receive = reader.into_inner();
-    let mut send = writer.into_inner();
-    let rx = receive.share_receiver();
-    let tx = send.share_sender();
+    let mut receive = reader;
+    let mut send = writer;
+    let rx = receive.part_mut::<crate::Part>().share_receiver();
+    let tx = send.part_mut::<crate::Part>().share_sender();
     assert!(!receive.is_exclusive());
     assert!(!send.is_exclusive());
     client.send_datagram(datagram(0, b"B")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert!(matches!(
-        poll(pin!(
-            HeadersFrame(extended_response()).encode_into(&mut RequestStreamWriter::new(&mut send))
-        )),
+        poll(pin!(HeadersFrame(extended_response()).encode_into(
+            &mut send.part_mut::<hatate_connection::Http>()
+        ))),
         Poll::Ready(Ok(()))
     ));
     client.send_datagram(datagram(0, b"C")).unwrap();
@@ -133,7 +134,9 @@ fn undecided_datagrams_do_not_change_a_client_response() {
         fields: FieldSection::new(),
     };
     assert!(matches!(
-        poll(pin!(HeadersFrame(head).encode_into(&mut request.send))),
+        poll(pin!(HeadersFrame(head).encode_into(
+            request.send.part_mut::<hatate_connection::Http>()
+        ))),
         Poll::Ready(Ok(()))
     ));
     let stream_peer = server.accept_bidirectional().unwrap();
@@ -142,7 +145,12 @@ fn undecided_datagrams_do_not_change_a_client_response() {
     for index in [24, 25] {
         stream_peer.send.write(&status_frame(index));
         assert!(matches!(
-            poll(pin!(request.receive.next_frame::<ExtendedHeaders>())),
+            poll(pin!(
+                request
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<ExtendedHeaders>()
+            )),
             Poll::Ready(Ok(Some(_)))
         ));
         assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
@@ -164,23 +172,27 @@ fn a_get_and_a_datagram_meet_in_either_order() {
         }
         assert_eq!(settle(&mut shared.borrow_mut()), None);
         let request = accept(&shared);
-        let mut receive = request.receive.into_inner();
-        let mut send = request.send.into_inner();
-        let mut receiver = receive.share_receiver();
-        let sender = send.share_sender();
+        let mut receive = request.receive;
+        let mut send = request.send;
+        let mut receiver = receive.part_mut::<crate::Part>().share_receiver();
+        let sender = send.part_mut::<crate::Part>().share_sender();
         assert_eq!(
             kept(&shared, stream(0)),
             (Some((0, 0)), if early { vec![stream(0)] } else { vec![] })
         );
-        let mut reader = RequestStreamReader::new(receive);
+        let mut reader = receive;
         // The head shows that the request has no datagram semantics.
-        match poll(pin!(reader.next_frame::<Headers>())) {
+        match poll(pin!(
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        )) {
             Poll::Ready(Ok(Some(_))) => (),
             Poll::Ready(Ok(None)) => panic!("no head"),
             Poll::Ready(Err(e)) => panic!("head error: {e:?}"),
             Poll::Pending => panic!("head pending"),
         }
-        let receive = reader.into_inner();
+        let receive = reader;
         assert!(!receive.is_exclusive());
         assert!(!send.is_exclusive());
         if !early {
@@ -199,19 +211,32 @@ fn a_get_and_a_datagram_meet_in_either_order() {
         assert!(receive.is_exclusive());
         assert!(send.is_exclusive());
         // Nothing has attempted a response yet.
-        let mut reader = RequestStreamReader::new(receive);
-        let mut writer = RequestStreamWriter::new(send);
-        let read = poll(pin!(reader.next_frame::<Headers>()));
+        let mut reader = receive;
+        let mut writer = send;
+        let read = poll(pin!(
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ));
         assert!(matches!(
             read,
-            Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+            Poll::Ready(Err(ReadRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }))
         ));
         let written = poll(pin!(
-            HeadersFrame(final_response()).encode_into(&mut writer)
+            HeadersFrame(final_response())
+                .encode_into(writer.part_mut::<hatate_connection::Http>())
         ));
         assert!(matches!(
             written,
-            Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+            Poll::Ready(Err(WriteRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }))
         ));
         assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
         assert_eq!(opened.receive.read_available(), Vec::<u8>::new());
@@ -239,21 +264,30 @@ fn a_loss_between_dispatch_and_accept_keeps_no_payload_but_still_counts() {
         assert_eq!(settle(&mut shared.borrow_mut()), None);
         assert_eq!(kept(&shared, stream(0)), (None, vec![stream(1)]));
         let request = accept(&shared);
-        let receive = request.receive.into_inner();
-        let component = LookupBy::<DatagramReceiveTag, _>::get_by(&receive);
+        let receive = request.receive;
+        let component = receive.part::<crate::Part>();
         assert_eq!(component.lost_before_accept(), 1);
-        let mut reader = RequestStreamReader::new(receive);
+        let mut reader = receive;
         let mut writer = request.send;
         assert!(matches!(
-            poll(pin!(reader.next_frame::<Headers>())),
+            poll(pin!(
+                reader
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>()
+            )),
             Poll::Ready(Ok(Some(_)))
         ));
         let written = poll(pin!(
-            HeadersFrame(final_response()).encode_into(&mut writer)
+            HeadersFrame(final_response())
+                .encode_into(writer.part_mut::<hatate_connection::Http>())
         ));
         assert!(matches!(
             written,
-            Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+            Poll::Ready(Err(WriteRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }))
         ));
         assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
         drop((reader, writer));
@@ -273,13 +307,13 @@ fn undecided_a_component_apart_from_its_end_can_forbid_before_the_first_response
         let Removed {
             value: receive,
             rest: reading,
-        } = request.receive.into_inner().take::<DatagramReceiveTag, _>();
+        } = request.receive.take::<crate::Part>();
         let Removed {
             value: send,
             rest: writing,
-        } = request.send.into_inner().take::<DatagramSendTag, _>();
-        let mut reader = RequestStreamReader::new(reading);
-        let mut writer = RequestStreamWriter::new(writing);
+        } = request.send.take::<crate::Part>();
+        let mut reader = reading.into_only();
+        let mut writer = writing.into_only();
         assert!(matches!(
             poll(pin!(reader.next_frame::<ExtendedHeaders>())),
             Poll::Ready(Ok(Some(_)))
@@ -302,11 +336,19 @@ fn undecided_a_component_apart_from_its_end_can_forbid_before_the_first_response
             poll(pin!(
                 HeadersFrame(extended_response()).encode_into(&mut writer)
             )),
-            Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+            Poll::Ready(Err(WriteRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }))
         ));
         assert!(matches!(
             poll(pin!(reader.next_frame::<ExtendedHeaders>())),
-            Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+            Poll::Ready(Err(ReadRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }))
         ));
         assert_eq!(opened.receive.read_available(), Vec::<u8>::new());
         assert_eq!(settle(&mut shared.borrow_mut()), None);
@@ -320,10 +362,10 @@ fn undecided_a_receive_uses_the_datagrams_and_a_send_that_must_wait_does_not() {
     client.send_datagram(datagram(0, b"retained")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     let request = accept(&shared);
-    let mut receive = request.receive.into_inner();
-    let mut send = request.send.into_inner();
-    let mut rx = receive.share_receiver();
-    let mut tx = send.share_sender();
+    let mut receive = request.receive;
+    let mut send = request.send;
+    let mut rx = receive.part_mut::<crate::Part>().share_receiver();
+    let mut tx = send.part_mut::<crate::Part>().share_sender();
     for _ in 0..2 {
         // The settings of the client have not arrived.
         assert_eq!(
@@ -340,11 +382,12 @@ fn undecided_a_receive_uses_the_datagrams_and_a_send_that_must_wait_does_not() {
     assert_eq!(retained.value, Bytes::from_static(b"retained"));
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![]));
     assert_eq!(
-        send.forbid_datagrams(),
+        send.part::<crate::Part>().forbid_datagrams(),
         Err(DatagramControlError::AlreadyOpen)
     );
     assert_eq!(
-        send.sync_send_unpin(Bytes::new(), ()),
+        send.part_mut::<crate::Part>()
+            .sync_send_unpin(Bytes::new(), ()),
         Err(SendError::Receiver {
             source: SendHttpDatagramError::SettingsPending
         })
@@ -388,12 +431,16 @@ fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction()
         assert_eq!(request.receive.id(), stream(0));
         let mut reader = request.receive;
         let lost = u64::from(discard);
-        assert_eq!(reader.get_ref().lost_before_accept(), lost);
-        let component = LookupBy::<DatagramReceiveTag, _>::get_by(reader.get_ref());
+        assert_eq!(reader.part::<crate::Part>().lost_before_accept(), lost);
+        let component = reader.part::<crate::Part>();
         assert_eq!(component.lost_before_accept(), lost);
-        let mut rx = reader.get_mut().share_receiver();
+        let mut rx = reader.part_mut::<crate::Part>().share_receiver();
         assert!(matches!(
-            poll(pin!(reader.next_frame::<Headers>())),
+            poll(pin!(
+                reader
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>()
+            )),
             Poll::Ready(Ok(Some(_)))
         ));
         assert_eq!(
@@ -401,10 +448,14 @@ fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction()
             Poll::Ready(Err(NoDatagramSemanticsError))
         );
         assert!(matches!(
-            poll(pin!(
-                HeadersFrame(final_response()).encode_into(&mut request.send)
-            )),
-            Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+            poll(pin!(HeadersFrame(final_response()).encode_into(
+                request.send.part_mut::<hatate_connection::Http>()
+            ))),
+            Poll::Ready(Err(WriteRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }))
         ));
         assert_eq!(lower.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
         drop((reader, request.send));
@@ -474,12 +525,12 @@ fn sharing_datagrams_and_releasing_nonfinal_handles_does_not_enter_the_driver() 
     let _source = open_request(&client);
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     let request = accept(&shared);
-    let mut read = request.receive.into_inner();
-    let mut write = request.send.into_inner();
+    let mut read = request.receive;
+    let mut write = request.send;
     let mut receive = {
         let _borrow = shared.borrow_mut();
-        let receiver = read.share_receiver();
-        let sender = write.share_sender();
+        let receiver = read.part_mut::<crate::Part>().share_receiver();
+        let sender = write.part_mut::<crate::Part>().share_sender();
         let receive = receiver.clone();
         drop(receiver);
         drop(sender.clone());

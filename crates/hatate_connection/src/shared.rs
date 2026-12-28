@@ -263,6 +263,7 @@ impl<S: SharedConnection> Future for SharedConnectionDriver<S> {
     ///
     /// When polled again after it completed.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
-        self.connection.operate(|driver| Pin::new(driver).poll(cx))
+        let waker = cx.waker().clone();
+        self.connection.operate(|driver| driver.drive(waker))
     }
 }

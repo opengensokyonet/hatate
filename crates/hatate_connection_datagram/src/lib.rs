@@ -13,7 +13,6 @@
 //! };
 //! use hatate_connection_datagram::{Config, Part};
 //! use hatate_wire::Role;
-//! use nitori_driver::nitori_hetero::list::list;
 //!
 //! /// HTTP/3 with HTTP Datagrams.
 //! struct Mine;
@@ -24,7 +23,7 @@
 //!     layer,
 //!     Role::Server,
 //!     ConnectionConfig::default(),
-//!     list![(), Config::default()],
+//!     ConnectionDriver::<Mine>::default_locals(),
 //! );
 //! ```
 //!
@@ -38,13 +37,9 @@
 //! end. Payloads are items of `nitori_io`: [`DatagramReceive`] implements
 //! `ReceiveItem` and gives them in the order they came, with what the layer
 //! tells of each, and [`DatagramSend`] implements `SendItem` and hands each to
-//! the layer without waiting, or fails with [`SendHttpDatagramError`]. A
-//! complete [`ReceiveEnd`](hatate_connection::ReceiveEnd) or
-//! [`SendEnd`](hatate_connection::SendEnd) does the same through its component.
-//!
-//! The component is taken out of an end by its tag, [`DatagramReceiveTag`] or
-//! [`DatagramSendTag`], and the rest of the end still reads or writes the
-//! frames of the stream:
+//! the layer without waiting, or fails with [`SendHttpDatagramError`]. Borrow a
+//! component with `part_mut::<Part>()` or take it out, leaving the HTTP
+//! component in the remaining end.
 //!
 //! ```
 //! # use std::{cell::RefCell, rc::Rc};
@@ -53,7 +48,7 @@
 //! #     test_support::MemoryLayer,
 //! # };
 //! use hatate_connection::Removed;
-//! use hatate_connection_datagram::{DatagramReceiveTag, DatagramSendTag, Part};
+//! use hatate_connection_datagram::Part;
 //! use nitori_io::prelude::*;
 //! # struct Mine;
 //! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
@@ -65,9 +60,9 @@
 //!         return;
 //!     };
 //!     let Removed { value: mut incoming, rest: _reading } =
-//!         receive.into_inner().take::<DatagramReceiveTag, _>();
+//!         receive.take::<Part>();
 //!     let Removed { value: mut outgoing, rest: _writing } =
-//!         send.into_inner().take::<DatagramSendTag, _>();
+//!         send.take::<Part>();
 //!     while let Ok(Some(datagram)) = incoming.receive_item_unpin().await {
 //!         if outgoing.sync_send_unpin(datagram.value, ()).is_err() {
 //!             return;
@@ -77,12 +72,10 @@
 //! ```
 //!
 //! To keep an end whole and use its component beside the frames,
-//! [`split_head_and_mut`](hatate_connection::ReceiveEnd::split_head_and_mut)
-//! borrows both apart, and [`LookupBy`](hatate_connection::LookupBy) borrows the
-//! component alone. For other tasks, a component or a complete end gives out
-//! copies: [`share_receiver`](HttpDatagramReceiveComponent::share_receiver)
+//! use `split_mut::<Http, Part>()`. For other tasks a component gives out
+//! copies: [`share_receiver`](DatagramReceive::share_receiver)
 //! makes a [`DatagramReceiver`] and
-//! [`share_sender`](HttpDatagramSendComponent::share_sender) a
+//! [`share_sender`](DatagramSend::share_sender) a
 //! [`DatagramSender`]. They can be cloned. Each datagram goes to one of the
 //! receivers of its request.
 //!
@@ -94,15 +87,14 @@
 //! # use hatate_connection_datagram::Part;
 //! # struct Mine;
 //! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
-//! use hatate_connection_datagram::HttpDatagramReceiveComponent as _;
 //! use nitori_sync::IsExclusive;
 //!
 //! async fn share(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {
 //!     let mut reader = handle.accept_request().await.unwrap().receive;
-//!     let receiver = reader.get_mut().share_receiver();
-//!     assert!(!reader.get_ref().is_exclusive());
+//!     let receiver = reader.part_mut::<Part>().share_receiver();
+//!     assert!(!reader.is_exclusive());
 //!     drop(receiver);
-//!     assert!(reader.get_ref().is_exclusive());
+//!     assert!(reader.is_exclusive());
 //!     // The reader still reads the frames of the request.
 //! }
 //! ```
@@ -127,7 +119,7 @@
 //! higher ID. Ruling out a request releases any buffered datagrams for that
 //! stream. To make room, the oldest datagrams are evicted. An oversized payload
 //! is dropped without evicting anything.
-//! [`lost_before_accept`](HttpDatagramReceiveComponent::lost_before_accept)
+//! [`lost_before_accept`](DatagramReceive::lost_before_accept)
 //! tells how many a request lost before the application was given it.
 //!
 //! The first use transfers the waiting datagrams in arrival order to a queue of
@@ -180,7 +172,7 @@
 //!
 //! async fn accept(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {
 //!     let reader = handle.accept_request().await.unwrap().receive;
-//!     reader.get_ref().disable_fallback().unwrap();
+//!     reader.part::<Part>().disable_fallback().unwrap();
 //!     // The head of the request is read next.
 //! #   let _ = reader;
 //! }
@@ -195,8 +187,8 @@
 //! holds them, or took the streams out of them. For that it shares the ends of
 //! the streams, which the QUIC layer has to support
 //! ([`IntoShared`](nitori_sync::IntoShared)). A read or write reports
-//! [`ReadRequestStreamError::DatagramWithoutSemantics`](hatate_connection::ReadRequestStreamError::DatagramWithoutSemantics)
-//! or [`WriteRequestStreamError::DatagramWithoutSemantics`](hatate_connection::WriteRequestStreamError::DatagramWithoutSemantics).
+//! [`ReadRequestStreamError::RequestAborted`](hatate_connection::ReadRequestStreamError::RequestAborted)
+//! or [`WriteRequestStreamError::RequestAborted`](hatate_connection::WriteRequestStreamError::RequestAborted).
 //! A DATA payload already lent to the application checks for the abort
 //! before it reads or skips stream bytes. Inspecting the header or the remaining
 //! length does not touch the stream.
@@ -229,7 +221,7 @@ extern crate std;
 mod connection;
 mod control;
 mod driver;
-mod ends;
+
 mod protocol;
 mod receive;
 mod send;
@@ -267,10 +259,6 @@ pub use control::{
 };
 #[doc(hidden)]
 pub use driver::DatagramDriverArgs;
-pub use ends::{
-    DatagramReceiveTag, DatagramSendTag, HttpDatagramReceiveComponent, HttpDatagramSendComponent,
-    LookupDatagramReceive, LookupDatagramSend, TakeDatagramReceive, TakeDatagramSend,
-};
 #[doc(hidden)]
 pub use protocol::{ProtocolDatagrams, ProtocolLoan, ProtocolNeeds, Takeover};
 pub use receive::{DatagramReceive, DatagramReceiver};

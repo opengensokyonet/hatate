@@ -97,8 +97,13 @@ pub(super) async fn fetch(
 ) -> Result<u64, FetchError> {
     let BidirectionalStream { receive, send } = http.open_request().await.context(OpenSnafu)?;
     let ((), received) = try_join(
-        write(send, url, method),
-        read(receive, method, &downloads.join(&url.file), progress),
+        write(send.into_only(), url, method),
+        read(
+            receive.into_only(),
+            method,
+            &downloads.join(&url.file),
+            progress,
+        ),
     )
     .await?;
     if let RequestMethod::Post { length: sent } = method {
@@ -157,7 +162,7 @@ async fn read(
     while let Some(frame) = receive.next_frame::<Headers>().await.context(ReadSnafu)? {
         match frame {
             RequestStreamFrame::Headers(head) => {
-                let Ok(head) = head.headers;
+                let Ok(head) = head;
                 match head.pseudo {
                     PseudoHeaders::Response(status) => {
                         let status = status.value;

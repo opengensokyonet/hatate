@@ -224,7 +224,10 @@ fn a_payload_cut_short_fails_the_connection_while_the_application_holds_it() {
             rig.run(reader.next_frame::<Headers>()),
             Err(ReadRequestStreamError::Failed)
         ));
-        assert!(reader.into_stream().is_none());
+        assert!(matches!(
+            reader.into_stream(),
+            Err(crate::IntoStreamError::Failed)
+        ));
         // The peer sent all it had: it is not asked to stop.
         assert_eq!(peer.stopped(), None);
     }

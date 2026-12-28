@@ -15,7 +15,7 @@ use nitori_call::{
 
 use super::{
     Marker,
-    receive::{HttpReceive, HttpReceiveSource, HttpReceiveView, Input, MetaOf, ReadErrorOf},
+    receive::{HttpReceiveSource, HttpReceiveView, Input, MetaOf, ReadErrorOf, ReceiveState},
 };
 use crate::{
     ReadRequestStreamError, RequestStreamRole, SharedConnection,
@@ -24,14 +24,14 @@ use crate::{
     state::{RequestFrames, RequestIo},
 };
 
-/// A family of this module whose views hold an [`HttpReceive`].
+/// A family of this module whose views hold an [`ReceiveState`].
 pub(super) trait HasHttpReceive: ReceiverFamily {
     type Connection: SharedConnection;
     type Role: RequestStreamRole;
 
     fn http<'a, 'v>(
         view: Pin<&'a mut Self::ReceiverView<'v>>,
-    ) -> &'a mut HttpReceive<Self::Connection, Self::Role>
+    ) -> &'a mut ReceiveState<Self::Connection, Self::Role>
     where
         Self: 'v;
 }
@@ -40,7 +40,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HasHttpReceive for HttpReceiveSo
     type Connection = S;
     type Role = R;
 
-    fn http<'a, 'v>(view: Pin<&'a mut HttpReceiveView<'v, S, R>>) -> &'a mut HttpReceive<S, R>
+    fn http<'a, 'v>(view: Pin<&'a mut HttpReceiveView<'v, S, R>>) -> &'a mut ReceiveState<S, R>
     where
         Self: 'v,
     {
@@ -51,7 +51,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HasHttpReceive for HttpReceiveSo
 /// Runs `body` on the component that the next view of `io` lends.
 pub(super) async fn with_http<A, F, T>(
     io: &mut A,
-    body: impl FnOnce(&mut HttpReceive<F::Connection, F::Role>) -> T,
+    body: impl FnOnce(&mut ReceiveState<F::Connection, F::Role>) -> T,
 ) -> T
 where
     A: ReceiverAccess<Family = F>,
@@ -75,7 +75,7 @@ pub(super) async fn poll_stream<A, F, T>(
     io: &mut A,
     id: StreamId,
     mut body: impl FnMut(
-        &mut HttpReceive<F::Connection, F::Role>,
+        &mut ReceiveState<F::Connection, F::Role>,
         &mut Context<'_>,
     ) -> Poll<Result<T, ReadErrorOf<F::Connection>>>,
 ) -> Result<T, ReadErrorOf<F::Connection>>
@@ -100,7 +100,9 @@ where
 pub(super) async fn with_stream<A, F, T>(
     io: &mut A,
     id: StreamId,
-    body: impl FnOnce(&mut HttpReceive<F::Connection, F::Role>) -> Result<T, ReadErrorOf<F::Connection>>,
+    body: impl FnOnce(
+        &mut ReceiveState<F::Connection, F::Role>,
+    ) -> Result<T, ReadErrorOf<F::Connection>>,
 ) -> Result<T, ReadErrorOf<F::Connection>>
 where
     A: ReceiverAccess<Family = F>,
@@ -125,7 +127,7 @@ pub(super) struct FramesSource<S, R>(Marker<(S, R)>);
 
 /// `None` for the component of another stream.
 pub(super) struct FramesView<'v, S: SharedConnection, R: RequestStreamRole>(
-    Option<&'v mut HttpReceive<S, R>>,
+    Option<&'v mut ReceiveState<S, R>>,
 );
 
 impl<S: SharedConnection, R: RequestStreamRole> ReceiverFamily for FramesSource<S, R> {

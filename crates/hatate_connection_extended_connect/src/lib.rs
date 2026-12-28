@@ -10,7 +10,6 @@
 //! };
 //! use hatate_connection_extended_connect::{Part, Settings};
 //! use hatate_wire::Role;
-//! use nitori_driver::nitori_hetero::list::list;
 //!
 //! /// HTTP/3 with extended CONNECT.
 //! struct Mine;
@@ -21,7 +20,7 @@
 //!     layer,
 //!     Role::Server,
 //!     ConnectionConfig::default(),
-//!     list![(), Settings::default()],
+//!     ConnectionDriver::<Mine>::default_locals(),
 //! );
 //! ```
 //!

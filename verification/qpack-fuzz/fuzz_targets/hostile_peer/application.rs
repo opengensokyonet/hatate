@@ -14,12 +14,10 @@ use std::{
 use bytes::{Buf, Bytes};
 use hatate_connection::{
     Client, ConnectionChoices, ConnectionHandle, Data, HeadersFrame, Http, PseudoHeaders,
-    ReceiveEnd, RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole,
-    RequestStreamWriter, SendEnd, Server, quic::BidirectionalStream, test_support::MemoryLayer,
+    ReceiveEnd, RequestPseudoHeaders, RequestStreamFrame, RequestStreamRole, SendEnd, Server,
+    quic::BidirectionalStream, test_support::MemoryLayer,
 };
-use hatate_connection_datagram::{
-    HttpDatagramControl as _, HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
-};
+use hatate_connection_datagram::HttpDatagramControl as _;
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     FinishCapsule as _, Receive, ResponseHeaders, RunningSession, Send, Session, SessionEvent,
@@ -64,8 +62,8 @@ hatate_connection::composition!(
 
 pub type Connection = Shared<Selected>;
 type Sync = nitori_sync::RefCellSynchronization;
-type Reader<R> = RequestStreamReader<ReceiveEnd<Connection, R>>;
-type Request<R> = BidirectionalStream<Reader<R>, RequestStreamWriter<SendEnd<Connection, R>>>;
+type Reader<R> = ReceiveEnd<Connection, R>;
+type Request<R> = BidirectionalStream<Reader<R>, SendEnd<Connection, R>>;
 
 /// The code with which the application gives a stream up.
 pub const GIVEN_UP: ErrorCode = ErrorCode::new(VarInt::from_u32(0x5a5a));
@@ -195,7 +193,7 @@ pub async fn serve(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
 /// The application answers for the datagrams of the request, and leaves those
 /// that come for it alone.
 fn answer_for_datagrams<R: RequestStreamRole>(reader: &Reader<R>) {
-    let end = reader.get_ref();
+    let end = reader.part::<hatate_connection_datagram::Part>();
     end.disable_fallback().expect("the head is not known");
 }
 
@@ -210,22 +208,22 @@ async fn answer(request: Request<Server>, common: Rc<Common>) {
         answer_for_datagrams(&receive);
     }
     if choice & 7 == 2 {
-        receive.stop_sending(GIVEN_UP);
-        send.reset(GIVEN_UP);
+        receive.take::<Http>().value.stop_sending(GIVEN_UP);
+        send.take::<Http>().value.reset(GIVEN_UP);
         return;
     }
     if choice & 0x80 != 0 {
         // A wait that is dropped can take a part of the head with it.
-        let head = dropped(receive.next_frame::<Headers>(), 1).await;
+        let head = dropped(receive.part_mut::<Http>().next_frame::<Headers>(), 1).await;
         if head.is_some() {
             return;
         }
     }
-    let head = receive.next_frame::<Headers>().await;
+    let head = receive.part_mut::<Http>().next_frame::<Headers>().await;
     let Ok(Some(RequestStreamFrame::Headers(head))) = head else {
         return;
     };
-    let Ok(head) = head.headers;
+    let Ok(head) = head;
     if choice & 7 == 3 {
         return hold((receive, send), &common).await;
     }
@@ -252,15 +250,20 @@ async fn exchange(request: Request<Server>, choice: u8, common: &Common) {
     } = request;
     if choice & 0x08 != 0 {
         // The connection knows it from the head already.
-        let _ = send.get_ref().forbid_datagrams();
+        let _ = send
+            .part::<hatate_connection_datagram::Part>()
+            .forbid_datagrams();
     }
     let whole = choice & 0x10 != 0 || read_to_end(&mut receive, choice).await;
     let head = HeadersFrame(response(200, choice));
-    if head.encode_into(&mut send).await.is_err() {
+    if head.encode_into(send.part_mut::<Http>()).await.is_err() {
         return;
     }
     let content = Data(Bytes::from_static(b"content"));
-    if content.encode_into(&mut send).await.is_ok() && send.finish().is_ok() && whole {
+    if content.encode_into(send.part_mut::<Http>()).await.is_ok()
+        && send.take::<Http>().value.finish().is_ok()
+        && whole
+    {
         common.exchanged.set(common.exchanged.get() + 1);
     }
 }
@@ -268,7 +271,7 @@ async fn exchange(request: Request<Server>, choice: u8, common: &Common) {
 /// Reads a message, or gives a payload up. Whether it came to its end.
 async fn read_to_end<R: RequestStreamRole>(reader: &mut Reader<R>, choice: u8) -> bool {
     loop {
-        match reader.next_frame::<Headers>().await {
+        match reader.part_mut::<Http>().next_frame::<Headers>().await {
             Ok(Some(RequestStreamFrame::Data(mut payload))) => {
                 while choice & 0x20 == 0 && octets!(payload.read_chunk(CHUNK).await).is_some() {}
             }
@@ -284,15 +287,27 @@ async fn tunnel<R: RequestStreamRole>(mut request: Request<R>, choice: u8, commo
 where
     Request<R>: Respond,
 {
-    let mut receiver = request.receive.get_mut().share_receiver();
-    let mut sender = request.send.get_mut().share_sender();
-    let queued = request.receive.get_ref().move_to_stream_queue();
+    let mut receiver = request
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
+    let mut sender = request
+        .send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
+    let queued = request
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .move_to_stream_queue();
     if queued.is_err() || !request.respond(choice).await {
         return;
     }
     if choice & 0x18 == 0x18 {
         // The tunnel goes on without them.
-        let _ = request.receive.get_ref().close_datagrams();
+        let _ = request
+            .receive
+            .part_mut::<hatate_connection_datagram::Part>()
+            .close_datagrams();
     }
     // Without a task that takes them, datagrams stay in the queue.
     if choice & 0x20 == 0 {
@@ -307,17 +322,21 @@ where
         mut send,
     } = request;
     loop {
-        match receive.next_frame::<Headers>().await {
+        match receive.part_mut::<Http>().next_frame::<Headers>().await {
             Ok(Some(RequestStreamFrame::Data(mut payload))) => {
                 while let Some(octets) = octets!(payload.read_chunk(CHUNK).await) {
-                    if Data(octets).encode_into(&mut send).await.is_err() {
+                    if Data(octets)
+                        .encode_into(send.part_mut::<Http>())
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
             }
             Ok(Some(_)) => {}
             Ok(None) => {
-                let _ = send.finish();
+                let _ = send.take::<Http>().value.finish();
                 return;
             }
             Err(_) => return,
@@ -334,16 +353,21 @@ pub trait Respond {
 impl Respond for Request<Server> {
     async fn respond(&mut self, choice: u8) -> bool {
         let head = HeadersFrame(response(200, choice));
-        head.encode_into(&mut self.send).await.is_ok()
+        head.encode_into(self.send.part_mut::<Http>()).await.is_ok()
     }
 }
 
 impl Respond for Request<Client> {
     async fn respond(&mut self, _: u8) -> bool {
         loop {
-            match self.receive.next_frame::<Headers>().await {
+            match self
+                .receive
+                .part_mut::<Http>()
+                .next_frame::<Headers>()
+                .await
+            {
                 Ok(Some(RequestStreamFrame::Headers(head))) => {
-                    let Ok(head) = head.headers;
+                    let Ok(head) = head;
                     let PseudoHeaders::Response(status) = head.pseudo else {
                         return false;
                     };
@@ -400,14 +424,18 @@ pub async fn request(handle: ConnectionHandle<Connection>, kind: Kind, common: R
         answer_for_datagrams(&request.receive);
     }
     let head = HeadersFrame(head);
-    if head.encode_into(&mut request.send).await.is_err() {
+    if head
+        .encode_into(request.send.part_mut::<Http>())
+        .await
+        .is_err()
+    {
         return;
     }
     match choice & 7 {
         1 => return hold(request, &common).await,
         2 => {
-            request.receive.stop_sending(GIVEN_UP);
-            request.send.reset(GIVEN_UP);
+            request.receive.take::<Http>().value.stop_sending(GIVEN_UP);
+            request.send.take::<Http>().value.reset(GIVEN_UP);
             return;
         }
         _ => {}
@@ -415,7 +443,8 @@ pub async fn request(handle: ConnectionHandle<Connection>, kind: Kind, common: R
     match kind {
         Kind::Get => {
             let BidirectionalStream { mut receive, send } = request;
-            if send.finish().is_ok() && read_to_end(&mut receive, choice).await {
+            if send.take::<Http>().value.finish().is_ok() && read_to_end(&mut receive, choice).await
+            {
                 common.exchanged.set(common.exchanged.get() + 1);
             }
         }

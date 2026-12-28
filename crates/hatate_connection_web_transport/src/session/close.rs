@@ -1,24 +1,18 @@
 //! The capsules the session writes: WT_CLOSE_SESSION, which ends the
 //! session ([`SessionWriter::close`]), and WT_DRAIN_SESSION
 //! ([`SessionWriter::request_drain`]), each the payload of a DATA frame of its own.
-use core::{
-    future::poll_fn,
-    pin::{Pin, pin},
-    task::Poll,
-};
+use core::{future::poll_fn, pin::pin, task::Poll};
 
 use hatate_connection::{
     Data, FinishRequestStreamError, HttpSend, HttpSendSource, RequestStreamRole,
-    RequestStreamWriter, WriteRequestStreamError,
+    WriteRequestStreamError,
 };
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use iku_capsule::{CapsuleHeader, WriteHeaderError, WriteVarIntError};
 use iku_web_transport::{
     CloseSession, DrainSession, WriteCloseSessionValueError, WriteCloseSessionValueExt as _,
 };
-use nitori_call::{
-    CallSlot, DirectAccess, IntoReceiverAccess, Receiver, ReceiverAccess, ReceiverSlot,
-};
+use nitori_call::{CallSlot, DirectAccess, IntoReceiverAccess, ReceiverAccess, ReceiverSlot};
 use nitori_codec::{EncodeInto, EncodeOn, Widen, host::EncodeOperation};
 use nitori_io::{Combine, KnownLen, Write};
 use nitori_sync::Synchronization;
@@ -160,10 +154,10 @@ pub enum CloseSessionError<W> {
     },
     /// The CONNECT stream could not be finished after the WT_CLOSE_SESSION
     /// capsule, and the writer reset it, as
-    /// [`RequestStreamWriter::finish`] does: the capsule was written, and
+    /// [`HttpSend::finish`] does: the capsule was written, and
     /// the session is terminated.
     ///
-    /// [`RequestStreamWriter::finish`]: hatate_connection::RequestStreamWriter::finish
+    /// [`HttpSend::finish`]: hatate_connection::HttpSend::finish
     #[snafu(display("could not finish the CONNECT stream after WT_CLOSE_SESSION"))]
     Finish {
         /// Why.
@@ -293,7 +287,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             session: &self.0,
             finished: false,
         };
-        let result = RequestStreamWriter::new(writer).finish();
+        let result = writer.finish();
         finishing.finished = result.is_ok();
         result
     }
@@ -343,10 +337,11 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 let Turn::Polling(writer) = &mut writing.turn else {
                     unreachable!("the write just took the sending end")
                 };
-                let mut view = Pin::new(writer).view();
-                call.as_mut()
-                    .poll_with(Pin::new(&mut view), cx, |_| frame.take())
-                    .map(|written| written.expect("the frame is written once"))
+                writer.poll_access(cx, |access, cx| {
+                    call.as_mut()
+                        .poll_with(access.into_pin(), cx, |_| frame.take())
+                        .map(|written| written.expect("the frame is written once"))
+                })
             };
             let Turn::Polling(writer) = core::mem::replace(&mut writing.turn, Turn::BetweenPolls)
             else {

@@ -10,13 +10,12 @@ use hatate_connection::{
     driver_declarations::{ConnectionIdentity, Steps},
     protocol::{
         StreamSide,
-        stream_ends::{StreamEndCapabilities, StreamEndPart, finish_part},
+        stream_ends::{StreamEndPart, finish_part},
     },
     quic::StreamId,
 };
 use hatate_wire_datagram::QuarterStreamId;
 use nitori_call::{BorrowedReceiver, family_receiver};
-use nitori_driver::id::{False, True};
 use nitori_io::{ReceiveItem, Value};
 use nitori_sync::IsExclusive;
 use sakuya_var_int::VarIntField;
@@ -49,6 +48,27 @@ use crate::{
 ///
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+///
+/// Only the component's destructor can surrender its share.
+///
+/// ```compile_fail,E0451
+/// use hatate_connection::protocol::stream_ends::{StreamEndPart, finish_part};
+/// use hatate_connection_datagram::{DatagramConnection, DatagramReceive};
+/// type Key<S> = <DatagramReceive<S> as StreamEndPart<S>>::DropKey;
+/// fn release<S: DatagramConnection>(part: &mut DatagramReceive<S>) {
+///     finish_part::<S, _>(part, Key::<S> { 0: () });
+/// }
+/// ```
+///
+/// The default key cannot release a borrowed component either.
+///
+/// ```compile_fail,E0308
+/// use hatate_connection::protocol::stream_ends::finish_part;
+/// use hatate_connection_datagram::{DatagramConnection, DatagramReceive};
+/// fn release<S: DatagramConnection>(part: &mut DatagramReceive<S>) {
+///     finish_part::<S, _>(part, ());
+/// }
+/// ```
 pub struct DatagramReceive<S: DatagramConnection> {
     pub(crate) connection: ConnectionHandle<S>,
     identity: ConnectionIdentity,
@@ -92,7 +112,8 @@ impl<S: DatagramConnection> DatagramReceive<S> {
         stream_of(self.quarter_stream_id)
     }
 
-    pub(crate) fn copy(&mut self) -> DatagramReceiver<S> {
+    /// Shares the ability to receive on this request.
+    pub fn share_receiver(&mut self) -> DatagramReceiver<S> {
         DatagramReceiver {
             connection: self.connection.clone(),
             quarter_stream_id: self.quarter_stream_id,
@@ -135,26 +156,25 @@ impl<S: DatagramConnection> Drop for DatagramReceiver<S> {
     }
 }
 
+/// Only this module can initiate standalone cleanup.
+pub struct DatagramDrop(());
+
 impl<S: DatagramConnection> Drop for DatagramReceive<S> {
     fn drop(&mut self) {
-        finish_part(self);
+        finish_part(self, DatagramDrop(()));
     }
-}
-
-impl<S: DatagramConnection> StreamEndCapabilities for DatagramReceive<S> {
-    type ProvidesReceiveItem = True;
-    type ProvidesSendItem = False;
-    type HasConnection = True;
 }
 
 impl<S: DatagramConnection> StreamEndPart<S> for DatagramReceive<S> {
+    type Part = crate::Part;
+    type DropKey = DatagramDrop;
     type LocalDrop = ();
 
-    fn connection(&self) -> Option<&ConnectionHandle<S>> {
-        Some(&self.connection)
+    fn connection(&self) -> &ConnectionHandle<S> {
+        &self.connection
     }
-    fn stream_id(&self) -> Option<StreamId> {
-        Some(self.stream())
+    fn stream_id(&self) -> StreamId {
+        self.stream()
     }
     fn connection_identity(&self) -> Option<ConnectionIdentity> {
         Some(self.identity)
@@ -168,6 +188,7 @@ impl<S: DatagramConnection> StreamEndPart<S> for DatagramReceive<S> {
     }
     fn prepare_in_driver(
         &mut self,
+        _: hatate_connection::protocol::stream_ends::Dropping<Self>,
         driver: Option<&mut ConnectionDriver<S::Composition>>,
         (): &mut (),
     ) {
@@ -237,3 +258,12 @@ macro_rules! receives {
 }
 receives!(DatagramReceive);
 receives!(DatagramReceiver);
+
+impl<S: DatagramConnection> DatagramReceive<S> {
+    /// Number lost before the application accepted this request.
+    pub fn lost_before_accept(&self) -> u64 {
+        with_store(&self.connection, |store, _| {
+            store.lost_before_accept(self.stream())
+        })
+    }
+}

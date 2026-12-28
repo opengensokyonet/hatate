@@ -7,7 +7,6 @@ use std::{
 };
 
 use hatate_connection::{
-    ReceivedHeaders,
     quic::QuicLayer,
     test_support::{MemoryReceiveStream, MemorySendStream},
 };
@@ -115,7 +114,10 @@ fn a_server_with_an_enabled_setting_rejects_until_it_advertises() {
     } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
     assert!(peer.accept_unidirectional().is_none());
     drive(&mut [&mut driver], async {
-        let received = reader.next_frame::<Headers>().await;
+        let received = reader
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await;
         assert!(
             matches!(
                 received,
@@ -139,10 +141,11 @@ fn a_server_with_an_enabled_setting_rejects_until_it_advertises() {
         send: _writer,
     } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
     drive(&mut [&mut driver], async {
-        let Some(RequestStreamFrame::Headers(ReceivedHeaders {
-            headers: Ok(headers),
-            ..
-        })) = reader.next_frame::<Headers>().await.unwrap()
+        let Some(RequestStreamFrame::Headers(Ok(headers))) = reader
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await
+            .unwrap()
         else {
             panic!("expected request HEADERS after advertising");
         };

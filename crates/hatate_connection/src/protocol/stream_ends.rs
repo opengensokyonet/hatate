@@ -1,21 +1,6 @@
-//! What the protocol parts put in the two ends of a request stream that the
-//! application holds.
-//!
-//! An end is a list with one component for each protocol part, in the order of
-//! the parts, so a component is found by the position of its part. A part with
-//! nothing to give takes its place with `()`. The component itself is a
-//! [`StreamEndPart`]; the containers are
-//! [`ReceiveEnd`](crate::ReceiveEnd) and [`SendEnd`](crate::SendEnd).
-//!
-//! - `find`: the component of one part.
-use nitori_driver::nitori_hetero::list::{FullList, List, for_list_shapes};
-
-mod find;
-pub use find::FindPartEnd;
-
+//! Only components supplied by a protocol part occupy space in an end.
 pub use crate::stream_ends::{
-    HasConnectionPart, MatchCapability, StreamEndCapabilities, StreamEndPart, StreamEndParts,
-    finish_part,
+    Component, Dropping, HasConnectionPart, StreamEndPart, StreamEndParts, finish_part,
 };
 use crate::{
     ConnectionComposition, ConnectionHandle, Http, RequestStreamRole, SharedConnection,
@@ -26,16 +11,30 @@ use crate::{
     state::{RequestFrames, RequestReceiveEnd},
     wakes::ConnectionIdentity,
 };
+use nitori_driver::{
+    id::Numbered,
+    nitori_hetero::list::{FullList, List, List0, List1, NonEmpty, for_list_shapes},
+};
 
 /// What a protocol part puts in the two ends of a request stream. A part that
-/// puts nothing there relies on the default.
+/// puts nothing there relies on the default. A contribution is either
+/// `()` or a singleton list whose component belongs to this part.
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::{ConnectionComposition,Http,protocol::stream_ends::PartStreamEnds};
+/// #[derive(nitori_driver::id::Numbered)]
+/// struct Other;
+/// impl<T:ConnectionComposition> PartStreamEnds<T> for Other {
+///     type Ends=<Http as PartStreamEnds<T>>::Ends;
+/// }
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not say what it puts in the ends of a request stream",
     note = "a protocol part with nothing to put there writes `impl<T: ConnectionComposition> PartStreamEnds<T> for {Self} {{}}`"
 )]
-pub trait PartStreamEnds<T: ConnectionComposition> {
+pub trait PartStreamEnds<T: ConnectionComposition>: Numbered + Sized {
     /// The components, and how they are made: `()` for both by default.
-    type Ends: StreamEndsOf<T> = NoStreamEnds;
+    type Ends: StreamEndsOf<T, Self> = NoStreamEnds;
 }
 
 /// HTTP/3 puts what holds the stream and the message there.
@@ -45,14 +44,14 @@ impl<T: ConnectionComposition> PartStreamEnds<T> for Http {
 
 /// The components a protocol part puts in the ends of a request stream of the
 /// composition `T`.
-pub trait StreamEndsOf<T: ConnectionComposition> {
+pub trait StreamEndsOf<T: ConnectionComposition, P: Numbered> {
     /// The component in the receiving end.
-    type Receive<S, R>: StreamEndPart<S> + Unpin
+    type Receive<S, R>: Contribution<Binding<S, P>, Connection = S>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole;
     /// The component in the sending end.
-    type Send<S, R>: StreamEndPart<S> + Unpin
+    type Send<S, R>: Contribution<Binding<S, P>, Connection = S>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole;
@@ -72,7 +71,7 @@ pub trait StreamEndsOf<T: ConnectionComposition> {
 /// Of a part that puts nothing in the ends.
 pub enum NoStreamEnds {}
 
-impl<T: ConnectionComposition> StreamEndsOf<T> for NoStreamEnds {
+impl<T: ConnectionComposition, P: Numbered> StreamEndsOf<T, P> for NoStreamEnds {
     type Receive<S, R>
         = ()
     where
@@ -215,13 +214,39 @@ impl<S: SharedConnection> SendStart<S> {
     }
 }
 
-/// The component that the part `P` puts in a receiving end.
-pub type ReceiveOf<T, P, S, R> = <<P as PartStreamEnds<T>>::Ends as StreamEndsOf<T>>::Receive<S, R>;
-/// The component that the part `P` puts in a sending end.
-pub type SendOf<T, P, S, R> = <<P as PartStreamEnds<T>>::Ends as StreamEndsOf<T>>::Send<S, R>;
+// Binding keeps every parameter of the blanket implementations foreign to
+// downstream crates. Only () and a singleton of the contributing part fit.
+#[doc(hidden)]
+pub struct Binding<S, P>(core::marker::PhantomData<(S, P)>);
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for () {}
+    impl<C> Sealed for super::List1<C> {}
+}
+#[doc(hidden)]
+pub trait Contribution<B>: sealed::Sealed {
+    type Connection: SharedConnection;
+    type Joined<L: StreamEndParts<Self::Connection>>: StreamEndParts<Self::Connection>;
+    fn join<L: StreamEndParts<Self::Connection>>(self, tail: L) -> Self::Joined<L>;
+}
+impl<S: SharedConnection, P: Numbered> Contribution<Binding<S, P>> for () {
+    type Connection = S;
+    type Joined<L: StreamEndParts<S>> = L;
+    fn join<L: StreamEndParts<S>>(self, tail: L) -> L {
+        tail
+    }
+}
+impl<S: SharedConnection, P: Numbered, C: StreamEndPart<S, Part = P>> Contribution<Binding<S, P>>
+    for List1<C>
+{
+    type Connection = S;
+    type Joined<L: StreamEndParts<S>> = L::With<C>;
+    fn join<L: StreamEndParts<S>>(self, tail: L) -> L::With<C> {
+        tail.with(self.0)
+    }
+}
 
-/// The components of a list of protocol parts, one for each part, in the order
-/// of the parts.
+#[doc(hidden)]
 pub trait PartListStreamEnds<T: ConnectionComposition>: List {
     /// Those of the receiving end.
     type Receive<S, R>: StreamEndParts<S> + Unpin
@@ -245,109 +270,59 @@ pub trait PartListStreamEnds<T: ConnectionComposition>: List {
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole;
 }
-
-/// The same for the parts after a segment of the list. Their components are
-/// the tail of a segment too, which only the bounds here can say: the tail
-/// depends on the connection, which a bound on an implementation of
-/// [`PartListStreamEnds`] cannot name.
-pub trait SegmentStreamEnds<T: ConnectionComposition>: FullList {
-    /// Those of the receiving end.
-    type Receive<S, R>: FullList + StreamEndParts<S> + Unpin
-    where
-        S: SharedConnection<Choices = T::Choices, Composition = T>,
-        R: RequestStreamRole;
-    /// Those of the sending end.
-    type Send<S, R>: FullList + StreamEndParts<S> + Unpin
-    where
-        S: SharedConnection<Choices = T::Choices, Composition = T>,
-        R: RequestStreamRole;
-
-    /// Makes those of the receiving end.
-    fn receive<S, R>(start: &mut ReceiveStart<S>) -> Self::Receive<S, R>
-    where
-        S: SharedConnection<Choices = T::Choices, Composition = T>,
-        R: RequestStreamRole;
-    /// Makes those of the sending end.
-    fn send<S, R>(start: &mut SendStart<S>) -> Self::Send<S, R>
-    where
-        S: SharedConnection<Choices = T::Choices, Composition = T>,
-        R: RequestStreamRole;
-}
-
-macro_rules! part_list_stream_ends {
+macro_rules! assemble {
     (empty $empty:path) => {
-        impl<T: ConnectionComposition> SegmentStreamEnds<T> for $empty {
-            type Receive<S, R>
-                = $empty
-            where
-                S: SharedConnection<Choices = T::Choices, Composition = T>,
-                R: RequestStreamRole;
-            type Send<S, R>
-                = $empty
-            where
-                S: SharedConnection<Choices = T::Choices, Composition = T>,
-                R: RequestStreamRole;
-            fn receive<S, R>(_: &mut ReceiveStart<S>) -> $empty
-            where
-                S: SharedConnection<Choices = T::Choices, Composition = T>,
-                R: RequestStreamRole,
-            {
-                $empty
-            }
-            fn send<S, R>(_: &mut SendStart<S>) -> $empty
-            where
-                S: SharedConnection<Choices = T::Choices, Composition = T>,
-                R: RequestStreamRole,
-            {
-                $empty
-            }
+        impl<T: ConnectionComposition> PartListStreamEnds<T> for List0 {
+            assemble!(@empty Receive receive ReceiveStart);
+            assemble!(@empty Send send SendStart);
         }
     };
-    (segment $krate:ident::list::List7; $r:ident $tail:ident; $(($ty:ident $value:ident))+) => {
-        part_list_stream_ends!(@impl SegmentStreamEnds $krate List7 $r [$($ty)+]);
-        part_list_stream_ends!(@impl PartListStreamEnds $krate List7 $r [$($ty)+]);
-    };
-    (segment $krate:ident::list::$shape:ident; $r:ident $tail:ident; $(($ty:ident $value:ident))+) => {
-        part_list_stream_ends!(@impl PartListStreamEnds $krate $shape $r [$($ty)+]);
-    };
-    (@impl $trait:ident $krate:ident $shape:ident $r:ident [$($ty:ident)+]) => {
-        impl<T: ConnectionComposition, $($ty: PartStreamEnds<T>,)+ $r: SegmentStreamEnds<T>>
-            $trait<T> for $krate::list::$shape<$($ty,)+ $r>
+    (@empty $dir:ident $make:ident $start:ident) => {
+        type $dir<S, R> = List0
+        where
+            S: SharedConnection<Composition = T, Choices = T::Choices>,
+            R: RequestStreamRole;
+
+        fn $make<S, R>(_: &mut $start<S>) -> List0
+        where
+            S: SharedConnection<Composition = T, Choices = T::Choices>,
+            R: RequestStreamRole,
         {
-            type Receive<S, Ro>
-                = $krate::list::$shape<$(ReceiveOf<T, $ty, S, Ro>,)+ $r::Receive<S, Ro>>
-            where
-                S: SharedConnection<Choices = T::Choices, Composition = T>,
-                Ro: RequestStreamRole;
-            type Send<S, Ro>
-                = $krate::list::$shape<$(SendOf<T, $ty, S, Ro>,)+ $r::Send<S, Ro>>
-            where
-                S: SharedConnection<Choices = T::Choices, Composition = T>,
-                Ro: RequestStreamRole;
-            fn receive<S, Ro>(start: &mut ReceiveStart<S>) -> Self::Receive<S, Ro>
-            where
-                S: SharedConnection<Choices = T::Choices, Composition = T>,
-                Ro: RequestStreamRole,
-            {
-                $krate::list::$shape(
-                    $($ty::Ends::receive::<S, Ro>(start),)+
-                    $r::receive::<S, Ro>(start),
-                )
-            }
-            fn send<S, Ro>(start: &mut SendStart<S>) -> Self::Send<S, Ro>
-            where
-                S: SharedConnection<Choices = T::Choices, Composition = T>,
-                Ro: RequestStreamRole,
-            {
-                $krate::list::$shape(
-                    $($ty::Ends::send::<S, Ro>(start),)+
-                    $r::send::<S, Ro>(start),
-                )
-            }
+            List0
+        }
+    };
+    (segment $krate:ident::list::$list:ident; $rest:ident $tail:ident;
+     ($head:ident $first:ident) $(($part:ident $value:ident))*) => {
+        impl<T: ConnectionComposition, $head: PartStreamEnds<T>, $($part,)* $rest: FullList>
+            PartListStreamEnds<T> for $krate::list::$list<$head, $($part,)* $rest>
+        where
+            <Self as NonEmpty>::Tail: PartListStreamEnds<T>,
+        {
+            assemble!(@direction $head Receive receive ReceiveStart);
+            assemble!(@direction $head Send send SendStart);
+        }
+    };
+    (@direction $head:ident $dir:ident $make:ident $start:ident) => {
+        type $dir<S, Ro> =
+            <<$head::Ends as StreamEndsOf<T, $head>>::$dir<S, Ro> as Contribution<Binding<S, $head>>>::Joined<
+                <<Self as NonEmpty>::Tail as PartListStreamEnds<T>>::$dir<S, Ro>
+            >
+        where
+            S: SharedConnection<Composition = T, Choices = T::Choices>,
+            Ro: RequestStreamRole;
+
+        fn $make<S, Ro>(start: &mut $start<S>) -> Self::$dir<S, Ro>
+        where
+            S: SharedConnection<Composition = T, Choices = T::Choices>,
+            Ro: RequestStreamRole,
+        {
+            let head = <$head::Ends as StreamEndsOf<T, $head>>::$make::<S, Ro>(start);
+            let tail = <<Self as NonEmpty>::Tail as PartListStreamEnds<T>>::$make::<S, Ro>(start);
+            Contribution::<Binding<S, $head>>::join(head, tail)
         }
     };
 }
-for_list_shapes!(part_list_stream_ends);
+for_list_shapes!(assemble);
 
 type ProtocolOf<S> = <<S as SharedConnection>::Composition as ConnectionComposition>::Protocol;
 

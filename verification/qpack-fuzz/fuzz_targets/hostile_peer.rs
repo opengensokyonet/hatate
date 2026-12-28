@@ -102,12 +102,12 @@ fn run(mut input: Input<'_>) {
             own.clone(),
             role,
             ConnectionConfig::default(),
-            list![
+            hatate_connection::protocol::PartLocals(list![
                 (),
                 hatate_connection_extended_connect::Settings::default(),
                 hatate_connection_datagram::Config::default(),
                 hatate_connection_web_transport::Config::default(),
-            ],
+            ]),
         );
         Endpoint::new(own.clone(), driver)
     });

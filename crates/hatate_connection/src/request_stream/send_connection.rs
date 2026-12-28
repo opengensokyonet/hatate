@@ -28,49 +28,22 @@ type ChoicesOf<S> = <S as SharedConnection>::Choices;
 ///
 /// ```
 /// use hatate_connection::{
-///     BuildHeaders, CollectHeaders, Data, HeadersFrame, HttpReceiveEnd, HttpSendEnd,
-///     LendHttpReceive, LendHttpSend, RequestStreamFrame, RequestStreamReader,
-///     RequestStreamWriter, SendSharedConnection, SharedConnection, frame::IntoHeaders,
-///     protocol::{Selected, SendRequest},
+///     BuildHeaders, CollectHeaders, HttpReceive, RequestStreamFrame,
+///     RequestStreamRole, SendSharedConnection,
 /// };
-/// use nitori_call::Receiver;
-/// use nitori_codec::EncodeInto as _;
-///
 /// # #[cfg(feature = "std")] {
-/// type ReceiveConnection<E> = <<E as Receiver>::Family as LendHttpReceive>::Connection;
-/// type SendConnection<E> = <<E as Receiver>::Family as LendHttpSend>::Connection;
-///
-/// /// Reads the head of a message, for a runtime that spawns `Send` futures.
-/// fn read_head<E, B>(
-///     mut reader: RequestStreamReader<E>,
+/// fn read_head<S: SendSharedConnection, R: RequestStreamRole, B>(
+///     mut reader: HttpReceive<S, R>,
 /// ) -> impl Future<Output = Option<Result<B::Output, B::Error>>> + Send
 /// where
-///     E: HttpReceiveEnd<Family: LendHttpReceive<Connection: SendSharedConnection>> + Send,
-///     B: CollectHeaders<ReceiveConnection<E>> + BuildHeaders<Output: Send, Error: Send>,
+///     HttpReceive<S, R>: Send,
+///     B: CollectHeaders<S> + BuildHeaders<Output: Send, Error: Send>,
 /// {
 ///     async move {
 ///         match reader.next_frame::<B>().await.ok()?? {
-///             RequestStreamFrame::Headers(received) => Some(received.headers),
+///             RequestStreamFrame::Headers(result) => Some(result),
 ///             RequestStreamFrame::Data(_) => None,
 ///         }
-///     }
-/// }
-///
-/// /// Writes a message with one DATA frame, on the same terms.
-/// fn write_message<E, H>(
-///     mut writer: RequestStreamWriter<E>,
-///     headers: H,
-///     content: bytes::Bytes,
-/// ) -> impl Future<Output = bool> + Send
-/// where
-///     E: HttpSendEnd<Family: LendHttpSend<Connection: SendSharedConnection>> + Send,
-///     H: IntoHeaders + Send,
-///     Selected<<SendConnection<E> as SharedConnection>::Composition>: SendRequest<H::Request>,
-/// {
-///     async move {
-///         HeadersFrame(headers).encode_into(&mut writer).await.is_ok()
-///             && Data(content).encode_into(&mut writer).await.is_ok()
-///             && writer.finish().is_ok()
 ///     }
 /// }
 /// # }

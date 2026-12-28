@@ -10,7 +10,7 @@ pub(in super::super) enum Task {
     Reading,
     /// The reader inside a capsule, for the next DATA frame, which the
     /// resident reads.
-    NextFrame,
+    AdvanceData,
     Writing,
 }
 

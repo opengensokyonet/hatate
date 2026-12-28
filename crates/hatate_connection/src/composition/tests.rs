@@ -78,3 +78,31 @@ fn the_nodes_of_streams_that_are_done_with_end() {
     );
     assert!(driver.peer_settings_received());
 }
+
+impl<T: ConnectionComposition> ConnectionDriver<T> {
+    /// The request stream queued first, without waiting, as the application
+    /// takes it over.
+    pub(crate) fn take_request(&mut self) -> Option<AcceptedRequest<T>> {
+        let mut key = None;
+        let polled = self.poll_request(&mut key, &Context::from_waker(Waker::noop()));
+        if let Some(key) = key {
+            self.waits_no_more(WaitsFor::Request, key);
+        }
+        match polled {
+            Poll::Ready(Ok(request)) => Some(request),
+            Poll::Ready(Err(_)) | Poll::Pending => None,
+        }
+    }
+
+    /// Whether the node of the request stream `id` is in the tree.
+    pub(crate) fn request_node_live(&mut self, id: StreamId) -> bool
+    where
+        T::Driver: Composition<Root = Connection<T>>
+            + nitori_driver::driver::OperationView<RequestStream<T>>,
+    {
+        let at = KeyAddress::<Connection<T>, Connection<T>>::child::<RequestStream<T>, _>(id);
+        self.enter_driver(|driver| driver.operate(&at, |_| ()))
+            .flatten()
+            .is_some()
+    }
+}

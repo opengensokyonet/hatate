@@ -68,12 +68,15 @@ fn origins_continue_after_push_rejects_the_first_ordinary_field() {
     with_dynamic_request::<Log>(3, false, async |mut reader, peer| {
         peer.send.write(&[0, 1, b'x']);
         peer.send.end();
-        let Some(RequestStreamFrame::Headers(received)) =
-            reader.next_frame::<Reject>().await.unwrap()
+        let Some(RequestStreamFrame::Headers(received)) = reader
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Reject>()
+            .await
+            .unwrap()
         else {
             panic!("expected HEADERS")
         };
-        let log = received.headers.expect_err("expected the local push error");
+        let log = received.expect_err("expected the local push error");
         assert_eq!(
             *log.0.borrow(),
             [
@@ -88,8 +91,11 @@ fn origins_continue_after_push_rejects_the_first_ordinary_field() {
                 Field(20..21),
             ]
         );
-        let Some(RequestStreamFrame::Data(mut payload)) =
-            reader.next_frame::<Headers>().await.unwrap()
+        let Some(RequestStreamFrame::Data(mut payload)) = reader
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await
+            .unwrap()
         else {
             panic!("expected DATA after the locally rejected head")
         };
@@ -102,6 +108,13 @@ fn origins_continue_after_push_rejects_the_first_ordinary_field() {
             .unwrap();
         assert_eq!(&part.chunk[..], b"x");
         assert_eq!(part.metadata.0, b"x");
-        assert!(reader.next_frame::<Headers>().await.unwrap().is_none());
+        assert!(
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap()
+                .is_none()
+        );
     });
 }

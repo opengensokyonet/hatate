@@ -303,7 +303,12 @@ fn a_reset_during_the_handshake_ends_early_access_without_dropping_the_session()
     assert!(signal.poll(waiting.as_mut()).is_pending());
     assert!(!signal.take());
 
-    streams.server.send.reset(ErrorCode::H3_REQUEST_REJECTED);
+    streams
+        .server
+        .send
+        .take::<hatate_connection::Http>()
+        .value
+        .reset(ErrorCode::H3_REQUEST_REJECTED);
     let Err(ReadResponseError::Read { source }) =
         complete(&ends, session.read_response::<ResponseHeaders>())
     else {
@@ -363,7 +368,8 @@ fn a_client_rejects_a_forbidden_success_status_from_an_ordinary_http_peer() {
         let mut client_session = Session::declare(streams.client).unwrap();
         complete(
             &ends,
-            HeadersFrame(response(status)).encode_into(&mut streams.server.send),
+            HeadersFrame(response(status))
+                .encode_into(streams.server.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         assert_eq!(read_response(&client, &server, &mut client_session), status);

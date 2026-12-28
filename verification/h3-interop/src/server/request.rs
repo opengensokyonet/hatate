@@ -78,13 +78,14 @@ impl AnswerError {
 
 /// Answers the request on `stream`, with the files below `www`.
 pub(super) async fn answer(
-    stream: BidirectionalStream<Reader, Writer>,
+    stream: BidirectionalStream<
+        hatate_connection::ReceiveEnd<http3::Shared<Layer>, Server>,
+        hatate_connection::SendEnd<http3::Shared<Layer>, Server>,
+    >,
     www: &Path,
 ) -> Result<(), AnswerError> {
-    let BidirectionalStream {
-        mut receive,
-        mut send,
-    } = stream;
+    let BidirectionalStream { receive, send } = stream;
+    let (mut receive, mut send) = (receive.into_only(), send.into_only());
     if let Err(error) = exchange(&mut receive, &mut send, www).await {
         send.reset(error.code());
         receive.stop_sending(error.code());
@@ -109,7 +110,7 @@ async fn exchange(receive: &mut Reader, send: &mut Writer, www: &Path) -> Result
         // invariant: the reader gives the head first, or an error
         other => unreachable!("a request starts with its head, not {other:?}"),
     };
-    let Ok(head) = head.headers;
+    let Ok(head) = head;
     let Answer {
         status,
         fields,

@@ -18,8 +18,7 @@ use bytes::{Buf, Bytes};
 use hatate_connection::{
     Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle,
     HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
-    RequestPseudoHeaders, RequestSendStream, RequestStreamFrame, RequestStreamReader,
-    RequestStreamWriter, SendEnd, Server, SharedConnection,
+    RequestPseudoHeaders, RequestSendStream, RequestStreamFrame, SendEnd, Server, SharedConnection,
     error::StreamReadError,
     protocol::PartLocals,
     quic::BidirectionalStream,
@@ -145,7 +144,7 @@ pub struct Locals {
 
 impl Locals {
     pub fn list(self) -> PartLocals<Wt> {
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             hatate_connection_extended_connect::Settings::default(),
             self.datagram,
@@ -153,7 +152,7 @@ impl Locals {
                 settings: self.web_transport,
                 ..Default::default()
             },
-        ]
+        ])
     }
 }
 
@@ -295,9 +294,9 @@ pub fn response(status: u16) -> Headers {
 }
 
 /// Reads a request stream at an endpoint in the role `R`.
-pub type Reader<T, R> = RequestStreamReader<ReceiveEnd<Shared<T>, R>>;
+pub type Reader<T, R> = ReceiveEnd<Shared<T>, R>;
 /// Writes a request stream at an endpoint in the role `R`.
-pub type Writer<T, R> = RequestStreamWriter<SendEnd<Shared<T>, R>>;
+pub type Writer<T, R> = SendEnd<Shared<T>, R>;
 pub type Request<T, R> = BidirectionalStream<Reader<T, R>, Writer<T, R>>;
 
 /// The two ends of a request stream at a client and a server.
@@ -325,18 +324,22 @@ pub fn request_streams_with_head(
     let mut client_request = complete(&[client, server], client.handle.open_request()).unwrap();
     complete(
         &[client, server],
-        HeadersFrame(request).encode_into(&mut client_request.send),
+        HeadersFrame(request)
+            .encode_into(client_request.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     let mut server_request = complete(&[client, server], server.handle.accept_request()).unwrap();
     let head = complete(
         &[client, server],
-        server_request.receive.next_frame::<Headers>(),
+        server_request
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
     )
     .unwrap();
     let head = match head {
         Some(RequestStreamFrame::Headers(received)) => {
-            let Ok(headers) = received.headers;
+            let Ok(headers) = received;
             Some(headers)
         }
         _ => None,

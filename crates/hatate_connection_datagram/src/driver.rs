@@ -35,6 +35,8 @@ use nitori_driver::{
     react::Reaction,
 };
 
+use nitori_driver::nitori_hetero::list::{List0, List1};
+
 use crate::{
     QueueBounds,
     connection::{DatagramConnection, DatagramNeeds, MetadataOf},
@@ -259,41 +261,47 @@ where
     type Ends = DatagramEnds;
 }
 
-impl<T: LendsStreamDatagrams> StreamEndsOf<T> for DatagramEnds
+impl<T: LendsStreamDatagrams> StreamEndsOf<T, crate::Part> for DatagramEnds
 where
     T::Protocol: FindPartKept<T, crate::Part>,
 {
     type Receive<S, R>
-        = DatagramReceive<S>
+        = List1<DatagramReceive<S>>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole;
     type Send<S, R>
-        = DatagramSend<S>
+        = List1<DatagramSend<S>>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole;
 
-    fn receive<S, R>(start: &mut ReceiveStart<S>) -> DatagramReceive<S>
+    fn receive<S, R>(start: &mut ReceiveStart<S>) -> List1<DatagramReceive<S>>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole,
     {
-        DatagramReceive::new(
-            start.connection().clone(),
-            start.connection_identity(),
-            start.stream_id(),
+        List1(
+            DatagramReceive::new(
+                start.connection().clone(),
+                start.connection_identity(),
+                start.stream_id(),
+            ),
+            List0,
         )
     }
-    fn send<S, R>(start: &mut SendStart<S>) -> DatagramSend<S>
+    fn send<S, R>(start: &mut SendStart<S>) -> List1<DatagramSend<S>>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole,
     {
-        DatagramSend::new(
-            start.connection().clone(),
-            start.connection_identity(),
-            start.stream_id(),
+        List1(
+            DatagramSend::new(
+                start.connection().clone(),
+                start.connection_identity(),
+                start.stream_id(),
+            ),
+            List0,
         )
     }
 }

@@ -2,12 +2,10 @@
 //! ([`WebTransportConnection`]): the session kept on the connection node, on its
 //! own, or together with the datagrams of its request.
 use hatate_connection::{
-    ConnectionChoices, ConnectionComposition, ConnectionHandle, ConnectionLoan, Http, LayerOf,
-    StreamShareOf,
-    protocol::{FindPartKept, stream_ends::FindPartEnd},
-    quic::WtLayer,
+    ConnectionChoices, ConnectionComposition, ConnectionHandle, ConnectionLoan, LayerOf,
+    StreamShareOf, protocol::FindPartKept, quic::WtLayer,
 };
-use hatate_connection_datagram::{DatagramConnection, Part as DatagramPart, ProtocolNeeds};
+use hatate_connection_datagram::{DatagramConnection, ProtocolNeeds};
 use nitori_driver::{call::RootOf, driver::Lend, need::Mut};
 
 use crate::sessions::{WebTransportAuthority, WebTransportSessions, WebTransportSessionsRemains};
@@ -34,9 +32,7 @@ pub trait WebTransportConnection:
             Layer: WtLayer<StreamShareOf<<Self as hatate_connection::SharedConnection>::Choices>>,
         >,
         Composition: ConnectionComposition<
-            Protocol: FindPartKept<Self::Composition, crate::Part>
-                          + FindPartEnd<Self::Composition, Http>
-                          + FindPartEnd<Self::Composition, DatagramPart>,
+            Protocol: FindPartKept<Self::Composition, crate::Part>,
             Driver: Lend<
                 RootOf<<Self::Composition as ConnectionComposition>::Driver>,
                 SessionNeeds<Self::Composition>,
@@ -53,9 +49,7 @@ impl<S> WebTransportConnection for S
 where
     S: DatagramConnection,
     LayerOf<S::Choices>: WtLayer<StreamShareOf<S::Choices>>,
-    <S::Composition as ConnectionComposition>::Protocol: FindPartKept<S::Composition, crate::Part>
-        + FindPartEnd<S::Composition, Http>
-        + FindPartEnd<S::Composition, DatagramPart>,
+    <S::Composition as ConnectionComposition>::Protocol: FindPartKept<S::Composition, crate::Part>,
     <S::Composition as ConnectionComposition>::Driver: Lend<
             RootOf<<S::Composition as ConnectionComposition>::Driver>,
             SessionNeeds<S::Composition>,

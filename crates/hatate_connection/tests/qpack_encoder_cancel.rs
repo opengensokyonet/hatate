@@ -90,10 +90,10 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                     send: mut w1,
                 } = client.open_request().await.unwrap();
                 HeadersFrame(&make_req("/leak/1", &[]))
-                    .encode_into(&mut w1)
+                    .encode_into(w1.part_mut::<hatate_connection::Http>())
                     .await
                     .unwrap();
-                w1.finish().unwrap();
+                w1.take::<hatate_connection::Http>().value.finish().unwrap();
                 client_seen.push(read_spy_head(&mut r1).await);
                 read_spy_end(&mut r1).await;
                 for _ in 0..10 {
@@ -107,10 +107,10 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                     send: mut w2,
                 } = client.open_request().await.unwrap();
                 HeadersFrame(&make_req("/leak/2", &[]))
-                    .encode_into(&mut w2)
+                    .encode_into(w2.part_mut::<hatate_connection::Http>())
                     .await
                     .unwrap();
-                w2.finish().unwrap();
+                w2.take::<hatate_connection::Http>().value.finish().unwrap();
                 drop(r2);
                 for _ in 0..12 {
                     yield_now().await;
@@ -122,10 +122,10 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                     send: mut w3,
                 } = client.open_request().await.unwrap();
                 HeadersFrame(&make_req("/leak/3", &[]))
-                    .encode_into(&mut w3)
+                    .encode_into(w3.part_mut::<hatate_connection::Http>())
                     .await
                     .unwrap();
-                w3.finish().unwrap();
+                w3.take::<hatate_connection::Http>().value.finish().unwrap();
                 client_seen.push(read_spy_head(&mut r3).await);
                 read_spy_end(&mut r3).await;
             }),
@@ -141,8 +141,11 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                 } = server.accept_request().await.unwrap();
                 let _ = read_spy_head(&mut r1).await;
                 read_spy_end(&mut r1).await;
-                HeadersFrame(&resp1).encode_into(&mut w1).await.unwrap();
-                w1.finish().unwrap();
+                HeadersFrame(&resp1)
+                    .encode_into(w1.part_mut::<hatate_connection::Http>())
+                    .await
+                    .unwrap();
+                w1.take::<hatate_connection::Http>().value.finish().unwrap();
 
                 // Request 2: wait until client's early STOP_SENDING + StreamCancellation
                 // have arrived, then attempt to write `HeadersFrame(&resp2)` referencing `x-a`.
@@ -155,7 +158,10 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                 for _ in 0..10 {
                     yield_now().await;
                 }
-                resp2_err = HeadersFrame(&resp2).encode_into(&mut w2).await.err();
+                resp2_err = HeadersFrame(&resp2)
+                    .encode_into(w2.part_mut::<hatate_connection::Http>())
+                    .await
+                    .err();
 
                 // Request 3: send resp3 inserting `x-c` (must evict `x-a`).
                 let BidirectionalStream {
@@ -164,8 +170,11 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
                 } = server.accept_request().await.unwrap();
                 let _ = read_spy_head(&mut r3).await;
                 read_spy_end(&mut r3).await;
-                HeadersFrame(&resp3).encode_into(&mut w3).await.unwrap();
-                w3.finish().unwrap();
+                HeadersFrame(&resp3)
+                    .encode_into(w3.part_mut::<hatate_connection::Http>())
+                    .await
+                    .unwrap();
+                w3.take::<hatate_connection::Http>().value.finish().unwrap();
             }),
         ],
     );

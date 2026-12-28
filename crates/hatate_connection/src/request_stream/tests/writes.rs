@@ -30,7 +30,7 @@ mod data_frame_writer;
 mod frames;
 mod lifecycle;
 
-type Writer<R> = RequestStreamWriter<Send<R>>;
+type Writer<R> = Send<R>;
 
 /// A writer on a stream that the test opened, and the ends that the peer has.
 struct Opened<R: RequestStreamRole> {
@@ -49,7 +49,11 @@ impl<R: RequestStreamRole> Opened<R> {
 
 impl Rig {
     fn http_writer<R: RequestStreamRole>(&mut self, role: R) -> Opened<R> {
-        self.http_writer_sharing(role, RequestRecord::new())
+        let request = RequestRecord::new();
+        if R::ROLE == hatate_wire::Role::Server {
+            request.set(&Method::GET)
+        }
+        self.http_writer_sharing(role, request)
     }
 
     fn http_writer_sharing<R: RequestStreamRole>(
@@ -59,7 +63,7 @@ impl Rig {
     ) -> Opened<R> {
         let (http, Written { peer, _other }) = self.http_send(role, &request);
         Opened {
-            writer: Writer::new(http),
+            writer: http,
             peer_receive: peer,
             _other,
         }
@@ -83,7 +87,8 @@ fn read_back<R: RequestStreamRole>(rig: &mut Rig, role: R, bytes: &[u8]) -> Vec<
 fn a_message_is_written_through_a_composed_end() {
     let mut rig = Rig::new();
     let (http, peer) = rig.http_send(Server, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(composed_send(http));
+    let mut writer = composed_send(http).into_only();
+    writer.0.0.request.set(&Method::GET);
     rig.run(HeadersFrame(response(103, &[])).encode_into(&mut writer))
         .unwrap();
     rig.run(HeadersFrame(response(200, &[])).encode_into(&mut writer))
@@ -120,7 +125,7 @@ fn a_message_is_written_through_a_composed_end() {
 fn what_breaks_the_order_of_a_message_is_not_written() {
     let mut rig = Rig::new();
     let (http, peer) = rig.http_send(Server, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(http);
+    let mut writer = http;
     assert!(
         rig.run(Data(data(b"abc")).encode_into(&mut writer))
             .is_err()
@@ -156,7 +161,7 @@ fn a_payload_becomes_an_access_before_the_order_is_checked() {
 
     let mut rig = Rig::new();
     let (http, peer) = rig.http_send(Server, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(http);
+    let mut writer = http;
     let converted = Cell::new(false);
     let written = rig.run(Data(Noted(&converted)).encode_into(&mut writer));
     assert!(
@@ -171,7 +176,7 @@ fn a_payload_becomes_an_access_before_the_order_is_checked() {
 fn a_payload_that_is_past_the_frame_or_missing_is_refused() {
     let mut rig = Rig::new();
     let (http, peer) = rig.http_send(Server, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(http);
+    let mut writer = http;
     rig.run(HeadersFrame(response(200, &[])).encode_into(&mut writer))
         .unwrap();
     peer.take();
@@ -208,7 +213,7 @@ fn a_sink_writes_nothing_into_a_frame_of_another_writer() {
     let mut writers = Vec::new();
     for len in [2, 3] {
         let (http, peer) = rig.http_send(Server, &RequestRecord::new());
-        let mut writer = RequestStreamWriter::new(http);
+        let mut writer = http;
         rig.run(HeadersFrame(response(200, &[])).encode_into(&mut writer))
             .unwrap();
         peer.take();
@@ -230,13 +235,13 @@ fn a_sink_writes_nothing_into_a_frame_of_another_writer() {
 fn an_end_given_back_is_reset_or_stopped_with_the_code_it_is_given() {
     let mut rig = Rig::new();
     let (http, peer) = rig.http_send(Server, &RequestRecord::new());
-    let end = RequestStreamWriter::new(composed_send(http)).into_inner();
-    RequestStreamWriter::new(end).reset(ErrorCode::H3_REQUEST_REJECTED);
+    let end = composed_send(http).into_only();
+    end.reset(ErrorCode::H3_REQUEST_REJECTED);
     assert_eq!(peer.peer.reset_code(), Some(ErrorCode::H3_REQUEST_REJECTED));
     let (http, peer) = rig.http_receive(Server, &data_frame(b"a"), &RequestRecord::new());
-    let end = RequestStreamReader::new(composed_receive(http)).into_inner();
-    let mut reader = RequestStreamReader::new(end);
-    reader.stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);
+    let end = composed_receive(http).into_only();
+    let mut reader = end;
+    reader.stop_in_place(ErrorCode::H3_EXCESSIVE_LOAD);
     assert_eq!(peer.stopped(), Some(ErrorCode::H3_EXCESSIVE_LOAD));
     assert!(matches!(
         rig.run(next(&mut reader)),
@@ -251,7 +256,7 @@ pub(super) fn with_table(rig: &mut Rig) -> [MemorySendStream; 2] {
     control.write(&[0x00, 0x04, 0x03, 0x01, 0x40, 0xdc]);
     rig.settle();
     let (http, _peer) = rig.http_send(Client, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(http);
+    let mut writer = http;
     rig.run(HeadersFrame(indexed()).encode_into(&mut writer))
         .unwrap();
     // The type of the decoder stream, and an Insert Count Increment of 1.
@@ -276,7 +281,8 @@ fn a_head_dropped_before_its_first_octet_leaves_the_writer_and_qpack_as_they_wer
     let _peer = with_table(&mut rig);
     rig.own.limit_next_write(0);
     let (http, peer) = rig.http_send(Client, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(composed_send(http));
+    let mut writer = composed_send(http).into_only();
+    writer.0.0.request.set(&Method::GET);
     {
         let mut write = Box::pin(HeadersFrame(indexed()).encode_into(&mut writer));
         assert!(rig.waits(&mut write));
@@ -297,7 +303,7 @@ fn a_head_dropped_after_its_first_octet_abandons_the_writer_and_keeps_the_sectio
     let _peer = with_table(&mut rig);
     rig.own.limit_next_write(1);
     let (http, peer) = rig.http_send(Client, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(http);
+    let mut writer = http;
     {
         let mut write = Box::pin(HeadersFrame(indexed()).encode_into(&mut writer));
         assert!(rig.waits(&mut write));
@@ -320,7 +326,7 @@ fn a_whole_data_frame_or_a_head_dropped_before_its_first_octet_can_be_written_ag
     // The room that the head takes.
     rig.own.limit_next_write(5);
     let (http, peer) = rig.http_send(Server, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(http);
+    let mut writer = http;
     rig.run(HeadersFrame(response(200, &[])).encode_into(&mut writer))
         .unwrap();
     assert_eq!(peer.take().len(), 5);
@@ -346,4 +352,51 @@ fn a_whole_data_frame_or_a_head_dropped_before_its_first_octet_can_be_written_ag
         matches!(error, WriteRequestStreamError::Interrupted),
         "{error:?}"
     );
+}
+
+#[test]
+fn codecs_accept_an_owned_sending_component() {
+    let mut rig = Rig::new();
+    let (tx, peer) = rig.http_send(Server, &RequestRecord::new());
+    rig.run(HeadersFrame(response(200, &[])).encode_into(tx))
+        .unwrap();
+    assert!(!peer.take().is_empty());
+    for staged in [false, true] {
+        let (mut tx, peer) = rig.http_send(Server, &RequestRecord::new());
+        rig.run(HeadersFrame(response(200, &[])).encode_into(&mut tx))
+            .unwrap();
+        peer.take();
+        if staged {
+            let mut sink = rig.run(DataFrameHead { len: 3 }.encode_into(tx)).unwrap();
+            rig.run(sink.write_all(Bytes::from_static(b"abc"), ()))
+                .unwrap();
+            let tx: Send<Server> = sink.finish().unwrap();
+            tx.finish().unwrap();
+        } else {
+            rig.run(Data(*b"abc").encode_into(tx)).unwrap();
+        }
+        assert_eq!(peer.take(), data_frame(b"abc"));
+    }
+}
+
+#[test]
+fn a_split_frame_keeps_exclusive_use_until_its_last_byte() {
+    let mut rig = Rig::new();
+    let (mut writer, peer) = rig.http_send(Server, &RequestRecord::new());
+    rig.run(HeadersFrame(response(200, &[])).encode_into(&mut writer))
+        .unwrap();
+    peer.take();
+    let sink = rig
+        .run(DataFrameHead { len: 2 }.encode_into(&mut writer))
+        .unwrap();
+    let sink = sink.map_io(|_| ());
+    assert!(matches!(
+        rig.run(Data(data(b"x")).encode_into(&mut writer)),
+        Err(WriteRequestStreamError::WriteBusy)
+    ));
+    let mut sink = sink.map_io(|()| &mut writer);
+    rig.run(sink.write_all(&b"ab"[..], ())).unwrap();
+    let _completed = sink.map_io(|_| ());
+    rig.run(Data(data(b"c")).encode_into(&mut writer)).unwrap();
+    assert_eq!(peer.take(), [data_frame(b"ab"), data_frame(b"c")].concat());
 }

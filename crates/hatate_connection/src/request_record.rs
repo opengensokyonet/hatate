@@ -1,12 +1,12 @@
 //! The two ends of one request share their identity, the method class
 //! needed by a response and the indications to stop either direction.
-//! The [`RequestStreamWriter`] of a client or [`RequestStreamReader`] of a
+//! The [`HttpSend`] of a client or [`HttpReceive`] of a
 //! server supplies the method. A response to HEAD has no content. A
 //! successful response to CONNECT starts a tunnel ([RFC 9114 §4.1.2],
 //! [RFC 9114 §4.4]).
 //!
-//! [`RequestStreamReader`]: crate::RequestStreamReader
-//! [`RequestStreamWriter`]: crate::RequestStreamWriter
+//! [`HttpReceive`]: crate::HttpReceive
+//! [`HttpSend`]: crate::HttpSend
 //! [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 //! [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
     shared::Operate as _,
 };
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use iku_semantics::{
     field::{Field, FieldName, FieldSection},
@@ -220,6 +220,7 @@ const fn abort_reason(code: u8) -> Option<RequestAbort> {
 
 #[derive(Default, Debug)]
 struct Shared {
+    writing: AtomicBool,
     /// The method class, how far the request got, and the reasons to abort
     /// either direction, each in bits of its own.
     state: AtomicU8,
@@ -321,6 +322,16 @@ impl RequestRecord {
         self.0.state.load(Ordering::Acquire) & abort_mask(side) != 0
     }
 
+    /// Claims exclusive use for encoding or writing a frame.
+    pub(crate) fn claim_write(&self) -> bool {
+        !self.0.writing.swap(true, Ordering::AcqRel)
+    }
+    pub(crate) fn writing(&self) -> bool {
+        self.0.writing.load(Ordering::Acquire)
+    }
+    pub(crate) fn release_write(&self) {
+        self.0.writing.store(false, Ordering::Release)
+    }
     /// A new request.
     pub(crate) fn new() -> Self {
         Self::default()

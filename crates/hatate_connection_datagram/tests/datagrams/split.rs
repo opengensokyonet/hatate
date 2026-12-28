@@ -4,13 +4,8 @@
 use std::{pin::pin, task::Poll};
 
 use bytes::Bytes;
-use hatate_connection::{
-    HeadersFrame, Removed, RequestStreamFrame, RequestStreamReader, RequestStreamWriter,
-};
-use hatate_connection_datagram::{
-    DatagramReceiveTag, DatagramSendTag, HttpDatagramControl as _,
-    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _, SendHttpDatagramError,
-};
+use hatate_connection::{HeadersFrame, Removed, RequestStreamFrame};
+use hatate_connection_datagram::{HttpDatagramControl as _, SendHttpDatagramError};
 use hatate_connection_extended_connect::Headers;
 use hatate_wire::error_code::ErrorCode;
 use nitori_codec::EncodeInto as _;
@@ -29,11 +24,15 @@ fn the_components_and_the_rest_of_their_ends_go_on_apart() {
     let Removed {
         value: mut sending,
         rest: writing,
-    } = streams.client_send.take::<DatagramSendTag, _>();
+    } = streams
+        .client_send
+        .take::<hatate_connection_datagram::Part>();
     let Removed {
         value: mut receiving,
         rest: reading,
-    } = streams.server_receive.take::<DatagramReceiveTag, _>();
+    } = streams
+        .server_receive
+        .take::<hatate_connection_datagram::Part>();
     assert!(sending.is_exclusive());
     assert!(receiving.is_exclusive());
     let mut sender = sending.share_sender();
@@ -53,10 +52,10 @@ fn the_components_and_the_rest_of_their_ends_go_on_apart() {
     let later = complete(&client, &server, receiving.receive_item_unpin()).unwrap();
     assert_eq!(bytes(later.unwrap().value), b"later");
 
-    let mut reader = RequestStreamReader::new(reading);
+    let mut reader = reading.into_only();
     let head = complete(&client, &server, reader.next_frame::<Headers>());
     assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
-    RequestStreamWriter::new(writing).finish().unwrap();
+    writing.into_only().finish().unwrap();
     let end = complete(&client, &server, reader.next_frame::<Headers>());
     assert!(matches!(end, Ok(None)));
 }
@@ -65,16 +64,26 @@ fn the_components_and_the_rest_of_their_ends_go_on_apart() {
 fn a_copy_shares_its_direction_with_the_complete_end() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let sender = streams.server_send.share_sender();
+    let sender = streams
+        .server_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     assert!(!streams.server_send.is_exclusive());
     assert!(streams.server_receive.is_exclusive());
-    let receiver = streams.server_receive.share_receiver();
+    let receiver = streams
+        .server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     assert!(!streams.server_receive.is_exclusive());
     assert!(!sender.is_exclusive());
     assert!(!receiver.is_exclusive());
 
-    let sending = streams.server_send.take::<DatagramSendTag, _>();
-    let receiving = streams.server_receive.take::<DatagramReceiveTag, _>();
+    let sending = streams
+        .server_send
+        .take::<hatate_connection_datagram::Part>();
+    let receiving = streams
+        .server_receive
+        .take::<hatate_connection_datagram::Part>();
     assert!(!sending.value.is_exclusive());
     assert!(!receiving.value.is_exclusive());
     drop(sender);
@@ -82,7 +91,7 @@ fn a_copy_shares_its_direction_with_the_complete_end() {
     assert!(!receiving.value.is_exclusive());
     drop(receiver);
     assert!(receiving.value.is_exclusive());
-    let mut writer = RequestStreamWriter::new(sending.rest);
+    let mut writer = sending.rest.into_only();
     let head = HeadersFrame(response(200));
     complete(&client, &server, head.encode_into(&mut writer)).unwrap();
     writer.finish().unwrap();
@@ -92,8 +101,14 @@ fn a_copy_shares_its_direction_with_the_complete_end() {
 fn complete_ends_count_only_the_copies_of_their_own_direction_after_teardown() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let receiver = streams.client_receive.share_receiver();
-    let sender = streams.client_send.share_sender();
+    let receiver = streams
+        .client_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
+    let sender = streams
+        .client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     assert!(!streams.client_receive.is_exclusive());
     assert!(!streams.client_send.is_exclusive());
     assert!(streams.server_receive.is_exclusive());
@@ -119,8 +134,15 @@ fn both_ends_stay_usable_without_datagram_semantics() {
     assert!(streams.server_receive.is_exclusive());
     assert!(streams.server_send.is_exclusive());
     write_head(&client, &server, &mut streams.server_send, response(200)).unwrap();
-    let receiver = streams.server_receive.share_receiver();
-    streams.server_receive.forbid_datagrams().unwrap();
+    let receiver = streams
+        .server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
+    streams
+        .server_receive
+        .part::<hatate_connection_datagram::Part>()
+        .forbid_datagrams()
+        .unwrap();
     drop(receiver);
     assert!(streams.server_receive.is_exclusive());
     assert!(streams.server_send.is_exclusive());
@@ -134,8 +156,14 @@ fn both_ends_stay_usable_without_datagram_semantics() {
 fn the_last_copy_is_exclusive_when_the_original_end_is_released() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut receiver = streams.server_receive.share_receiver();
-    let mut sender = streams.client_send.share_sender();
+    let mut receiver = streams
+        .server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
+    let mut sender = streams
+        .client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     send(&mut sender, Bytes::from_static(b"before fin")).unwrap();
     settle(&client, &server);
     finish(streams.client_send);
@@ -157,12 +185,20 @@ fn a_component_keeps_its_queue_across_connection_end() {
     let Removed {
         value: mut receiving,
         rest: _reading,
-    } = streams.client_receive.take::<DatagramReceiveTag, _>();
+    } = streams
+        .client_receive
+        .take::<hatate_connection_datagram::Part>();
     let mut receiver = receiving.share_receiver();
-    let mut sender = streams.client_send.share_sender();
+    let mut sender = streams
+        .client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     assert_eq!(poll(pin!(receive(&mut receiver))), Poll::Pending);
     send(
-        &mut streams.server_send.share_sender(),
+        &mut streams
+            .server_send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender(),
         Bytes::from_static(b"retained"),
     )
     .unwrap();
@@ -186,7 +222,9 @@ fn a_component_keeps_its_queue_across_connection_end() {
     let Removed {
         value: mut sending,
         rest: _writing,
-    } = streams.client_send.take::<DatagramSendTag, _>();
+    } = streams
+        .client_send
+        .take::<hatate_connection_datagram::Part>();
     assert!(!sending.is_exclusive());
     drop(sender);
     assert!(sending.is_exclusive());

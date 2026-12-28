@@ -781,8 +781,14 @@ fn encoder_table_storage_chosen_by_the_choices_holds_the_inserted_entries() {
                 let mut send = send;
                 ids.push(send.id());
                 readers.push(receive);
-                HeadersFrame(request).encode_into(&mut send).await.unwrap();
-                send.finish().unwrap();
+                HeadersFrame(request)
+                    .encode_into(send.part_mut::<hatate_connection::Http>())
+                    .await
+                    .unwrap();
+                send.take::<hatate_connection::Http>()
+                    .value
+                    .finish()
+                    .unwrap();
                 // the decoder acknowledges what the first request inserted
                 for _ in 0..12 {
                     yield_now().await;

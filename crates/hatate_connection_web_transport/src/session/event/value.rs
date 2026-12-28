@@ -75,7 +75,7 @@ impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchroni
         if let Some(reader) = self.owner.take() {
             let _ = reader.0.visit_only(|work| {
                 work.read = ReadTurn::Driver;
-                work.waits.forget(Task::NextFrame);
+                work.waits.forget(Task::AdvanceData);
                 work.waits.forget(Task::Reading);
                 work.waits.wake(Task::Resident);
             });
@@ -144,14 +144,14 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 };
                 let mut content = work.reader.content();
                 if work.unread != VarInt::ZERO
-                    && (work.waits.waits(Task::NextFrame)
+                    && (work.waits.waits(Task::AdvanceData)
                         || ContentSource::<S, R>::next_segment(Pin::new(&mut content).as_ref())
                             .is_some())
                 {
-                    if !work.waits.waits(Task::NextFrame) {
+                    if !work.waits.waits(Task::AdvanceData) {
                         work.waits.wake(Task::Resident);
                     }
-                    work.waits.wait(Task::NextFrame, cx.waker());
+                    work.waits.wait(Task::AdvanceData, cx.waker());
                     return Poll::Pending;
                 }
                 work.waits.forget(Task::Reading);
@@ -224,7 +224,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     fn drop(&mut self) {
         if let Some(reader) = self.owner.take() {
             let _ = reader.0.visit(|work| {
-                work.waits.forget(Task::NextFrame);
+                work.waits.forget(Task::AdvanceData);
                 work.waits.forget(Task::Reading);
                 if work.end().is_none() {
                     work.interrupt(Outcome::End(SessionEnd::ReadCancelled), WT_SESSION_GONE);

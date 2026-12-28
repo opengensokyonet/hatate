@@ -12,10 +12,13 @@ use hatate_wire::error_code::ErrorCode;
 use nitori_codec::EncodeInto as _;
 use std::mem::swap;
 
-fn mismatched<R: hatate_connection::RequestStreamRole>(
-    mut request: Request<Wt, R>,
-) -> Request<Wt, R> {
-    assert!(!request.send.http().is_paired_with(request.receive.http()));
+fn mismatched<R: hatate_connection::RequestStreamRole>(request: Request<Wt, R>) -> Request<Wt, R> {
+    assert!(
+        !request
+            .send
+            .part::<hatate_connection::Http>()
+            .is_paired_with(request.receive.part::<hatate_connection::Http>())
+    );
     let Err(DeclareSessionError::MismatchedRequest { request }) = Session::declare(request) else {
         panic!("expected a mismatched request")
     };
@@ -31,8 +34,16 @@ fn cross_and_restore<R: hatate_connection::RequestStreamRole>(
     a = mismatched(a);
     b = mismatched(b);
     swap(&mut a.receive, &mut b.receive);
-    assert!(a.send.http().is_paired_with(a.receive.http()));
-    assert!(b.send.http().is_paired_with(b.receive.http()));
+    assert!(
+        a.send
+            .part::<hatate_connection::Http>()
+            .is_paired_with(a.receive.part::<hatate_connection::Http>())
+    );
+    assert!(
+        b.send
+            .part::<hatate_connection::Http>()
+            .is_paired_with(b.receive.part::<hatate_connection::Http>())
+    );
     (a, b)
 }
 
@@ -43,14 +54,14 @@ fn datagram_exchanges<R: RequestStreamRole>() -> [Exchange<R>; 2] {
     [
         |a, b| {
             swap(
-                a.receive.get_mut().part_end_mut::<DatagramPart>(),
-                b.receive.get_mut().part_end_mut::<DatagramPart>(),
+                a.receive.part_mut::<DatagramPart>(),
+                b.receive.part_mut::<DatagramPart>(),
             );
         },
         |a, b| {
             swap(
-                a.send.get_mut().part_end_mut::<DatagramPart>(),
-                b.send.get_mut().part_end_mut::<DatagramPart>(),
+                a.send.part_mut::<DatagramPart>(),
+                b.send.part_mut::<DatagramPart>(),
             );
         },
     ]
@@ -68,9 +79,8 @@ fn cross_datagrams<R: RequestStreamRole>(
             assert!(
                 request
                     .send
-                    .get_ref()
-                    .part_end::<Http>()
-                    .is_paired_with(request.receive.get_ref().part_end::<Http>())
+                    .part::<Http>()
+                    .is_paired_with(request.receive.part::<Http>())
             );
             let Err(DeclareSessionError::MismatchedRequest { request }) = Session::declare(request)
             else {
@@ -165,8 +175,16 @@ fn a_mismatch_cannot_reset_other_requests_or_displace_the_declared_session() {
     assert_ne!(a.server.send.id(), b.server.receive.id());
     let (mut a, mut b) = cross_and_restore(a.server, b.server);
     let ends = [&client, &server];
-    complete(&ends, HeadersFrame(response(404)).encode_into(&mut a.send)).unwrap();
-    complete(&ends, HeadersFrame(response(404)).encode_into(&mut b.send)).unwrap();
+    complete(
+        &ends,
+        HeadersFrame(response(404)).encode_into(a.send.part_mut::<hatate_connection::Http>()),
+    )
+    .unwrap();
+    complete(
+        &ends,
+        HeadersFrame(response(404)).encode_into(b.send.part_mut::<hatate_connection::Http>()),
+    )
+    .unwrap();
     write_response(&ends, &mut remote, response(200));
     assert_eq!(read_response(&client, &server, &mut local), 200);
     assert_eq!(remote.state(), SessionState::Established);

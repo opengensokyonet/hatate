@@ -230,6 +230,9 @@ pub(crate) fn check_content_length(
 #[snafu(visibility(pub(self)))]
 #[non_exhaustive]
 pub enum MalformedMessageError {
+    /// A non-tunnel 204 or 304 response included trailers.
+    #[snafu(display("trailers forbidden for this response"))]
+    TrailersForbidden,
     /// A field name has an uppercase letter (§4.2).
     #[snafu(display("the name of field line {line} has an uppercase letter"))]
     UppercaseFieldName {

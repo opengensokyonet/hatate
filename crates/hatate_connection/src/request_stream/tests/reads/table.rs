@@ -237,7 +237,7 @@ fn stopping_the_reader_stops_the_peer_with_the_code_given() {
     decoder.read_available();
     let (mut reader, raw) = rig.http_reader_on(Server, &get());
     rig.run(read_frame(&mut reader)).unwrap();
-    reader.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
+    reader.stop_in_place(ErrorCode::H3_REQUEST_REJECTED);
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_REJECTED));
     rig.settle();
     assert_eq!(decoder.read_available(), [0x40]);
@@ -270,7 +270,7 @@ fn the_raw_stream_is_given_at_the_frame_the_reader_is_at() {
     });
     // The stream keeps the poison state the heads are read on, so the application
     // reads the next frame from it as it stands.
-    let Some(ReleasedReceiveStream::Frames(mut frames)) = reader.into_stream() else {
+    let Ok(ReleasedReceiveStream::Frames(mut frames)) = reader.into_stream() else {
         panic!("the stream at a frame");
     };
     // The peer is not stopped, and the encoder is told this endpoint reads

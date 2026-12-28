@@ -6,10 +6,7 @@ use super::{
     sending::{Borrowing, Failure, send},
     *,
 };
-use crate::{
-    DatagramSender, HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
-    ProtocolLoan, Takeover,
-};
+use crate::{DatagramSender, ProtocolLoan, Takeover};
 
 /// Lends the state of the protocol and the datagrams of the request, on a
 /// connection that lives.

@@ -11,16 +11,13 @@ use hatate_connection::{
     error::ConnectionEndedError,
     protocol::{
         StreamSide,
-        stream_ends::{StreamEndCapabilities, StreamEndPart, finish_part},
+        stream_ends::{StreamEndPart, finish_part},
     },
     quic::{DatagramFrameLimits, DatagramLayer as _, SendDatagramError, StreamId},
 };
 use hatate_wire_datagram::QuarterStreamId;
 use nitori_call::{BorrowedReceiver, family_receiver};
-use nitori_driver::{
-    id::{False, True},
-    nitori_hetero::list_pat,
-};
+use nitori_driver::nitori_hetero::list_pat;
 use nitori_io::{SendItem, Value};
 use nitori_sync::IsExclusive;
 use sakuya_var_int::VarIntField;
@@ -58,6 +55,27 @@ use crate::{
 /// [RFC 9221 §5.4]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.4
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+///
+/// Only the component's destructor can surrender its share.
+///
+/// ```compile_fail,E0451
+/// use hatate_connection::protocol::stream_ends::{StreamEndPart, finish_part};
+/// use hatate_connection_datagram::{DatagramConnection, DatagramSend};
+/// type Key<S> = <DatagramSend<S> as StreamEndPart<S>>::DropKey;
+/// fn release<S: DatagramConnection>(part: &mut DatagramSend<S>) {
+///     finish_part::<S, _>(part, Key::<S> { 0: () });
+/// }
+/// ```
+///
+/// The default key cannot release a borrowed component either.
+///
+/// ```compile_fail,E0308
+/// use hatate_connection::protocol::stream_ends::finish_part;
+/// use hatate_connection_datagram::{DatagramConnection, DatagramSend};
+/// fn release<S: DatagramConnection>(part: &mut DatagramSend<S>) {
+///     finish_part::<S, _>(part, ());
+/// }
+/// ```
 pub struct DatagramSend<S: DatagramConnection> {
     pub(crate) connection: ConnectionHandle<S>,
     identity: ConnectionIdentity,
@@ -93,7 +111,8 @@ impl<S: DatagramConnection> DatagramSend<S> {
         stream_of(self.quarter_stream_id)
     }
 
-    pub(crate) fn copy(&mut self) -> DatagramSender<S> {
+    /// Shares the ability to send on this request.
+    pub fn share_sender(&mut self) -> DatagramSender<S> {
         DatagramSender {
             connection: self.connection.clone(),
             quarter_stream_id: self.quarter_stream_id,
@@ -129,26 +148,25 @@ impl<S: DatagramConnection> Drop for DatagramSender<S> {
     }
 }
 
+/// Only this module can initiate standalone cleanup.
+pub struct DatagramDrop(());
+
 impl<S: DatagramConnection> Drop for DatagramSend<S> {
     fn drop(&mut self) {
-        finish_part(self);
+        finish_part(self, DatagramDrop(()));
     }
-}
-
-impl<S: DatagramConnection> StreamEndCapabilities for DatagramSend<S> {
-    type ProvidesReceiveItem = False;
-    type ProvidesSendItem = True;
-    type HasConnection = True;
 }
 
 impl<S: DatagramConnection> StreamEndPart<S> for DatagramSend<S> {
+    type Part = crate::Part;
+    type DropKey = DatagramDrop;
     type LocalDrop = ();
 
-    fn connection(&self) -> Option<&ConnectionHandle<S>> {
-        Some(&self.connection)
+    fn connection(&self) -> &ConnectionHandle<S> {
+        &self.connection
     }
-    fn stream_id(&self) -> Option<StreamId> {
-        Some(self.stream())
+    fn stream_id(&self) -> StreamId {
+        self.stream()
     }
     fn connection_identity(&self) -> Option<ConnectionIdentity> {
         Some(self.identity)
@@ -162,6 +180,7 @@ impl<S: DatagramConnection> StreamEndPart<S> for DatagramSend<S> {
     }
     fn prepare_in_driver(
         &mut self,
+        _: hatate_connection::protocol::stream_ends::Dropping<Self>,
         driver: Option<&mut ConnectionDriver<S::Composition>>,
         (): &mut (),
     ) {

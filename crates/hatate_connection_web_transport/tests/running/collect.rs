@@ -8,9 +8,6 @@ use hatate_connection::{
     BuildHeaders, Data, HeadersFrame, PseudoHeaders, ReceivedFieldLine, ReleasedReceiveStream,
     RequestStreamFrame, RequestStreamRole, test_support::MemoryReadError,
 };
-use hatate_connection_datagram::{
-    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _,
-};
 use hatate_connection_extended_connect::{Headers, RequestPseudoHeaders};
 use hatate_connection_web_transport::{
     DeclareSessionError, ReadResponseError, Session, SessionState, WriteResponseError,
@@ -26,7 +23,7 @@ use iku_semantics::{
 use iku_uri::Authority;
 use nitori_codec::EncodeInto as _;
 use nitori_io::{calls::ReadToEndHostExt as _, prelude::*};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 
 struct OneLine<const PROTOCOL_ONLY: bool> {
     status: StatusCode,
@@ -136,9 +133,9 @@ fn running_out_of_room_during_push_preserves_the_rejection_body() {
     assert_eq!(local.state(), SessionState::Rejected);
     let mut local = pin!(local);
     let mut reader = local.as_mut().connect_stream().unwrap().reader;
-    let mut data = reader.data_stream();
+    let mut data = std::pin::pin!(reader.data_stream().unwrap());
     let mut body = Vec::new();
-    complete(&ends, Pin::new(&mut data).read_to_end(&mut body)).unwrap();
+    complete(&ends, data.as_mut().read_to_end(&mut body)).unwrap();
     assert_eq!(body, b"missing");
 }
 
@@ -160,16 +157,18 @@ fn returned<R: RequestStreamRole>(
     expected: CapsuleMessageFieldError,
 ) -> Request<Wt, R> {
     let id = request.send.id();
-    let Err(DeclareSessionError::ForbiddenField {
-        mut request,
-        source,
-    }) = Session::declare(request)
+    let Err(DeclareSessionError::ForbiddenField { request, source }) = Session::declare(request)
     else {
         panic!("expected the request back with a capsule field error")
     };
     assert_eq!(source, expected);
     assert_eq!(request.send.id(), id);
-    assert!(request.send.http().is_paired_with(request.receive.http()));
+    assert!(
+        request
+            .send
+            .part::<hatate_connection::Http>()
+            .is_paired_with(request.receive.part::<hatate_connection::Http>())
+    );
     request
 }
 
@@ -198,13 +197,14 @@ fn a_forbidden_field_returns_both_requests_and_takes_neither_session_slot() {
         // The original pair can still carry an ordinary HTTP rejection.
         complete(
             &ends,
-            HeadersFrame(response(404)).encode_into(&mut remote.send),
+            HeadersFrame(response(404))
+                .encode_into(remote.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         assert!(matches!(
-            complete(&ends, local.receive.next_frame::<Headers>()),
+            complete(&ends, local.receive.part_mut::<hatate_connection::Http>().next_frame::<Headers>()),
             Ok(Some(RequestStreamFrame::Headers(head)))
-                if matches!(&head.headers.as_ref().unwrap().pseudo, PseudoHeaders::Response(status) if status.value.get() == 404)
+                if matches!(&head.as_ref().unwrap().pseudo, PseudoHeaders::Response(status) if status.value.get() == 404)
         ));
     }
 }
@@ -244,10 +244,22 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
     let mut request = request_streams(&client, &server, connect("/invalid-response"));
     let mut local = Session::declare(request.client).unwrap();
     let mut receiver = local.datagram_receiver().clone();
-    let mut sender = request.server.send.get_mut().share_sender();
+    let mut sender = request
+        .server
+        .send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     let mut marker = request_streams(&client, &server, connect("/marker"));
-    let mut marker_tx = marker.server.send.get_mut().share_sender();
-    let mut marker_rx = marker.client.receive.get_mut().share_receiver();
+    let mut marker_tx = marker
+        .server
+        .send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
+    let mut marker_rx = marker
+        .client
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
 
     assert_eq!(local.id().get().get(), 0);
     let early = server.layer.open_unidirectional();
@@ -272,7 +284,7 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
     head.fields.append(field);
     complete(
         &ends,
-        HeadersFrame(head).encode_into(&mut request.server.send),
+        HeadersFrame(head).encode_into(request.server.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert!(matches!(
@@ -289,7 +301,13 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
         early.stopped(),
         Some(hatate_wire_web_transport::WT_SESSION_GONE)
     );
-    let ReleasedReceiveStream::Frames(frames) = request.server.receive.into_stream().unwrap()
+    let ReleasedReceiveStream::Frames(frames) = request
+        .server
+        .receive
+        .take::<hatate_connection::Http>()
+        .value
+        .into_stream()
+        .unwrap()
     else {
         panic!("the server already read the CONNECT request")
     };
@@ -305,7 +323,14 @@ fn invalid_success<const PROTOCOL_ONLY: bool>(
         }))
     ));
     assert_eq!(
-        stop_code(&mut request.server.send.into_send_stream().unwrap()),
+        stop_code(
+            &mut request
+                .server
+                .send
+                .take::<hatate_connection::Http>()
+                .value
+                .into_stream()
+        ),
         Some(ErrorCode::H3_MESSAGE_ERROR)
     );
 }

@@ -70,7 +70,11 @@ fn an_abort_wakes_and_lets_go_of_a_read_outside_the_connection() {
         let (mut case, mut stream, peer) = requesting(OK);
         read_head(&mut case, &mut stream);
         leave(runs, async move {
-            let read = stream.receive.next_frame::<Headers>().await;
+            let read = stream
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await;
             assert!(read.is_err());
         });
         case.receive_datagram();
@@ -84,7 +88,7 @@ fn answering() -> (Case, Stream<Server>, MemoryBidirectionalStream) {
     let (mut case, mut stream, peer) = responding(64);
     complete(
         &mut case.driver,
-        HeadersFrame(ok()).encode_into(&mut stream.send),
+        HeadersFrame(ok()).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     (case, stream, peer)
@@ -98,7 +102,7 @@ fn an_abort_wakes_and_lets_go_of_a_write_outside_the_connection() {
         leave(runs, async move {
             assert!(
                 Data(silent(None))
-                    .encode_into(&mut stream.send)
+                    .encode_into(stream.send.part_mut::<hatate_connection::Http>())
                     .await
                     .is_err()
             );
@@ -113,7 +117,9 @@ fn an_abort_wakes_and_lets_go_of_a_write_outside_the_connection() {
 fn a_dropped_driver_lets_go_of_a_write_outside_the_connection() {
     let (case, mut stream, _peer) = answering();
     leave(false, async move {
-        let _ = Data(silent(None)).encode_into(&mut stream.send).await;
+        let _ = Data(silent(None))
+            .encode_into(stream.send.part_mut::<hatate_connection::Http>())
+            .await;
     });
     drop(case.driver);
     assert!(GONE.get());
@@ -124,9 +130,16 @@ fn a_datagram_wakes_its_receiver_outside_the_connection() {
     let mut case = Case::new(Role::Client);
     let shared = case.shared.clone();
     let (stream, _peer) = case.open_undecided(shared);
-    let mut receive = stream.receive.into_inner();
+    let mut receive = stream.receive;
     leave(true, async move {
-        assert!(receive.receive_item_unpin().await.unwrap().is_some());
+        assert!(
+            receive
+                .part_mut::<hatate_connection_datagram::Part>()
+                .receive_item_unpin()
+                .await
+                .unwrap()
+                .is_some()
+        );
     });
     case.receive_datagram();
     assert!(GONE.get());
@@ -199,7 +212,8 @@ fn a_write_that_is_given_up_lets_go_of_its_waker_outside_the_connection() {
     let (case, mut stream, _peer) = answering();
     let shared = case.shared.clone();
     BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
-    let mut write = Box::pin(Data(silent(None)).encode_into(&mut stream.send));
+    let mut write =
+        Box::pin(Data(silent(None)).encode_into(stream.send.part_mut::<hatate_connection::Http>()));
     wait(write.as_mut());
     assert_eq!(DROPPED.get(), 0);
     drop(write);
@@ -212,7 +226,8 @@ fn a_write_that_is_given_up_lets_go_of_its_waker_outside_the_connection() {
 fn an_abort_resets_the_stream_before_it_wakes_a_write() {
     let (mut case, mut stream, peer) = answering();
     BORROW.set(Some(Rc::new(move || assert_both_aborted(&peer))));
-    let mut write = pin!(Data(silent(None)).encode_into(&mut stream.send));
+    let mut write =
+        pin!(Data(silent(None)).encode_into(stream.send.part_mut::<hatate_connection::Http>()));
     wait(write.as_mut());
     case.receive_datagram();
     assert_eq!(WOKEN.get(), 1);

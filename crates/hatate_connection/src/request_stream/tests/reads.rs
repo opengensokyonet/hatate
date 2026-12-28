@@ -25,7 +25,7 @@ use crate::{
     test_support::MemoryReadError,
 };
 
-pub(super) type Reader<R> = RequestStreamReader<Receive<R>>;
+pub(super) type Reader<R> = Receive<R>;
 
 impl Rig {
     /// A reader that read the first frame of a stream with `bytes`.
@@ -44,7 +44,7 @@ impl Rig {
         request: &RequestRecord,
     ) -> (Reader<R>, MemorySendStream) {
         let (http, peer) = self.http_receive(role, bytes, request);
-        (Reader::new(http), peer)
+        (http, peer)
     }
 
     /// A reader that read nothing of a stream with `bytes`.
@@ -54,7 +54,7 @@ impl Rig {
         bytes: &[u8],
     ) -> (Reader<R>, MemorySendStream) {
         let (http, peer) = self.http_unread(role, bytes, &RequestRecord::new());
-        (Reader::new(http), peer)
+        (http, peer)
     }
 }
 

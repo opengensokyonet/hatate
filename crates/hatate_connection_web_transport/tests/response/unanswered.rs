@@ -145,12 +145,21 @@ impl AtClient {
         let mut request = complete(&[&client], client.handle.open_request()).unwrap();
         complete(
             &[&client],
-            HeadersFrame(connect("/session")).encode_into(&mut request.send),
+            HeadersFrame(connect("/session"))
+                .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         let stream = peer.accept_bidirectional().unwrap();
         stream.send.write(response);
-        assert!(poll(pin!(request.receive.next_frame::<Headers>())).is_pending());
+        assert!(
+            poll(pin!(
+                request
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>()
+            ))
+            .is_pending()
+        );
         peer.send_datagram(Bytes::from_static(b"\x00early"))
             .unwrap();
         Self {

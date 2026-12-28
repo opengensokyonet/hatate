@@ -10,58 +10,52 @@
 //! as it does that, and those borrow the connection. An end does the first
 //! step for all its components in one borrow.
 use nitori_driver::{
-    id::False,
+    id::Numbered,
     nitori_hetero::list::{FullList, List, List0, List1, List2, List3, List4, List5, List6, List7},
 };
 
-use super::find::Connected;
 use crate::{
     ConnectionDriver, ConnectionHandle, SharedConnection,
-    protocol::positions::{ListSlot, Position, for_positioned_shapes},
-    quic::StreamId,
-    shared::Operate as _,
-    unwinding::Steps,
-    wakes::ConnectionIdentity,
+    protocol::positions::for_positioned_shapes, quic::StreamId, shared::Operate as _,
+    unwinding::Steps, wakes::ConnectionIdentity,
 };
 
-/// What a component gives, as [`True`](nitori_driver::id::True) or
-/// [`False`](nitori_driver::id::False) each, by which an end finds the
-/// component that it forwards to: the first that says yes.
-pub trait StreamEndCapabilities {
-    /// Whether its family is a [`ReceiveItem`](nitori_io::ReceiveItem) that
-    /// the end is to forward to. The end makes a view of the component for
-    /// each poll, so the view must keep nothing across polls.
-    type ProvidesReceiveItem;
-    /// Whether its family is a [`SendItem`](nitori_io::SendItem) that the end
-    /// is to forward to, with a view for each poll as well.
-    type ProvidesSendItem;
-    /// Whether it names its connection and its stream: then
-    /// [`StreamEndPart::connection`] and [`StreamEndPart::stream_id`] always
-    /// give them.
-    type HasConnection;
+/// Proof that the owner is dropping this particular component or component list.
+/// A third-party component cannot reuse its proof to empty a borrowed HTTP handle.
+#[doc(hidden)]
+pub struct Dropping<C>(core::marker::PhantomData<fn(C) -> C>);
+impl<C> Dropping<C> {
+    fn new() -> Self {
+        Self(core::marker::PhantomData)
+    }
 }
 
-impl StreamEndCapabilities for () {
-    type ProvidesReceiveItem = False;
-    type ProvidesSendItem = False;
-    type HasConnection = False;
-}
-
-/// A component of an end of a request stream on the connection `S`.
-///
-/// A component that is dropped on its own lets go of the stream with
-/// [`finish_part`], which its destructor calls. After either step below it
-/// holds nothing, so that the destructor finds nothing to do when the end did
-/// the steps before.
-pub trait StreamEndPart<S: SharedConnection>: StreamEndCapabilities {
-    /// What the component moves out of the borrow of the connection.
+/// One request-stream component, bound to the protocol part that supplies it.
+pub trait StreamEndPart<S: SharedConnection>: Unpin + Sized {
+    /// Authority for standalone cleanup. Use a private constructor when
+    /// cleanup would otherwise invalidate a borrowed handle.
+    ///
+    /// Naming the HTTP key through the associated type does not grant it.
+    ///
+    /// ```compile_fail,E0451
+    /// use hatate_connection::{HttpReceive, Server, SharedConnection};
+    /// use hatate_connection::protocol::stream_ends::{StreamEndPart, finish_part};
+    /// type Key<S> = <HttpReceive<S, Server> as StreamEndPart<S>>::DropKey;
+    /// fn release<S: SharedConnection>(rx: &mut HttpReceive<S, Server>) {
+    ///     finish_part::<S, _>(rx, Key::<S> { 0: () });
+    /// }
+    /// ```
+    type DropKey = ();
+    /// The protocol part contributing this component.
+    type Part: Numbered;
+    /// Work to complete outside the driver.
     type LocalDrop: Default;
 
     /// The connection, also after the component let go of the stream.
-    fn connection(&self) -> Option<&ConnectionHandle<S>>;
+    fn connection(&self) -> &ConnectionHandle<S>;
 
     /// The request stream, also after the component let go of it.
-    fn stream_id(&self) -> Option<StreamId>;
+    fn stream_id(&self) -> StreamId;
 
     /// Which connection that is, for a component that the application can
     /// exchange for the one of another end. An end lets go of its components
@@ -92,6 +86,7 @@ pub trait StreamEndPart<S: SharedConnection>: StreamEndCapabilities {
     /// may not have been called before.
     fn prepare_in_driver(
         &mut self,
+        _: crate::stream_ends::Dropping<Self>,
         driver: Option<&mut ConnectionDriver<S::Composition>>,
         local: &mut Self::LocalDrop,
     );
@@ -101,33 +96,16 @@ pub trait StreamEndPart<S: SharedConnection>: StreamEndCapabilities {
     fn finish_outside_driver(local: Self::LocalDrop, steps: &mut Steps);
 }
 
-/// The place of a protocol part that puts nothing in the end.
-impl<S: SharedConnection> StreamEndPart<S> for () {
-    type LocalDrop = ();
-
-    fn connection(&self) -> Option<&ConnectionHandle<S>> {
-        None
-    }
-    fn stream_id(&self) -> Option<StreamId> {
-        None
-    }
-    fn is_exclusive(&self) -> bool {
-        true
-    }
-    fn needs_driver(&mut self) -> bool {
-        false
-    }
-    fn prepare_in_driver(&mut self, _: Option<&mut ConnectionDriver<S::Composition>>, (): &mut ()) {
-    }
-    fn finish_outside_driver((): (), _: &mut Steps) {}
-}
-
-/// The components of an end of a request stream on the connection `S`, all
-/// of them together. Implemented for every list of components.
+/// The nonempty contributions in protocol order, or an empty remainder.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a list of components of an end of a request stream"
 )]
-pub trait StreamEndParts<S: SharedConnection>: List {
+pub trait StreamEndParts<S: SharedConnection>: List + Unpin {
+    #[doc(hidden)]
+    type With<C: StreamEndPart<S>>: StreamEndParts<S>;
+    #[doc(hidden)]
+    fn with<C: StreamEndPart<S>>(self, component: C) -> Self::With<C>;
+
     /// What the components move out of the borrow of the connection.
     type LocalDrops: Default;
 
@@ -145,6 +123,7 @@ pub trait StreamEndParts<S: SharedConnection>: List {
     /// goes on after the others.
     fn prepare_all_in_driver(
         &mut self,
+        _: crate::stream_ends::Dropping<Self>,
         driver: Option<&mut ConnectionDriver<S::Composition>>,
         locals: &mut Self::LocalDrops,
     );
@@ -154,6 +133,10 @@ pub trait StreamEndParts<S: SharedConnection>: List {
 }
 
 impl<S: SharedConnection> StreamEndParts<S> for List0 {
+    type With<Item: StreamEndPart<S>> = <Self as List>::Prepended<Item>;
+    fn with<Item: StreamEndPart<S>>(self, component: Item) -> Self::With<Item> {
+        self.prepend(component)
+    }
     type LocalDrops = ();
 
     fn connection(&self) -> Option<&ConnectionHandle<S>> {
@@ -167,6 +150,7 @@ impl<S: SharedConnection> StreamEndParts<S> for List0 {
     }
     fn prepare_all_in_driver(
         &mut self,
+        _: crate::stream_ends::Dropping<Self>,
         _: Option<&mut ConnectionDriver<S::Composition>>,
         (): &mut (),
     ) {
@@ -194,13 +178,15 @@ macro_rules! stream_end_parts {
         impl<S: SharedConnection, $($ty: StreamEndPart<S>,)+ R: FullList + StreamEndParts<S>>
             StreamEndParts<S> for $shape<$($ty,)+ R>
         {
+            type With<Item: StreamEndPart<S>> = <Self as List>::Prepended<Item>;
             type LocalDrops = ($($ty::LocalDrop,)+ R::LocalDrops);
 
+            fn with<Item: StreamEndPart<S>>(self, component: Item) -> Self::With<Item> {
+                self.prepend(component)
+            }
+
             fn connection(&self) -> Option<&ConnectionHandle<S>> {
-                [$(self.$at.connection(),)+ self.$length.connection()]
-                    .into_iter()
-                    .flatten()
-                    .next()
+                Some(self.0.connection())
             }
             fn all_exclusive(&self) -> bool {
                 $(self.$at.is_exclusive() &&)+ self.$length.all_exclusive()
@@ -210,16 +196,17 @@ macro_rules! stream_end_parts {
             }
             fn prepare_all_in_driver(
                 &mut self,
+                _: Dropping<Self>,
                 mut driver: Option<&mut ConnectionDriver<S::Composition>>,
                 locals: &mut Self::LocalDrops,
             ) {
                 let mut steps = Steps::new();
                 $(steps.run(|| {
                     if belongs_to(&self.$at, driver.as_deref()) {
-                        self.$at.prepare_in_driver(driver.as_deref_mut(), &mut locals.$at);
+                        self.$at.prepare_in_driver(Dropping::new(), driver.as_deref_mut(), &mut locals.$at);
                     }
                 });)+
-                steps.run(|| self.$length.prepare_all_in_driver(driver, &mut locals.$length));
+                steps.run(|| self.$length.prepare_all_in_driver(Dropping::new(), driver, &mut locals.$length));
                 steps.finish();
             }
             fn finish_all_outside_driver(locals: Self::LocalDrops, steps: &mut Steps) {
@@ -231,8 +218,7 @@ macro_rules! stream_end_parts {
 }
 for_positioned_shapes!(stream_end_parts);
 
-/// Components of which one at least names its connection and its stream
-/// ([`StreamEndCapabilities::HasConnection`]).
+/// Nonempty ends always have an identity.
 #[diagnostic::on_unimplemented(
     message = "no component of `{Self}` names its connection",
     note = "an end whose components were all taken out no longer has a connection or a stream"
@@ -245,33 +231,17 @@ pub trait HasConnectionPart<S: SharedConnection>: StreamEndParts<S> {
     fn stream_id(&self) -> StreamId;
 }
 
-impl<S, P> HasConnectionPart<S> for P
-where
-    S: SharedConnection,
-    P: StreamEndParts<S>
-        + Position<Connected>
-        + ListSlot<<P as Position<Connected>>::Index, Item: StreamEndPart<S>>,
-{
-    fn connection_handle(&self) -> &ConnectionHandle<S> {
-        // invariant: the component says that it has one.
-        self.slot()
-            .connection()
-            .expect("a component with a connection names it")
-    }
-
-    fn stream_id(&self) -> StreamId {
-        // invariant: the component says that it has one.
-        self.slot()
-            .stream_id()
-            .expect("a component with a connection names its stream")
+macro_rules! nonempty {
+    ($shape:ident $length:tt [$($ty:ident)+] $indices:tt) => {
+        impl<S: SharedConnection, $($ty: StreamEndPart<S>,)+ R: FullList + StreamEndParts<S>>
+            HasConnectionPart<S> for $shape<$($ty,)+ R> {
+            fn connection_handle(&self) -> &ConnectionHandle<S> { self.0.connection() }
+            fn stream_id(&self) -> StreamId { self.0.stream_id() }
+        }
     }
 }
+for_positioned_shapes!(nonempty);
 
-/// Lets go of all of `parts`: borrows the connection once if any of them has
-/// something to tell it, and not at all otherwise. They hold nothing after
-/// this, so that dropping them does nothing more, except for those that know
-/// their connection ([`connection_identity`](StreamEndPart::connection_identity))
-/// and it was not borrowed.
 pub(crate) fn finish_parts<S: SharedConnection, P: StreamEndParts<S>>(parts: &mut P) {
     let connection = if parts.needs_driver() {
         parts.connection().cloned()
@@ -280,21 +250,21 @@ pub(crate) fn finish_parts<S: SharedConnection, P: StreamEndParts<S>>(parts: &mu
     };
     finish(
         connection.as_ref(),
-        |driver, locals| parts.prepare_all_in_driver(driver, locals),
+        |driver, locals| parts.prepare_all_in_driver(Dropping::new(), driver, locals),
         P::finish_all_outside_driver,
     );
 }
 
 /// Lets go of a component that is not in an end: what its destructor does.
-pub fn finish_part<S: SharedConnection, P: StreamEndPart<S>>(part: &mut P) {
+pub fn finish_part<S: SharedConnection, P: StreamEndPart<S>>(part: &mut P, _: P::DropKey) {
     let connection = if part.needs_driver() {
-        part.connection().cloned()
+        Some(part.connection().clone())
     } else {
         None
     };
     finish(
         connection.as_ref(),
-        |driver, local| part.prepare_in_driver(driver, local),
+        |driver, local| part.prepare_in_driver(Dropping::new(), driver, local),
         P::finish_outside_driver,
     );
 }

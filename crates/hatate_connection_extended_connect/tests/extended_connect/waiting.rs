@@ -65,14 +65,16 @@ fn tunnel_data_that_waits_for_the_application_fails_when_the_connection_ends() {
     } = drive(drivers, handle.open_request()).unwrap();
     drive(
         drivers,
-        HeadersFrame(extended(b"example.com")).encode_into(&mut writer),
+        HeadersFrame(extended(b"example.com"))
+            .encode_into(writer.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
 
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
     let mut cx = Context::from_waker(&waker);
-    let mut write = pin!(Data(DirectAccess(Never)).encode_into(&mut writer));
+    let mut write =
+        pin!(Data(DirectAccess(Never)).encode_into(writer.part_mut::<hatate_connection::Http>()));
     assert!(write.as_mut().poll(&mut cx).is_pending());
     drop(driver);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);

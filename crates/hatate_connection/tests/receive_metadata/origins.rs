@@ -12,11 +12,10 @@ use crate::common::{
     qpack::{CAPACITY_220, insert_with_literal_name, insert_with_static_name},
 };
 use hatate_connection::{
-    BuildHeaders, Client, ConnectionChoices, ConnectionDriver, ConnectionHandle, DataStreamReader,
-    DecodedField, DecoderOrigins, Headers, HeadersFrame, Insertion, PseudoHeaders, RangesOnly,
-    ReceiveEnd, ReceivedFieldLine, ReceivedHeaders, ReceivedStart, RequestPseudoHeaders,
-    RequestStreamFrame, RequestStreamReader, RequestStreamRole, Server, SharedConnectionDriver,
-    WithReadSegments,
+    BuildHeaders, Client, ConnectionChoices, ConnectionDriver, ConnectionHandle, DecodedField,
+    DecoderOrigins, Headers, HeadersFrame, Insertion, PseudoHeaders, RangesOnly, ReceiveEnd,
+    ReceivedFieldLine, ReceivedStart, RequestPseudoHeaders, RequestStreamFrame, RequestStreamRole,
+    Server, SharedConnectionDriver, WithReadSegments,
     quic::{StreamId, StreamIdentity},
     test_support::{MemorySendStream, memory_layers},
 };
@@ -55,10 +54,7 @@ struct Peer {
 fn with_dynamic_request<D: DecoderOrigins<Marks> + Default + 'static>(
     width: usize,
     blocked: bool,
-    test: impl AsyncFnOnce(
-        RequestStreamReader<ReceiveEnd<Rc<RefCell<ConnectionDriver<Tracked<D>>>>, Server>>,
-        Peer,
-    ),
+    test: impl AsyncFnOnce(ReceiveEnd<Rc<RefCell<ConnectionDriver<Tracked<D>>>>, Server>, Peer),
 ) {
     let previous = LIMIT.replace(NonZeroUsize::new(width).unwrap());
     let (peer, server) = memory_layers();
@@ -264,11 +260,9 @@ impl BuildHeaders for Reduced {
 }
 
 /// What the builder made of a HEADERS frame.
-fn built<B: BuildHeaders<Error: std::fmt::Debug>, R, D>(
-    frame: Option<RequestStreamFrame<ReceivedHeaders<B, R>, D>>,
-) -> B::Output {
+fn built<T, E: std::fmt::Debug, D>(frame: Option<RequestStreamFrame<Result<T, E>, D>>) -> T {
     match frame {
-        Some(RequestStreamFrame::Headers(received)) => received.headers.unwrap(),
+        Some(RequestStreamFrame::Headers(received)) => received.unwrap(),
         Some(RequestStreamFrame::Data(_)) => panic!("unexpected DATA"),
         None => panic!("the message ended"),
     }
@@ -369,7 +363,11 @@ fn run_case(width: usize, blocked: bool) {
         let enc_id = peer.encoder.stream_id();
         let full = {
             CLONES.set(0);
-            let mut next = pin!(reader.next_frame::<Full<Source>>());
+            let mut next = pin!(
+                reader
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Full<Source>>()
+            );
             if blocked {
                 assert!(poll_once(&mut next).is_pending());
                 peer.encoder.write(&peer.inserts);
@@ -382,20 +380,30 @@ fn run_case(width: usize, blocked: bool) {
         // Leave DATA unread and collect only the trailer's range and index.
         peer.send.write(&[0, 3, 1, 2, 3, 1, 3, 5, 0, 0x80]);
         peer.send.end();
-        let Some(RequestStreamFrame::Data(_)) = reader.next_frame::<Headers>().await.unwrap()
+        let Some(RequestStreamFrame::Data(_)) = reader
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await
+            .unwrap()
         else {
             panic!("DATA")
         };
-        let mut reader = pin!(DataStreamReader::new(reader));
+
         CLONES.set(0);
-        let reduced = built(reader.as_mut().next_frame::<Reduced>().await.unwrap());
+        let reduced = built(
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Reduced>()
+                .await
+                .unwrap(),
+        );
         assert_eq!(CLONES.get(), 0);
         assert_eq!(reduced.0.len(), 1);
         assert_eq!(reduced.0[0].range, 30..31);
         assert_eq!(reduced.0[0].index, Some(3));
         assert!(
             reader
-                .as_mut()
+                .part_mut::<hatate_connection::Http>()
                 .next_frame::<Headers>()
                 .await
                 .unwrap()
@@ -418,10 +426,18 @@ fn non_sync_metadata_can_still_travel_with_a_send_reader() {
     use std::sync::{Arc, Mutex};
     type Shared = Arc<Mutex<ConnectionDriver<Tracked<History>>>>;
     fn send<T: Send>(_: &T) {}
-    fn check<R: RequestStreamRole>(mut reader: RequestStreamReader<ReceiveEnd<Shared, R>>) {
-        send(&reader.next_frame::<Full<Source>>());
-        let mut stream = pin!(DataStreamReader::new(reader));
-        send(&stream.as_mut().next_frame::<Reduced>());
+    fn check<R: RequestStreamRole>(mut reader: ReceiveEnd<Shared, R>) {
+        send(
+            &reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Full<Source>>(),
+        );
+        let stream = &mut reader;
+        send(
+            &stream
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Reduced>(),
+        );
     }
     let _ = (check::<Client>, check::<Server>);
 }
@@ -462,7 +478,13 @@ impl DecoderOrigins<Marks> for Counts {
 fn ranges_and_duplicate_counts_without_read_segments() {
     for width in [1, 3, 12] {
         with_dynamic_request::<Counts>(width, false, async |mut reader, _peer| {
-            let header = built(reader.next_frame::<Full<Summary>>().await.unwrap());
+            let header = built(
+                reader
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Full<Summary>>()
+                    .await
+                    .unwrap(),
+            );
             assert_eq!(
                 header.start.lines[3].origin,
                 Summary {
@@ -498,7 +520,13 @@ fn ranges_and_duplicate_counts_without_read_segments() {
 #[test]
 fn the_default_decoder_keeps_the_head_and_ordinary_lines_without_pseudo_sources() {
     with_dynamic_request::<()>(3, false, async |mut reader, _peer| {
-        let full = built(reader.next_frame::<Full<()>>().await.unwrap());
+        let full = built(
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Full<()>>()
+                .await
+                .unwrap(),
+        );
         check_start(&full.start);
         assert!(full.start.lines.is_empty());
         assert_eq!(full.lines.len(), 3);
@@ -536,7 +564,13 @@ fn ranges_only_keeps_pseudo_sources_even_with_unit_records() {
 
     with_dynamic_request::<Ranges>(3, false, async |mut reader, _peer| {
         FIELDS.set(0);
-        let full = built(reader.next_frame::<Full<()>>().await.unwrap());
+        let full = built(
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Full<()>>()
+                .await
+                .unwrap(),
+        );
         check_start(&full.start);
         assert_eq!(FIELDS.get(), FIELD_RANGES.len());
         assert_eq!(full.start.lines.len(), PSEUDO.len());
@@ -554,7 +588,11 @@ fn ordinary_headers_do_not_clone_frame_metadata() {
     with_dynamic_request::<()>(3, false, async |mut reader, _peer| {
         CLONES.set(0);
         assert!(matches!(
-            reader.next_frame::<Headers>().await.unwrap(),
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap(),
             Some(RequestStreamFrame::Headers(_))
         ));
         assert_eq!(CLONES.get(), 0);
@@ -573,7 +611,7 @@ fn trailer_position_counts_each_byte_once_across_reads_skips_and_cancellation() 
         Read,
         ReadChunk,
         Skip,
-        NextFrame,
+        Advance,
         CancelSkip,
         CancelTrailerHeader,
     }
@@ -581,13 +619,17 @@ fn trailer_position_counts_each_byte_once_across_reads_skips_and_cancellation() 
         Consume::Read,
         Consume::ReadChunk,
         Consume::Skip,
-        Consume::NextFrame,
+        Consume::Advance,
         Consume::CancelSkip,
         Consume::CancelTrailerHeader,
     ] {
         with_dynamic_request::<History>(2, false, async |mut reader, peer| {
             assert!(matches!(
-                reader.next_frame::<Headers>().await.unwrap(),
+                reader
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>()
+                    .await
+                    .unwrap(),
                 Some(RequestStreamFrame::Headers(_))
             ));
             peer.send.write(&[0, 4, b'b']);
@@ -595,8 +637,11 @@ fn trailer_position_counts_each_byte_once_across_reads_skips_and_cancellation() 
                 peer.send.write(b"ody");
             }
             {
-                let Some(RequestStreamFrame::Data(mut payload)) =
-                    reader.next_frame::<Headers>().await.unwrap()
+                let Some(RequestStreamFrame::Data(mut payload)) = reader
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>()
+                    .await
+                    .unwrap()
                 else {
                     panic!("missing DATA")
                 };
@@ -625,7 +670,11 @@ fn trailer_position_counts_each_byte_once_across_reads_skips_and_cancellation() 
             }
             if matches!(mode, Consume::CancelSkip) {
                 {
-                    let mut next = pin!(reader.next_frame::<Reduced>());
+                    let mut next = pin!(
+                        reader
+                            .part_mut::<hatate_connection::Http>()
+                            .next_frame::<Reduced>()
+                    );
                     assert!(poll_once(&mut next).is_pending());
                 }
                 peer.send.write(b"ody");
@@ -634,19 +683,38 @@ fn trailer_position_counts_each_byte_once_across_reads_skips_and_cancellation() 
             // Unknown and reserved frames, then only the type of HEADERS.
             peer.send
                 .write(&[0x2a, 3, b'x', b'y', b'z', 0x21, 1, b't', 1]);
-            let mut reader = pin!(DataStreamReader::new(reader));
+
             if matches!(mode, Consume::CancelTrailerHeader) {
-                let mut stream = reader.as_mut();
+                let mut stream = pin!(
+                    reader
+                        .part_mut::<hatate_connection::Http>()
+                        .data_stream()
+                        .unwrap()
+                );
                 let mut body = Vec::new();
                 {
                     let mut read = pin!(stream.as_mut().read_to_end(&mut body));
                     assert!(poll_once(&mut read).is_pending());
                 }
                 assert_eq!(body, b"body");
+                assert!(matches!(
+                    reader
+                        .part_mut::<hatate_connection::Http>()
+                        .next_frame::<Reduced>()
+                        .await,
+                    Err(hatate_connection::ReadRequestStreamError::Interrupted)
+                ));
+                return;
             }
             peer.send.write(&[3, 5, 0, 0x80]);
             peer.send.end();
-            let Reduced(lines) = built(reader.as_mut().next_frame::<Reduced>().await.unwrap());
+            let Reduced(lines) = built(
+                reader
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Reduced>()
+                    .await
+                    .unwrap(),
+            );
             assert_eq!(lines.len(), 1);
             // Request (21), DATA (6), skipped frames (8), header and prefix (4).
             assert_eq!(lines[0].range, 39..40, "{mode:?}");
@@ -671,7 +739,7 @@ fn informational_and_final_responses_each_begin_with_their_own_status_source() {
     drive(SharedConnectionDriver::new(shared), async {
         let mut request = handle.open_request().await.unwrap();
         HeadersFrame(&request_headers(Method::GET, "/", &[]))
-            .encode_into(&mut request.send)
+            .encode_into(request.send.part_mut::<hatate_connection::Http>())
             .await
             .unwrap();
         let raw = peer.accept_bidirectional().unwrap();
@@ -684,14 +752,26 @@ fn informational_and_final_responses_each_begin_with_their_own_status_source() {
             (103, &[0x40, 1][..], &[3][..], 5..6),
             (200, &[1][..], &[0x40, 3][..], 11..12),
         ] {
-            let Full { start, lines } =
-                built(request.receive.next_frame::<Full<Source>>().await.unwrap());
+            let Full { start, lines } = built(
+                request
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Full<Source>>()
+                    .await
+                    .unwrap(),
+            );
             assert!(lines.is_empty());
             let PseudoHeaders::Response(response) = start.pseudo else {
                 panic!("expected a response")
             };
             assert_eq!(response.value.get(), status);
-            assert_eq!(request.receive.http().past_head(), status == 200);
+            assert_eq!(
+                request
+                    .receive
+                    .part::<hatate_connection::Http>()
+                    .past_head(),
+                status == 200
+            );
             assert_eq!(start.header.type_metadata().0, ty);
             assert_eq!(start.header.length_metadata().0, length);
             assert_eq!(start.prefix.metadata.0, [0, 0]);

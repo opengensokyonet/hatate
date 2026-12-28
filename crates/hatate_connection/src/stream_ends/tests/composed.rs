@@ -1,7 +1,7 @@
 //! The ends of a composition whose parts put components in them.
 use hatate_wire::Role;
 use nitori_driver::{
-    id::{False, Numbered, True},
+    id::Numbered,
     nitori_hetero::list::{List1, List2},
 };
 use nitori_sync::IsExclusive as _;
@@ -16,8 +16,7 @@ use crate::{
     protocol::{
         TrackRequestStreams,
         stream_ends::{
-            MatchCapability, PartStreamEnds, ReceiveParts, ReceiveStart, SendStart,
-            StreamEndCapabilities, StreamEndPart, StreamEndsOf,
+            PartStreamEnds, ReceiveParts, ReceiveStart, SendStart, StreamEndPart, StreamEndsOf,
         },
     },
     quic::{StreamId, StreamIdentity as _},
@@ -48,39 +47,45 @@ impl<T: ConnectionComposition> PartStreamEnds<T> for Silent {}
 
 enum Links {}
 
-impl<T: ConnectionComposition> StreamEndsOf<T> for Links {
+impl<T: ConnectionComposition> StreamEndsOf<T, Linking> for Links {
     type Receive<S, R>
-        = Link<S, Role>
+        = List1<Link<S, Role>>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole;
     type Send<S, R>
-        = Link<S, ()>
+        = List1<Link<S, ()>>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole;
 
-    fn receive<S, R>(start: &mut ReceiveStart<S>) -> Link<S, Role>
+    fn receive<S, R>(start: &mut ReceiveStart<S>) -> List1<Link<S, Role>>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole,
     {
-        Link {
-            connection: start.connection().clone(),
-            stream: start.stream_id(),
-            mark: R::ROLE,
-        }
+        List1(
+            Link {
+                connection: start.connection().clone(),
+                stream: start.stream_id(),
+                mark: R::ROLE,
+            },
+            List0,
+        )
     }
-    fn send<S, R>(start: &mut SendStart<S>) -> Link<S, ()>
+    fn send<S, R>(start: &mut SendStart<S>) -> List1<Link<S, ()>>
     where
         S: SharedConnection<Choices = T::Choices, Composition = T>,
         R: RequestStreamRole,
     {
-        Link {
-            connection: start.connection().clone(),
-            stream: start.stream_id(),
-            mark: (),
-        }
+        List1(
+            Link {
+                connection: start.connection().clone(),
+                stream: start.stream_id(),
+                mark: (),
+            },
+            List0,
+        )
     }
 }
 
@@ -93,20 +98,15 @@ struct Link<S: SharedConnection, M> {
 
 impl<S: SharedConnection, M> Unpin for Link<S, M> {}
 
-impl<S: SharedConnection, M> StreamEndCapabilities for Link<S, M> {
-    type ProvidesReceiveItem = False;
-    type ProvidesSendItem = False;
-    type HasConnection = True;
-}
-
 impl<S: SharedConnection, M> StreamEndPart<S> for Link<S, M> {
+    type Part = Linking;
     type LocalDrop = ();
 
-    fn connection(&self) -> Option<&ConnectionHandle<S>> {
-        Some(&self.connection)
+    fn connection(&self) -> &ConnectionHandle<S> {
+        &self.connection
     }
-    fn stream_id(&self) -> Option<StreamId> {
-        Some(self.stream)
+    fn stream_id(&self) -> StreamId {
+        self.stream
     }
     fn is_exclusive(&self) -> bool {
         false
@@ -114,13 +114,15 @@ impl<S: SharedConnection, M> StreamEndPart<S> for Link<S, M> {
     fn needs_driver(&mut self) -> bool {
         false
     }
-    fn prepare_in_driver(&mut self, _: Option<&mut ConnectionDriver<S::Composition>>, (): &mut ()) {
+    fn prepare_in_driver(
+        &mut self,
+        _: crate::stream_ends::Dropping<Self>,
+        _: Option<&mut ConnectionDriver<S::Composition>>,
+        (): &mut (),
+    ) {
     }
     fn finish_outside_driver((): (), _: &mut Steps) {}
 }
-
-struct Linked;
-impl<S: SharedConnection, M> MatchCapability<Link<S, M>> for Linked {}
 
 #[expect(
     dead_code,
@@ -144,34 +146,41 @@ fn a_complete_end_has_the_component_of_each_part() {
     let (mut start, mut send_start) = starts(&connection, &own);
     let id = start.stream_id();
     let mut end = ReceiveEnd::<Shared, Server>::new(&mut start);
-    assert_eq!(end.part_end::<Http>().id(), id);
-    assert_eq!(end.part_end::<Linking>().mark, Role::Server);
-    end.part_end_mut::<Linking>().mark = Role::Client;
+    assert_eq!(end.part::<Http>().id(), id);
+    assert_eq!(end.part::<Linking>().mark, Role::Server);
+    end.part_mut::<Linking>().mark = Role::Client;
     assert_eq!(end.stream_id(), id);
     assert_eq!(end.id(), id);
     assert!(core::ptr::eq(
         end.connection_handle(),
-        end.part_end::<Http>().connection_handle()
+        end.part::<Http>().connection_handle()
     ));
     assert!(!end.is_exclusive());
 
-    let Removed { value, rest } = end.take::<Linked, _>();
+    let pair = end.split_mut::<Linking, Http>();
+    assert_eq!(pair.second.id(), id);
+    assert_eq!(pair.first.mark, Role::Client);
+    let pair = end.split_mut::<Http, Linking>();
+    assert_eq!(pair.first.id(), id);
+    assert_eq!(pair.second.mark, Role::Client);
+    let Removed { value, rest } = end.take::<Linking>();
     assert_eq!(value.mark, Role::Client);
     let rest: ReceiveEnd<Shared, Server, List1<HttpReceive<Shared, Server>>> = rest;
     assert!(rest.is_exclusive());
 
     let end = SendEnd::<Shared, Server>::new(&mut send_start);
-    assert_eq!(end.part_end::<Http>().id(), id);
-    let () = end.part_end::<Linking>().mark;
+    assert_eq!(end.part::<Http>().id(), id);
+    let () = end.part::<Linking>().mark;
     assert_eq!(end.stream_id(), id);
     assert_eq!(end.id(), id);
+    assert!(end.is_paired_with(&rest));
     drop(end);
     assert_eq!(connection.borrows.get(), 0);
 }
 
-/// Parts that put nothing in the ends leave their places empty.
+/// Parts that put nothing in the ends occupy no slot.
 #[test]
-fn the_ends_have_a_place_for_each_part() {
+fn the_ends_only_have_places_for_components() {
     fn same<T>(_: Option<T>, _: Option<T>) {}
     same::<ReceiveParts<Shared, Server>>(
         None,
@@ -180,6 +189,22 @@ fn the_ends_have_a_place_for_each_part() {
     same::<ReceiveParts<Counted, Server>>(None, None::<List1<HttpReceive<Counted, Server>>>);
     same::<ReceiveParts<Counted<WithSilent>, Server>>(
         None,
-        None::<List2<HttpReceive<Counted<WithSilent>, Server>, ()>>,
+        None::<List1<HttpReceive<Counted<WithSilent>, Server>>>,
     );
+}
+
+use nitori_driver::nitori_hetero::list::List0;
+
+#[test]
+fn pairing_uses_http_even_if_both_lists_start_with_another_part() {
+    let (connection, own, _) = connection::<WithLinks>();
+    let (mut rx, mut tx) = starts(&connection, &own);
+    let List2(http, link, _) = ReceiveEnd::<Shared, Server>::new(&mut rx).into_parts();
+    let rx = ReceiveEnd::<Shared, Server, _>::from_parts(List2(link, http, List0));
+    let List2(http, link, _) = SendEnd::<Shared, Server>::new(&mut tx).into_parts();
+    let tx = SendEnd::<Shared, Server, _>::from_parts(List2(link, http, List0));
+    assert!(tx.is_paired_with(&rx));
+    let tx = tx.take::<Linking>().rest;
+    assert!(tx.is_paired_with(&rx));
+    assert_eq!(rx.take::<Http>().rest.into_only().mark, Role::Server);
 }

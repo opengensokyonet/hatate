@@ -20,19 +20,16 @@ use nitori_io::{Flush, WithPayload, Write, WriteUnit};
 use sakuya_var_int::{VarInt, VarIntField};
 
 use super::{
-    Marker, RequestStreamWriter,
+    Marker,
     data::Begun,
-    send::{
-        FrameSink, HttpSend, HttpSendEnd, SendConnectionOf, SendErrorOf, SendRoleOf, Step,
-        WriteErrorOf,
-    },
+    send::{FrameSink, HttpSend, SendErrorOf, SendState, Step, WriteErrorOf},
 };
 use crate::{
     RequestStreamRole, SharedConnection, WriteRequestStreamError,
     message::{SendFailure, connection_ended},
 };
 
-impl<E: HttpSendEnd> RequestStreamWriter<E> {
+impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
     /// The sink that writes each payload lent to it as one DATA frame of this
     /// writer. It allocates nothing.
     ///
@@ -45,7 +42,7 @@ impl<E: HttpSendEnd> RequestStreamWriter<E> {
 }
 
 /// Writes each payload lent to it as one DATA frame through the writer `W`,
-/// which is a borrow of a [`RequestStreamWriter`].
+/// which is a borrow of a [`HttpSend`].
 ///
 /// It is a receiver whose family gives [`WriteUnit`] and [`Flush`], for
 /// [`UnitWriteBuffer`](nitori_io::adapters::UnitWriteBuffer).
@@ -68,7 +65,7 @@ pub struct DataFramesSink<S, R>(Marker<(S, R)>);
 
 /// A [`DataFrameWriter`] lent to one poll. What it holds is private.
 pub struct DataFrameWriterView<'v, S: SharedConnection, R: RequestStreamRole> {
-    http: &'v mut HttpSend<S, R>,
+    http: &'v mut SendState<S, R>,
 }
 
 impl<S: SharedConnection, R: RequestStreamRole> ReceiverFamily for DataFramesSink<S, R> {
@@ -78,17 +75,15 @@ impl<S: SharedConnection, R: RequestStreamRole> ReceiverFamily for DataFramesSin
         Self: 'v;
 }
 
-impl<E: HttpSendEnd> Receiver for DataFrameWriter<&mut RequestStreamWriter<E>> {
-    type Family = DataFramesSink<SendConnectionOf<E>, SendRoleOf<E>>;
+impl<S: SharedConnection, R: RequestStreamRole> Receiver for DataFrameWriter<&mut HttpSend<S, R>> {
+    type Family = DataFramesSink<S, R>;
 
-    fn view<'v>(
-        self: Pin<&'v mut Self>,
-    ) -> DataFrameWriterView<'v, SendConnectionOf<E>, SendRoleOf<E>>
+    fn view<'v>(self: Pin<&'v mut Self>) -> DataFrameWriterView<'v, S, R>
     where
         Self::Family: 'v,
     {
         DataFrameWriterView {
-            http: self.get_mut().writer.view().http,
+            http: &mut self.get_mut().writer.0.0,
         }
     }
 }
@@ -203,7 +198,7 @@ struct DataFrameProgress<S: SharedConnection> {
     payload_written: usize,
 }
 
-impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
+impl<S: SharedConnection, R: RequestStreamRole> SendState<S, R> {
     /// Checks a DATA frame with a payload of `length` octets.
     fn begin_data_frame(&mut self, length: usize) -> Result<DataFrameProgress<S>, WriteErrorOf<S>> {
         let (begun, encoded_length) = self.begin_data_of(Widen::<u64>::widen(length))?;

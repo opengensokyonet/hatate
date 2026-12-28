@@ -17,6 +17,7 @@ pub(super) enum Content {
         /// The length the head announces, if it does, or 0 if the message is
         /// defined to have no content.
         announced: Option<u64>,
+        forbid_trailers: bool,
     },
     /// The tunnel of a CONNECT request, once the method has completed: only
     /// DATA frames are permitted, and any other known frame fails the
@@ -36,6 +37,7 @@ pub(super) fn request_content(method: MethodClass, length: Option<ContentLength>
         Content::Tunnel
     } else {
         Content::Message {
+            forbid_trailers: false,
             announced: length.map(ContentLength::get),
         }
     }
@@ -57,11 +59,18 @@ pub(super) fn response_content(
     if method.starts_tunnel() && status.class() == StatusClass::Successful {
         return Content::Tunnel;
     }
-    if method == MethodClass::Head || matches!(status.get(), 204 | 304) {
+    if method == MethodClass::Head || forbids_trailers(status) {
         // Its Content-Length is that of another response.
-        return Content::Message { announced: Some(0) };
+        return Content::Message {
+            announced: Some(0),
+            forbid_trailers: forbids_trailers(status),
+        };
     }
     Content::Message {
+        forbid_trailers: false,
         announced: length.map(ContentLength::get),
     }
+}
+pub(super) fn forbids_trailers(status: StatusCode) -> bool {
+    matches!(status.get(), 204 | 304)
 }

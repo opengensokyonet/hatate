@@ -56,7 +56,7 @@ use crate::{
 /// #     field::{FieldIndexing, FieldSection, WithIndexing},
 /// #     status::StatusCode,
 /// # };
-/// use hatate_connection::{HeadersFrame, RequestStreamWriter, SendEnd, Server};
+/// use hatate_connection::{HeadersFrame, SendEnd, Server};
 /// use hatate_connection_datagram::{HttpDatagramControl as _, Part};
 /// use nitori_codec::EncodeInto as _;
 /// # struct Mine;
@@ -76,20 +76,20 @@ use crate::{
 /// # }
 ///
 /// /// The server does not know the protocol of the request.
-/// async fn not_implemented(mut writer: RequestStreamWriter<SendEnd<Shared, Server>>) {
+/// async fn not_implemented(mut writer: SendEnd<Shared, Server>) {
 ///     // This fails if the application used the datagrams, which it did not.
-///     let _ = writer.get_ref().forbid_datagrams();
+///     let _ = writer.part::<Part>().forbid_datagrams();
 ///     // This fails with `DatagramWithoutSemantics` if a datagram came.
-///     if HeadersFrame(response(501)).encode_into(&mut writer).await.is_ok() {
+///     if HeadersFrame(response(501)).encode_into(writer.part_mut::<Http>()).await.is_ok() {
 ///         // A writer that is dropped before this resets the response.
-///         let _ = writer.finish();
+///         let _ = writer.take::<Http>().value.finish();
 ///     }
 /// }
 ///
 /// /// The server knows the protocol, and does not allow this request.
-/// async fn forbidden(mut writer: RequestStreamWriter<SendEnd<Shared, Server>>) {
-///     if HeadersFrame(response(403)).encode_into(&mut writer).await.is_ok() {
-///         let _ = writer.finish();
+/// async fn forbidden(mut writer: SendEnd<Shared, Server>) {
+///     if HeadersFrame(response(403)).encode_into(writer.part_mut::<Http>()).await.is_ok() {
+///         let _ = writer.take::<Http>().value.finish();
 ///     }
 /// }
 /// ```

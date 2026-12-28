@@ -59,7 +59,12 @@ fn a_read_of_frames_reports_an_abort_amid_it() {
         let _interruption = arm(&case);
         let polled = poll(async {
             loop {
-                match stream.receive.next_frame::<Headers>().await {
+                match stream
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>()
+                    .await
+                {
                     Ok(Some(RequestStreamFrame::Data(mut payload))) => {
                         while payload.remaining_len().await.unwrap() != 0 {
                             if let Err(error) = payload.read_chunk(MOST).await {
@@ -82,7 +87,13 @@ fn a_read_of_a_payload_reports_an_abort_amid_it() {
         at_each_operation(|arm| {
             let (mut case, mut stream, peer) = requesting(RESPONSE);
             read_head(&mut case, &mut stream);
-            let frame = complete(&mut case.driver, stream.receive.next_frame::<Headers>());
+            let frame = complete(
+                &mut case.driver,
+                stream
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>(),
+            );
             let Ok(Some(RequestStreamFrame::Data(mut payload))) = frame else {
                 panic!("expected DATA");
             };
@@ -102,9 +113,10 @@ fn a_read_of_the_data_stream_reports_an_abort_amid_it() {
     at_each_operation(|arm| {
         let (mut case, mut stream, peer) = requesting(RESPONSE);
         read_head(&mut case, &mut stream);
-        let mut reader = pin!(DataStreamReader::new(stream.receive));
-        let frame = complete(&mut case.driver, reader.as_mut().next_frame::<Headers>());
+        let mut reader = stream.receive.take::<hatate_connection::Http>().value;
+        let frame = complete(&mut case.driver, reader.next_frame::<Headers>());
         assert!(matches!(frame, Ok(Some(RequestStreamFrame::Data(_)))));
+        let mut reader = pin!(reader.into_data_stream().unwrap());
         let mut data = reader.as_mut();
         let _interruption = arm(&case);
         let polled = poll(async {
@@ -127,16 +139,27 @@ fn a_write_reports_an_abort_amid_it() {
             if operation != 0 {
                 complete(
                     &mut case.driver,
-                    HeadersFrame(ok()).encode_into(&mut stream.send),
+                    HeadersFrame(ok())
+                        .encode_into(stream.send.part_mut::<hatate_connection::Http>()),
                 )
                 .unwrap();
             }
             let _interruption = arm(&case);
             let polled = match operation {
-                0 => poll(HeadersFrame(ok()).encode_into(&mut stream.send)).map(told),
-                1 => poll(Data(*b"hello").encode_into(&mut stream.send)).map(told),
+                0 => poll(
+                    HeadersFrame(ok())
+                        .encode_into(stream.send.part_mut::<hatate_connection::Http>()),
+                )
+                .map(told),
+                1 => poll(
+                    Data(*b"hello").encode_into(stream.send.part_mut::<hatate_connection::Http>()),
+                )
+                .map(told),
                 _ => {
-                    let sink = stream.send.data_frame_writer();
+                    let sink = stream
+                        .send
+                        .part_mut::<hatate_connection::Http>()
+                        .data_frame_writer();
                     let mut buffer = pin!(UnitWriteBuffer::new(sink, [0_u8; 5]).unwrap());
                     poll(buffer.as_mut().write_all(&b"hello world"[..], ())).map(told)
                 }

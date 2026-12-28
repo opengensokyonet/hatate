@@ -470,10 +470,11 @@ fuzz_target!(|data: &[u8]| {
             if accepted.is_empty() {
                 break;
             }
-            for mut request in accepted {
+            for request in accepted {
                 let failed = failed.clone();
                 endpoint.spawn(async move {
-                    let head = request.receive.next_frame::<Headers>().await;
+                    let mut reader = request.receive.into_only();
+                    let head = reader.next_frame::<Headers>().await;
                     // The entry it refers to can repeat a pseudo-header.
                     if !matches!(
                         head,

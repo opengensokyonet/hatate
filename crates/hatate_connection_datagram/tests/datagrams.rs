@@ -39,8 +39,8 @@ use bytes::{Buf, Bytes};
 use hatate_connection::{
     Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data,
     HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd, Removed,
-    RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole,
-    RequestStreamWriter, SendEnd, Server, WriteRequestStreamError,
+    RequestPseudoHeaders, RequestStreamFrame, RequestStreamRole, SendEnd, Server,
+    WriteRequestStreamError,
     error::ConnectionEndedError,
     protocol::PartLocals,
     quic::{BidirectionalStream, DatagramFrameLimits, DatagramLayer as _, SendDatagramError},
@@ -50,9 +50,8 @@ use hatate_connection::{
 };
 use hatate_connection_datagram::{
     Config, DatagramConnection, DatagramLimits, DatagramLimitsAccess as _, DatagramReceive,
-    DatagramReceiveTag, DatagramReceiver, DatagramSend, DatagramSendTag, HttpDatagramControl as _,
-    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _, NoDatagramSemanticsError,
-    Part, QueueBounds, SendHttpDatagramError,
+    DatagramReceiver, DatagramSend, HttpDatagramControl as _, NoDatagramSemanticsError, Part,
+    QueueBounds, SendHttpDatagramError,
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_wire::{Role, error_code::ErrorCode};
@@ -138,8 +137,8 @@ fn default_pair() -> (End<Datagrams>, End<Datagrams>) {
 /// A client and a server of [`Datagrams`] with parameters for HTTP Datagrams.
 fn configured_pair(client: Config, server: Config) -> (End<Datagrams>, End<Datagrams>) {
     pair(
-        list![(), Default::default(), client],
-        list![(), Default::default(), server],
+        hatate_connection::protocol::PartLocals(list![(), Default::default(), client]),
+        hatate_connection::protocol::PartLocals(list![(), Default::default(), server]),
     )
 }
 
@@ -251,14 +250,14 @@ struct Streams {
 fn open(client: &End<Datagrams>, server: &End<Datagrams>) -> (Receive<Client>, Send<Client>) {
     let BidirectionalStream { receive, send } =
         complete(client, server, client.handle.open_request()).unwrap();
-    (receive.into_inner(), send.into_inner())
+    (receive, send)
 }
 
 /// The server accepts a request stream.
 fn accept(client: &End<Datagrams>, server: &End<Datagrams>) -> (Receive<Server>, Send<Server>) {
     let BidirectionalStream { receive, send } =
         complete(client, server, server.handle.accept_request()).unwrap();
-    (receive.into_inner(), send.into_inner())
+    (receive, send)
 }
 
 /// The client opens a request stream and writes [`request`], and the server
@@ -285,7 +284,7 @@ fn write_head<R: RequestStreamRole>(
     end: &mut Send<R>,
     head: Headers,
 ) -> Result<(), WriteFailure> {
-    let mut writer = RequestStreamWriter::new(end);
+    let mut writer = end.part_mut::<hatate_connection::Http>();
     complete(client, server, HeadersFrame(head).encode_into(&mut writer))
 }
 
@@ -296,7 +295,7 @@ fn write_body<R: RequestStreamRole>(
     end: &mut Send<R>,
     body: &'static [u8],
 ) -> Result<(), WriteRequestStreamError<MemoryWriteError, impl Debug, impl Debug>> {
-    let mut writer = RequestStreamWriter::new(end);
+    let mut writer = end.part_mut::<hatate_connection::Http>();
     let body = Data(DirectAccess(Bytes::from_static(body)));
     complete(client, server, body.encode_into(&mut writer))
 }
@@ -308,7 +307,7 @@ fn read_frame<R: RequestStreamRole>(
     server: &End<Datagrams>,
     end: &mut Receive<R>,
 ) -> Result<Option<Frame>, ReadFailure> {
-    let mut reader = RequestStreamReader::new(end);
+    let reader = end.part_mut::<hatate_connection::Http>();
     Ok(
         complete(client, server, reader.next_frame::<Headers>())?.map(|frame| match frame {
             RequestStreamFrame::Headers(_) => Frame::Headers,
@@ -337,7 +336,10 @@ fn read_to_end<R: RequestStreamRole>(
 
 /// Finishes the stream, and drops its end.
 fn finish<R: RequestStreamRole>(end: Send<R>) {
-    RequestStreamWriter::new(end).finish().unwrap();
+    end.take::<hatate_connection::Http>()
+        .value
+        .finish()
+        .unwrap();
 }
 
 type SendFailure = SendHttpDatagramError<MemoryLayerError>;
@@ -422,20 +424,22 @@ where
 /// before its head is written or read.
 #[test]
 fn both_roles_send_and_receive() {
-    let (client, server) =
-        pair::<Plain>(list![(), Config::default()], list![(), Config::default()]);
+    let (client, server) = pair::<Plain>(
+        hatate_connection::protocol::PartLocals(list![(), Config::default()]),
+        hatate_connection::protocol::PartLocals(list![(), Config::default()]),
+    );
     settle(&client, &server);
     let opened = complete(&client, &server, client.handle.open_request()).unwrap();
     let Removed {
         value: client_receive,
         rest: _client_reading,
-    } = opened.receive.into_inner().take::<DatagramReceiveTag, _>();
+    } = opened.receive.take::<hatate_connection_datagram::Part>();
     let Removed {
         value: client_send,
         rest,
-    } = opened.send.into_inner().take::<DatagramSendTag, _>();
+    } = opened.send.take::<hatate_connection_datagram::Part>();
     client_send.disable_fallback().unwrap();
-    let mut writer = RequestStreamWriter::new(rest);
+    let mut writer = rest.into_only();
     let head: hatate_connection::Headers = hatate_connection::Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
             method: allow(Method::GET),
@@ -456,16 +460,13 @@ fn both_roles_send_and_receive() {
     let Removed {
         value: server_receive,
         rest,
-    } = accepted
-        .receive
-        .into_inner()
-        .take::<DatagramReceiveTag, _>();
+    } = accepted.receive.take::<hatate_connection_datagram::Part>();
     let Removed {
         value: server_send,
         rest: _server_writing,
-    } = accepted.send.into_inner().take::<DatagramSendTag, _>();
+    } = accepted.send.take::<hatate_connection_datagram::Part>();
     server_receive.disable_fallback().unwrap();
-    let mut reader = RequestStreamReader::new(rest);
+    let mut reader = rest.into_only();
     let head = complete(
         &client,
         &server,
@@ -485,10 +486,18 @@ fn both_roles_send_and_receive() {
 fn both_roles_send_and_receive_after_extended_connect() {
     let (client, server) = default_pair();
     let streams = request_streams(&client, &server);
-    let client_receive = streams.client_receive.take::<DatagramReceiveTag, _>();
-    let client_send = streams.client_send.take::<DatagramSendTag, _>();
-    let server_receive = streams.server_receive.take::<DatagramReceiveTag, _>();
-    let server_send = streams.server_send.take::<DatagramSendTag, _>();
+    let client_receive = streams
+        .client_receive
+        .take::<hatate_connection_datagram::Part>();
+    let client_send = streams
+        .client_send
+        .take::<hatate_connection_datagram::Part>();
+    let server_receive = streams
+        .server_receive
+        .take::<hatate_connection_datagram::Part>();
+    let server_send = streams
+        .server_send
+        .take::<hatate_connection_datagram::Part>();
     let components = Components {
         client_receive: client_receive.value,
         client_send: client_send.value,
@@ -504,12 +513,16 @@ fn an_early_datagram_waits_for_acceptance_and_a_receiver() {
     settle(&client, &server);
     let (_client_receive, mut client_send) = open(&client, &server);
     // The datagram leaves before the request does.
-    let mut sender = client_send.share_sender();
+    let mut sender = client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     send(&mut sender, Bytes::from_static(b"early")).unwrap();
     settle(&client, &server);
     write_head(&client, &server, &mut client_send, request()).unwrap();
     let (mut server_receive, _server_send) = accept(&client, &server);
-    let mut receiver = server_receive.share_receiver();
+    let mut receiver = server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let Poll::Ready(Ok(Some(received))) = poll(pin!(receive(&mut receiver))) else {
         panic!("the early datagram waits for the stream");
     };
@@ -527,9 +540,19 @@ fn a_full_stream_queue_drops_the_datagram_that_comes() {
     };
     let (client, server) = configured_pair(Config::default(), two);
     let mut streams = request_streams(&client, &server);
-    streams.server_receive.move_to_stream_queue().unwrap();
-    let mut receiver = streams.server_receive.share_receiver();
-    let mut sender = streams.client_send.share_sender();
+    streams
+        .server_receive
+        .part::<hatate_connection_datagram::Part>()
+        .move_to_stream_queue()
+        .unwrap();
+    let mut receiver = streams
+        .server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
+    let mut sender = streams
+        .client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     for payload in [&b"one"[..], b"two", b"three"] {
         send(&mut sender, Bytes::from_static(payload)).unwrap();
     }
@@ -552,9 +575,17 @@ fn a_receiver_gives_none_once_the_receiving_side_closed_and_its_queue_is_empty()
         mut server_receive,
         server_send: _server_send,
     } = request_streams(&client, &server);
-    let mut receiver = server_receive.share_receiver();
+    let mut receiver = server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let mut clone = receiver.clone();
-    send(&mut client_send.share_sender(), Bytes::from_static(b"last")).unwrap();
+    send(
+        &mut client_send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender(),
+        Bytes::from_static(b"last"),
+    )
+    .unwrap();
     settle(&client, &server);
     finish(client_send);
     // The server reads the request to its end, which closes the receiving
@@ -581,9 +612,15 @@ fn a_receiver_gives_none_once_the_receiving_side_closed_and_its_queue_is_empty()
 fn clones_of_a_receiver_take_from_one_queue() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut first = streams.server_receive.share_receiver();
+    let mut first = streams
+        .server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let mut second = first.clone();
-    let mut sender = streams.client_send.share_sender();
+    let mut sender = streams
+        .client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     send(&mut sender.clone(), Bytes::from_static(b"one")).unwrap();
     send(&mut sender, Bytes::from_static(b"two")).unwrap();
     settle(&client, &server);
@@ -601,7 +638,10 @@ fn clones_of_a_receiver_take_from_one_queue() {
 fn a_sender_whose_writer_finished_has_its_sending_side_closed() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut sender = streams.client_send.share_sender();
+    let mut sender = streams
+        .client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     finish(streams.client_send);
     assert_eq!(
         send(&mut sender, Bytes::from_static(b"late")),
@@ -623,14 +663,20 @@ fn neither_end_sends_when_one_did_not_enable_datagrams() {
     let mut streams = request_streams(&client, &server);
     assert_eq!(
         send(
-            &mut streams.client_send.share_sender(),
+            &mut streams
+                .client_send
+                .part_mut::<hatate_connection_datagram::Part>()
+                .share_sender(),
             Bytes::from_static(b"x")
         ),
         Err(SendHttpDatagramError::NotNegotiated)
     );
     assert_eq!(
         send(
-            &mut streams.server_send.share_sender(),
+            &mut streams
+                .server_send
+                .part_mut::<hatate_connection_datagram::Part>()
+                .share_sender(),
             Bytes::from_static(b"x")
         ),
         Err(SendHttpDatagramError::NotNegotiated)
@@ -647,9 +693,14 @@ fn nothing_is_sent_before_the_peer_settings_arrive() {
     else {
         panic!("the request stream is opened");
     };
-    let mut client_send = writer.into_inner();
+    let mut client_send = writer;
     assert_eq!(
-        send(&mut client_send.share_sender(), Bytes::from_static(b"x")),
+        send(
+            &mut client_send
+                .part_mut::<hatate_connection_datagram::Part>()
+                .share_sender(),
+            Bytes::from_static(b"x")
+        ),
         Err(SendHttpDatagramError::SettingsPending)
     );
 }
@@ -661,7 +712,10 @@ fn a_datagram_the_layer_does_not_take_is_reported() {
     client.layer.set_datagram_send_queue_full(true);
     assert_eq!(
         send(
-            &mut streams.client_send.share_sender(),
+            &mut streams
+                .client_send
+                .part_mut::<hatate_connection_datagram::Part>()
+                .share_sender(),
             Bytes::from_static(b"x")
         ),
         Err(SendHttpDatagramError::Layer {
@@ -674,10 +728,19 @@ fn a_datagram_the_layer_does_not_take_is_reported() {
 fn once_the_connection_ended_nothing_is_sent_and_the_queue_is_received_to_none() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut sender = streams.client_send.share_sender();
-    let mut receiver = streams.client_receive.share_receiver();
+    let mut sender = streams
+        .client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
+    let mut receiver = streams
+        .client_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     send(
-        &mut streams.server_send.share_sender(),
+        &mut streams
+            .server_send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender(),
         Bytes::from_static(b"kept"),
     )
     .unwrap();
@@ -715,11 +778,19 @@ fn a_datagram_of_a_request_waiting_to_be_accepted_waits_for_it() {
     settle(&client, &server);
     let (accepted, _accepted_send) = accept(&client, &server);
     assert_eq!(accepted.id(), second.id());
-    send(&mut first.share_sender(), Bytes::from_static(b"waiting")).unwrap();
+    send(
+        &mut first
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender(),
+        Bytes::from_static(b"waiting"),
+    )
+    .unwrap();
     settle(&client, &server);
     let (mut accepted, _accepted_send) = accept(&client, &server);
     assert_eq!(accepted.id(), first.id());
-    let mut receiver = accepted.share_receiver();
+    let mut receiver = accepted
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let Poll::Ready(Ok(Some(received))) = poll(pin!(receive(&mut receiver))) else {
         panic!("the datagram waited for the stream");
     };
@@ -730,7 +801,10 @@ fn a_datagram_of_a_request_waiting_to_be_accepted_waits_for_it() {
 fn a_waiting_receiver_and_its_clone_are_woken_when_a_datagram_comes() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut first = streams.server_receive.share_receiver();
+    let mut first = streams
+        .server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let mut second = first.clone();
     let (first_woken, first_waker) = CountingWaker::new();
     let (second_woken, second_waker) = CountingWaker::new();
@@ -739,7 +813,10 @@ fn a_waiting_receiver_and_its_clone_are_woken_when_a_datagram_comes() {
     assert!(poll_with(first_waiting.as_mut(), &first_waker).is_pending());
     assert!(poll_with(second_waiting.as_mut(), &second_waker).is_pending());
     send(
-        &mut streams.client_send.share_sender(),
+        &mut streams
+            .client_send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender(),
         Bytes::from_static(b"one"),
     )
     .unwrap();
@@ -761,7 +838,9 @@ fn a_waiting_receiver_is_woken_when_the_receiving_side_closes() {
         mut server_receive,
         server_send: _server_send,
     } = request_streams(&client, &server);
-    let mut receiver = server_receive.share_receiver();
+    let mut receiver = server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let (woken, waker) = CountingWaker::new();
     let mut waiting = pin!(receive(&mut receiver));
     assert!(poll_with(waiting.as_mut(), &waker).is_pending());
@@ -778,7 +857,10 @@ fn a_waiting_receiver_is_woken_when_the_receiving_side_closes() {
 fn a_waiting_receiver_is_woken_when_the_connection_ends() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut receiver = streams.client_receive.share_receiver();
+    let mut receiver = streams
+        .client_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let (woken, waker) = CountingWaker::new();
     let mut waiting = pin!(receive(&mut receiver));
     assert!(poll_with(waiting.as_mut(), &waker).is_pending());
@@ -795,18 +877,26 @@ fn a_waiting_receiver_is_woken_when_the_connection_ends() {
 #[test]
 fn a_sender_whose_writer_was_reset_given_up_or_dropped_has_its_sending_side_closed() {
     let (client, server) = default_pair();
-    type Release = fn(RequestStreamWriter<Send<Client>>);
+    type Release = fn(Send<Client>);
     let ways: [Release; 3] = [
-        |writer| writer.reset(ErrorCode::H3_REQUEST_CANCELLED),
         |writer| {
-            let _given_up = writer.into_send_stream();
+            writer
+                .take::<hatate_connection::Http>()
+                .value
+                .reset(ErrorCode::H3_REQUEST_CANCELLED)
+        },
+        |writer| {
+            let _given_up = writer.take::<hatate_connection::Http>().value.into_stream();
         },
         drop,
     ];
     for give_up in ways {
         let mut streams = request_streams(&client, &server);
-        let mut sender = streams.client_send.share_sender();
-        give_up(RequestStreamWriter::new(streams.client_send));
+        let mut sender = streams
+            .client_send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender();
+        give_up(streams.client_send);
         assert_eq!(
             send(&mut sender, Bytes::from_static(b"late")),
             Err(SendHttpDatagramError::SendSideClosed)

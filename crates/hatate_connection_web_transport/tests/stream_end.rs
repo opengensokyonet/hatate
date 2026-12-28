@@ -74,7 +74,13 @@ fn exercise(end: End) {
         .ok()
         .unwrap();
     assert!(matches!(
-        complete(&ends, request.receive.next_frame::<Headers>()),
+        complete(
+            &ends,
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let mut session = Session::declare(request).unwrap();

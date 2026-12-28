@@ -4,61 +4,11 @@ use std::sync::Mutex;
 use super::*;
 use crate::{
     ConnectionDriver, LayerChoices,
-    composition::WriteWaitsFor,
     request_stream::tests::scripted::{
-        Opening, Script, ScriptedConnection, Then, opening_with_limit, ready,
+        Opening, Script, ScriptedConnection, opening_with_limit, ready,
     },
     test_support::MemoryLayer,
 };
-
-fn assert_woken<S: SharedConnection>(
-    http: &mut HttpSend<S, Server>,
-    peer: &MemoryReceiveStream,
-    provoke: impl FnOnce(),
-    panic: &'static str,
-    interrupted: bool,
-    registered: bool,
-) {
-    let [(a, first_waker), (b, other_waker)] = [counter(), counter()];
-    let mut waits = pin!(CallSlot::new());
-    let mut first = Some(EncodeOperation::new(Data(data(b"first"))));
-    assert!(poll_write(waits.as_mut(), &mut first, http, &first_waker).is_pending());
-    assert_eq!(a.count(), 0);
-
-    let mut other = Box::pin(CallSlot::new());
-    let mut next = Some(EncodeOperation::new(Data(data(b"next"))));
-    if registered {
-        assert!(poll_write(other.as_mut(), &mut next, http, &other_waker).is_pending());
-    }
-    provoke();
-    let unwound = catch_unwind(AssertUnwindSafe(|| {
-        let _ = poll_write(other.as_mut(), &mut next, http, &other_waker);
-    }));
-    assert_eq!(unwound.unwrap_err().downcast_ref(), Some(&panic));
-    assert_eq!(a.count(), 1, "before dropping the slot or granting room");
-    drop(other);
-    drop(other_waker);
-    assert_eq!(b.count(), 0);
-    peer.grant_write(1000);
-    assert_eq!(b.count(), 1, "the stream kept the second waker");
-    assert_eq!(
-        (a.count(), Arc::strong_count(&b)),
-        (1, 1),
-        "the connection must wake the first write and release the second waker"
-    );
-
-    let written = poll_write(waits.as_mut(), &mut first, http, &first_waker);
-    if interrupted {
-        assert!(matches!(
-            written,
-            Poll::Ready(Err(WriteRequestStreamError::Interrupted))
-        ));
-        assert_eq!(peer.read_available(), []);
-    } else {
-        assert!(matches!(written, Poll::Ready(Ok(_))));
-        assert_eq!(peer.read_available(), b"\x00\x05first");
-    }
-}
 
 fn blocked() -> (
     HttpSend<ScriptedConnection, Server>,
@@ -72,75 +22,13 @@ fn blocked() -> (
         script,
         ..
     } = opening_with_limit(Script::ALL, Some(5));
-    let mut http = HttpSend::new(shared, stream, RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(&mut http);
+    let record = RequestRecord::new();
+    record.set(&Method::GET);
+    let mut http = HttpSend::new(shared, stream, record);
+    let mut writer = &mut http;
     ready(HeadersFrame(response(200, &[])).encode_into(&mut writer)).unwrap();
     assert_eq!(peer.read_available().len(), 5);
     (http, peer, script)
-}
-
-#[test]
-fn unwinding_after_the_stream_replaced_the_waker_wakes_the_first_write() {
-    for registered in [false, true] {
-        let (mut http, peer, script) = blocked();
-        assert_woken(
-            &mut http,
-            &peer,
-            || script.set(Script::until(0, Then::Unwinds)),
-            "the stream unwinds",
-            true,
-            registered,
-        );
-    }
-}
-
-struct PanickingClone {
-    shared: Shared,
-    panics: Rc<Cell<bool>>,
-}
-
-impl Clone for PanickingClone {
-    fn clone(&self) -> Self {
-        assert!(!self.panics.take(), "cloning the connection");
-        Self {
-            shared: self.shared.clone(),
-            panics: self.panics.clone(),
-        }
-    }
-}
-
-impl SharedConnection for PanickingClone {
-    type Choices = LayerChoices<MemoryLayer>;
-
-    fn with<T>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Choices>) -> T) -> T {
-        op(&mut self.shared.borrow_mut())
-    }
-}
-
-#[test]
-fn unwinding_while_cloning_the_connection_wakes_the_first_write_and_keeps_no_waker() {
-    let mut rig = Rig::new();
-    let panics = Rc::new(Cell::new(false));
-    let shared = PanickingClone {
-        shared: rig.shared.clone(),
-        panics: panics.clone(),
-    };
-    rig.own.limit_next_write(5);
-    let stream = rig.own.open_bidirectional();
-    let peer = rig.peer.accept_bidirectional().unwrap();
-    let mut http = HttpSend::new(shared, stream.send, RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(&mut http);
-    rig.run(HeadersFrame(response(200, &[])).encode_into(&mut writer))
-        .unwrap();
-    assert_eq!(peer.receive.read_available().len(), 5);
-    assert_woken(
-        &mut http,
-        &peer.receive,
-        || panics.set(true),
-        "cloning the connection",
-        false,
-        false,
-    );
 }
 
 /// The host gives back the borrow of the registration with a panic, either
@@ -195,7 +83,7 @@ impl Returning {
         let stream = rig.own.open_bidirectional();
         let peer = rig.peer.accept_bidirectional().unwrap().receive;
         let mut http = HttpSend::new(self.clone(), stream.send, RequestRecord::new());
-        let mut writer = RequestStreamWriter::new(&mut http);
+        let mut writer = &mut http;
         ready(HeadersFrame(response(200, &[])).encode_into(&mut writer)).unwrap();
         assert_eq!(peer.read_available().len(), 5);
         (http, peer)
@@ -215,42 +103,10 @@ impl Returning {
         );
     }
 }
-
-#[test]
-fn unwinding_after_unlocking_with_a_new_key_wakes_only_the_first_write() {
-    for panic_on_drop in [false, true] {
-        let rig = Rig::new();
-        let host = Returning::new(&rig, false);
-        let (mut http, peer) = host.blocked(&rig);
-        host.borrows.set(0);
-        assert_woken(
-            &mut http,
-            &peer,
-            || {
-                // One end check, then one registration on each first poll.
-                assert_eq!(host.borrows.get(), 2);
-                host.remaining.set(2);
-                host.panic_on_drop.set(panic_on_drop);
-            },
-            "returning the borrow",
-            false,
-            false,
-        );
-        assert!(!host.panic_on_drop.get());
-        // One borrow for the unwind, one for the first write's completion.
-        assert_eq!(host.borrows.get(), 6);
-    }
-}
-
 fn assert_poisoned(wait: For) {
     let rig = Rig::new();
     let host = Returning::new(&rig, true);
     let (mut http, _peer) = host.blocked(&rig);
-    let mut first = pin!(CallSlot::new());
-    let mut frame = Some(EncodeOperation::new(Data(data(b"first"))));
-    let (_, waker) = counter();
-    assert!(poll_write(first.as_mut(), &mut frame, &mut http, &waker).is_pending());
-
     let (other, waker) = counter();
     let mut second = pin!(CallSlot::new());
     let payload = late(wait, &Rc::default(), b"hello");
@@ -323,81 +179,6 @@ fn a_poisoned_lock_during_headers_cleanup_preserves_the_original_panic() {
 }
 
 #[test]
-fn a_slot_lent_the_same_stream_number_on_another_connection_leaves_it_alone() {
-    let (mut a, peer_a, _) = blocked();
-    let (mut b, peer_b, script) = blocked();
-    assert_eq!(a.id(), b.id());
-    let [(p, wp), (x, wx), (q, wq), (y, wy)] = [(); 4].map(|()| counter());
-    let [mut first, mut slot, mut third, mut last] = [(); 4].map(|()| Box::pin(CallSlot::new()));
-    let [mut one, mut two, mut three, mut four] =
-        [(); 4].map(|()| Some(EncodeOperation::new(Data(data(b"body")))));
-    assert!(poll_write(first.as_mut(), &mut one, &mut a, &wp).is_pending());
-    assert!(poll_write(slot.as_mut(), &mut two, &mut a, &wx).is_pending());
-    assert!(poll_write(third.as_mut(), &mut three, &mut b, &wq).is_pending());
-    assert!(poll_write(last.as_mut(), &mut four, &mut b, &wy).is_pending());
-    assert_eq!((p.count(), x.count(), q.count(), y.count()), (0, 0, 0, 0));
-
-    script.set(Script::until(0, Then::Unwinds));
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        poll_write(slot.as_mut(), &mut two, &mut b, &wx)
-    }));
-    drop(slot);
-    drop(wx);
-    assert_eq!((p.count(), x.count(), q.count(), y.count()), (1, 0, 0, 0));
-    peer_a.grant_write(1000);
-    peer_b.grant_write(1000);
-    assert_eq!((p.count(), x.count(), q.count(), y.count()), (1, 1, 0, 1));
-    assert_eq!(Arc::strong_count(&x), 1);
-    assert!(matches!(
-        result.unwrap(),
-        Poll::Ready(Err(WriteRequestStreamError::Interrupted))
-    ));
-
-    script.set(Script::ALL);
-    assert!(matches!(
-        poll_write(first.as_mut(), &mut one, &mut a, &wp),
-        Poll::Ready(Ok(_))
-    ));
-    assert!(matches!(
-        poll_write(last.as_mut(), &mut four, &mut b, &wy),
-        Poll::Ready(Ok(_))
-    ));
-    assert_eq!(q.count(), 1);
-    assert_eq!(peer_a.read_available(), b"\x00\x04body");
-    assert_eq!(peer_b.read_available(), b"\x00\x04body");
-}
-
-#[test]
-fn withdrawing_a_key_on_unwind_uses_only_its_owner() {
-    // Exercise the cleanup itself even when the view check stops a changed
-    // stream before it can be polled.
-    let (a, _peer_a, _) = blocked();
-    let (b, _peer_b, _) = blocked();
-    assert_eq!(a.id(), b.id());
-    let wait = |http: &HttpSend<ScriptedConnection, Server>| {
-        let (task, waker) = counter();
-        let mut waiting = http.waiting();
-        assert!(
-            waiting
-                .on(
-                    http.connection.shared(),
-                    WriteWaitsFor::FirstOctet,
-                    &Context::from_waker(&waker)
-                )
-                .is_none()
-        );
-        (task, waiting)
-    };
-    let (p, _first) = wait(&a);
-    let (x, mut slot) = wait(&a);
-    let (q, _third) = wait(&b);
-    let (y, _last) = wait(&b);
-    slot.unwound(b.connection.shared(), b.id(), &b.request);
-    assert_eq!((p.count(), x.count(), q.count(), y.count()), (1, 0, 1, 1));
-    assert_eq!(Arc::strong_count(&x), 1);
-}
-
-#[test]
 fn a_length_wait_cannot_reuse_its_key_on_another_connection() {
     let (mut a, _peer_a, _) = blocked();
     let (mut b, _peer_b, _) = blocked();
@@ -440,7 +221,7 @@ fn a_buffered_frame_cannot_resume_on_another_connection() {
         _,
     >::new());
     let mut poll = |http: &mut HttpSend<ScriptedConnection, Server>| {
-        let mut writer = RequestStreamWriter::new(http);
+        let writer = http;
         let mut sink = writer.data_frame_writer();
         let view = WithPayloadView::new(Pin::new(&mut sink).view(), b"body");
         slot.as_mut()

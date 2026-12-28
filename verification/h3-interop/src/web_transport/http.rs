@@ -57,7 +57,7 @@ macro_rules! http3 {
                     LayerAdapter::with_datagrams(layer),
                     $role,
                     ConnectionConfig::default(),
-                    list![
+                    hatate_connection::protocol::PartLocals(list![
                         (),
                         hatate_connection_extended_connect::Settings::default(),
                         hatate_connection_datagram::Config {
@@ -72,7 +72,7 @@ macro_rules! http3 {
                             },
                             ..Default::default()
                         },
-                    ],
+                    ]),
                 )));
                 let driver = SharedConnectionDriver::new(shared.clone());
                 (ConnectionHandle::new(shared), driver)

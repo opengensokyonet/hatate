@@ -15,7 +15,7 @@ use sakuya_var_int::VarInt;
 
 use crate::{
     AcceptRequestError, ConnectionDriver, ConnectionHandle, Headers, HeadersFrame, LayerChoices,
-    OpenRequestError, PseudoHeaders, ReceivedHeaders, RequestPseudoHeaders, RequestStreamFrame,
+    OpenRequestError, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
     SharedConnectionDriver,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError},
     request_stream::tests::received::marked,
@@ -125,10 +125,9 @@ fn a_request_a_client_opens_is_accepted_by_the_server_and_answered() {
     pair.run(vec![
         Box::pin(async {
             let stream = server.accept_request().await.unwrap();
-            let (mut reader, mut writer) = (stream.receive, stream.send);
-            let Some(RequestStreamFrame::Headers(ReceivedHeaders {
-                headers: Ok(head), ..
-            })) = reader.next_frame::<Headers>().await.unwrap()
+            let (mut reader, mut writer) = (stream.receive.into_only(), stream.send.into_only());
+            let Some(RequestStreamFrame::Headers(Ok(head))) =
+                reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("the head of the request");
             };
@@ -142,15 +141,14 @@ fn a_request_a_client_opens_is_accepted_by_the_server_and_answered() {
         }),
         Box::pin(async {
             let stream = client.open_request().await.unwrap();
-            let (mut reader, mut writer) = (stream.receive, stream.send);
+            let (mut reader, mut writer) = (stream.receive.into_only(), stream.send.into_only());
             HeadersFrame(request(Method::GET, None))
                 .encode_into(&mut writer)
                 .await
                 .unwrap();
             writer.finish().unwrap();
-            let Some(RequestStreamFrame::Headers(ReceivedHeaders {
-                headers: Ok(head), ..
-            })) = reader.next_frame::<Headers>().await.unwrap()
+            let Some(RequestStreamFrame::Headers(Ok(head))) =
+                reader.next_frame::<Headers>().await.unwrap()
             else {
                 panic!("the head of the response");
             };
@@ -172,8 +170,8 @@ fn the_ends_of_a_request_are_a_pair_and_those_of_two_are_none() {
     pair.run(vec![Box::pin(async {
         let first = client.open_request().await.unwrap();
         let second = client.open_request().await.unwrap();
-        let (first_receive, first_send) = (first.receive.into_inner(), first.send.into_inner());
-        let (second_receive, second_send) = (second.receive.into_inner(), second.send.into_inner());
+        let (first_receive, first_send) = (first.receive, first.send);
+        let (second_receive, second_send) = (second.receive, second.send);
         assert!(first_send.is_paired_with(&first_receive));
         assert!(second_send.is_paired_with(&second_receive));
         assert!(!first_send.is_paired_with(&second_receive));
@@ -188,7 +186,7 @@ fn the_two_ends_of_a_stream_share_the_method_of_the_request() {
     pair.run(vec![
         Box::pin(async {
             let stream = server.accept_request().await.unwrap();
-            let (mut reader, mut writer) = (stream.receive, stream.send);
+            let (mut reader, mut writer) = (stream.receive.into_only(), stream.send.into_only());
             reader.next_frame::<Headers>().await.unwrap();
             // The response to a HEAD request announces a length and has no
             // content.
@@ -200,7 +198,7 @@ fn the_two_ends_of_a_stream_share_the_method_of_the_request() {
         }),
         Box::pin(async {
             let stream = client.open_request().await.unwrap();
-            let (mut reader, mut writer) = (stream.receive, stream.send);
+            let (mut reader, mut writer) = (stream.receive.into_only(), stream.send.into_only());
             HeadersFrame(request(Method::HEAD, None))
                 .encode_into(&mut writer)
                 .await

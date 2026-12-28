@@ -66,8 +66,7 @@ fn a_client_tells_of_each_head_it_encodes() {
     let head = HeadersFrame(connect()).encode_into(&mut request.writer);
     run(&mut request.driver, head).unwrap();
     assert_eq!(events(), [Event::HeadSettled(Form::Connect)]);
-    let stream = request.writer.into_send_stream();
-    assert!(stream.is_some());
+    let _stream = request.writer.into_stream();
     assert_eq!(events(), []);
 }
 
@@ -86,8 +85,7 @@ fn a_head_that_the_stream_failed_inside_is_not_given_up_with_the_stream() {
         );
     }
     assert_eq!(events(), [Event::HeadSettled(Form::Ordinary)]);
-    let stream = request.writer.into_send_stream();
-    assert!(stream.is_some());
+    let _stream = request.writer.into_stream();
     assert_eq!(events(), []);
 }
 
@@ -136,8 +134,8 @@ fn a_finish_closes_the_side_once_whatever_it_gives() {
             request.peer.receive.stop_sending(ErrorCode::H3_NO_ERROR);
         }
         events();
-        let mut end = request.writer.into_inner();
-        let finished = RequestStreamWriter::new(&mut end).finish();
+        let mut end = request.writer;
+        let finished = end.0.0.finish();
         let expected = match finish {
             Finish::Whole => matches!(finished, Ok(())),
             Finish::Incomplete => matches!(finished, Err(FinishRequestStreamError::Incomplete)),
@@ -149,8 +147,8 @@ fn a_finish_closes_the_side_once_whatever_it_gives() {
             [Event::SideClosed(StreamSide::Send)],
             "{finish:?}"
         );
-        assert!(RequestStreamWriter::new(&mut end).finish().is_err());
-        RequestStreamWriter::new(&mut end).reset(ErrorCode::H3_REQUEST_CANCELLED);
+        assert!(end.0.0.finish().is_err());
+        end.0.0.reset(ErrorCode::H3_REQUEST_CANCELLED);
         assert_eq!(events(), [], "{finish:?}");
         drop(end);
         assert_eq!(events(), [Event::Released(StreamSide::Send)], "{finish:?}");
@@ -163,8 +161,7 @@ fn a_head_of_which_nothing_was_written_is_given_up_with_the_stream() {
         let mut request = request(Client, &[], Some(room));
         drop_a_write(&mut request, get(&[]));
         assert_eq!(events(), [Event::HeadSettled(Form::Ordinary)]);
-        let stream = request.writer.into_send_stream();
-        assert!(stream.is_some());
+        let _stream = request.writer.into_stream();
         let told: &[Event] = if given_up {
             &[Event::HeadGivenUp]
         } else {
@@ -191,7 +188,7 @@ fn a_response_is_not_read_as_one_to_a_head_that_was_given_up() {
         tracked.peer.send.end();
         drop_a_write(&mut tracked, head());
         assert!(tracked.record.method().is_some());
-        assert!(tracked.writer.into_send_stream().is_some());
+        drop(tracked.writer.into_stream());
         assert_eq!(tracked.peer.receive.read_available(), []);
         assert_eq!(tracked.record.method(), None);
         let mut seen = Vec::new();
@@ -205,16 +202,16 @@ fn a_response_is_not_read_as_one_to_a_head_that_was_given_up() {
         rig.own.limit_next_write(0);
         let record = RequestRecord::new();
         let (http, _written) = rig.http_send(Client, &record);
-        let mut writer = RequestStreamWriter::new(http);
+        let mut writer = http;
         {
             let mut write = Box::pin(HeadersFrame(head()).encode_into(&mut writer));
             assert!(rig.waits(&mut write));
         }
         assert!(record.method().is_some());
-        assert!(writer.into_send_stream().is_some());
+        drop(writer.into_stream());
         let (http, peer) = rig.http_unread(Client, &bytes, &record);
         peer.end();
-        let mut reader = RequestStreamReader::new(http);
+        let mut reader = http;
         let mut seen = Vec::new();
         while seen.last() != Some(&Seen::End) {
             seen.push(rig.run(next(&mut reader)).unwrap());

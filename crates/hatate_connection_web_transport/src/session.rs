@@ -3,9 +3,8 @@
 use core::pin::Pin;
 
 use hatate_connection::{
-    ConnectionHandle, ConnectionLoan, DataStreamReader, FinishRequestStreamError, HttpReceive,
-    HttpSend, LayerOf, ReceiveEnd, RequestStreamReader, RequestStreamRole, RequestStreamWriter,
-    SendEnd, SharedConnection,
+    ConnectionHandle, ConnectionLoan, FinishRequestStreamError, HttpReceive, HttpSend, LayerOf,
+    ReceiveEnd, RequestStreamRole, SendEnd, SharedConnection,
     error::ConnectionEnd,
     quic::{BidirectionalStream, Metadata, ReceiveError, SendError, StreamId},
 };
@@ -47,8 +46,7 @@ pub use event::{
 };
 
 /// The two ends of a request stream, as the connection hands them out.
-type Request<S, R> =
-    BidirectionalStream<RequestStreamReader<ReceiveEnd<S, R>>, RequestStreamWriter<SendEnd<S, R>>>;
+type Request<S, R> = BidirectionalStream<ReceiveEnd<S, R>, SendEnd<S, R>>;
 
 pin_project_lite::pin_project! {
     /// An extended CONNECT request declared as a WebTransport session
@@ -262,9 +260,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ConnectWriter<S, R> {
     /// the writer reset it.
     fn finish(&mut self) -> Result<(), FinishRequestStreamError<SendErrorOf<S>>> {
         match core::mem::replace(self, Self::Finished) {
-            Self::Open(writer) => RequestStreamWriter::new(writer)
-                .finish()
-                .inspect_err(|_| *self = Self::Reset),
+            Self::Open(writer) => writer.finish().inspect_err(|_| *self = Self::Reset),
             Self::Polling(AfterPoll::Return) => {
                 *self = Self::Polling(AfterPoll::Finish);
                 Ok(())
@@ -279,42 +275,20 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ConnectWriter<S, R> {
     /// Resets the stream with `code`, if it is open.
     fn reset(&mut self, code: ErrorCode) {
         match core::mem::replace(self, Self::Reset) {
-            Self::Open(writer) => RequestStreamWriter::new(writer).reset(code),
+            Self::Open(writer) => writer.reset(code),
             Self::Polling(_) => *self = Self::Polling(AfterPoll::Reset(code)),
             done => *self = done,
         }
     }
 }
 
-pin_project_lite::pin_project! {
-    #[project = ProjectReader]
-    enum ConnectReader<S: WebTransportConnection, R: RequestStreamRole> {
-        Handshake { reader: Option<HttpReceive<S, R>> },
-        Body { #[pin] reader: DataStreamReader<HttpReceive<S, R>> },
-    }
+struct ConnectReader<S: WebTransportConnection, R: RequestStreamRole> {
+    reader: Option<HttpReceive<S, R>>,
 }
-
 impl<S: WebTransportConnection, R: RequestStreamRole> ConnectReader<S, R> {
-    // Only a rejected session ever lends the CONNECT stream. Install its
-    // pinned next-frame call on first use, and retain it across later loans.
-    fn body(mut self: Pin<&mut Self>) -> Pin<&mut DataStreamReader<HttpReceive<S, R>>> {
-        if let ProjectReader::Handshake { reader } = self.as_mut().project() {
-            let reader = reader.take().expect("the conversion runs once");
-            let reader = DataStreamReader::new(RequestStreamReader::new(reader));
-            self.set(Self::Body { reader });
-        }
-        let ProjectReader::Body { reader } = self.project() else {
-            unreachable!("converted above")
-        };
-        reader
-    }
     fn stop(self: Pin<&mut Self>, code: ErrorCode) {
-        match self.project() {
-            ProjectReader::Handshake { reader } => {
-                let reader = reader.as_mut().expect("handshake owns the reader");
-                RequestStreamReader::new(reader).stop_sending(code);
-            }
-            ProjectReader::Body { reader } => reader.stop_sending(code),
+        if let Some(reader) = self.get_mut().reader.take() {
+            reader.stop_sending(code)
         }
     }
 }
@@ -397,10 +371,10 @@ pub enum FinishSessionError<W> {
         /// That it was.
         source: TerminatedSessionError,
     },
-    /// [`RequestStreamWriter::finish`] failed and reset the stream.
+    /// [`HttpSend::finish`] failed and reset the stream.
     /// The session has ended.
     ///
-    /// [`RequestStreamWriter::finish`]: hatate_connection::RequestStreamWriter::finish
+    /// [`HttpSend::finish`]: hatate_connection::HttpSend::finish
     #[snafu(display("could not finish the CONNECT stream"))]
     Finish {
         /// Why.
@@ -480,7 +454,11 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
             return None;
         };
         Some(ConnectStream {
-            reader: ConnectStreamReader::new(this.reader.body(), stream, this.connection),
+            reader: ConnectStreamReader::new(
+                this.reader.get_mut().reader.as_mut()?,
+                stream,
+                this.connection,
+            ),
             writer: ConnectStreamWriter::new(writer, stream, this.connection),
         })
     }
@@ -499,7 +477,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// # Errors
     ///
     /// Returns [`FinishSessionError`] if the session already ended or
-    /// [`RequestStreamWriter::finish`] failed, including when a server has
+    /// [`HttpSend::finish`] failed, including when a server has
     /// sent no final response. A failed finish also ends the session.
     ///
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6

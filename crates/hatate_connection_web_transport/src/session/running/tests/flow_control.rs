@@ -63,7 +63,11 @@ fn a_breach_of_flow_control_ends_the_driver_and_a_write_that_waits() {
                 matches!(
                     written,
                     Poll::Ready(Err(RequestDrainError::Write {
-                        source: WriteRequestStreamError::WtFlowControl
+                        source: WriteRequestStreamError::RequestAborted {
+                            source: hatate_connection::RequestAbortedError {
+                                reason: hatate_connection::protocol::RequestAbort::WtFlowControl
+                            }
+                        }
                     }))
                 ),
                 "{written:?}"
@@ -76,7 +80,11 @@ fn a_breach_of_flow_control_ends_the_driver_and_a_write_that_waits() {
                 matches!(
                     read,
                     Poll::Ready(Err(NextEventError::Read {
-                        source: ReadRequestStreamError::WtFlowControl
+                        source: ReadRequestStreamError::RequestAborted {
+                            source: hatate_connection::RequestAbortedError {
+                                reason: hatate_connection::protocol::RequestAbort::WtFlowControl
+                            }
+                        }
                     }))
                 ),
                 "{read:?}"

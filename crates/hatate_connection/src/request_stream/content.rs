@@ -22,7 +22,7 @@ use super::{
     known_head::{Head, known_head},
     lend::HasHttpReceive,
     receive::{
-        At, HttpReceive, HttpReceiveSource, Input, MetaOf, ReadErrorOf, Stage, StreamErrorOf,
+        At, HttpReceiveSource, Input, MetaOf, ReadErrorOf, ReceiveState, Stage, StreamErrorOf,
         left_of_data,
     },
     section::StreamFamily,
@@ -38,20 +38,16 @@ pub struct ContentSource<S, R>(Marker<(S, R)>);
 
 /// The view of [`ContentSource`]: the component, which it does not show.
 pub struct ContentView<'v, S: SharedConnection, R: RequestStreamRole> {
-    pub(super) http: &'v mut HttpReceive<S, R>,
-    /// A read of the next frame that runs is finished for a read of frames,
-    /// which is to give the frame.
-    pub(super) for_frames: bool,
+    pub(super) http: &'v mut ReceiveState<S, R>,
 }
 
-impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
+impl<S: SharedConnection, R: RequestStreamRole> super::HttpReceive<S, R> {
     /// The view of the content, for a holder that keeps the progress of a move
     /// to the next DATA frame in a slot of its own. Not stable.
     #[doc(hidden)]
     pub const fn content_view(&mut self) -> ContentView<'_, S, R> {
         ContentView {
-            http: self,
-            for_frames: false,
+            http: &mut self.0.0,
         }
     }
 }
@@ -67,7 +63,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HasHttpReceive for ContentSource
     type Connection = S;
     type Role = R;
 
-    fn http<'a, 'v>(view: Pin<&'a mut ContentView<'v, S, R>>) -> &'a mut HttpReceive<S, R>
+    fn http<'a, 'v>(view: Pin<&'a mut ContentView<'v, S, R>>) -> &'a mut ReceiveState<S, R>
     where
         Self: 'v,
     {
@@ -94,7 +90,6 @@ impl<S: SharedConnection, R: RequestStreamRole> ViewProjection<Lent<HttpReceiveS
         let http = view.project(|access| Pin::new(HttpReceiveSource::http(access.into_pin())));
         ContentView {
             http: http.get_mut(),
-            for_frames: false,
         }
     }
 }
@@ -122,15 +117,11 @@ type Current<'a, S> = FramePayload<
 >;
 type Payload<S> = nitori_codec::payload::PayloadSource<StreamFamily<S>, VarInt>;
 
-impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
-    /// The payload of the DATA frame that was given, or `None` where there is
-    /// no content to read: before it, after it, and at a frame that no read
-    /// gave. A DATA frame that no read gave is the next segment.
-    ///
-    /// Fails once the request was aborted, unless the stream was read to its
-    /// end before, or the connection has ended and no read told of the abort,
-    /// and where a read was dropped inside a frame head or a field
-    /// section, also in the head of the message, after which no content comes.
+impl<S: SharedConnection, R: RequestStreamRole> ReceiveState<S, R> {
+    /// The current DATA payload, or `None` at the end of the content or
+    /// between segments. A DATA frame not yet given is the next segment.
+    /// Before the message head, report `HeadPending` without consuming it.
+    /// A cancelled frame head or field section interrupts the message.
     fn content(&mut self) -> Result<Option<Current<'_, S>>, ReadErrorOf<S>> {
         match self.input {
             Input::Aborted(_) | Input::Failed => return Err(self.no_stream()),
@@ -140,18 +131,23 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
         if let Some(reason) = self.aborted() {
             return Err(ReadRequestStreamError::aborted(reason));
         }
-        let in_head = self.stage == Stage::Head;
-        if self.stage == Stage::Trailers || (in_head && !self.is_cut()) {
+        if self.stage == Stage::Head {
+            return Err(if self.is_cut() {
+                self.interrupted()
+            } else {
+                ReadRequestStreamError::HeadPending
+            });
+        }
+        if self.stage == Stage::Trailers {
             return Ok(None);
         }
-        let in_section = matches!(
+        if matches!(
             self.input,
             Input::Frames {
                 at: At::InSection,
                 ..
             }
-        );
-        if in_head || in_section {
+        ) {
             return Err(self.interrupted());
         }
         let Input::Frames {

@@ -287,13 +287,13 @@ fn a_driver_part_is_built_from_its_arguments_and_its_call_runs() {
         server,
         Role::Server,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             ProbeLocal {
                 value: 7,
                 fail_on_settings: false
             }
-        ],
+        ]),
     )));
     let handle = ConnectionHandle::new(shared.clone());
     // Built when the connection is made, before it is polled.
@@ -335,7 +335,7 @@ fn run_with_settings(local: ProbeLocal) -> (ConnectionDriver<Probed>, Option<Con
         server_layer,
         Role::Server,
         ConnectionConfig::default(),
-        list![(), local],
+        hatate_connection::protocol::PartLocals(list![(), local]),
     );
     let (mut end, mut client_end) = (None, None);
     for round in 0..12 {

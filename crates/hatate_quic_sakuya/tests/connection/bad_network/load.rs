@@ -17,15 +17,15 @@ type ClientLayer = Layer<ClientComposition>;
 type ServerLayer = Layer<ServerComposition>;
 type Client = Http3Handle<Http3Client>;
 type Server = Http3Handle<Http3Server>;
-type ServerReader = RequestStreamReader<ReceiveEnd<Shared<Http3Server>, hatate_connection::Server>>;
-type ServerWriter = RequestStreamWriter<SendEnd<Shared<Http3Server>, hatate_connection::Server>>;
+type ServerReader = ReceiveEnd<Shared<Http3Server>, hatate_connection::Server>;
+type ServerWriter = SendEnd<Shared<Http3Server>, hatate_connection::Server>;
 
 /// Reads the headers of an answer and what follows them, as `read_content`.
 macro_rules! read_answer {
     ($receive:expr, $content:expr, $stop:expr) => {
-        match $receive.next_frame::<Headers>().await {
+        match $receive.part_mut::<hatate_connection::Http>().next_frame::<Headers>().await {
             Ok(Some(RequestStreamFrame::Headers(head))) => {
-                assert_eq!(head.headers.unwrap(), ok());
+                assert_eq!(head.unwrap(), ok());
                 read_content!(ClientLayer, $receive, $content, $stop)
             }
             Ok(_) => Ending::Failed("an answer without headers".into()),
@@ -45,13 +45,13 @@ async fn echo_datagrams(http: &Server, receive: ServerReader, send: ServerWriter
     let Removed {
         value: mut arrived,
         rest,
-    } = receive.into_inner().take::<DatagramReceiveTag, _>();
-    let mut receive = RequestStreamReader::new(rest);
+    } = receive.take::<hatate_connection_datagram::Part>();
+    let mut receive = rest;
     let Removed {
         value: mut sender,
         rest,
-    } = send.into_inner().take::<DatagramSendTag, _>();
-    let mut send = RequestStreamWriter::new(rest);
+    } = send.take::<hatate_connection_datagram::Part>();
+    let mut send = rest.into_only();
     HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
     let echo = async {
         while let Some(datagram) = arrived.receive_item_unpin().await.unwrap() {
@@ -75,8 +75,8 @@ async fn answer(
         mut receive,
         mut send,
     } = request;
-    let head = match receive.next_frame::<Headers>().await {
-        Ok(Some(RequestStreamFrame::Headers(head))) => head.headers.unwrap(),
+    let head = match receive.part_mut::<hatate_connection::Http>().next_frame::<Headers>().await {
+        Ok(Some(RequestStreamFrame::Headers(head))) => head.unwrap(),
         Ok(_) => panic!("a request starts with its headers"),
         Err(error) => {
             // the client may reset a request before all of its headers came
@@ -85,7 +85,7 @@ async fn answer(
             };
             let code = <ServerLayer as QuicLayer>::ReceiveStream::reset_code(&source.source);
             assert_eq!(code, Some(CANCELLED), "{error:?}");
-            send.reset(CANCELLED);
+            send.take::<hatate_connection::Http>().value.reset(CANCELLED);
             return;
         }
     };
@@ -119,7 +119,7 @@ async fn answer(
         Action::UploadStopped { up, read, down } => {
             let ending = read_content!(ServerLayer, receive, content(index, up), read);
             assert_eq!(ending, Ending::Enough);
-            receive.stop_sending(ErrorCode::H3_NO_ERROR);
+            receive.take::<hatate_connection::Http>().value.stop_sending(ErrorCode::H3_NO_ERROR);
             step("stopped the request");
             let ending = write_message!(ServerLayer, send, ok(), content(index, down));
             assert_eq!(ending, Ending::Whole);
@@ -135,16 +135,16 @@ async fn answer(
         Action::UploadReset { up } => {
             let ending = read_content!(ServerLayer, receive, content(index, up), usize::MAX);
             assert_eq!(ending, Ending::Peer(CANCELLED));
-            send.reset(CANCELLED);
+            send.take::<hatate_connection::Http>().value.reset(CANCELLED);
         }
         Action::DownloadReset { down } => {
             let ending = read_content!(ServerLayer, receive, none, usize::MAX);
             assert_eq!(ending, Ending::Whole);
             step("answering");
-            HeadersFrame(ok()).encode_into(&mut send).await.unwrap();
+            HeadersFrame(ok()).encode_into(send.part_mut::<hatate_connection::Http>()).await.unwrap();
             let ending = write_content!(ServerLayer, send, content(index, down));
             assert_eq!(ending, Ending::Whole);
-            send.reset(ErrorCode::H3_INTERNAL_ERROR);
+            send.take::<hatate_connection::Http>().value.reset(ErrorCode::H3_INTERNAL_ERROR);
         }
         Action::Datagrams { .. } => echo_datagrams(&http, receive, send).await,
         Action::Session {
@@ -295,7 +295,7 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
         Action::DownloadStopped { down, read } => {
             let up = write_message!(ClientLayer, send, head, none);
             let down = read_answer!(receive, content(index, down), read);
-            receive.stop_sending(CANCELLED);
+            receive.take::<hatate_connection::Http>().value.stop_sending(CANCELLED);
             (up, vec![Ending::Whole], down, vec![Ending::Enough])
         }
         Action::Abandoned { down, read } => {
@@ -305,12 +305,12 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
             (up, vec![Ending::Whole], down, vec![Ending::Enough])
         }
         Action::UploadReset { up } => {
-            let up = match HeadersFrame(head).encode_into(&mut send).await {
+            let up = match HeadersFrame(head).encode_into(send.part_mut::<hatate_connection::Http>()).await {
                 Ok(()) => write_content!(ClientLayer, send, content(index, up)),
                 Err(error) => failed_write!(ClientLayer, error),
             };
-            send.reset(CANCELLED);
-            receive.stop_sending(CANCELLED);
+            send.take::<hatate_connection::Http>().value.reset(CANCELLED);
+            receive.take::<hatate_connection::Http>().value.stop_sending(CANCELLED);
             (up, vec![Ending::Whole], Ending::Enough, vec![Ending::Enough])
         }
         Action::DownloadReset { down } => {
@@ -327,13 +327,13 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
             let Removed {
                 value: mut arrived,
                 rest,
-            } = receive.into_inner().take::<DatagramReceiveTag, _>();
-            let mut receive = RequestStreamReader::new(rest);
+            } = receive.take::<hatate_connection_datagram::Part>();
+            let mut receive = rest;
             let Removed {
                 value: mut sender,
                 rest,
-            } = send.into_inner().take::<DatagramSendTag, _>();
-            let mut send = RequestStreamWriter::new(rest);
+            } = send.take::<hatate_connection_datagram::Part>();
+            let mut send = rest.into_only();
             let payload = |number: u32| -> Bytes {
                 let rest = content(index, length - 4);
                 number.to_be_bytes().into_iter().chain(rest).collect()
@@ -379,7 +379,7 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
             bidirectional,
             length,
         } => {
-            let written = match HeadersFrame(head).encode_into(&mut send).await {
+            let written = match HeadersFrame(head).encode_into(send.part_mut::<hatate_connection::Http>()).await {
                 Ok(()) => Ending::Whole,
                 Err(error) => failed_write!(ClientLayer, error),
             };
@@ -507,13 +507,13 @@ async fn beat(http: &Client, mut done: watch::Receiver<bool>) -> JoinHandle<()> 
     let Removed {
         value: mut arrived,
         rest,
-    } = receive.into_inner().take::<DatagramReceiveTag, _>();
-    let mut receive = RequestStreamReader::new(rest);
+    } = receive.take::<hatate_connection_datagram::Part>();
+    let mut receive = rest;
     let Removed {
         value: mut sender,
         rest,
-    } = send.into_inner().take::<DatagramSendTag, _>();
-    let mut send = RequestStreamWriter::new(rest);
+    } = send.take::<hatate_connection_datagram::Part>();
+    let mut send = rest.into_only();
     // they wait for long, and are not to displace those of other requests
     arrived.move_to_stream_queue().unwrap();
     HeadersFrame(heartbeat())

@@ -367,12 +367,12 @@ fuzz_target!(|data: &[u8]| {
         own.clone(),
         role,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             hatate_connection_extended_connect::Settings::default(),
             hatate_connection_datagram::Config::default(),
             Config::default(),
-        ],
+        ]),
     );
     let mut endpoint = Endpoint::new(own, driver);
     let count = usize::from(input.byte() % 32);

@@ -17,15 +17,14 @@ mod model;
 use std::{
     cell::{Cell, RefCell},
     num::NonZeroUsize,
-    pin::Pin,
     rc::Rc,
 };
 
 use bytes::Buf;
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, DataStreamReader, FrameOf,
-    HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
-    RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole, Server,
+    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, HttpReceive,
+    LayerChoices, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, RequestStreamFrame,
+    RequestStreamRole, Server,
     error::ConnectionEnd,
     quic::{BidirectionalStream, ResetStream as _},
     test_support::{
@@ -56,11 +55,8 @@ struct Selected;
 hatate_connection::composition!(impl for Selected: LayerChoices<MemoryLayer>, [Http, Part]);
 
 type Connection = Shared<Selected>;
-type End<R> = ReceiveEnd<Connection, R>;
-type Reader<R> = RequestStreamReader<End<R>>;
+type Reader<R> = HttpReceive<Connection, R>;
 type ReadError = ReadRequestStreamError<MemoryReadError>;
-type Received<'a, R> = FrameOf<Headers, &'a mut Reader<R>>;
-
 const STREAMS: usize = 4;
 /// Few enough that the table evicts none.
 const INSERTS: u64 = 100;
@@ -73,32 +69,6 @@ fn outcome(error: &ReadError) -> Outcome {
         ReadRequestStreamError::Interrupted => Outcome::Interrupted,
         ReadRequestStreamError::ConnectionEnded { .. } => Outcome::ConnectionEnded,
         error => Outcome::Breach(error.error_code().expect("an error with a code")),
-    }
-}
-
-enum Reads<R: RequestStreamRole> {
-    Frames(Box<Reader<R>>),
-    Stream(Pin<Box<DataStreamReader<End<R>>>>),
-}
-
-impl<R: RequestStreamRole> Reads<R> {
-    async fn next(&mut self) -> Result<Option<Received<'_, R>>, ReadError> {
-        match self {
-            Self::Frames(reader) => reader.next_frame::<Headers>().await,
-            Self::Stream(reader) => reader.as_mut().next_frame::<Headers>().await,
-        }
-    }
-
-    /// The next octets of the data stream, at most `most`.
-    async fn octets(&mut self, most: NonZeroUsize) -> Result<Option<Vec<u8>>, ReadError> {
-        let Self::Stream(reader) = self else {
-            unreachable!("only of a data stream");
-        };
-        let read = reader.as_mut().read_chunk(most).await?;
-        Ok(read.map(|segment| {
-            let mut chunk = segment.chunk;
-            chunk.copy_to_bytes(chunk.remaining()).to_vec()
-        }))
     }
 }
 
@@ -125,46 +95,55 @@ async fn read<R: RequestStreamRole>(
 ) -> Outcome {
     let script = || stream.borrow_mut().script.pop_front().unwrap_or(0);
     let reading = || stream.borrow().read(common.inserts.get(), common.extended);
-    let mut reader = if script() & 1 == 0 {
-        Reads::Frames(Box::new(reader))
-    } else {
-        Reads::Stream(Box::pin(DataStreamReader::new(reader)))
-    };
-    let streamed = matches!(reader, Reads::Stream(_));
+    let mut reader = reader;
+    let streamed = script() & 1 != 0;
+    let mut resume = false;
     loop {
-        let step = script();
+        let step = if resume {
+            resume = false;
+            2
+        } else {
+            script()
+        };
         let count = NonZeroUsize::new(usize::from(step >> 3) + 1).unwrap();
         let polls = (step >> 3 & 3) + 1;
         match step & 7 {
             // The data stream.
             1..=3 if streamed => {
-                let read = if step & 7 == 1 {
-                    // Dropped, it loses nothing.
-                    dropped(reader.octets(count), polls).await
-                } else {
-                    Some(reader.octets(count).await)
+                let mut body = match reader.data_stream() {
+                    Ok(data) => Box::pin(data),
+                    Err(ReadError::HeadPending | ReadError::Interrupted) => continue,
+                    Err(error) => return ended(&mut reader, &error).await,
                 };
+                let read = if step & 7 == 1 {
+                    dropped(body.as_mut().read_chunk(count), polls).await
+                } else {
+                    None
+                };
+                // Cancellation leaves the advance in the inline slot. Complete it
+                // before returning the component for the next scripted action.
+                let read = match read {
+                    Some(result) => result,
+                    None => body.as_mut().read_chunk(count).await,
+                };
+                drop(body);
+                let read = read.map(|part| {
+                    part.map(|segment| {
+                        let mut chunk = segment.chunk;
+                        chunk.copy_to_bytes(chunk.remaining()).to_vec()
+                    })
+                });
                 match read {
-                    // It read all that came, in the frames whose heads came.
-                    None => {
-                        let reading = reading();
-                        let mut stream = stream.borrow_mut();
-                        stream.next = stream.next.max(reading.frames.len());
-                        // It can have been on the way to the next frame.
-                        stream.advancing = true;
-                    }
-                    Some(Err(error)) => return ended(&mut reader, &error).await,
-                    Some(Ok(Some(octets))) => {
-                        stream.borrow_mut().advancing = false;
+                    Err(error) => return ended(&mut reader, &error).await,
+                    Ok(Some(octets)) => {
                         assert!((1..=count.get()).contains(&octets.len()));
                         let reading = reading();
                         stream.borrow_mut().took(&octets, &reading);
                     }
-                    Some(Ok(None)) => {
-                        // At the end of the content, or before it.
+                    Ok(None) => {
+                        // The end of the content precedes any trailers.
                         let reading = reading();
                         let mut stream = stream.borrow_mut();
-                        stream.advancing = false;
                         if !stream.unknown
                             && let Some(&(start, length)) = reading.frames.last()
                             && stream.heads >= reading.until_content
@@ -179,47 +158,30 @@ async fn read<R: RequestStreamRole>(
                 }
             }
             6 if step >> 3 == 1 => {
-                match &mut reader {
-                    Reads::Frames(reader) => reader.stop_sending(ErrorCode::H3_EXCESSIVE_LOAD),
-                    Reads::Stream(reader) => {
-                        reader.as_mut().stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);
-                    }
-                }
-                let again = reader.next().await.map(|_| ());
-                assert!(matches!(
-                    again,
-                    Err(ReadRequestStreamError::Failed
-                        | ReadRequestStreamError::ConnectionEnded { .. })
-                ));
+                reader.stop_sending(ErrorCode::H3_EXCESSIVE_LOAD);
                 return Outcome::Stopped;
             }
             6 if step >> 3 == 2 => return Outcome::Dropped,
             step => {
                 let frame = if step & 7 == 5 {
-                    let frame = dropped(reader.next(), polls).await;
+                    let frame = dropped(reader.next_frame::<Headers>(), polls).await;
                     if frame.is_none() {
                         let reading = reading();
                         let mut stream = stream.borrow_mut();
                         stream.abandoned |= stream.midway || stream.unknown || reading.blocked;
-                        // Inside of a section, or of the head of a frame, unless
-                        // a read of the data stream began that head: the reader
-                        // keeps what such a read got of it.
-                        stream.lost |=
-                            reading.blocked || !stream.advancing && stream.inside_a_head();
+
+                        stream.lost |= reading.blocked || stream.inside_a_head();
                         stream.skipped = true;
                     }
                     frame
                 } else {
-                    Some(reader.next().await)
+                    Some(reader.next_frame::<Headers>().await)
                 };
-                if frame.is_some() {
-                    stream.borrow_mut().advancing = false;
-                }
                 match frame {
                     None => {}
                     Some(Ok(None)) => {
                         assert!(
-                            matches!(reader.next().await, Ok(None)),
+                            matches!(reader.next_frame::<Headers>().await, Ok(None)),
                             "the end is for good"
                         );
                         return Outcome::Ended;
@@ -228,7 +190,7 @@ async fn read<R: RequestStreamRole>(
                         let reading = reading();
                         let mut stream = stream.borrow_mut();
                         stream.heads += 1;
-                        let Ok(headers) = headers.headers;
+                        let Ok(headers) = headers;
                         if matches!(headers.pseudo, PseudoHeaders::Trailers) {
                             stream.given_trailers(&reading, streamed);
                         }
@@ -251,7 +213,7 @@ async fn read<R: RequestStreamRole>(
                                 }
                                 Ok(None) => break,
                                 Err(error) => {
-                                    let again = reader.next().await.map(|_| ());
+                                    let again = reader.next_frame::<Headers>().await.map(|_| ());
                                     assert!(again.is_err());
                                     return match error {
                                         ReadRequestStreamError::Truncated
@@ -265,6 +227,7 @@ async fn read<R: RequestStreamRole>(
                             }
                         }
                     }
+                    Some(Err(ReadError::UnreadDataPayload)) => resume = true,
                     Some(Err(error)) => {
                         return ended(&mut reader, &error).await;
                     }
@@ -275,8 +238,8 @@ async fn read<R: RequestStreamRole>(
 }
 
 /// A reader that failed fails for good.
-async fn ended<R: RequestStreamRole>(reader: &mut Reads<R>, error: &ReadError) -> Outcome {
-    let again = reader.next().await.map(|_| ());
+async fn ended<R: RequestStreamRole>(reader: &mut Reader<R>, error: &ReadError) -> Outcome {
+    let again = reader.next_frame::<Headers>().await.map(|_| ());
     assert!(
         matches!(
             again,
@@ -591,7 +554,9 @@ type Accepted = Rc<RefCell<Vec<(u64, Reader<Server>, Box<dyn core::any::Any>)>>>
 async fn accept(handle: ConnectionHandle<Connection>, accepted: Accepted) {
     while let Ok(BidirectionalStream { receive, send }) = handle.accept_request().await {
         let id = receive.id().get().get();
-        accepted.borrow_mut().push((id, receive, Box::new(send)));
+        accepted
+            .borrow_mut()
+            .push((id, receive.into_only(), Box::new(send)));
     }
 }
 
@@ -690,12 +655,12 @@ fuzz_target!(|data: &[u8]| {
         own.clone(),
         role,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             Settings {
                 enable_connect_protocol: Some(EnableConnectProtocol::new(common.extended)),
             }
-        ],
+        ]),
     );
     let mut endpoint = Endpoint::new(own, driver);
     let accepted = Accepted::default();
@@ -727,14 +692,15 @@ fuzz_target!(|data: &[u8]| {
                     let opened = Rc::new(RefCell::new(None));
                     let kept = opened.clone();
                     endpoint.spawn(async move {
-                        let BidirectionalStream { receive, mut send } =
+                        let BidirectionalStream { receive, send } =
                             handle.open_request().await.expect("the connection is open");
+                        let mut send = send.into_only();
                         HeadersFrame(headers)
                             .encode_into(&mut send)
                             .await
                             .expect("valid headers");
                         send.finish().expect("nothing is stopped");
-                        *kept.borrow_mut() = Some(receive);
+                        *kept.borrow_mut() = Some(receive.into_only());
                     });
                     endpoint.settle();
                     let raw = peer.accept_bidirectional().expect("a request was sent");

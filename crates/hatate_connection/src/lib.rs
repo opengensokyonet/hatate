@@ -67,13 +67,11 @@
 //!
 //! [`open_request`](ConnectionHandle::open_request) and
 //! [`accept_request`](ConnectionHandle::accept_request) give a
-//! [`RequestStreamReader`] and a [`RequestStreamWriter`], over the two ends of
-//! the stream. A [`ReceiveEnd`] and a [`SendEnd`] hold what each protocol part
-//! put in them, and always an HTTP component, [`HttpReceive`] and [`HttpSend`],
-//! which has the stream. A reader or a writer works on anything that lends such
-//! a component ([`HttpReceiveEnd`], [`HttpSendEnd`]): the end that the
-//! connection made, an end that other components were taken out of, the
-//! component alone, or a borrow of one of them.
+//! [`ReceiveEnd`] and a [`SendEnd`]. Borrow the HTTP components with
+//! `part_mut::<Http>()`, or take one with `take::<Http>()`. A single-component
+//! end can be consumed with `into_only()`. [`HttpReceive`] and [`HttpSend`]
+//! accept frame operations directly. Only an owned component can release
+//! the stream, finish, stop or reset it.
 //!
 //! Both ends carry the local role. On the client, [`SendEnd<S, Client>`](SendEnd)
 //! sends the request and [`ReceiveEnd<S, Client>`](ReceiveEnd) receives the
@@ -101,13 +99,14 @@
 //! type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
 //!
 //! async fn echo(connection: &ConnectionHandle<Shared>, response: &Headers) -> Option<()> {
-//!     let BidirectionalStream { receive: mut reader, send: mut writer } =
+//!     let BidirectionalStream { receive, send } =
 //!         connection.accept_request().await.ok()?;
+//!     let (mut reader, mut writer) = (receive.into_only(), send.into_only());
 //!     HeadersFrame(response).encode_into(&mut writer).await.ok()?;
 //!     while let Some(frame) = reader.next_frame::<Headers>().await.ok()? {
 //!         match frame {
 //!             // The head of the request, and the trailers.
-//!             RequestStreamFrame::Headers(received) => drop(received.headers.ok()?),
+//!             RequestStreamFrame::Headers(received) => drop(received.ok()?),
 //!             RequestStreamFrame::Data(mut payload) => {
 //!                 while let Some(read) = payload.read_chunk(NonZeroUsize::MAX).await.ok()? {
 //!                     Data(read.chunk).encode_into(&mut writer).await.ok()?;
@@ -119,21 +118,22 @@
 //! }
 //! ```
 //!
-//! The documentation of [`RequestStreamReader`] and [`RequestStreamWriter`]
+//! The documentation of [`HttpReceive`] and [`HttpSend`]
 //! states the checks, what dropping or cancelling does, and the errors. A
 //! [`Headers`] is made from a [`RequestHead`] or a [`ResponseHead`] of
 //! `iku_semantics` with `Headers::from`, which leaves out what HTTP/3 does not
 //! carry, and converts back with `TryFrom`. Code generic over the connection
 //! gets `Send` futures by bounding it with [`SendSharedConnection`].
-//! `into_stream` and `into_send_stream` give the streams up.
+//! Both components release their streams with `into_stream`.
 //!
 //! # Reading request stream frames
 //!
-//! [`next_frame`](RequestStreamReader::next_frame) gives the next frame, a
-//! [`RequestStreamFrame`]: a HEADERS frame as [`ReceivedHeaders`], with the
-//! head that the builder chosen by the caller made of it, or a DATA frame as a
-//! [`DataPayload`]. A reader also becomes a [`DataStreamReader`], which lends the
-//! DATA frames as one stream of bytes, the data stream of RFC 9297 §3.1.
+//! [`next_frame`](HttpReceive::next_frame) gives the next frame, a
+//! [`RequestStreamFrame`]. HEADERS carries the builder result and DATA carries
+//! a [`DataPayload`]. With owned decoding only DATA keeps the reader.
+//! After the message head, `data_stream()` borrows the body and
+//! `into_data_stream()` takes it. Resume unfinished body reads with `data_stream()` before
+//! switching back to frame reads. Trailers stay available after body EOF.
 //!
 //! `next_frame::<Headers>()` collects the library's [`Headers`]. An application
 //! can name a type of its own with a [`BuildHeaders`] implementation for the
@@ -201,7 +201,7 @@
 //! [`DataFrameHead`] writes the head of a DATA frame alone, and gives a sink for
 //! the octets of its payload. To write content in DATA frames of a size the
 //! application chooses without allocating, see
-//! [`data_frame_writer`](RequestStreamWriter::data_frame_writer).
+//! [`data_frame_writer`](HttpSend::data_frame_writer).
 //!
 //! A HEADERS input implements [`frame::IntoHeaders`]. It provides typed
 //! pseudo-headers and ordinary field lines in order. Names and values can each
@@ -248,7 +248,7 @@
 //!
 //! Each part fills its own settings. `ConnectionDriver::with_settings` takes the
 //! parameters of the parts as a list with one entry per part of the composition
-//! (`()` for `Http`), such as `list![(), Settings::default()]`, and
+//! (`()` for `Http`), such as `protocol::PartLocals(list![(), Settings::default()])`, and
 //! `with_config` uses the default of each part. A part with a driver part builds
 //! it from its share of its parameters.
 //!
@@ -396,21 +396,16 @@ pub use request_stream::{
     BuildHeaders, CollectHeaders, ConnectionSpecificFieldName, ContentSource, ContentView, Data,
     DataFrameHead, DataFrameWriter, DataFrameWriterView, DataFramesSink, DataPayload,
     DataPayloadSink, DataPayloadSource, DataPayloadView, DataStreamReader,
-    FinishRequestStreamError, FrameOf, HeadersFrame, HttpFamily, HttpReceive, HttpReceiveEnd,
-    HttpReceiveSource, HttpReceiveView, HttpSend, HttpSendEnd, HttpSendSource, HttpSendView,
-    LendHttpReceive, LendHttpSend, NextDataFrame, NextFrame, PseudoHeaderSource,
-    ReadRequestStreamError, ReceivedFieldLine, ReceivedHeaders, ReceivedStart,
-    ReleasedReceiveStream, RequestStreamFrame, RequestStreamReader, RequestStreamWriter,
-    SendSharedConnection, WholeDataSink, WriteDataFrame, WriteDataPayloadError,
-    WriteRequestStreamError,
+    FinishRequestStreamError, FrameOf, HeadersFrame, HttpFamily, HttpReceive, HttpReceiveSource,
+    HttpReceiveView, HttpSend, HttpSendSource, HttpSendView, IntoDataStreamError, IntoStreamError,
+    NextDataFrame, PseudoHeaderSource, ReadRequestStreamError, ReceivedFieldLine, ReceivedStart,
+    ReleasedReceiveStream, RequestAbortedError, RequestStreamFrame, SendSharedConnection,
+    WholeDataSink, WriteDataFrame, WriteDataPayloadError, WriteRequestStreamError,
 };
 pub use reserved_values::{OneReservedSetting, ReservedValuePolicy};
 pub use shared::{SharedConnection, SharedConnectionDriver};
 pub use state::{PeerControl, ReceivedControlId, ReceivedSettings};
-pub use stream_ends::{
-    LookupBy, ReceiveEnd, ReceiveEndFamily, Removed, SendEnd, SendEndFamily, SplitHeadAnd,
-    SplitHeadAndBy, TakeBy,
-};
+pub use stream_ends::{ReceiveEnd, Removed, SendEnd, Split};
 
 /// What a HEADERS frame that this endpoint writes is made of.
 pub mod frame {

@@ -295,12 +295,12 @@ impl Rig {
             MarkedLayer(layer),
             Role::Server,
             ConnectionConfig::default(),
-            list![
+            hatate_connection::protocol::PartLocals(list![
                 (),
                 hatate_connection_extended_connect::Settings::default(),
                 hatate_connection_datagram::Config::default(),
                 hatate_connection_web_transport::Config::default()
-            ],
+            ]),
         )));
         let handle = ConnectionHandle::new(driver.clone());
         assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
@@ -310,7 +310,14 @@ impl Rig {
         let request_head = wire_connect();
         stream.send.write(&request_head);
         let mut request = complete(&driver, handle.accept_request()).unwrap();
-        let head = complete(&driver, request.receive.next_frame::<Headers>()).unwrap();
+        let head = complete(
+            &driver,
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        )
+        .unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         complete(&driver, handle.peer_settings(|_| ())).unwrap();
         let mut session = Session::declare(request).unwrap();

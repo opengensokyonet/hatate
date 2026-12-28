@@ -2,32 +2,15 @@
 use core::task::Context;
 
 use crate::{
-    SharedConnection,
-    composition::{WaitingWriteKey, WriteWaitsFor},
-    error::ConnectionEndedError,
-    quic::StreamId,
-    request_record::RequestRecord,
-    shared::Operate as _,
-    unwinding::Steps,
+    SharedConnection, composition::WaitingWriteKey, error::ConnectionEndedError, quic::StreamId,
+    request_record::RequestRecord, shared::Operate as _, unwinding::Steps,
 };
 
-/// Whether the connection keeps the waker of one write, and as which one.
-///
-/// An abort of a request and the end of the connection end the stream, which
-/// wakes the reads and writes that wait on it. A write that waits for its
-/// payload, or for its length, has left nothing with the stream, and the stream
-/// may have lost the waker of one that waits for its first octet to another
-/// write. So a write leaves its waker with the connection, whatever protocol
-/// parts that has. It holds one of these while it runs, and takes the waker
-/// back once it is over, completed or dropped, so that the connection does not
-/// keep the memory of a task that does not wait. The last write to wait after
-/// polling the stream wakes the other tasks, and if it waited inside a frame,
-/// even its own task when it still waits for a first octet. The connection is
-/// borrowed for this only when the write waits, and then once more when it is
-/// over, unless a poll of the stream unwinds before the write can wait.
+/// Owns one registration and, only during encoding, the right to write.
 pub(crate) struct WaitingWrite<S: SharedConnection> {
     stream: StreamId,
     request: RequestRecord,
+    claimed: bool,
     kept: Option<(S, WaitingWriteKey)>,
 }
 
@@ -38,6 +21,7 @@ impl<S: SharedConnection> WaitingWrite<S> {
             stream,
             request: request.clone(),
             kept: None,
+            claimed: false,
         }
     }
 
@@ -46,18 +30,24 @@ impl<S: SharedConnection> WaitingWrite<S> {
         self.stream == stream && self.request.same_request(request)
     }
 
-    /// The write waits for `what`: the connection wakes its task when
+    pub(crate) fn claim(&mut self) -> bool {
+        self.claimed = self.claimed || self.request.claim_write();
+        self.claimed
+    }
+    /// Transfer exclusive use to a sink that continues this DATA frame.
+    pub(crate) fn take_claim(&mut self) -> WriteClaim {
+        debug_assert!(self.claimed);
+        self.claimed = false;
+        WriteClaim(self.request.clone())
+    }
+
+    /// While the write waits, the connection wakes its task when
     /// the connection ends, and when the sending side is aborted or the application
     /// ends it, if a protocol part tracks request streams. The write looks for an
     /// abort after this, not only before: one that came before the connection had
     /// the waker woke nothing. Gives the end of the connection if it ended before,
     /// when nothing would wake the task any more.
-    pub(crate) fn on(
-        &mut self,
-        shared: &S,
-        what: WriteWaitsFor,
-        cx: &Context<'_>,
-    ) -> Option<ConnectionEndedError> {
+    pub(crate) fn on(&mut self, shared: &S, cx: &Context<'_>) -> Option<ConnectionEndedError> {
         // The host may panic before we get a key, then again on drop.
         struct Owner<S>(Option<S>);
         impl<S> Drop for Owner<S> {
@@ -75,7 +65,7 @@ impl<S: SharedConnection> WaitingWrite<S> {
         // the borrow back can panic.
         let mut owner = Owner(kept.is_none().then(|| shared.clone()));
         let registered = shared.operate(|driver| {
-            let key = driver.write_waits(self.stream, kept, what, cx.waker())?;
+            let key = driver.write_waits(self.stream, kept, cx.waker())?;
             if let Some(owner) = owner.0.take() {
                 self.kept = Some((owner, key));
             }
@@ -87,44 +77,27 @@ impl<S: SharedConnection> WaitingWrite<S> {
             ConnectionEndedError { end }
         })
     }
-
-    /// The stream may have replaced another write's waker before this write
-    /// could take responsibility for waking it. Withdraw our own waker first.
-    pub(crate) fn unwound(&mut self, shared: &S, stream: StreamId, request: &RequestRecord) {
-        self.finish(Some((shared, stream, request)));
-    }
-
-    /// Only the owner can withdraw the key. For the same request, wake the
-    /// other writes in that borrow, before a woken task can register again.
-    fn finish(&mut self, mut polled: Option<(&S, StreamId, &RequestRecord)>) {
-        // The host can panic outside the driver's operation, even when
-        // returning a borrow or dropping its handle. Protect each separately.
-        let mut steps = Steps::new();
+}
+impl<S: SharedConnection> Drop for WaitingWrite<S> {
+    fn drop(&mut self) {
+        if self.claimed {
+            self.request.release_write();
+        }
         if let Some((owner, key)) = self.kept.take() {
-            let same = polled.is_some_and(|(_, stream, request)| self.is_for(stream, request));
-            steps.run(|| {
-                owner.operate(|driver| {
-                    driver.write_waits_no_more(key);
-                    if same {
-                        driver.wake_first_octet_writes(self.stream);
-                    }
-                });
-            });
+            let mut steps = Steps::new();
+            steps.run(|| owner.operate(|driver| driver.write_waits_no_more(key)));
             steps.run(|| drop(owner));
-            if same {
-                polled = None;
-            }
+            steps.finish();
         }
-        if let Some((shared, stream, _)) = polled {
-            steps.run(|| shared.operate(|driver| driver.wake_first_octet_writes(stream)));
-        }
-        steps.finish();
     }
 }
 
-/// The write is over: its waker is dropped, if one is kept.
-impl<S: SharedConnection> Drop for WaitingWrite<S> {
+/// Remains with a split DATA frame until its last byte, failure or drop.
+#[derive(Debug)]
+pub(crate) struct WriteClaim(RequestRecord);
+
+impl Drop for WriteClaim {
     fn drop(&mut self) {
-        self.finish(None);
+        self.0.release_write();
     }
 }

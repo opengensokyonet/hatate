@@ -35,7 +35,7 @@ impl ConnectionSpecificFieldName {
 }
 
 /// Why encoding a [`HeadersFrame`], a [`Data`] or a [`DataFrameHead`] into a
-/// [`RequestStreamWriter`] wrote no frame, or wrote it incompletely.
+/// [`HttpSend`] wrote no frame, or wrote it incompletely.
 ///
 /// `W` is the failure of the layer's sending end of the stream
 /// ([`SendError`](crate::quic::SendError)): the source of
@@ -65,7 +65,7 @@ impl ConnectionSpecificFieldName {
 /// [`Data`]: crate::Data
 /// [`DataFrameHead`]: crate::DataFrameHead
 /// [`HeadersFrame`]: crate::HeadersFrame
-/// [`RequestStreamWriter`]: crate::RequestStreamWriter
+/// [`HttpSend`]: crate::HttpSend
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum WriteRequestStreamError<W, L = !, E = !> {
@@ -86,31 +86,24 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     },
     /// An earlier write was dropped before it completed, or failed inside a
     /// frame: the writer may have written part of a frame, and writes no
-    /// more. Or this write had written nothing yet when another one took its
-    /// place, on an [`HttpSend`](crate::HttpSend) that is lent to each poll on
-    /// its own. That does not abandon the writer, and the other write goes on.
+    /// more. A write that lost its original stream also reports this error.
     #[snafu(display("an earlier write did not complete"))]
     Interrupted,
-    /// This request has no HTTP datagram semantics, but a datagram arrived
-    /// while its receiving direction was open ([RFC 9297 §2]). The connection
-    /// finds that from the head of a request that is not an extended CONNECT,
-    /// unless the application answers for its datagrams. Of an extended CONNECT
-    /// request only the application says so. No response decides it.
-    /// Finding it after a datagram came aborts the request as a later arrival
-    /// does. The connection then resets the sending direction with
-    /// H3_DATAGRAM_ERROR at once if it is open, whoever holds it, and wakes a
-    /// write that waits. It aborts the opposite direction the same way.
-    ///
-    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-    #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]
-    DatagramWithoutSemantics,
-    /// A protocol part aborted the stream because the peer did not keep to
-    /// the flow control of a WebTransport session. The connection then resets
-    /// the sending direction with
-    /// [`WT_FLOW_CONTROL_ERROR`](hatate_wire_web_transport::WT_FLOW_CONTROL_ERROR)
-    /// at once if it is open, whoever holds it.
-    #[snafu(display("the stream was aborted for a WebTransport flow control error"))]
-    WtFlowControl,
+    /// Another write has exclusive use of this direction.
+    #[snafu(display("another write is in progress"))]
+    WriteBusy,
+    /// The successful response may have established a tunnel.
+    #[snafu(display("request method unknown"))]
+    RequestMethodUnknown,
+    /// A non-tunnel 204 or 304 response cannot have trailers.
+    #[snafu(display("trailers forbidden for this response"))]
+    TrailersForbidden,
+    /// A protocol part aborted this request.
+    #[snafu(display("request aborted"))]
+    RequestAborted {
+        /// The protocol cause.
+        source: crate::RequestAbortedError,
+    },
     /// The server sent a GOAWAY frame whose identifier is not above this
     /// stream, before the head of the request was written: the server would
     /// turn the request away, which may be sent again on another connection
@@ -249,22 +242,19 @@ impl<W, L, E> Interrupted for WriteRequestStreamError<W, L, E> {
     }
 
     fn aborted(reason: crate::protocol::RequestAbort) -> Self {
-        match reason {
-            crate::protocol::RequestAbort::DatagramWithoutSemantics => {
-                Self::DatagramWithoutSemantics
-            }
-            crate::protocol::RequestAbort::WtFlowControl => Self::WtFlowControl,
+        Self::RequestAborted {
+            source: crate::RequestAbortedError { reason },
         }
     }
 }
 
-/// Why [`RequestStreamWriter::finish`] did not end the message.
+/// Why [`HttpSend::finish`] did not end the message.
 ///
 /// `W` is the failure of the layer's sending end of the stream
 /// ([`SendError`](crate::quic::SendError)), the source of
 /// [`Stream`](Self::Stream).
 ///
-/// [`RequestStreamWriter::finish`]: crate::RequestStreamWriter::finish
+/// [`HttpSend::finish`]: crate::HttpSend::finish
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum FinishRequestStreamError<W> {
@@ -294,17 +284,12 @@ pub enum FinishRequestStreamError<W> {
     /// H3_REQUEST_CANCELLED.
     #[snafu(display("an earlier write did not complete"))]
     Interrupted,
-    /// The stream was aborted with H3_DATAGRAM_ERROR because an HTTP
-    /// datagram came for a request without datagram semantics, as for
-    /// [`WriteRequestStreamError::DatagramWithoutSemantics`]: the message is
-    /// not finished.
-    #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]
-    DatagramWithoutSemantics,
-    /// The stream was aborted for a WebTransport flow control error, as for
-    /// [`WriteRequestStreamError::WtFlowControl`]: the message is not
-    /// finished.
-    #[snafu(display("the stream was aborted for a WebTransport flow control error"))]
-    WtFlowControl,
+    /// A protocol part aborted this request.
+    #[snafu(display("request aborted"))]
+    RequestAborted {
+        /// The protocol cause.
+        source: crate::RequestAbortedError,
+    },
 }
 
 impl<W> Interrupted for FinishRequestStreamError<W> {
@@ -313,11 +298,8 @@ impl<W> Interrupted for FinishRequestStreamError<W> {
     }
 
     fn aborted(reason: crate::protocol::RequestAbort) -> Self {
-        match reason {
-            crate::protocol::RequestAbort::DatagramWithoutSemantics => {
-                Self::DatagramWithoutSemantics
-            }
-            crate::protocol::RequestAbort::WtFlowControl => Self::WtFlowControl,
+        Self::RequestAborted {
+            source: crate::RequestAbortedError { reason },
         }
     }
 }

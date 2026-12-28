@@ -21,12 +21,12 @@ fn endpoint<const N: usize>(
     let end = End::<Wt>::new(
         layer,
         role,
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             Default::default(),
             Default::default(),
             Default::default()
-        ],
+        ]),
     );
     end.poll_driver();
     control[N - 1] = value;
@@ -44,7 +44,13 @@ fn a_server_ignores_any_value_the_client_sends() {
         assert!(server.handle.end().is_none(), "{value}");
         let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
         assert!(matches!(
-            complete(&[&server], request.receive.next_frame::<Headers>()),
+            complete(
+                &[&server],
+                request
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>()
+            ),
             Ok(Some(RequestStreamFrame::Headers(_)))
         ));
         let kept = complete(

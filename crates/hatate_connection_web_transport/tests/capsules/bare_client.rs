@@ -47,11 +47,23 @@ impl BareClient {
         let stream = peer.open_bidirectional();
         stream.send.write(&wire_connect());
         let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
-        let head = complete(&[&server], request.receive.next_frame::<Headers>()).unwrap();
+        let head = complete(
+            &[&server],
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        )
+        .unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         stream.send.write(bytes);
         {
-            let read = std::pin::pin!(request.receive.next_frame::<Headers>());
+            let read = std::pin::pin!(
+                request
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>()
+            );
             server.poll_driver();
             assert!(common::poll(read).is_pending());
         }

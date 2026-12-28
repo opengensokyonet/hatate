@@ -64,13 +64,7 @@ fn local_failure_is_delivered_with_the_frame_and_data_is_still_streamed() {
     let (mut reader, peer) = rig.http_reader_on(Server, &bytes);
     peer.end();
     let first = rig.run(reader.next_frame::<OneLine>()).unwrap().unwrap();
-    assert!(matches!(
-        first,
-        RequestStreamFrame::Headers(ReceivedHeaders {
-            headers: Err(FullError),
-            ..
-        })
-    ));
+    assert!(matches!(first, RequestStreamFrame::Headers(Err(FullError))));
     let Some(RequestStreamFrame::Data(mut body)) = rig.run(reader.next_frame::<OneLine>()).unwrap()
     else {
         panic!("expected a streaming DATA payload")
@@ -82,9 +76,8 @@ fn local_failure_is_delivered_with_the_frame_and_data_is_still_streamed() {
         .unwrap();
     assert_eq!(first.chunk.chunk(), b"bo");
     assert_eq!(rig.run(body.remaining_len()).unwrap(), 2);
-    let Some(RequestStreamFrame::Headers(ReceivedHeaders {
-        headers: Ok(tail), ..
-    })) = rig.run(reader.next_frame::<OneLine>()).unwrap()
+    let Some(RequestStreamFrame::Headers(Ok(tail))) =
+        rig.run(reader.next_frame::<OneLine>()).unwrap()
     else {
         panic!("expected trailers after skipping the remaining DATA")
     };
@@ -99,9 +92,8 @@ fn selected_representation_keeps_the_actual_line_and_its_policy() {
     let mut rig = Rig::new();
     let (mut reader, peer) = rig.http_reader_on(Server, &request_with(&[("cookie", "a=b")]));
     peer.end();
-    let Some(RequestStreamFrame::Headers(ReceivedHeaders {
-        headers: Ok(head), ..
-    })) = rig.run(reader.next_frame::<OneLine>()).unwrap()
+    let Some(RequestStreamFrame::Headers(Ok(head))) =
+        rig.run(reader.next_frame::<OneLine>()).unwrap()
     else {
         panic!("expected one ordinary field")
     };
@@ -128,10 +120,7 @@ fn local_limits_do_not_hide_protocol_failures_or_length_checks() {
     peer.end();
     assert!(matches!(
         rig.run(reader.next_frame::<OneLine>()),
-        Ok(Some(RequestStreamFrame::Headers(ReceivedHeaders {
-            headers: Err(FullError),
-            ..
-        })))
+        Ok(Some(RequestStreamFrame::Headers(Err(FullError))))
     ));
     assert!(matches!(
         rig.run(reader.next_frame::<OneLine>()),
@@ -283,7 +272,7 @@ fn a_builder_can_use_its_own_storage_and_complete_the_target_from_host() {
         let mut rig = Rig::new();
         let (mut reader, peer) = rig.http_reader_on(Server, &mixed_request_frame(explicit));
         peer.end();
-        let Some(RequestStreamFrame::Headers(ReceivedHeaders { headers: head, .. })) =
+        let Some(RequestStreamFrame::Headers(head)) =
             rig.run(reader.next_frame::<MixedBuilder>()).unwrap()
         else {
             panic!("expected the application request head");
@@ -421,11 +410,7 @@ fn blocked_sections_are_acknowledged_after_local_rejection_but_not_after_decompr
             rig.settle();
             assert!(!decoder.read_available().contains(&0x80));
         } else {
-            let Ok(Some(RequestStreamFrame::Headers(ReceivedHeaders {
-                headers: Err(error),
-                ..
-            }))) = result
-            else {
+            let Ok(Some(RequestStreamFrame::Headers(Err(error)))) = result else {
                 panic!("expected a local rejection")
             };
             assert_eq!(

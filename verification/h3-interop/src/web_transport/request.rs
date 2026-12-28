@@ -5,8 +5,7 @@ use core::{pin::pin, time::Duration};
 
 use hatate_connection::{
     Client, ConnectionHandle, HeadersFrame, OpenRequestError, PseudoHeaders, ReceiveEnd,
-    RequestStreamFrame, RequestStreamReader, RequestStreamWriter, SendEnd, Server,
-    error::ConnectionEndedError, quic::BidirectionalStream,
+    RequestStreamFrame, SendEnd, Server, error::ConnectionEndedError, quic::BidirectionalStream,
 };
 use hatate_connection_datagram::HttpDatagramControl as _;
 use hatate_connection_extended_connect::Headers;
@@ -55,10 +54,8 @@ pub(super) type ClientSession = Session<ClientShared, Client>;
 /// A session of the server.
 pub(super) type ServerSession = Session<ServerShared, Server>;
 /// A request on its stream, at the server.
-pub(super) type ServerStream = BidirectionalStream<
-    RequestStreamReader<ReceiveEnd<ServerShared, Server>>,
-    RequestStreamWriter<SendEnd<ServerShared, Server>>,
->;
+pub(super) type ServerStream =
+    BidirectionalStream<ReceiveEnd<ServerShared, Server>, SendEnd<ServerShared, Server>>;
 
 /// Why the client has no session.
 #[derive(Debug, Snafu)]
@@ -128,7 +125,7 @@ pub(super) async fn open(
         fields,
     };
     HeadersFrame(head)
-        .encode_into(&mut request.send)
+        .encode_into(request.send.part_mut::<hatate_connection::Http>())
         .await
         .map_err(AnyError::from)
         .context(WriteSnafu)?;
@@ -220,6 +217,7 @@ fn endpoint(path: &[u8]) -> Result<FileName, FileNameError> {
 pub(super) async fn read(mut stream: ServerStream) -> Result<Request, AnswerError> {
     let head = match stream
         .receive
+        .part_mut::<hatate_connection::Http>()
         .next_frame::<Headers>()
         .await
         .map_err(AnyError::from)
@@ -229,7 +227,7 @@ pub(super) async fn read(mut stream: ServerStream) -> Result<Request, AnswerErro
         // invariant: the reader gives the head first, or an error
         _ => unreachable!("a request starts with its head"),
     };
-    let Ok(head) = head.headers;
+    let Ok(head) = head;
     let PseudoHeaders::Request(Sum2::V1(connect)) = &head.pseudo else {
         return Ok(Request::Other(stream, status(404)));
     };
@@ -237,7 +235,7 @@ pub(super) async fn read(mut stream: ServerStream) -> Result<Request, AnswerErro
         // nor are its datagrams known here (RFC 9297 §2)
         stream
             .send
-            .get_ref()
+            .part::<hatate_connection_datagram::Part>()
             .forbid_datagrams()
             .map_err(AnyError::from)
             .context(WriteAnswerSnafu)?;
@@ -304,12 +302,14 @@ pub(super) async fn refuse(
     status: StatusCode,
 ) -> Result<(), AnswerError> {
     HeadersFrame(response(status, FieldSection::new()))
-        .encode_into(&mut stream.send)
+        .encode_into(stream.send.part_mut::<hatate_connection::Http>())
         .await
         .map_err(AnyError::from)
         .context(WriteAnswerSnafu)?;
     stream
         .send
+        .take::<hatate_connection::Http>()
+        .value
         .finish()
         .map_err(AnyError::from)
         .context(WriteAnswerSnafu)

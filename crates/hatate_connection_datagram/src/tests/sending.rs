@@ -9,9 +9,7 @@ use nitori_call::Receiver;
 use nitori_io::SendItem;
 
 use super::*;
-use crate::{
-    DatagramLimits, DatagramLimitsAccess as _, DatagramLimitsError, HttpDatagramSendComponent as _,
-};
+use crate::{DatagramLimits, DatagramLimitsAccess as _, DatagramLimitsError};
 
 pub(super) type Failure = SendHttpDatagramError<MemoryLayerError>;
 

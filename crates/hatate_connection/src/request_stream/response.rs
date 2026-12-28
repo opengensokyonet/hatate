@@ -18,7 +18,7 @@ use nitori_driver::{
 };
 
 use super::{
-    IntoHeaders, RequestStreamWriter,
+    IntoHeaders,
     checks::Stage,
     collect::CollectHeaders,
     frame::{Decoded, next_frame_with},
@@ -26,9 +26,7 @@ use super::{
     lend::with_http,
     receive::{HttpReceiveSource, ReadErrorOf},
     section::BuiltBy,
-    send::{
-        FrameSink, HttpSend, HttpSendEnd, LendHttpSend, SendConnectionOf, SendErrorOf, WriteErrorOf,
-    },
+    send::{FrameSink, HttpSend, SendErrorOf, SendState, WriteErrorOf},
 };
 use crate::{
     Client, ConnectionComposition, ReadRequestStreamError, Server, SharedConnection,
@@ -87,10 +85,7 @@ where
     }
 }
 
-impl<E> RequestStreamWriter<E>
-where
-    E: HttpSendEnd<Family: LendHttpSend<Role = Server>>,
-{
+impl<S: SharedConnection> HttpSend<S, Server> {
     /// Checks a head of the response for a protocol part that owns the
     /// exchange, which can then settle it in the same borrow of the connection
     /// as the last write. Trailers are for [`HeadersFrame`](super::HeadersFrame),
@@ -104,18 +99,23 @@ where
     ///
     /// That of [`HeadersFrame`](super::HeadersFrame), or that of `validate`.
     #[doc(hidden)]
-    pub fn prepare_response<H: IntoHeaders, X: From<WriteErrorOf<SendConnectionOf<E>>>>(
+    pub fn prepare_response<H: IntoHeaders, X: From<WriteErrorOf<S>>>(
         &mut self,
         headers: H,
         validate: impl FnOnce(
             StatusCode,
             &FieldSection<FieldLine<H::NameData, H::ValueData>>,
         ) -> Result<(), X>,
-    ) -> Result<CheckedHeaders<'_, SendConnectionOf<E>, H>, X>
+    ) -> Result<CheckedHeaders<'_, S, H>, X>
     where
-        Selected<<SendConnectionOf<E> as SharedConnection>::Composition>: SendRequest<H::Request>,
+        Selected<<S as SharedConnection>::Composition>: SendRequest<H::Request>,
     {
-        let http = self.view().http;
+        let http = &mut self.0.0;
+        if http.request.writing() {
+            return Err(http
+                .refused::<WriteErrorOf<S>>(crate::WriteRequestStreamError::WriteBusy)
+                .into());
+        }
         let checked = http.check(headers)?;
         if let Some(status) = checked.final_status() {
             validate(status, &checked.headers.fields)?;
@@ -128,7 +128,7 @@ where
 /// A head of a response that was checked, and is not encoded yet. Not stable.
 #[doc(hidden)]
 pub struct CheckedHeaders<'a, S: SharedConnection, H: IntoHeaders> {
-    http: &'a mut HttpSend<S, Server>,
+    http: &'a mut SendState<S, Server>,
     checked: Checked<H>,
 }
 
@@ -165,7 +165,7 @@ impl<'a, S: SharedConnection, H: IntoHeaders> CheckedHeaders<'a, S, H> {
 }
 
 struct HeadersWrite<'a, S: SharedConnection> {
-    http: &'a mut HttpSend<S, Server>,
+    http: &'a mut SendState<S, Server>,
     section: Section<S>,
     stage: Stage,
     next: Stage,

@@ -17,7 +17,7 @@ use snafu::Snafu;
 
 use crate::{
     Client, ConnectionComposition, ConnectionEnded, ConnectionLoan, KeptOutside, ReceiveEnd,
-    RequestStreamReader, RequestStreamRole, RequestStreamWriter, SendEnd, Server, SharedConnection,
+    RequestStreamRole, SendEnd, Server, SharedConnection,
     composition::{RequestLayerError, WaitsFor},
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, SharedBidirectionalStreamError},
     message::SendStreamOf,
@@ -40,8 +40,7 @@ use crate::{
 type DefinedCodes<S> = <<<S as SharedConnection>::Composition as ConnectionComposition>::Protocol as PartListStart>::Wires;
 
 /// The reader and the writer of a request stream of the connection `S`.
-type RequestEndsOf<S, R> =
-    BidirectionalStream<RequestStreamReader<ReceiveEnd<S, R>>, RequestStreamWriter<SendEnd<S, R>>>;
+type RequestEndsOf<S, R> = BidirectionalStream<ReceiveEnd<S, R>, SendEnd<S, R>>;
 
 /// Why a request could not be accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Snafu)]
@@ -114,8 +113,8 @@ pub enum CloseError {
 /// A server takes the request streams of its clients with
 /// [`accept_request`](Self::accept_request); a client opens them with
 /// [`open_request`](Self::open_request) ([RFC 9114 §4.1]). Both give the two
-/// ends of the stream, a [`RequestStreamReader`] and a
-/// [`RequestStreamWriter`]: what is read from and written to the stream is
+/// ends of the stream, a [`ReceiveEnd`] and a
+/// [`SendEnd`]: what is read from and written to the stream is
 /// the frames of the message, the head included, which the application
 /// drives from there. Either endpoint may send a GOAWAY frame, close the
 /// connection, and look at what the peer's control stream told it.
@@ -168,7 +167,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// is given: the type and Length of its head, so that a client that is
     /// slow to send the rest holds up no other request. The reader gives the
     /// frames from there, the HEADERS frame of the request first; the writer
-    /// writes the response ([`RequestStreamReader`], [`RequestStreamWriter`]).
+    /// writes the response ([`ReceiveEnd`], [`SendEnd`]).
     ///
     /// Reserved frames ([RFC 9114 §7.2.8]) and frames of unknown types no part
     /// of the connection claims ([RFC 9114 §4.1], [RFC 9114 §9]) before the
@@ -196,13 +195,8 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
     pub async fn accept_request(
         &self,
-    ) -> Result<
-        BidirectionalStream<
-            RequestStreamReader<ReceiveEnd<S, Server>>,
-            RequestStreamWriter<SendEnd<S, Server>>,
-        >,
-        AcceptRequestError,
-    > {
+    ) -> Result<BidirectionalStream<ReceiveEnd<S, Server>, SendEnd<S, Server>>, AcceptRequestError>
+    {
         let (role, connection) = self
             .shared
             .operate(|driver| (driver.role(), driver.identity()));
@@ -224,8 +218,8 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// Opens a request stream ([RFC 9114 §4.1]), waiting while the server
     /// allows no more streams, and gives its two ends. Nothing is written
     /// to the stream: the writer writes the head of the request, and the
-    /// reader reads the response ([`RequestStreamWriter`],
-    /// [`RequestStreamReader`]).
+    /// reader reads the response ([`SendEnd`],
+    /// [`ReceiveEnd`]).
     ///
     /// The two ends share what the response depends on of the request, its
     /// method, which the writer notes when it writes the head: a response
@@ -270,13 +264,8 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     pub async fn open_request(
         &self,
-    ) -> Result<
-        BidirectionalStream<
-            RequestStreamReader<ReceiveEnd<S, Client>>,
-            RequestStreamWriter<SendEnd<S, Client>>,
-        >,
-        OpenRequestError,
-    > {
+    ) -> Result<BidirectionalStream<ReceiveEnd<S, Client>, SendEnd<S, Client>>, OpenRequestError>
+    {
         let (role, connection) = self
             .shared
             .operate(|driver| (driver.role(), driver.identity()));
@@ -350,10 +339,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             request.clone(),
         ));
         let send = SendEnd::new(&mut SendStart::new(self.clone(), connection, send, request));
-        BidirectionalStream {
-            receive: RequestStreamReader::new(receive),
-            send: RequestStreamWriter::new(send),
-        }
+        BidirectionalStream { receive, send }
     }
 
     /// Has the connection send a GOAWAY frame with `id` on its control
@@ -554,12 +540,12 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// ```compile_fail,E0599
     /// use std::{cell::RefCell, rc::Rc};
     /// use hatate_connection::{
-    ///     ConnectionDriver, LayerChoices, ReceiveEnd, RequestStreamReader, Server,
+    ///     ConnectionDriver, LayerChoices, ReceiveEnd, Server,
     ///     test_support::MemoryLayer,
     /// };
     ///
     /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
-    /// fn bypass(reader: &RequestStreamReader<ReceiveEnd<Shared, Server>>) {
+    /// fn bypass(reader: &ReceiveEnd<Shared, Server>) {
     ///     let _ = reader.shared_connection();
     /// }
     /// ```

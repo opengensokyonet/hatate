@@ -10,7 +10,7 @@ use std::{
 };
 
 use common::{CONTROL_WITH_SETTINGS, played, poll_once, qpack::static_get, run};
-use hatate_connection::{DataStreamReader, Headers, RequestStreamFrame, quic::BidirectionalStream};
+use hatate_connection::{Headers, RequestStreamFrame, quic::BidirectionalStream};
 use hatate_wire::Role;
 use nitori_io::prelude::*;
 
@@ -70,12 +70,13 @@ fn reading_the_data_stream_allocates_nothing() {
         receive,
         send: _send,
     } = accepted.expect("the request");
-    let mut reader = pin!(DataStreamReader::new(receive));
-    let mut head = Box::pin(reader.as_mut().next_frame::<Headers>());
+    let mut rx = receive.into_only();
+    let mut head = Box::pin(rx.next_frame::<Headers>());
     let Poll::Ready(Ok(Some(RequestStreamFrame::Headers(_)))) = poll_once(&mut head) else {
         panic!("the head of the request");
     };
     drop(head);
+    let mut reader = pin!(rx.into_data_stream().unwrap());
 
     let mut out = Vec::with_capacity(FRAMES + 1);
     let before = ALLOCATIONS.load(Relaxed);

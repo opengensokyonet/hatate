@@ -380,27 +380,27 @@ fn connection_end_failed_tears_down_tree_and_keeps_summary() {
         client_layer.clone(),
         Role::Client,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             tracker::TrackLocal {
                 drop_count: client_drops,
                 panic_on_poll: None,
                 panic_on_take_kept: None,
             }
-        ],
+        ]),
     )));
     let server_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
         server_layer,
         Role::Server,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             tracker::TrackLocal {
                 drop_count: server_drops.clone(),
                 panic_on_poll: None,
                 panic_on_take_kept: None,
             }
-        ],
+        ]),
     )));
     let server = ConnectionHandle::new(server_shared.clone());
 
@@ -442,14 +442,14 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
         layer.clone(),
         Role::Server,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             tracker::TrackLocal {
                 drop_count: drops.clone(),
                 panic_on_poll: Some(panic_switch.clone()),
                 panic_on_take_kept: None,
             }
-        ],
+        ]),
     )));
     let handle = ConnectionHandle::new(driver_shared.clone());
 
@@ -486,27 +486,27 @@ fn panicking_proof_on_lend_connection_with_and_on_ended_connections() {
         client_layer,
         Role::Client,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             tracker::TrackLocal {
                 drop_count: drops.clone(),
                 panic_on_poll: None,
                 panic_on_take_kept: None,
             }
-        ],
+        ]),
     )));
     let server_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
         server_layer,
         Role::Server,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             tracker::TrackLocal {
                 drop_count: Arc::new(AtomicUsize::new(0)),
                 panic_on_poll: None,
                 panic_on_take_kept: None,
             }
-        ],
+        ]),
     )));
     let client = ConnectionHandle::new(client_shared.clone());
 
@@ -563,14 +563,14 @@ fn panic_on_another_thread(poisons: bool) {
         layer.clone(),
         Role::Server,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             tracker::TrackLocal {
                 drop_count: drops.clone(),
                 panic_on_poll: None,
                 panic_on_take_kept: None,
             }
-        ],
+        ]),
     )));
     let handle = ConnectionHandle::new(shared.clone());
     let mut driver = SharedConnectionDriver::new(shared.clone());
@@ -613,27 +613,27 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
         client_layer.clone(),
         Role::Client,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             tracker::TrackLocal {
                 drop_count: drops.clone(),
                 panic_on_poll: None,
                 panic_on_take_kept: None,
             }
-        ],
+        ]),
     )));
     let server_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
         server_layer,
         Role::Server,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             tracker::TrackLocal {
                 drop_count: Arc::new(AtomicUsize::new(0)),
                 panic_on_poll: None,
                 panic_on_take_kept: None,
             }
-        ],
+        ]),
     )));
     let client = ConnectionHandle::new(client_shared.clone());
 
@@ -649,8 +649,11 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
         panic!("first open_request must succeed");
     };
     assert!(matches!(
-        pin!(HeadersFrame(&get_request()).encode_into(&mut open_writer))
-            .poll(&mut Context::from_waker(Waker::noop())),
+        pin!(
+            HeadersFrame(&get_request())
+                .encode_into(open_writer.part_mut::<hatate_connection::Http>())
+        )
+        .poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Ok(()))
     ));
 
@@ -686,7 +689,7 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
 
     // Writing DATA frames on the already-open stream fails cleanly with ConnectionEnd::Panicked.
     assert!(matches!(
-        pin!(Data(&b"payload"[..]).encode_into(&mut open_writer))
+        pin!(Data(&b"payload"[..]).encode_into(open_writer.part_mut::<hatate_connection::Http>()))
             .poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Err(WriteRequestStreamError::ConnectionEnded {
             source: ConnectionEndedError {
@@ -695,8 +698,15 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
         }))
     ));
     {
-        let mut buf =
-            pin!(UnitWriteBuffer::new(open_writer.data_frame_writer(), [0u8; 16]).unwrap());
+        let mut buf = pin!(
+            UnitWriteBuffer::new(
+                open_writer
+                    .part_mut::<hatate_connection::Http>()
+                    .data_frame_writer(),
+                [0u8; 16]
+            )
+            .unwrap()
+        );
         assert!(matches!(
             pin!(buf.as_mut().write_all(&b"buffered"[..], ()))
                 .poll(&mut Context::from_waker(Waker::noop())),
@@ -712,7 +722,7 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
         ));
     }
     assert!(matches!(
-        open_writer.finish(),
+        open_writer.take::<hatate_connection::Http>().value.finish(),
         Err(
             hatate_connection::FinishRequestStreamError::ConnectionEnded {
                 source: ConnectionEndedError {
@@ -732,14 +742,14 @@ fn take_kept_panic_unwinds_into_panicked_and_wakes_accept_and_peer_settings() {
         layer,
         Role::Server,
         ConnectionConfig::default(),
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             tracker::TrackLocal {
                 drop_count: drops.clone(),
                 panic_on_poll: None,
                 panic_on_take_kept: Some(panic_on_take_kept.clone()),
             }
-        ],
+        ]),
     )));
     let handle = ConnectionHandle::new(shared.clone());
     let mut driver = SharedConnectionDriver::new(shared.clone());

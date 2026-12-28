@@ -395,7 +395,8 @@ fn a_peer_setting_does_not_enable_extended_connect_for_a_base_server() {
     let mut reader = rig
         .run(handle.accept_request())
         .expect("the request stream")
-        .receive;
+        .receive
+        .into_only();
     let result = rig.run(read_frame(&mut reader));
     assert!(
         matches!(

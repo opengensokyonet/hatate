@@ -12,8 +12,8 @@ use core::{
 use bytes::Bytes;
 use hatate_connection::{
     ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, Headers,
-    HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
-    RequestStreamReader, RequestStreamWriter, SendEnd, Server, WriteRequestStreamError,
+    HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd, SendEnd,
+    Server, WriteRequestStreamError,
     driver_declarations::PeerSide,
     error::{ConnectionEnd, ConnectionError},
     quic::{BidirectionalStream, DatagramLayer as _, StreamId},
@@ -68,7 +68,7 @@ fn server(config: Config) -> (MemoryLayer, Shared) {
         server,
         Role::Server,
         ConnectionConfig::default(),
-        list![(), config],
+        hatate_connection::protocol::PartLocals(list![(), config]),
     );
     (client, Rc::new(RefCell::new(driver)))
 }
@@ -144,8 +144,10 @@ fn exchange<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
 
 #[test]
 fn both_ends_send_the_setting_with_the_value_one_by_default() {
-    let (mut client, mut server) =
-        exchange::<Datagrams>(list![(), Config::default()], list![(), Config::default()]);
+    let (mut client, mut server) = exchange::<Datagrams>(
+        hatate_connection::protocol::PartLocals(list![(), Config::default()]),
+        hatate_connection::protocol::PartLocals(list![(), Config::default()]),
+    );
     assert_eq!(
         peer_h3_datagram(&mut client),
         Some(Some(H3Datagram::new(true)))
@@ -162,8 +164,10 @@ fn a_config_without_the_setting_leaves_it_out() {
         h3_datagram: None,
         ..Config::default()
     };
-    let (mut client, mut server) =
-        exchange::<Datagrams>(list![(), none], list![(), Config::default()]);
+    let (mut client, mut server) = exchange::<Datagrams>(
+        hatate_connection::protocol::PartLocals(list![(), none]),
+        hatate_connection::protocol::PartLocals(list![(), Config::default()]),
+    );
     assert_eq!(peer_h3_datagram(&mut server), Some(None));
     assert_eq!(
         peer_h3_datagram(&mut client),
@@ -175,8 +179,8 @@ fn a_config_without_the_setting_leaves_it_out() {
 #[test]
 fn the_part_follows_extended_connect() {
     let (mut client, mut server) = exchange::<Both>(
-        list![(), Default::default(), Config::default()],
-        list![(), Default::default(), Config::default()],
+        hatate_connection::protocol::PartLocals(list![(), Default::default(), Config::default()]),
+        hatate_connection::protocol::PartLocals(list![(), Default::default(), Config::default()]),
     );
     assert_eq!(
         peer_h3_datagram(&mut client),
@@ -229,7 +233,7 @@ fn unclaimed_datagrams_move_when_the_application_says_so_after_accept() {
         panic!("the request is accepted");
     };
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
-    reader.get_ref().move_to_stream_queue().unwrap();
+    reader.part::<crate::Part>().move_to_stream_queue().unwrap();
     assert_eq!(kept(&shared, stream(0)), (Some((1, 5)), vec![]));
 
     client.send_datagram(datagram(0, b"later")).unwrap();
@@ -273,8 +277,8 @@ fn a_malformed_datagram_fails_the_connection_with_h3_datagram_error() {
     }
 }
 
-type Reader<T = Datagrams> = RequestStreamReader<ReceiveEnd<Shared<T>, Server>>;
-type Writer<T = Datagrams> = RequestStreamWriter<SendEnd<Shared<T>, Server>>;
+type Reader<T = Datagrams> = ReceiveEnd<Shared<T>, Server>;
+type Writer<T = Datagrams> = SendEnd<Shared<T>, Server>;
 
 fn final_response() -> Headers {
     Headers {
@@ -300,26 +304,44 @@ fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
     else {
         panic!("the request is accepted");
     };
-    writer.get_ref().forbid_datagrams().unwrap();
+    writer.part::<crate::Part>().forbid_datagrams().unwrap();
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     let written = poll(pin!(
-        HeadersFrame(final_response()).encode_into(&mut writer)
+        HeadersFrame(final_response()).encode_into(writer.part_mut::<hatate_connection::Http>())
     ));
     assert!(matches!(
         written,
-        Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+        Poll::Ready(Err(WriteRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        }))
     ));
     assert_eq!(opened.receive.read_available(), Vec::<u8>::new());
-    let read = poll(pin!(reader.next_frame::<Headers>()));
+    let read = poll(pin!(
+        reader
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+    ));
     assert!(matches!(
         read,
-        Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+        Poll::Ready(Err(ReadRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        }))
     ));
     // The writer writes no more, and is not reset again.
     assert!(matches!(
-        writer.finish(),
-        Err(hatate_connection::FinishRequestStreamError::DatagramWithoutSemantics)
+        writer.take::<hatate_connection::Http>().value.finish(),
+        Err(
+            hatate_connection::FinishRequestStreamError::RequestAborted {
+                source: hatate_connection::RequestAbortedError {
+                    reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+                }
+            }
+        )
     ));
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     // The stream is kept, judged, while the reader is held.
@@ -342,21 +364,26 @@ fn a_datagram_after_the_final_response_aborts_at_once() {
         panic!("the request is accepted");
     };
     let written = poll(pin!(
-        HeadersFrame(final_response()).encode_into(&mut writer)
+        HeadersFrame(final_response()).encode_into(writer.part_mut::<hatate_connection::Http>())
     ));
     assert!(matches!(written, Poll::Ready(Ok(()))));
     // This is still possible after the final response.
-    writer.get_ref().forbid_datagrams().unwrap();
+    writer.part::<crate::Part>().forbid_datagrams().unwrap();
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     let written = poll(pin!(
-        Data(nitori_call::DirectAccess(Bytes::from_static(b"body"))).encode_into(&mut writer)
+        Data(nitori_call::DirectAccess(Bytes::from_static(b"body")))
+            .encode_into(writer.part_mut::<hatate_connection::Http>())
     ));
     assert!(matches!(
         written,
-        Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+        Poll::Ready(Err(WriteRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        }))
     ));
 }
 
@@ -416,27 +443,44 @@ fn a_client_forbidding_datagrams_after_an_informational_response_aborts_both_end
 
     // An informational response does not judge (`:status 103`).
     opened.send.write(&status_frame(24));
-    let read = poll(pin!(reader.next_frame::<Headers>()));
+    let read = poll(pin!(
+        reader
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+    ));
     assert!(matches!(read, Poll::Ready(Ok(Some(_)))));
     assert_eq!(opened.send.stopped(), None);
 
     // This finds the early datagram, and aborts both ends. The
     // next operation of each says why.
-    reader.get_ref().forbid_datagrams().unwrap();
+    reader.part::<crate::Part>().forbid_datagrams().unwrap();
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     opened.send.write(&status_frame(25));
-    let read = poll(pin!(reader.next_frame::<Headers>()));
+    let read = poll(pin!(
+        reader
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+    ));
     assert!(matches!(
         read,
-        Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+        Poll::Ready(Err(ReadRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        }))
     ));
     let written = poll(pin!(
-        Data(nitori_call::DirectAccess(Bytes::from_static(b"body"))).encode_into(&mut writer)
+        Data(nitori_call::DirectAccess(Bytes::from_static(b"body")))
+            .encode_into(writer.part_mut::<hatate_connection::Http>())
     ));
     assert!(matches!(
         written,
-        Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+        Poll::Ready(Err(WriteRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        }))
     ));
 }
 
@@ -462,11 +506,11 @@ fn aborted_after_the_response() -> (
         panic!("the request is accepted");
     };
     let written = poll(pin!(
-        HeadersFrame(final_response()).encode_into(&mut writer)
+        HeadersFrame(final_response()).encode_into(writer.part_mut::<hatate_connection::Http>())
     ));
     assert!(matches!(written, Poll::Ready(Ok(()))));
     // This is still possible after the final response.
-    writer.get_ref().forbid_datagrams().unwrap();
+    writer.part::<crate::Part>().forbid_datagrams().unwrap();
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
@@ -486,21 +530,32 @@ fn a_reader_and_a_writer_dropped_after_an_abort_leave_its_code() {
 
 #[test]
 fn reset_and_stop_sending_after_an_abort_leave_its_code() {
-    let (_client, shared, opened, mut reader, writer) = aborted_after_the_response();
-    writer.reset(hatate_wire::error_code::ErrorCode::H3_REQUEST_REJECTED);
+    let (_client, shared, opened, reader, writer) = aborted_after_the_response();
+    writer
+        .take::<hatate_connection::Http>()
+        .value
+        .reset(hatate_wire::error_code::ErrorCode::H3_REQUEST_REJECTED);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
-    reader.stop_sending(hatate_wire::error_code::ErrorCode::H3_NO_ERROR);
+    reader
+        .take::<hatate_connection::Http>()
+        .value
+        .stop_sending(hatate_wire::error_code::ErrorCode::H3_NO_ERROR);
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
-    drop(reader);
     assert_eq!(kept(&shared, stream(0)), (None, vec![]));
 }
 
 #[test]
 fn giving_the_streams_up_after_an_abort_leaves_its_code() {
     let (_client, _shared, opened, reader, writer) = aborted_after_the_response();
-    let _send = writer.into_send_stream();
+    let _send = writer.take::<hatate_connection::Http>().value.into_stream();
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
-    assert!(reader.into_stream().is_none());
+    assert!(
+        reader
+            .take::<hatate_connection::Http>()
+            .value
+            .into_stream()
+            .is_err()
+    );
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
 }
 

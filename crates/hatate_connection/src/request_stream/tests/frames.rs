@@ -48,29 +48,20 @@ fn message() -> Vec<u8> {
 }
 
 /// Reads [`message`] through `reader`, and what follows it.
-fn reads_the_message<E>(rig: &mut Rig, mut reader: RequestStreamReader<E>)
-where
-    E: HttpReceiveEnd<Family: LendHttpReceive<Connection = Shared>>,
-{
-    let Seen::Headers(head) = rig.run(next(&mut reader)).unwrap() else {
+fn reads_the_message(rig: &mut Rig, reader: &mut Receive<Server>) {
+    let Seen::Headers(head) = rig.run(next(reader)).unwrap() else {
         panic!("the head");
     };
     assert!(matches!(head.pseudo, PseudoHeaders::Request(_)));
-    assert_eq!(
-        rig.run(next(&mut reader)).unwrap(),
-        Seen::Data(b"ab".to_vec())
-    );
-    assert_eq!(
-        rig.run(next(&mut reader)).unwrap(),
-        Seen::Data(b"cd".to_vec())
-    );
-    let Seen::Headers(trailers) = rig.run(next(&mut reader)).unwrap() else {
+    assert_eq!(rig.run(next(reader)).unwrap(), Seen::Data(b"ab".to_vec()));
+    assert_eq!(rig.run(next(reader)).unwrap(), Seen::Data(b"cd".to_vec()));
+    let Seen::Headers(trailers) = rig.run(next(reader)).unwrap() else {
         panic!("the trailers");
     };
     assert_eq!(trailers.pseudo, PseudoHeaders::Trailers);
     // Only a reserved frame is left before the end of the stream.
-    assert_eq!(rig.run(next(&mut reader)).unwrap(), Seen::End);
-    assert_eq!(rig.run(next(&mut reader)).unwrap(), Seen::End);
+    assert_eq!(rig.run(next(reader)).unwrap(), Seen::End);
+    assert_eq!(rig.run(next(reader)).unwrap(), Seen::End);
     rig.settle();
     assert_eq!(rig.closed_with(), None);
 }
@@ -81,16 +72,16 @@ fn a_message_is_read_through_the_component_a_borrow_of_it_and_a_composed_end() {
     let record = RequestRecord::new();
     let (http, peer) = rig.http_receive(Server, &message(), &record);
     peer.end();
-    reads_the_message(&mut rig, RequestStreamReader::new(http));
+    reads_the_message(&mut rig, &mut { http });
     assert_eq!(peer.stopped(), None);
 
     let (mut http, peer) = rig.http_receive(Server, &message(), &RequestRecord::new());
     peer.end();
-    reads_the_message(&mut rig, RequestStreamReader::new(&mut http));
+    reads_the_message(&mut rig, &mut http);
 
     let (http, peer) = rig.http_receive(Server, &message(), &RequestRecord::new());
     peer.end();
-    reads_the_message(&mut rig, RequestStreamReader::new(composed_receive(http)));
+    reads_the_message(&mut rig, composed_receive(http).part_mut::<crate::Http>());
 }
 
 #[test]
@@ -104,7 +95,7 @@ fn another_reader_of_the_end_goes_on_inside_a_frame() {
     ]
     .concat();
     let (http, _peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
-    let mut reader = RequestStreamReader::new(http);
+    let mut reader = http;
     rig.run(next(&mut reader)).unwrap();
     {
         let Some(RequestStreamFrame::Data(mut payload)) =
@@ -114,11 +105,8 @@ fn another_reader_of_the_end_goes_on_inside_a_frame() {
         };
         assert_eq!(rig.run(payload.skip(1_u64)).unwrap(), Some(1));
     }
-    let mut other = RequestStreamReader::new(reader.get_mut());
-    assert_eq!(
-        rig.run(next(&mut other)).unwrap(),
-        Seen::Data(b"de".to_vec())
-    );
+    let other = &mut reader;
+    assert_eq!(rig.run(next(other)).unwrap(), Seen::Data(b"de".to_vec()));
     assert_eq!(
         rig.run(next(&mut reader)).unwrap(),
         Seen::Data(b"f".to_vec())
@@ -131,8 +119,8 @@ fn another_reader_of_the_end_reads_the_rest_of_a_frame() {
     let bytes = [get(), data_frame(b"abc"), data_frame(b"de")].concat();
     let (mut http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
     peer.end();
-    let mut reader = RequestStreamReader::new(&mut http);
-    rig.run(next(&mut reader)).unwrap();
+    let reader = &mut http;
+    rig.run(next(reader)).unwrap();
     let Some(RequestStreamFrame::Data(mut payload)) =
         rig.run(reader.next_frame::<Headers>()).unwrap()
     else {
@@ -140,7 +128,7 @@ fn another_reader_of_the_end_reads_the_rest_of_a_frame() {
     };
     assert_eq!(rig.run(payload.skip(1_u64)).unwrap(), Some(1));
 
-    let mut stream = pin!(DataStreamReader::new(RequestStreamReader::new(&mut http)));
+    let mut stream = pin!(http.data_stream().unwrap());
     let mut rest = Vec::new();
     while let Some(segment) = rig.run(stream.as_mut().read_chunk(most())).unwrap() {
         let mut chunk = segment.chunk;
@@ -150,36 +138,37 @@ fn another_reader_of_the_end_reads_the_rest_of_a_frame() {
 }
 
 #[test]
-fn a_reader_held_by_value_comes_back_with_the_frame_and_at_the_end() {
+fn owned_codec_only_retains_the_reader_for_data() {
     let mut rig = Rig::new();
     let bytes = [get(), data_frame(b"abc")].concat();
-    let (http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
+    let (mut reader, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
     peer.end();
-    let reader = RequestStreamReader::new(http);
-    type Next<R> = NextFrame<FrameOf<Headers, R>, R>;
-    let NextFrame::Frame(RequestStreamFrame::Headers(head)) =
-        rig.run(Next::decode_from(reader)).unwrap()
-    else {
-        panic!("the head");
-    };
-    assert!(head.headers.is_ok());
+    let head = rig
+        .run(Option::<FrameOf<Headers, _>>::decode_from(&mut reader))
+        .unwrap();
+    assert!(matches!(head, Some(RequestStreamFrame::Headers(Ok(_)))));
     let Some(RequestStreamFrame::Data(mut payload)) = rig
-        .run(Option::<FrameOf<Headers, _>>::decode_from(
-            head.into_reader(),
-        ))
+        .run(Option::<FrameOf<Headers, _>>::decode_from(reader))
         .unwrap()
     else {
-        panic!("the content");
+        panic!()
     };
     assert_eq!(payload.header().length().get().get(), 3);
     assert_eq!(rig.run(payload.skip(2_u64)).unwrap(), Some(2));
-    // The octet that is left is skipped.
-    let NextFrame::Ended(reader) = rig.run(Next::decode_from(payload.into_reader())).unwrap()
-    else {
-        panic!("the end");
-    };
-    drop(reader);
+    assert!(
+        rig.run(Option::<FrameOf<Headers, _>>::decode_from(
+            payload.into_reader()
+        ))
+        .unwrap()
+        .is_none()
+    );
     assert_eq!(peer.stopped(), None);
+    let (reader, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
+    assert!(matches!(
+        rig.run(Option::<FrameOf<Headers, _>>::decode_from(reader)),
+        Ok(Some(RequestStreamFrame::Headers(Ok(_))))
+    ));
+    assert_eq!(peer.stopped(), Some(ErrorCode::H3_NO_ERROR));
 }
 
 #[test]
@@ -194,7 +183,7 @@ fn a_client_reads_the_first_frame_and_informational_responses() {
     ]
     .concat();
     let (http, peer) = rig.http_unread(Client, &[], &record);
-    let mut reader = RequestStreamReader::new(composed_receive(http));
+    let mut reader = composed_receive(http).into_only();
     {
         let mut read = Box::pin(next(&mut reader));
         assert!(rig.waits(&mut read));
@@ -223,7 +212,7 @@ fn a_read_dropped_inside_the_first_head_abandons_the_reader() {
     let mut rig = Rig::new();
     // The Type of HEADERS, and not its Length.
     let (http, peer) = rig.http_unread(Client, &[0x01], &RequestRecord::new());
-    let mut reader = RequestStreamReader::new(http);
+    let mut reader = http;
     {
         let mut read = Box::pin(next(&mut reader));
         assert!(rig.waits(&mut read));
@@ -245,7 +234,7 @@ fn a_read_dropped_inside_a_later_head_abandons_the_reader() {
     let mut rig = Rig::new();
     let bytes = [get(), vec![0x00]].concat();
     let (http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
-    let mut reader = RequestStreamReader::new(http);
+    let mut reader = http;
     rig.run(next(&mut reader)).unwrap();
     {
         let mut read = Box::pin(next(&mut reader));
@@ -264,7 +253,7 @@ fn a_stream_that_ends_before_the_head_is_incomplete() {
     for bytes in [vec![], response("103", &[])] {
         let (http, peer) = rig.http_unread(Client, &bytes, &RequestRecord::new());
         peer.end();
-        let mut reader = RequestStreamReader::new(http);
+        let mut reader = http;
         if !bytes.is_empty() {
             rig.run(next(&mut reader)).unwrap();
         }
@@ -281,14 +270,14 @@ fn a_builder_that_fails_consumes_the_frame_and_the_reader_goes_on() {
     let bytes = [get(), data_frame(b"ab")].concat();
     let (http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
     peer.end();
-    let mut reader = RequestStreamReader::new(http);
+    let mut reader = http;
     let Some(RequestStreamFrame::Headers(received)) =
         rig.run(reader.next_frame::<Refuses>()).unwrap()
     else {
         panic!("the head");
     };
-    assert!(matches!(received.headers, Err(Refuses)));
-    let reader = received.into_reader();
+    assert!(matches!(received, Err(Refuses)));
+    let reader = &mut reader;
     assert_eq!(rig.run(next(reader)).unwrap(), Seen::Data(b"ab".to_vec()));
 }
 
@@ -297,7 +286,7 @@ fn a_malformed_section_is_reported_before_the_failure_of_the_builder() {
     let mut rig = Rig::new();
     let bytes = request_with(&[("x-first", "a"), ("connection", "close")]);
     let (http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
-    let mut reader = RequestStreamReader::new(http);
+    let mut reader = http;
     assert!(matches!(
         rig.run(reader.next_frame::<Refuses>()),
         Err(ReadRequestStreamError::Malformed { .. })
@@ -319,7 +308,7 @@ fn a_section_waits_for_the_dynamic_table() {
     let bytes = [get(), trailer].concat();
     let (http, raw) = rig.http_receive(Server, &bytes, &RequestRecord::new());
     raw.end();
-    let mut reader = RequestStreamReader::new(composed_receive(http));
+    let mut reader = composed_receive(http).into_only();
     rig.run(next(&mut reader)).unwrap();
     let mut read = Box::pin(next(&mut reader));
     assert!(rig.waits(&mut read));
@@ -346,7 +335,7 @@ fn a_read_dropped_inside_a_section_cancels_it_with_the_next_read() {
     decoder.read_available();
     let bytes = headers_frame(&[0x02, 0x00, 0x80]);
     let (http, raw) = rig.http_receive(Server, &bytes, &RequestRecord::new());
-    let mut reader = RequestStreamReader::new(http);
+    let mut reader = http;
     {
         let mut read = Box::pin(next(&mut reader));
         assert!(rig.waits(&mut read));
@@ -374,7 +363,7 @@ fn a_component_dropped_after_a_read_inside_a_section_cancels_it_once() {
     decoder.read_available();
     let bytes = headers_frame(&[0x02, 0x00, 0x80]);
     let (http, raw) = rig.http_receive(Server, &bytes, &RequestRecord::new());
-    let mut reader = RequestStreamReader::new(http);
+    let mut reader = http;
     {
         let mut read = Box::pin(next(&mut reader));
         assert!(rig.waits(&mut read));

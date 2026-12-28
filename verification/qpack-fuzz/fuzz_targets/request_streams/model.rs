@@ -112,9 +112,6 @@ pub struct Stream {
     pub position: u64,
     /// A dropped read skipped some of the content.
     pub skipped: bool,
-    /// A dropped read of the data stream may have left the reader on its way to
-    /// the next frame, which the next read finishes.
-    pub advancing: bool,
     /// A read was dropped where that abandons the reader.
     pub abandoned: bool,
     /// The same, and the reader is certain to be abandoned.
@@ -233,7 +230,6 @@ impl Stream {
             next: 0,
             position: 0,
             skipped: false,
-            advancing: false,
             abandoned: false,
             lost: false,
             outcome: None,
@@ -265,6 +261,7 @@ impl Stream {
         let mut reading = Reading::default();
         let mut stage = Stage::Head;
         let mut tunnel = false;
+        let mut forbid_trailers = false;
         let mut announced = None;
         let mut received = 0;
         // The stream ends, or is reset, in the frame.
@@ -314,7 +311,8 @@ impl Stream {
                 }
                 Item::Headers { .. } | Item::TooLong
                     if stage == Stage::Content
-                        && announced.is_some_and(|announced| announced != received) =>
+                        && (forbid_trailers
+                            || announced.is_some_and(|announced| announced != received)) =>
                 {
                     Some(Outcome::Malformed)
                 }
@@ -343,6 +341,12 @@ impl Stream {
                                 stage = Stage::Content;
                                 reading.until_content = reading.heads;
                                 tunnel = head.tunnel;
+                                forbid_trailers = self.role == Role::Client
+                                    && !tunnel
+                                    && lines.iter().any(|(name, value)| {
+                                        *name == ":status"
+                                            && matches!(value.as_str(), "204" | "304")
+                                    });
                                 announced = head.announced;
                             }
                             None

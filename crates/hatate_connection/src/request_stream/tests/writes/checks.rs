@@ -187,46 +187,34 @@ fn a_response_before_the_request_is_known_starts_the_tunnel_of_a_connect() {
         .unwrap();
 }
 
-/// The method is looked at again as long as the stream took nothing of the
-/// trailers.
 #[test]
-fn trailers_that_wait_are_not_written_into_the_tunnel_of_a_connect() {
-    for (method, tunnel) in [(Method::CONNECT, true), (Method::GET, false)] {
-        let Opening {
-            shared,
-            stream,
-            peer,
-            script,
-            ..
-        } = opening(Script::ALL);
-        let record = RequestRecord::new();
-        let http = HttpSend::<_, Server>::new(shared, stream, record.clone());
-        let mut writer = RequestStreamWriter::new(http);
-        ready(HeadersFrame(&response(200, &[])).encode_into(&mut writer)).unwrap();
-        peer.read_available();
-        script.set(Script {
-            waits: true,
-            ..Script::ALL
-        });
-        let written = {
-            let trailers = trailers(&[]);
-            let mut write = pin!(HeadersFrame(&trailers).encode_into(&mut writer));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(write.as_mut().poll(&mut cx).is_pending());
-            record.set(&method);
-            ready(write)
-        };
-        if tunnel {
-            assert!(
-                matches!(written, Err(WriteRequestStreamError::HeadersInTunnel)),
-                "{written:?}"
+fn unknown_method_rejects_trailers_before_encoding() {
+    for method in [Method::CONNECT, Method::GET] {
+        let mut rig = Rig::new();
+        let slot = RequestRecord::new();
+        let mut open = rig.http_writer_sharing(Server, slot.clone());
+        rig.run(HeadersFrame(response(200, &[])).encode_into(&mut open.writer))
+            .unwrap();
+        open.written();
+        refused!(
+            rig,
+            open,
+            trailers(&[]),
+            WriteRequestStreamError::RequestMethodUnknown
+        );
+        slot.set(&method);
+        if method == Method::CONNECT {
+            refused!(
+                rig,
+                open,
+                trailers(&[]),
+                WriteRequestStreamError::HeadersInTunnel
             );
-            assert_eq!(peer.read_available(), []);
-            ready(Data(data(b"x")).encode_into(&mut writer)).unwrap();
         } else {
-            written.unwrap();
+            rig.run(HeadersFrame(trailers(&[])).encode_into(&mut open.writer))
+                .unwrap();
         }
-        writer.finish().unwrap();
+        open.writer.finish().unwrap();
     }
 }
 
@@ -241,8 +229,9 @@ fn trailers_that_the_stream_took_some_of_are_written_to_their_end() {
         ..
     } = opening(Script::ALL);
     let record = RequestRecord::new();
+    record.set(&Method::GET);
     let http = HttpSend::<_, Server>::new(shared, stream, record.clone());
-    let mut writer = RequestStreamWriter::new(http);
+    let mut writer = http;
     ready(HeadersFrame(&response(200, &[])).encode_into(&mut writer)).unwrap();
     peer.read_available();
     script.set(Script {
@@ -258,7 +247,6 @@ fn trailers_that_the_stream_took_some_of_are_written_to_their_end() {
             assert!(write.as_mut().poll(&mut cx).is_pending());
             assert_eq!(peer.read_available(), written);
         }
-        record.set(&Method::CONNECT);
         ready(write).unwrap();
     }
     assert_ne!(peer.read_available(), []);
@@ -266,7 +254,7 @@ fn trailers_that_the_stream_took_some_of_are_written_to_their_end() {
 }
 
 #[test]
-fn trailers_that_are_refused_as_they_wait_give_their_references_back() {
+fn refused_trailers_never_acquire_references() {
     let mut rig = Rig::new();
     let [_control, decoder] = with_table(&mut rig);
     let line = [("server", "x")];
@@ -285,15 +273,11 @@ fn trailers_that_are_refused_as_they_wait_give_their_references_back() {
         .unwrap();
     {
         let trailers = trailers(&line);
-        let mut write = Box::pin(HeadersFrame(&trailers).encode_into(&mut open.writer));
-        assert!(rig.waits(&mut write));
-        assert_eq!(outstanding(&rig), before + 1);
-        record.set(&Method::CONNECT);
-        let error = rig.run(write).unwrap_err();
-        assert!(
-            matches!(error, WriteRequestStreamError::HeadersInTunnel),
-            "{error:?}"
-        );
+        let write = Box::pin(HeadersFrame(&trailers).encode_into(&mut open.writer));
+        assert!(matches!(
+            rig.run(write),
+            Err(WriteRequestStreamError::RequestMethodUnknown)
+        ));
     }
     assert_eq!(outstanding(&rig), before);
 }

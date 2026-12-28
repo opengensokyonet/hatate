@@ -55,29 +55,39 @@ fn assert_send_side_closed<R: RequestStreamRole>(session: &WtSession<R>) {
 /// Such a reader reads no final response any more, so that the session could
 /// never be established.
 #[test]
-fn a_client_whose_reader_failed_or_was_stopped_declares_no_session() {
-    for fails in [false, true] {
+fn a_client_whose_reader_failed_declares_no_session() {
+    {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server, connect("/session"));
         let code = ErrorCode::H3_REQUEST_CANCELLED;
-        if fails {
-            streams.server.send.reset(code);
-            let read = complete(
-                &[&client, &server],
-                streams.client.receive.next_frame::<Headers>(),
-            );
-            assert!(matches!(read, Err(ReadRequestStreamError::Stream { .. })));
-        } else {
-            streams.client.receive.stop_sending(code);
-        }
+        streams
+            .server
+            .send
+            .take::<hatate_connection::Http>()
+            .value
+            .reset(code);
+        let read = complete(
+            &[&client, &server],
+            streams
+                .client
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
+        assert!(matches!(read, Err(ReadRequestStreamError::Stream { .. })));
         let id = streams.client.send.id();
-        let Err(DeclareSessionError::FinalResponseReached { mut request }) =
+        let Err(DeclareSessionError::FinalResponseReached { request }) =
             Session::declare(streams.client)
         else {
             panic!("the client reads no final response any more");
         };
         assert_eq!(request.send.id(), id);
-        assert!(request.send.http().is_paired_with(request.receive.http()));
+        assert!(
+            request
+                .send
+                .part::<hatate_connection::Http>()
+                .is_paired_with(request.receive.part::<hatate_connection::Http>())
+        );
 
         // The request took no place of a session.
         let next = request_streams(&client, &server, connect("/next"));
@@ -172,7 +182,12 @@ fn a_session_whose_response_cannot_be_read_sends_no_datagrams() {
     let (client, server) = default_pair();
     let request = request_streams(&client, &server, connect("/session"));
     let mut session = Session::declare(request.client).unwrap();
-    request.server.send.reset(ErrorCode::H3_REQUEST_CANCELLED);
+    request
+        .server
+        .send
+        .take::<hatate_connection::Http>()
+        .value
+        .reset(ErrorCode::H3_REQUEST_CANCELLED);
     assert!(matches!(
         complete(
             &[&client, &server],

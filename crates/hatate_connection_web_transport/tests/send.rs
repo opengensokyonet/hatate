@@ -58,7 +58,13 @@ fn the_driver_reader_writer_and_their_capsule_operations_are_send() {
     stream.send.write(&wire_connect());
     let mut request = complete(&mut connection, handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&mut connection, request.receive.next_frame::<Headers>()),
+        complete(
+            &mut connection,
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     complete(&mut connection, handle.peer_settings(|_| ())).unwrap();

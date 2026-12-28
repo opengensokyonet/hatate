@@ -4,9 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, FinishRequestStreamError, LayerChoices,
-    ReadRequestStreamError, ReceiveEnd, RequestStreamReader, RequestStreamWriter, SendEnd,
-    SharedConnectionDriver, WriteRequestStreamError,
+    ConnectionDriver, ConnectionHandle, FinishRequestStreamError, HttpReceive, HttpSend,
+    LayerChoices, ReadRequestStreamError, SharedConnectionDriver, WriteRequestStreamError,
     error::ConnectionEnd,
     quic::{Metadata, QuicLayer, ReceiveError, SendError},
 };
@@ -30,9 +29,9 @@ pub(crate) type Shared<Y> = Arc<Mutex<ConnectionDriver<LayerChoices<Y>>>>;
 /// The handle of a connection.
 pub(crate) type Connection<Y> = ConnectionHandle<Shared<Y>>;
 /// The reader of a request stream, for the side `R`.
-pub(crate) type Reader<Y, R> = RequestStreamReader<ReceiveEnd<Shared<Y>, R>>;
+pub(crate) type Reader<Y, R> = HttpReceive<Shared<Y>, R>;
 /// The writer of a request stream, for the side `R`.
-pub(crate) type Writer<Y, R> = RequestStreamWriter<SendEnd<Shared<Y>, R>>;
+pub(crate) type Writer<Y, R> = HttpSend<Shared<Y>, R>;
 
 /// A frame of a request stream, or the content of one, cannot be read.
 pub(crate) type ReadError<Y> = ReadRequestStreamError<ReceiveError<Y>>;

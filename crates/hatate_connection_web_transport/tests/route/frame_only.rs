@@ -78,8 +78,16 @@ fn misplaced<T, E>(send: &MemorySendStream, read: impl Future<Output = Result<T,
 #[test]
 fn a_control_only_frame_is_rejected_on_both_released_and_managed_requests() {
     let (c, s) = memory_layers();
-    let client = End::<WithControlFrame>::new(c, Role::Client, list![(), (), Default::default()]);
-    let server = End::<WithControlFrame>::new(s, Role::Server, list![(), (), Default::default()]);
+    let client = End::<WithControlFrame>::new(
+        c,
+        Role::Client,
+        hatate_connection::protocol::PartLocals(list![(), (), Default::default()]),
+    );
+    let server = End::<WithControlFrame>::new(
+        s,
+        Role::Server,
+        hatate_connection::protocol::PartLocals(list![(), (), Default::default()]),
+    );
     let ends = [&client, &server];
     complete(&ends, client.handle.peer_settings(|_| ())).unwrap();
     let request = || {
@@ -87,15 +95,25 @@ fn a_control_only_frame_is_rejected_on_both_released_and_managed_requests() {
         raw.send.write(&wire_connect());
         let mut stream = complete(&ends, server.handle.accept_request()).unwrap();
         assert!(matches!(
-            complete(&ends, stream.receive.next_frame::<Headers>()),
+            complete(
+                &ends,
+                stream
+                    .receive
+                    .part_mut::<hatate_connection::Http>()
+                    .next_frame::<Headers>()
+            ),
             Ok(Some(RequestStreamFrame::Headers(_)))
         ));
         (raw, stream)
     };
 
     let (raw, stream) = request();
-    let hatate_connection::ReleasedReceiveStream::Frames(mut frames) =
-        stream.receive.into_stream().unwrap()
+    let hatate_connection::ReleasedReceiveStream::Frames(mut frames) = stream
+        .receive
+        .take::<hatate_connection::Http>()
+        .value
+        .into_stream()
+        .unwrap()
     else {
         panic!("expected a classified request")
     };
@@ -104,7 +122,13 @@ fn a_control_only_frame_is_rejected_on_both_released_and_managed_requests() {
     assert_eq!(server.layer.closed(), None);
 
     let (raw, mut stream) = request();
-    let error = misplaced(&raw.send, stream.receive.next_frame::<Headers>());
+    let error = misplaced(
+        &raw.send,
+        stream
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     assert!(matches!(
         error,
         ReadRequestStreamError::UnexpectedFrameType {

@@ -12,7 +12,6 @@
 ///     test_support::{MemoryLayer, memory_layers},
 /// };
 /// use hatate_wire::Role;
-/// use nitori_driver::nitori_hetero::list::list;
 ///
 /// /// HTTP/3, listed as the only part.
 /// struct Mine;
@@ -23,7 +22,7 @@
 ///     layer,
 ///     Role::Server,
 ///     ConnectionConfig::default(),
-///     list![()],
+///     ConnectionDriver::<Mine>::default_locals(),
 /// );
 /// ```
 ///

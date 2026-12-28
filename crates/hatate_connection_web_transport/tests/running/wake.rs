@@ -43,7 +43,8 @@ fn a_wait_for_the_next_frame_ends_with_its_capsule() {
     let (first, rest) = first.split_at(first.len() - 2);
     complete(
         &ends,
-        Data(DirectAccess(first)).encode_into(&mut streams.client.send),
+        Data(DirectAccess(first))
+            .encode_into(streams.client.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert!(poll(driver.as_mut()).is_pending());
@@ -59,7 +60,8 @@ fn a_wait_for_the_next_frame_ends_with_its_capsule() {
     let rest = [rest, &capsule(6, b"")].concat();
     complete(
         &ends,
-        Data(DirectAccess(&rest[..])).encode_into(&mut streams.client.send),
+        Data(DirectAccess(&rest[..]))
+            .encode_into(streams.client.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert!(poll(driver.as_mut()).is_pending());

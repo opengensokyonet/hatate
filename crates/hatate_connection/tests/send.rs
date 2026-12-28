@@ -16,10 +16,9 @@ use std::{
 use bytes::{Buf as _, Bytes};
 use common::{request_headers, response_headers};
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, DataStreamReader,
-    DynamicTablePolicy, Headers, HeadersFrame, InsertCandidate, LayerChoices, QpackConfig,
-    ReceiveEnd, ReceivedHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole,
-    RequestStreamWriter, SendEnd, Server, SharedConnectionDriver,
+    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, DynamicTablePolicy,
+    Headers, HeadersFrame, InsertCandidate, LayerChoices, QpackConfig, ReceiveEnd,
+    RequestStreamFrame, RequestStreamRole, SendEnd, Server, SharedConnectionDriver,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
 };
@@ -32,8 +31,8 @@ use sakuya_var_int::VarInt;
 fn assert_send<T: Send>(_: &T) {}
 
 type Shared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
-type Reader<R> = RequestStreamReader<ReceiveEnd<Shared, R>>;
-type Writer<R> = RequestStreamWriter<SendEnd<Shared, R>>;
+type Reader<R> = ReceiveEnd<Shared, R>;
+type Writer<R> = SendEnd<Shared, R>;
 
 #[derive(Clone, Default)]
 struct CustomSendPolicy {
@@ -51,8 +50,8 @@ impl DynamicTablePolicy for CustomSendPolicy {
 }
 
 type CustomShared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer, CustomSendPolicy>>>>;
-type CustomReader<R> = RequestStreamReader<ReceiveEnd<CustomShared, R>>;
-type CustomWriter<R> = RequestStreamWriter<SendEnd<CustomShared, R>>;
+type CustomReader<R> = ReceiveEnd<CustomShared, R>;
+type CustomWriter<R> = SendEnd<CustomShared, R>;
 
 #[test]
 fn the_driver_of_a_connection_is_send() {
@@ -83,20 +82,29 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
         } = stream;
         assert_send(&reader);
         assert_send(&writer);
-        assert_send(&reader.next_frame::<Headers>());
+        assert_send(
+            &reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
         let headers: Headers = request_headers(Method::GET, "/", &[]);
-        assert_send(&HeadersFrame(&headers).encode_into(&mut writer));
+        assert_send(
+            &HeadersFrame(&headers).encode_into(writer.part_mut::<hatate_connection::Http>()),
+        );
         assert_send(
             &Data(nitori_call::DirectAccess(Bytes::from_static(b"payload")))
-                .encode_into(&mut writer),
+                .encode_into(writer.part_mut::<hatate_connection::Http>()),
         );
-        assert_send(&Data(Bytes::from_static(b"payload")).encode_into(&mut writer));
-        assert_send(&Data(*b"abc").encode_into(&mut writer));
+        assert_send(
+            &Data(Bytes::from_static(b"payload"))
+                .encode_into(writer.part_mut::<hatate_connection::Http>()),
+        );
+        assert_send(&Data(*b"abc").encode_into(writer.part_mut::<hatate_connection::Http>()));
         assert_send(
             &Data(nitori_call::DirectAccess(
                 sakuya_var_int::VarInt::new(42).unwrap(),
             ))
-            .encode_into(&mut writer),
+            .encode_into(writer.part_mut::<hatate_connection::Http>()),
         );
         let mut source = nitori_call::DirectAccess(Bytes::from_static(b"payload"));
         assert_send(
@@ -104,7 +112,7 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
                 source: &mut source,
                 chunk_maximum: core::num::NonZeroUsize::MIN,
             })
-            .encode_into(&mut writer),
+            .encode_into(writer.part_mut::<hatate_connection::Http>()),
         );
     }
     let _ = (takes_ends::<Client>, takes_ends::<Server>);
@@ -118,12 +126,21 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
             receive: reader,
             send: mut writer,
         } = stream;
-        let mut reader = Box::pin(DataStreamReader::new(reader));
-        assert_send(&*reader);
-        assert_send(&reader.as_mut().read_chunk(NonZeroUsize::new(16).unwrap()));
-        assert_send(&reader.as_mut().next_frame::<Headers>());
-        let mut buffer =
-            Box::pin(UnitWriteBuffer::new(writer.data_frame_writer(), [0u8; 16]).unwrap());
+        let mut reader = reader.into_only();
+        assert_send(&reader.next_frame::<Headers>());
+        if let Ok(mut data) = reader.into_data_stream().map(Box::pin) {
+            assert_send(&*data);
+            assert_send(&data.as_mut().read_chunk(NonZeroUsize::new(16).unwrap()));
+        }
+        let mut buffer = Box::pin(
+            UnitWriteBuffer::new(
+                writer
+                    .part_mut::<hatate_connection::Http>()
+                    .data_frame_writer(),
+                [0u8; 16],
+            )
+            .unwrap(),
+        );
         assert_send(&*buffer);
         assert_send(&buffer.as_mut().write_all(&b"payload"[..], ()));
         assert_send(&buffer.as_mut().flush());
@@ -167,12 +184,14 @@ fn block_on<T>(driver: &mut SharedConnectionDriver<Shared>, task: impl Future<Ou
 async fn read_to_end<R: RequestStreamRole>(reader: &mut Reader<R>) -> (Vec<Headers>, Vec<u8>) {
     let mut heads = Vec::new();
     let mut content = Vec::new();
-    while let Some(frame) = reader.next_frame::<Headers>().await.unwrap() {
+    while let Some(frame) = reader
+        .part_mut::<hatate_connection::Http>()
+        .next_frame::<Headers>()
+        .await
+        .unwrap()
+    {
         match frame {
-            RequestStreamFrame::Headers(ReceivedHeaders {
-                headers: Ok(headers),
-                ..
-            }) => heads.push(headers),
+            RequestStreamFrame::Headers(Ok(headers)) => heads.push(headers),
             RequestStreamFrame::Data(mut payload) => {
                 while let Some(segment) = payload
                     .read_chunk(NonZeroUsize::new(16).unwrap())
@@ -207,14 +226,18 @@ fn a_client_and_a_server_on_two_threads_exchange_a_request_and_a_response() {
             } = handle.accept_request().await.unwrap();
             let (heads, content) = read_to_end(&mut reader).await;
             HeadersFrame(&response_headers(200, &[]))
-                .encode_into(&mut writer)
+                .encode_into(writer.part_mut::<hatate_connection::Http>())
                 .await
                 .unwrap();
             Data(nitori_call::DirectAccess(Bytes::from_static(b"world")))
-                .encode_into(&mut writer)
+                .encode_into(writer.part_mut::<hatate_connection::Http>())
                 .await
                 .unwrap();
-            writer.finish().unwrap();
+            writer
+                .take::<hatate_connection::Http>()
+                .value
+                .finish()
+                .unwrap();
             (heads, content)
         });
         // The connection is not dropped, which ends it, before the client
@@ -234,14 +257,18 @@ fn a_client_and_a_server_on_two_threads_exchange_a_request_and_a_response() {
             send: mut writer,
         } = handle.open_request().await.unwrap();
         HeadersFrame(&request_headers(Method::POST, "/", &[]))
-            .encode_into(&mut writer)
+            .encode_into(writer.part_mut::<hatate_connection::Http>())
             .await
             .unwrap();
         Data(nitori_call::DirectAccess(Bytes::from_static(b"hello")))
-            .encode_into(&mut writer)
+            .encode_into(writer.part_mut::<hatate_connection::Http>())
             .await
             .unwrap();
-        writer.finish().unwrap();
+        writer
+            .take::<hatate_connection::Http>()
+            .value
+            .finish()
+            .unwrap();
         read_to_end(&mut reader).await
     });
     done.send(()).unwrap();
@@ -301,20 +328,29 @@ fn connection_with_config_and_custom_send_policy_is_send() {
         } = stream;
         assert_send(&reader);
         assert_send(&writer);
-        assert_send(&reader.next_frame::<Headers>());
+        assert_send(
+            &reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
         let headers: Headers = request_headers(Method::GET, "/", &[]);
-        assert_send(&HeadersFrame(&headers).encode_into(&mut writer));
+        assert_send(
+            &HeadersFrame(&headers).encode_into(writer.part_mut::<hatate_connection::Http>()),
+        );
         assert_send(
             &Data(nitori_call::DirectAccess(Bytes::from_static(b"payload")))
-                .encode_into(&mut writer),
+                .encode_into(writer.part_mut::<hatate_connection::Http>()),
         );
-        assert_send(&Data(Bytes::from_static(b"payload")).encode_into(&mut writer));
-        assert_send(&Data(*b"abc").encode_into(&mut writer));
+        assert_send(
+            &Data(Bytes::from_static(b"payload"))
+                .encode_into(writer.part_mut::<hatate_connection::Http>()),
+        );
+        assert_send(&Data(*b"abc").encode_into(writer.part_mut::<hatate_connection::Http>()));
         assert_send(
             &Data(nitori_call::DirectAccess(
                 sakuya_var_int::VarInt::new(42).unwrap(),
             ))
-            .encode_into(&mut writer),
+            .encode_into(writer.part_mut::<hatate_connection::Http>()),
         );
         let mut source = nitori_call::DirectAccess(Bytes::from_static(b"payload"));
         assert_send(
@@ -322,7 +358,7 @@ fn connection_with_config_and_custom_send_policy_is_send() {
                 source: &mut source,
                 chunk_maximum: core::num::NonZeroUsize::MIN,
             })
-            .encode_into(&mut writer),
+            .encode_into(writer.part_mut::<hatate_connection::Http>()),
         );
     }
     let _ = (takes_custom_ends::<Client>, takes_custom_ends::<Server>);

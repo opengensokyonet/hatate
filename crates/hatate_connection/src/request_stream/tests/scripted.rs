@@ -196,7 +196,7 @@ pub(super) type ScriptedConnection = Rc<RefCell<ConnectionDriver<LayerChoices<Sc
 
 /// A writer of a server on a [`ScriptedStream`].
 pub(super) struct Scripted {
-    pub(super) writer: RequestStreamWriter<HttpSend<ScriptedConnection, Server>>,
+    pub(super) writer: HttpSend<ScriptedConnection, Server>,
     pub(super) peer: MemoryReceiveStream,
     pub(super) script: Rc<Cell<Script>>,
     /// How often the stream was reset, also when that changed nothing.
@@ -256,7 +256,7 @@ pub(super) fn scripted(script: Script) -> Scripted {
         resets,
     } = opening(script);
     Scripted {
-        writer: RequestStreamWriter::new(HttpSend::new(shared, stream, RequestRecord::new())),
+        writer: HttpSend::new(shared, stream, RequestRecord::new()),
         peer,
         script,
         resets,
@@ -267,6 +267,12 @@ pub(super) fn scripted(script: Script) -> Scripted {
 /// what follows as `script` says.
 pub(super) fn after_head(script: Script) -> Scripted {
     let mut scripted = scripted(Script::ALL);
+    scripted
+        .writer
+        .0
+        .0
+        .request
+        .set(&iku_semantics::method::Method::GET);
     let (written, _) =
         until_ready(HeadersFrame(response(200, &[])).encode_into(&mut scripted.writer));
     written.unwrap();

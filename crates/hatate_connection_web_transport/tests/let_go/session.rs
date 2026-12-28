@@ -166,12 +166,19 @@ impl RawCase {
         let mut request = complete(&ends, client.handle.open_request()).unwrap();
         complete(
             &ends,
-            HeadersFrame(connect("/session")).encode_into(&mut request.send),
+            HeadersFrame(connect("/session"))
+                .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         let handle = ConnectionHandle::new(Connection(server.shared.clone()));
         let mut accepted = complete(&ends, handle.accept_request()).unwrap();
-        let head = complete(&ends, accepted.receive.next_frame::<Headers>());
+        let head = complete(
+            &ends,
+            accepted
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
         assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
         let mut session = Session::declare(accepted).unwrap();
         complete(&ends, session.write_response(response(200))).unwrap();
@@ -269,7 +276,7 @@ fn a_capsule_that_is_dropped_does_not_wake_its_task() {
     let ends = [&client, &server];
     complete(
         &ends,
-        Data(DirectAccess(first)).encode_into(&mut request.send),
+        Data(DirectAccess(first)).encode_into(request.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert!(poll(pin!(&mut session.driver)).is_pending());
@@ -300,7 +307,10 @@ fn a_read_that_is_given_up_lets_go_of_its_waker_outside_the_state_of_the_session
     // The value ends in the middle of a DATA frame, whose rest the reader of
     // the value waits for in the layer.
     let wire = capsule(5, &[7; 300]);
-    let mut writing = pin!(Data(DirectAccess(wire.as_slice())).encode_into(&mut request.send));
+    let mut writing = pin!(
+        Data(DirectAccess(wire.as_slice()))
+            .encode_into(request.send.part_mut::<hatate_connection::Http>())
+    );
     assert!(poll(writing.as_mut()).is_pending());
     assert!(poll(pin!(&mut session.driver)).is_pending());
     let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(mut value))) =
@@ -367,17 +377,31 @@ fn tasks_that_panic_leave_no_direction_of_the_connect_stream_open_and_no_task_wa
     } = RawCase::with_limit(Some(200));
     let ends = [&client, &server];
     let (mut send, mut receive) = (request.send, request.receive);
-    let head = complete(&ends, receive.next_frame::<Headers>());
+    let head = complete(
+        &ends,
+        receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
     // Two tasks of the peer wait on the stream in the layer, which wakes them
     // from the calls that end its two directions.
     let panics = || Waker::from(Arc::new(Panicking::default()));
-    let mut writing =
-        Box::pin(async { while Data(*b"more").encode_into(&mut send).await.is_ok() {} });
+    let mut writing = Box::pin(async {
+        while Data(*b"more")
+            .encode_into(send.part_mut::<hatate_connection::Http>())
+            .await
+            .is_ok()
+        {}
+    });
     let waker = panics();
     let cx = &mut Context::from_waker(&waker);
     assert!(writing.as_mut().poll(cx).is_pending());
-    let mut reading = Box::pin(receive.next_frame::<Headers>());
+    let mut reading = Box::pin(
+        receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     let waker = panics();
     let cx = &mut Context::from_waker(&waker);
     assert!(reading.as_mut().poll(cx).is_pending());
@@ -493,7 +517,8 @@ fn a_read_that_waits_for_a_frame_does_not_use_a_poisoned_connection() {
         let ends = [&*client, &*server];
         complete(
             &ends,
-            Data(DirectAccess(first)).encode_into(&mut request.send),
+            Data(DirectAccess(first))
+                .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         assert!(poll(pin!(&mut session.driver)).is_pending());

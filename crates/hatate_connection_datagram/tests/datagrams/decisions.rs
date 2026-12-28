@@ -5,8 +5,7 @@ use std::{pin::pin, task::Poll};
 use bytes::Bytes;
 use hatate_connection_datagram::{
     DatagramControlError, DatagramReceiver, DatagramSender, HttpDatagramControl as _,
-    HttpDatagramReceiveComponent as _, HttpDatagramSendComponent as _, NoDatagramSemanticsError,
-    StopReceivingDatagrams,
+    NoDatagramSemanticsError, StopReceivingDatagrams,
 };
 use hatate_wire::error_code::ErrorCode;
 
@@ -22,8 +21,14 @@ fn queued(
     server: &End<Datagrams>,
     streams: &mut Streams,
 ) -> (Receiver, DatagramSender<Shared<Datagrams>>) {
-    let mut receiver = streams.server_receive.share_receiver();
-    let mut sender = streams.client_send.share_sender();
+    let mut receiver = streams
+        .server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
+    let mut sender = streams
+        .client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     {
         let (signal, waker) = CountingWaker::new();
         let mut waiting = pin!(receive(&mut receiver));
@@ -72,8 +77,14 @@ fn stopping_reception_affects_all_copies_but_leaves_sending_and_http_open() {
         let mut streams = request_streams(&client, &server);
         let (mut receiver, mut sender) = queued(&client, &server, &mut streams);
         let mut other = receiver.clone();
-        let mut reply = streams.server_send.share_sender();
-        let mut replies = streams.client_receive.share_receiver();
+        let mut reply = streams
+            .server_send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender();
+        let mut replies = streams
+            .client_receive
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_receiver();
         stop.apply(&other);
 
         send(&mut sender, Bytes::from_static(b"late")).unwrap();
@@ -109,7 +120,10 @@ fn stopping_reception_wakes_waiters_on_all_copies() {
     for stop in [Stop::Keep, Stop::Discard] {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server);
-        let mut receiver = streams.server_receive.share_receiver();
+        let mut receiver = streams
+            .server_receive
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_receiver();
         let mut other = receiver.clone();
         let (one, first_waker) = CountingWaker::new();
         let (two, second_waker) = CountingWaker::new();
@@ -118,7 +132,11 @@ fn stopping_reception_wakes_waiters_on_all_copies() {
         assert!(poll_with(first.as_mut(), &first_waker).is_pending());
         assert!(poll_with(second.as_mut(), &second_waker).is_pending());
         assert_eq!((one.woken(), two.woken()), (0, 0));
-        stop.apply(&streams.server_receive);
+        stop.apply(
+            streams
+                .server_receive
+                .part::<hatate_connection_datagram::Part>(),
+        );
         assert!(one.woken() > 0 && two.woken() > 0);
         assert_eq!(
             poll_with(first.as_mut(), &first_waker),
@@ -158,8 +176,14 @@ fn unused_incoming(
     server: &End<Datagrams>,
     streams: &mut Streams,
 ) -> Receiver {
-    let mut sender = streams.client_send.share_sender();
-    let receiver = streams.server_receive.share_receiver();
+    let mut sender = streams
+        .client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
+    let receiver = streams
+        .server_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     send(&mut sender, Bytes::from_static(b"A")).unwrap();
     send(&mut sender, Bytes::from_static(b"B")).unwrap();
     settle(client, server);
@@ -209,7 +233,10 @@ fn a_first_receive_after_losing_both_request_ends_finds_nothing() {
     for close in [true, false] {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server);
-        let mut receiver = streams.server_receive.share_receiver();
+        let mut receiver = streams
+            .server_receive
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_receiver();
         if close {
             server.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
             settle(&client, &server);
@@ -229,7 +256,10 @@ fn stopping_uses_the_datagrams() {
         let mut receiver = unused_incoming(&client, &server, &mut streams);
         stop.apply(&receiver);
         assert_eq!(
-            streams.server_send.forbid_datagrams(),
+            streams
+                .server_send
+                .part::<hatate_connection_datagram::Part>()
+                .forbid_datagrams(),
             Err(DatagramControlError::AlreadyOpen)
         );
         if matches!(stop, Stop::Keep) {
@@ -250,7 +280,10 @@ fn receiving_uses_the_datagrams_when_first_polled() {
         assert_eq!(poll(first), Poll::Ready(Ok(Some(Bytes::from_static(b"A")))));
     }
     assert_eq!(
-        streams.server_send.forbid_datagrams(),
+        streams
+            .server_send
+            .part::<hatate_connection_datagram::Part>()
+            .forbid_datagrams(),
         Err(DatagramControlError::AlreadyOpen)
     );
     expect(&mut rx, Some(b"B"));
@@ -258,7 +291,11 @@ fn receiving_uses_the_datagrams_when_first_polled() {
     let mut streams = request_streams(&client, &server);
     let mut rx = unused_incoming(&client, &server, &mut streams);
     drop(receive(&mut rx));
-    streams.server_send.forbid_datagrams().unwrap();
+    streams
+        .server_send
+        .part::<hatate_connection_datagram::Part>()
+        .forbid_datagrams()
+        .unwrap();
     assert_eq!(
         poll(pin!(receive(&mut rx))),
         Poll::Ready(Err(NoDatagramSemanticsError))

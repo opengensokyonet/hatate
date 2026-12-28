@@ -26,7 +26,6 @@ use kasen_handshake::{
         handshake::{
             ClientHandshakeConfiguration, ClientHandshakeSettings, SharedClientAlertError,
         },
-        identity::NoClientCertificate,
         offering::PreferenceOffering,
         ticket::{ClientTicketStore, StoredTicket, TakeOnceTicketMap},
     },
@@ -43,7 +42,6 @@ use kasen_handshake::{
         },
         identity::CertifiedKey,
         layers::PassThroughLayers,
-        peer::NoCertificateRequest,
         targets::SniTargets,
         ticket::ZeroRttOnceTicketTable,
     },
@@ -332,7 +330,6 @@ pub(crate) type ServerConfiguration = ServerHandshakeConfiguration<
     PassThroughLayers,
     SniTargets<Files>,
     CertifiedKey<SharedKey>,
-    NoCertificateRequest,
     SystemClock,
     OptionalKeyLog,
     (),
@@ -344,7 +341,6 @@ pub(crate) type ClientConfiguration = ClientHandshakeConfiguration<
     PreferenceOffering<Synchronization, RandomState>,
     Arc<WatchedTicketStore>,
     LeafKeyVerifier,
-    NoClientCertificate,
     SystemClock,
     OptionalKeyLog,
     (),
@@ -475,7 +471,6 @@ impl ServerStarts {
             targets,
             // invariant: `load` read at least one certificate
             identity: CertifiedKey::new(self.chain.clone(), self.key.clone()).expect("a chain"),
-            peer: NoCertificateRequest,
             clock: SystemClock,
             key_log: self.key_log.clone(),
             ticket_issue_failures: (),
@@ -531,7 +526,6 @@ impl ClientStarts {
             .expect("an offering"),
             tickets: Arc::clone(&self.tickets),
             verifier: self.verifier.clone(),
-            identity: NoClientCertificate,
             clock: SystemClock,
             key_log: self.key_log.clone(),
             target: server_name.clone(),
@@ -607,7 +601,6 @@ impl Announce {
 
     fn datagrams(self) -> DatagramConnectionArgs<OwnedDatagramQueuesConfig> {
         let bounds = DatagramQueueBounds {
-            datagrams: DATAGRAMS,
             bytes: DATAGRAM_BYTES,
             ..Default::default()
         };

@@ -21,9 +21,8 @@ use std::{
 use bytes::{Buf, Bytes};
 use hatate_connection::{
     Client, ConnectionDriver, ConnectionHandle, Data, Headers, LayerChoices,
-    ReadRequestStreamError, ReceiveEnd, ReceivedHeaders, RequestHead, RequestStreamFrame,
-    RequestStreamReader, RequestStreamRole, RequestStreamWriter, ResponseHead, SendEnd, Server,
-    SharedConnectionDriver,
+    ReadRequestStreamError, RequestHead, RequestStreamFrame, RequestStreamRole, ResponseHead,
+    Server, SharedConnectionDriver,
     error::ConnectionEnd,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, MemoryReadError, MemorySendStream, memory_layers},
@@ -268,8 +267,8 @@ pub async fn yield_now() {
 /// The handle on a connection that `Connection` makes.
 pub type Handle = ConnectionHandle<Shared>;
 /// The ends of a request stream on such a connection.
-pub type Reader<R> = RequestStreamReader<ReceiveEnd<Shared, R>>;
-pub type Writer<R> = RequestStreamWriter<SendEnd<Shared, R>>;
+pub type Reader<R> = hatate_connection::HttpReceive<Shared, R>;
+pub type Writer<R> = hatate_connection::HttpSend<Shared, R>;
 
 /// A client and a server on a pair of layers, with their connections.
 pub struct Pair {
@@ -304,7 +303,7 @@ impl Pair {
 /// When the stream cannot be opened.
 pub async fn open(handle: &Handle) -> (Reader<Client>, Writer<Client>) {
     let BidirectionalStream { receive, send } = handle.open_request().await.unwrap();
-    (receive, send)
+    (receive.into_only(), send.into_only())
 }
 
 /// Accepts a request stream as the server `handle` does.
@@ -314,7 +313,7 @@ pub async fn open(handle: &Handle) -> (Reader<Client>, Writer<Client>) {
 /// When the connection cannot give one.
 pub async fn accept(handle: &Handle) -> (Reader<Server>, Writer<Server>) {
     let BidirectionalStream { receive, send } = handle.accept_request().await.unwrap();
-    (receive, send)
+    (receive.into_only(), send.into_only())
 }
 
 /// A frame as a reader gave it, with the payload of a DATA frame read.
@@ -332,10 +331,7 @@ pub enum Seen {
 /// Reads the next frame, a DATA frame to its end.
 pub async fn read_frame<R: RequestStreamRole>(reader: &mut Reader<R>) -> Result<Seen, ReadError> {
     match reader.next_frame::<Headers>().await? {
-        Some(RequestStreamFrame::Headers(ReceivedHeaders {
-            headers: Ok(headers),
-            ..
-        })) => Ok(Seen::Headers(headers)),
+        Some(RequestStreamFrame::Headers(Ok(headers))) => Ok(Seen::Headers(headers)),
         Some(RequestStreamFrame::Data(mut payload)) => {
             let mut data = Vec::new();
             while let Some(segment) = payload

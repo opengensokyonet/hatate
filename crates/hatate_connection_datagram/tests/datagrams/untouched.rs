@@ -6,12 +6,10 @@ use std::pin::Pin;
 use bytes::Bytes;
 use hatate_connection::{
     Client, FinishRequestStreamError, ReleasedReceiveStream, RequestReceiveStream,
-    RequestSendStream, RequestStreamReader, RequestStreamWriter, Server,
+    RequestSendStream, Server,
     quic::{AbortReading as _, DatagramLayer as _, FinishSending as _, ResetStream as _},
 };
-use hatate_connection_datagram::{
-    HttpDatagramControl as _, HttpDatagramSendComponent as _, SendHttpDatagramError,
-};
+use hatate_connection_datagram::{HttpDatagramControl as _, SendHttpDatagramError};
 use hatate_wire_datagram::H3_DATAGRAM_ERROR;
 use nitori_io::prelude::*;
 
@@ -46,24 +44,26 @@ fn assert_aborted(
 }
 
 fn raw_receive(end: Receive<Server>) -> RequestReceiveStream<Shared<Datagrams>> {
-    match RequestStreamReader::new(end).into_stream() {
-        Some(ReleasedReceiveStream::Frames(frames)) => frames.into_io(),
-        Some(ReleasedReceiveStream::Unread(stream)) => stream,
-        None => panic!("the reader has its stream"),
+    match end.take::<hatate_connection::Http>().value.into_stream() {
+        Ok(ReleasedReceiveStream::Frames(frames)) => frames.into_io(),
+        Ok(ReleasedReceiveStream::Unread(stream)) => stream,
+        Err(_) => panic!("the reader has its stream"),
     }
 }
 
 fn raw_send(end: Send<Server>) -> RequestSendStream<Shared<Datagrams>> {
-    RequestStreamWriter::new(end)
-        .into_send_stream()
-        .expect("the writer has its stream")
+    end.take::<hatate_connection::Http>().value.into_stream()
 }
 
 #[test]
 fn the_ends_that_nobody_touches_are_aborted() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    streams.server_send.forbid_datagrams().unwrap();
+    streams
+        .server_send
+        .part::<hatate_connection_datagram::Part>()
+        .forbid_datagrams()
+        .unwrap();
     send_unwanted(&client, &server);
     assert_aborted(
         &client,
@@ -78,7 +78,11 @@ fn declining_the_datagrams_that_came_aborts_the_ends_that_nobody_touches() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
     send_unwanted(&client, &server);
-    streams.server_send.forbid_datagrams().unwrap();
+    streams
+        .server_send
+        .part::<hatate_connection_datagram::Part>()
+        .forbid_datagrams()
+        .unwrap();
     assert_aborted(
         &client,
         &server,
@@ -96,7 +100,10 @@ fn the_ends_that_the_reader_and_the_writer_gave_up_are_aborted() {
         server_receive,
         server_send,
     } = request_streams(&client, &server);
-    server_send.forbid_datagrams().unwrap();
+    server_send
+        .part::<hatate_connection_datagram::Part>()
+        .forbid_datagrams()
+        .unwrap();
     let mut receive = raw_receive(server_receive);
     let mut send = raw_send(server_send);
     send_unwanted(&client, &server);
@@ -129,7 +136,10 @@ fn a_datagram_after_the_application_read_the_stream_to_its_end_aborts_nothing() 
         server_receive,
         mut server_send,
     } = request_streams(&client, &server);
-    server_send.forbid_datagrams().unwrap();
+    server_send
+        .part::<hatate_connection_datagram::Part>()
+        .forbid_datagrams()
+        .unwrap();
     let mut receive = raw_receive(server_receive);
     finish(client_send);
     let mut left = Vec::new();
@@ -147,7 +157,10 @@ fn a_datagram_after_the_application_read_the_stream_to_its_end_aborts_nothing() 
 fn a_sending_end_that_was_given_up_closes_its_side_when_it_is_dropped() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut sender = streams.server_send.share_sender();
+    let mut sender = streams
+        .server_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     let mut send = |payload: &'static [u8]| send(&mut sender, Bytes::from_static(payload));
     let stream = raw_send(streams.server_send);
     assert_eq!(send(b"the side is open"), Ok(()));
@@ -159,13 +172,23 @@ fn a_sending_end_that_was_given_up_closes_its_side_when_it_is_dropped() {
 fn a_finish_that_fails_on_the_stream_closes_the_side_of_an_end_that_stays() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server);
-    let mut sender = streams.server_send.share_sender();
+    let mut sender = streams
+        .server_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
     write_head(&client, &server, &mut streams.server_send, response(200)).unwrap();
-    RequestStreamReader::new(&mut streams.client_receive)
+    streams
+        .client_receive
+        .take::<hatate_connection::Http>()
+        .value
         .stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
     settle(&client, &server);
     assert_eq!(send(&mut sender, Bytes::from_static(b"open")), Ok(()));
-    let finished = RequestStreamWriter::new(&mut streams.server_send).finish();
+    let finished = streams
+        .server_send
+        .take::<hatate_connection::Http>()
+        .value
+        .finish();
     assert!(matches!(
         finished,
         Err(FinishRequestStreamError::Stream { .. })
@@ -186,7 +209,10 @@ fn a_sending_end_that_was_given_up_closes_its_side_when_it_ends() {
     for end in ways {
         let (client, server) = default_pair();
         let mut streams = request_streams(&client, &server);
-        let mut sender = streams.server_send.share_sender();
+        let mut sender = streams
+            .server_send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender();
         let mut stream = raw_send(streams.server_send);
         end(&mut stream);
         assert_eq!(

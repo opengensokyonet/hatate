@@ -16,21 +16,17 @@ use nitori_call::Receiver;
 use nitori_codec::staged::MapIo as _;
 use nitori_io::Read;
 
-use super::{
-    RequestStreamReader, RequestStreamWriter,
-    receive::{At, ConnectionOf, HttpReceive, HttpReceiveEnd, Input, Stage},
-    send::{HttpSendEnd, SendConnectionOf},
-};
+use super::receive::{HttpReceive, Input, Stage};
 use crate::{
     RequestStreamRole, SharedConnection,
     protocol::{
         WireParts,
-        request_ends::{HandedReceiveOf, Released, ReleasedSend, hand_receive},
+        request_ends::{HandedReceiveOf, Released, hand_receive},
     },
 };
 
 /// The receiving end of a request stream that its reader gave up
-/// ([`RequestStreamReader::into_stream`](crate::RequestStreamReader::into_stream)),
+/// ([`HttpReceive::into_stream`](crate::HttpReceive::into_stream)),
 /// over the stream `R` of the QUIC layer. The list `L` preserves the original
 /// frame classification even after the reader no longer owns this stream.
 pub enum ReleasedReceiveStream<
@@ -45,44 +41,46 @@ pub enum ReleasedReceiveStream<
 }
 
 impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
-    /// Hands the stream out, and fails the reads after it. `None` if there is
-    /// none, or if it is inside a frame head or a field section: what comes on
-    /// it cannot be told then, so the peer is stopped as when the component is
-    /// dropped.
-    pub(super) fn take_stream(&mut self) -> Option<Released<S>> {
-        if let Input::Ended | Input::Aborted(_) | Input::Failed = self.input {
-            return None;
+    /// Releases the original stream or the frame cursor, including unread bytes.
+    /// An interrupted frame header or field section cannot be handed over.
+    /// In that case the stream is stopped using the normal drop code.
+    pub fn into_stream(mut self) -> Result<Released<S>, IntoStreamError> {
+        let state = &mut self.0.0;
+        let abort = match state.input {
+            Input::Ended => return Err(IntoStreamError::Ended),
+            Input::Failed => return Err(IntoStreamError::Failed),
+            Input::Aborted(reason) => Some(reason),
+            _ => state.aborted(),
+        };
+        if let Some(reason) = abort {
+            return Err(IntoStreamError::RequestAborted {
+                source: crate::RequestAbortedError { reason },
+            });
         }
-        // An abort that is due is carried out, and leaves no stream.
-        let _ = self.aborted();
-        let before_head = self.before_head();
-        match core::mem::replace(&mut self.input, Input::Failed) {
-            Input::Unread(io) if io.check().is_ok() => {
-                let side = self.cancellation.hand_over(before_head);
-                let stream = hand_receive::<S>(io.into_inner().into_stream(), side);
-                return Some(ReleasedReceiveStream::Unread(stream));
-            }
-            Input::Frames {
-                frames,
-                at: At::NotGiven | At::Given,
-            } => {
+        if state.is_cut() {
+            return Err(IntoStreamError::Interrupted);
+        }
+        let before_head = R::ROLE == Role::Server && state.stage == Stage::Head;
+        let side = state.cancellation.hand_over(before_head);
+        Ok(match core::mem::replace(&mut state.input, Input::Failed) {
+            Input::Unread(io) => ReleasedReceiveStream::Unread(hand_receive::<S>(
+                io.into_inner().into_stream(),
+                side,
+            )),
+            Input::Frames { frames, .. } => {
                 let FrameStreamParts { io, state } = frames.into_parts();
-                if io.check().is_ok() {
-                    let side = self.cancellation.hand_over(before_head);
-                    let io = io.map_io(|io| hand_receive::<S>(io.into_stream(), side));
-                    return Some(ReleasedReceiveStream::Frames(FrameStream::from_parts(
-                        FrameStreamParts { io, state },
-                    )));
-                }
+                let io = io.map_io(|io| hand_receive::<S>(io.into_stream(), side));
+                ReleasedReceiveStream::Frames(FrameStream::from_parts(FrameStreamParts {
+                    io,
+                    state,
+                }))
             }
-            _ => {}
-        }
-        self.cancellation.cancel_now();
-        None
+            _ => unreachable!("terminal inputs were rejected before handover"),
+        })
     }
 
     /// Gives the stream up as
-    /// [`into_stream`](RequestStreamReader::into_stream) does, but wherever
+    /// [`into_stream`](HttpReceive::into_stream) does, but wherever
     /// the component is in it, even inside a frame head or a field section.
     /// `None` if there is no stream: it was read to its end, stopped or handed
     /// out before, a read failed, or a protocol part aborted the request. The
@@ -94,85 +92,40 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     /// makes no difference to it. Not stable.
     #[doc(hidden)]
     pub fn into_unframed_stream(mut self) -> Option<HandedReceiveOf<S>> {
-        if let Input::Ended | Input::Aborted(_) | Input::Failed = self.input {
+        if let Input::Ended | Input::Aborted(_) | Input::Failed = self.0.0.input {
             return None;
         }
         // An abort that is due is carried out, and leaves no stream.
-        let _ = self.aborted();
+        let _ = self.0.0.aborted();
         let before_head = self.before_head();
-        let io = self.take_io()?;
-        let side = self.cancellation.hand_over(before_head);
+        let io = self.0.0.take_io()?;
+        let side = self.0.0.cancellation.hand_over(before_head);
         Some(hand_receive::<S>(io.into_stream(), side))
     }
 
     /// Whether the stream has a request whose head was not read.
     fn before_head(&self) -> bool {
-        R::ROLE == Role::Server && self.stage == Stage::Head
+        R::ROLE == Role::Server && self.0.0.stage == Stage::Head
     }
 }
 
-impl<E: HttpReceiveEnd> RequestStreamReader<E> {
-    /// Hands the receiving end of the stream out: from then on, the
-    /// application reads it, and not the connection.
-    ///
-    /// It is [`Unread`](ReleasedReceiveStream::Unread) if nothing was read of
-    /// it, and otherwise at the frame that this reader is at, with what is left
-    /// of its payload ([`Frames`](ReleasedReceiveStream::Frames)). That is also
-    /// so when a read was dropped inside the payload of a frame that is
-    /// skipped, such as a reserved one. The peer's QPACK encoder is told that
-    /// this endpoint reads the stream no more. The peer is not stopped, and the
-    /// receiving side stays open. A server that hands the stream out before the
-    /// head of the request was read does not learn what the request is.
-    ///
-    /// The other components of the end are dropped, unless the reader has a
-    /// borrow of the end: then they stay, and the reads through it fail with
-    /// [`ReadRequestStreamError::Failed`](crate::ReadRequestStreamError::Failed).
-    ///
-    /// `None` if there is no stream to hand out: it was read to its end,
-    /// stopped or handed out before, a read failed, or a protocol part aborted
-    /// the request. `None` as well if a read was dropped inside a frame head or
-    /// a field section. The peer is then stopped as when the reader is dropped.
-    ///
-    /// # Exclusivity
-    ///
-    /// On a connection without a part that aborts requests, such as HTTP
-    /// Datagrams, this is the receiving end of the QUIC layer, which was
-    /// exclusive when HTTP/3 took it over: it answers
-    /// [`IsExclusive`](nitori_sync::IsExclusive) itself. Otherwise it is a
-    /// [`RequestReceiveStream`](crate::RequestReceiveStream), a share of the end.
-    /// The connection keeps another one until the side closes, so the end of
-    /// the layer is not exclusive, and the type does not implement
-    /// `IsExclusive`.
-    pub fn into_stream(mut self) -> Option<Released<ConnectionOf<E>>> {
-        self.view().http.take_stream()
-    }
-}
-
-impl<E: HttpSendEnd> RequestStreamWriter<E> {
-    /// Hands the sending end of the stream out as it is: from then on, the
-    /// application writes octets to it, and the connection checks none of
-    /// them. What becomes of the stream when it is dropped is up to the QUIC
-    /// layer.
-    ///
-    /// It is inside a frame if a write was dropped there, and reset if a
-    /// protocol part aborted the request. A client that hands the stream out
-    /// before an octet of the head of the request was written does not tell the
-    /// connection what the request is: the head of a write that was dropped
-    /// before that counts no more, though an abort that it led to stays. The
-    /// other components of the end are dropped, unless
-    /// the writer has a borrow of the end: then they stay, and the writes
-    /// through it fail.
-    ///
-    /// `None` if the end, which was borrowed before, handed the stream out
-    /// already.
-    ///
-    /// # Exclusivity
-    ///
-    /// As for [`RequestStreamReader::into_stream`]: this is the sending end of
-    /// the QUIC layer, or a [`RequestSendStream`](crate::RequestSendStream),
-    /// which is a share and does not implement
-    /// [`IsExclusive`](nitori_sync::IsExclusive).
-    pub fn into_send_stream(mut self) -> Option<ReleasedSend<SendConnectionOf<E>>> {
-        self.view().http.take_stream()
-    }
+/// Why the receiving stream could not be released.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(module)]
+pub enum IntoStreamError {
+    /// The message ended normally.
+    #[snafu(display("stream ended"))]
+    Ended,
+    /// A protocol part stopped the request.
+    #[snafu(display("cannot release an aborted request"))]
+    RequestAborted {
+        /// The protocol cause.
+        source: crate::RequestAbortedError,
+    },
+    /// An earlier read failed.
+    #[snafu(display("stream failed"))]
+    Failed,
+    /// A frame header or field section was interrupted.
+    #[snafu(display("incomplete framing state"))]
+    Interrupted,
 }

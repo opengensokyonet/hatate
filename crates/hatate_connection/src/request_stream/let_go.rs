@@ -71,14 +71,16 @@ impl<S: SharedConnection> Default for LeftReceiveStream<S> {
 }
 
 impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpReceive<S, R> {
+    type Part = crate::Http;
+    type DropKey = HttpDrop;
     type LocalDrop = LeftReceiveStream<S>;
 
-    fn connection(&self) -> Option<&ConnectionHandle<S>> {
-        Some(self.connection())
+    fn connection(&self) -> &ConnectionHandle<S> {
+        self.0.0.connection()
     }
 
-    fn stream_id(&self) -> Option<StreamId> {
-        Some(self.id)
+    fn stream_id(&self) -> StreamId {
+        self.0.0.id
     }
 
     /// Until the stream is handed out, and without asking the stream. HTTP/3
@@ -91,29 +93,30 @@ impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpReceive
     /// shared for as long as the side is open, though nothing but this
     /// component reads or writes the stream.
     fn is_exclusive(&self) -> bool {
-        self.cancellation.holds()
+        self.0.0.cancellation.holds()
     }
 
     fn needs_driver(&mut self) -> bool {
-        self.cancellation.tells()
+        self.0.0.cancellation.tells()
     }
 
     fn prepare_in_driver(
         &mut self,
+        _: crate::stream_ends::Dropping<Self>,
         driver: Option<&mut ConnectionDriver<S::Composition>>,
         local: &mut LeftReceiveStream<S>,
     ) {
-        let open = self.take_io();
+        let open = self.0.0.take_io();
         let is_open = open.is_some();
         // A stream that a read gave up before stops the peer here at the
         // latest, with the code of that read.
-        local.io = open.or_else(|| self.given_up.take());
-        let left = self.cancellation.let_go();
+        local.io = open.or_else(|| self.0.0.given_up.take());
+        let left = self.0.0.cancellation.let_go();
         let Some(driver) = driver else {
             return;
         };
         if is_open {
-            local.abort = due_abort::<S>(&self.request, driver, StreamSide::Receive);
+            local.abort = due_abort::<S>(&self.0.0.request, driver, StreamSide::Receive);
         }
         left.tell(driver);
     }
@@ -135,7 +138,7 @@ impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpReceive
 /// abort that is due, or else with the one of the role of this endpoint.
 impl<S: SharedConnection, R: RequestStreamRole> Drop for HttpReceive<S, R> {
     fn drop(&mut self) {
-        finish_part::<S, _>(self);
+        finish_part::<S, _>(self, HttpDrop(()));
     }
 }
 
@@ -157,41 +160,44 @@ impl<S: SharedConnection> Default for LeftSendStream<S> {
 }
 
 impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpSend<S, R> {
+    type Part = crate::Http;
+    type DropKey = HttpDrop;
     type LocalDrop = LeftSendStream<S>;
 
-    fn connection(&self) -> Option<&ConnectionHandle<S>> {
-        Some(self.connection())
+    fn connection(&self) -> &ConnectionHandle<S> {
+        self.0.0.connection()
     }
 
-    fn stream_id(&self) -> Option<StreamId> {
-        Some(self.id)
+    fn stream_id(&self) -> StreamId {
+        self.0.0.id
     }
 
     /// Until the stream is handed out, as an [`HttpReceive`] is.
     fn is_exclusive(&self) -> bool {
-        self.stream.is_some()
+        self.0.0.stream.is_some()
     }
 
     fn needs_driver(&mut self) -> bool {
-        self.side.tells()
+        self.0.0.side.tells()
     }
 
     fn prepare_in_driver(
         &mut self,
+        _: crate::stream_ends::Dropping<Self>,
         driver: Option<&mut ConnectionDriver<S::Composition>>,
         local: &mut LeftSendStream<S>,
     ) {
-        local.stream = self.stream.take();
-        if let Step::Ready | Step::InFrame | Step::InPayload { .. } = self.step {
-            self.step = Step::Ended;
+        local.stream = self.0.0.stream.take();
+        if let Step::Ready | Step::InFrame | Step::InPayload { .. } = self.0.0.step {
+            self.0.0.step = Step::Ended;
             local.reset = Some(ErrorCode::H3_REQUEST_CANCELLED);
         }
-        let left = self.side.let_go();
+        let left = self.0.0.side.let_go();
         let Some(driver) = driver else {
             return;
         };
         if local.reset.is_some()
-            && let Some(reason) = due_abort::<S>(&self.request, driver, StreamSide::Send)
+            && let Some(reason) = due_abort::<S>(&self.0.0.request, driver, StreamSide::Send)
         {
             local.reset = Some(reason.code());
         }
@@ -214,6 +220,12 @@ impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpSend<S,
 /// H3_REQUEST_CANCELLED, or with the code of an abort that is due.
 impl<S: SharedConnection, R: RequestStreamRole> Drop for HttpSend<S, R> {
     fn drop(&mut self) {
-        finish_part::<S, _>(self);
+        finish_part::<S, _>(self, HttpDrop(()));
     }
 }
+
+/// Only the HTTP component destructor can initiate standalone cleanup.
+pub struct HttpDrop(());
+
+#[cfg(test)]
+pub(super) const TEST_DROP_KEY: HttpDrop = HttpDrop(());

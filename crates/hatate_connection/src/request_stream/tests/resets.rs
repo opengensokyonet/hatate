@@ -67,9 +67,9 @@ fn a_finish_that_fails_resets_the_stream_once() {
     for fails in [Fails::Incomplete, Fails::Interrupted, Fails::Stream] {
         for after in [After::Drops, After::GoesOn, After::TakesTheStream] {
             let Scripted { writer, resets, .. } = fails.scripted();
-            let mut http = writer.into_inner();
+            let mut http = writer;
             assert_eq!(resets.get(), 0, "{fails:?}");
-            let finished = RequestStreamWriter::new(&mut http).finish();
+            let finished = http.0.0.finish();
             let expected = match fails {
                 Fails::Incomplete => matches!(finished, Err(FinishRequestStreamError::Incomplete)),
                 Fails::Interrupted => {
@@ -82,13 +82,12 @@ fn a_finish_that_fails_resets_the_stream_once() {
             match after {
                 After::Drops => drop(http),
                 After::GoesOn => {
-                    assert!(RequestStreamWriter::new(&mut http).finish().is_err());
-                    RequestStreamWriter::new(&mut http).reset(ErrorCode::H3_REQUEST_REJECTED);
+                    assert!(http.0.0.finish().is_err());
+                    http.0.0.reset(ErrorCode::H3_REQUEST_REJECTED);
                     drop(http);
                 }
                 After::TakesTheStream => {
-                    let stream = RequestStreamWriter::new(http).into_send_stream();
-                    assert!(stream.is_some());
+                    let _stream = http.into_stream();
                 }
             }
             assert_eq!(resets.get(), 1, "{fails:?}, {after:?}");
@@ -113,17 +112,17 @@ fn a_message_that_ended_is_not_reset_after_a_task_panicked() {
         resets,
         ..
     } = after_head(Script::ALL);
-    let mut http = writer.into_inner();
+    let mut http = writer;
     {
         let waker = Waker::from(Arc::new(Panics));
         let mut read = pin!(peer.read_chunk_unpin(most()));
         let read = read.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(read.is_pending());
     }
-    let finish = AssertUnwindSafe(|| RequestStreamWriter::new(&mut http).finish());
+    let finish = AssertUnwindSafe(|| http.0.0.finish());
     assert!(catch_unwind(finish).is_err());
     assert!(peer.finished());
-    RequestStreamWriter::new(&mut http).reset(ErrorCode::H3_REQUEST_REJECTED);
+    http.0.0.reset(ErrorCode::H3_REQUEST_REJECTED);
     drop(http);
     assert_eq!(Rc::strong_count(&resets), 1, "the stream is dropped");
     assert_eq!(resets.get(), 0);

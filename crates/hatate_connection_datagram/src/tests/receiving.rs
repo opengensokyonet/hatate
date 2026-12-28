@@ -6,7 +6,7 @@ use nitori_driver::need::Ref;
 use sakuya_var_int::VarInt;
 
 use super::{sending::Borrowing, *};
-use crate::{DatagramDriverArgs, HttpDatagramReceiveComponent as _, streams::StreamDatagrams};
+use crate::{DatagramDriverArgs, streams::StreamDatagrams};
 
 /// An extended CONNECT whose head the server read.
 fn undecided(pair: &Pair) -> (Ends<Client>, Ends<Server>) {
@@ -423,7 +423,7 @@ fn a_datagram_after_a_stream_that_was_taken_was_read_to_its_end_aborts_nothing()
         }
         client.writer.finish().unwrap();
         pair.settle();
-        let Some(ReleasedReceiveStream::Frames(frames)) = reader.into_stream() else {
+        let Ok(ReleasedReceiveStream::Frames(frames)) = reader.into_stream() else {
             panic!("the head of the first frame was read");
         };
         let mut stream = frames.into_parts().io.into_inner();

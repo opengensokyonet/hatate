@@ -116,7 +116,7 @@ fn a_finish_that_fails_resets_the_stream_of_an_end_that_stays() {
     // response only, and a write that was dropped inside its frame.
     let mut rig = Rig::new();
     let (mut http, peer) = rig.http_send(Client, &RequestRecord::new());
-    let error = RequestStreamWriter::new(&mut http).finish().unwrap_err();
+    let error = http.0.0.finish().unwrap_err();
     assert!(
         matches!(error, FinishRequestStreamError::Incomplete),
         "{error:?}"
@@ -127,10 +127,10 @@ fn a_finish_that_fails_resets_the_stream_of_an_end_that_stays() {
     );
 
     let (mut http, peer) = rig.http_send(Server, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(&mut http);
+    let mut writer = &mut http;
     rig.run(HeadersFrame(&response(103, &[])).encode_into(&mut writer))
         .unwrap();
-    let error = writer.finish().unwrap_err();
+    let error = writer.0.0.finish().unwrap_err();
     assert!(
         matches!(error, FinishRequestStreamError::Incomplete),
         "{error:?}"
@@ -140,9 +140,7 @@ fn a_finish_that_fails_resets_the_stream_of_an_end_that_stays() {
         Some(ErrorCode::H3_REQUEST_CANCELLED)
     );
     let error = rig
-        .run(
-            HeadersFrame(&response(200, &[])).encode_into(&mut RequestStreamWriter::new(&mut http)),
-        )
+        .run(HeadersFrame(&response(200, &[])).encode_into(&mut http))
         .unwrap_err();
     assert!(
         matches!(error, WriteRequestStreamError::Interrupted),
@@ -150,7 +148,7 @@ fn a_finish_that_fails_resets_the_stream_of_an_end_that_stays() {
     );
 
     let (mut http, peer) = rig.http_send(Client, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(&mut http);
+    let mut writer = &mut http;
     rig.run(HeadersFrame(&get(&[])).encode_into(&mut writer))
         .unwrap();
     {
@@ -158,7 +156,7 @@ fn a_finish_that_fails_resets_the_stream_of_an_end_that_stays() {
             Box::pin(Data(Told::new(Stalls, Ok::<_, !>(10_usize))).encode_into(&mut writer));
         assert!(rig.waits(&mut write), "the payload waits for ever");
     }
-    let error = writer.finish().unwrap_err();
+    let error = writer.0.0.finish().unwrap_err();
     assert!(
         matches!(error, FinishRequestStreamError::Interrupted),
         "{error:?}"
@@ -198,7 +196,7 @@ fn the_sending_end_is_given_up_as_it_is_and_the_connection_checks_no_more() {
         peer_receive,
         ..
     } = open;
-    let mut raw = writer.into_send_stream().expect("the stream is there");
+    let mut raw = writer.into_stream();
     assert_eq!(raw.stream_id(), id);
     // What is written to it from now on reaches the stream unchecked: a
     // response head on the stream of a request, which the writer refuses.
@@ -493,7 +491,7 @@ fn the_reader_keeps_the_method_of_a_head_that_the_stream_failed_inside() {
             "{written:?}"
         );
     }
-    assert!(open.writer.into_send_stream().is_some());
+    drop(open.writer.into_stream());
     let answer = received::response("431", &[("content-length", "10")]);
     let (mut reader, peer) = rig.http_reader_on_sharing(Client, &answer, &record);
     peer.end();

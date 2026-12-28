@@ -41,7 +41,7 @@ fn assert_abandoned(scripted: Scripted) {
     );
     let error = ready(DataFrameHead { len: 1 }.encode_into(&mut writer)).unwrap_err();
     assert!(matches!(error, WriteError::Interrupted), "{error:?}");
-    let error = writer.finish().unwrap_err();
+    let error = writer.0.0.finish().unwrap_err();
     assert!(
         matches!(error, FinishRequestStreamError::Interrupted),
         "{error:?}"
@@ -174,16 +174,16 @@ fn a_head_whose_write_unwinds_is_not_given_up_with_the_stream() {
         } = opening(Script::until(0, Then::Unwinds));
         let record = RequestRecord::new();
         let mut http = HttpSend::<_, Client>::new(shared, stream, record.clone());
-        let mut writer = RequestStreamWriter::new(&mut http);
+        let mut writer = &mut http;
         let head = HeadersFrame(get(&[])).encode_into(&mut writer);
         assert!(catch_unwind(AssertUnwindSafe(|| ready(head))).is_err());
         assert_ne!(peer.read_available(), []);
         if finishes {
-            assert!(writer.finish().is_err());
+            assert!(writer.0.0.finish().is_err());
         } else {
-            writer.reset(ErrorCode::H3_REQUEST_CANCELLED);
+            writer.0.0.reset(ErrorCode::H3_REQUEST_CANCELLED);
         }
-        assert!(http.take_stream().is_some());
+        drop(http.into_stream());
         assert!(record.method().is_some());
     }
 }
@@ -241,6 +241,7 @@ fn a_stream_that_is_stopped_inside_the_trailers_fails_the_finish_too() {
         mut peer,
         ..
     } = request(Server, &[], Some(6));
+    writer.0.0.request.set(&iku_semantics::method::Method::GET);
     let head = HeadersFrame(response(200, &[])).encode_into(&mut writer);
     run(&mut driver, head).unwrap();
     peer.receive.read_available();
@@ -260,7 +261,7 @@ fn a_stream_that_is_stopped_inside_the_trailers_fails_the_finish_too() {
             "{error:?}"
         );
     }
-    let error = writer.finish().unwrap_err();
+    let error = writer.0.0.finish().unwrap_err();
     assert!(
         matches!(
             error,

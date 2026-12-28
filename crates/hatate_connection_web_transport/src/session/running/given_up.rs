@@ -1,9 +1,6 @@
 //! The ends of the CONNECT stream that a session is done with, for when nothing
 //! borrows its state.
-use hatate_connection::{
-    HttpReceive, HttpSend, RequestStreamReader, RequestStreamRole, RequestStreamWriter,
-    driver_declarations::Steps,
-};
+use hatate_connection::{HttpReceive, HttpSend, RequestStreamRole, driver_declarations::Steps};
 use hatate_wire::error_code::ErrorCode;
 
 use super::{BodyReader, Work, closing::Closing};
@@ -69,8 +66,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> StoppedReader<S, R> {
 
 impl<S: WebTransportConnection, R: RequestStreamRole> Drop for StoppedReader<S, R> {
     fn drop(&mut self) {
-        if let Some(reader) = &mut self.reader {
-            RequestStreamReader::new(reader).stop_sending(self.code);
+        if let Some(reader) = self.reader.take() {
+            reader.stop_sending(self.code);
         }
     }
 }
@@ -87,7 +84,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Drop for EndedWriter<S, R>
         let Some(writer) = self.writer.take() else {
             return;
         };
-        let writer = RequestStreamWriter::new(writer);
+
         match self.end {
             // The writer resets the stream if it cannot finish it.
             WriterEnd::Finish => drop(writer.finish()),

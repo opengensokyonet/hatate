@@ -173,7 +173,7 @@ fn without_wt_a_client_stream_starting_with_0x41_skips_it_as_an_unknown_frame() 
     let s = End::<NoWt>::new(
         sl,
         Role::Server,
-        list![(), Default::default(), Default::default()],
+        hatate_connection::protocol::PartLocals(list![(), Default::default(), Default::default()]),
     );
     let raw = cl.open_bidirectional();
     raw.send.write(&[0x40, 0x41, 2, b'w', b't']);
@@ -181,7 +181,13 @@ fn without_wt_a_client_stream_starting_with_0x41_skips_it_as_an_unknown_frame() 
     let mut request = complete(&[&s], s.handle.accept_request()).unwrap();
     assert_eq!(request.receive.id(), raw.send.stream_id());
     assert!(matches!(
-        complete(&[&s], request.receive.next_frame::<Headers>()),
+        complete(
+            &[&s],
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let incomplete = cl.open_bidirectional();
@@ -216,7 +222,7 @@ fn without_wt_the_client_rejects_even_an_empty_server_stream() {
     let c = End::<NoWt>::new(
         cl,
         Role::Client,
-        list![(), Default::default(), Default::default()],
+        hatate_connection::protocol::PartLocals(list![(), Default::default(), Default::default()]),
     );
     let _empty = sl.open_bidirectional();
     c.poll_driver();
@@ -275,7 +281,13 @@ fn a_released_http_stream_still_uses_the_original_parts() {
     let raw = c.layer.open_bidirectional();
     raw.send.write(&wire_connect());
     let request = complete(&[&c, &s], s.handle.accept_request()).unwrap();
-    let ReleasedReceiveStream::Frames(mut frames) = request.receive.into_stream().unwrap() else {
+    let ReleasedReceiveStream::Frames(mut frames) = request
+        .receive
+        .take::<hatate_connection::Http>()
+        .value
+        .into_stream()
+        .unwrap()
+    else {
         panic!("expected the classified request's frames")
     };
     raw.send.write(&[0x40, 0x41]);
@@ -359,11 +371,26 @@ fn a_signal_in_a_later_http_frame_is_rejected_without_waiting_for_its_length() {
     raw.send.write(&wire_connect());
     let mut stream = complete(&[&c, &s], s.handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&[&c, &s], stream.receive.next_frame::<Headers>()),
+        complete(
+            &[&c, &s],
+            stream
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     raw.send.write(&[0x40, 0x41]);
-    assert!(complete(&[&c, &s], stream.receive.next_frame::<Headers>()).is_err());
+    assert!(
+        complete(
+            &[&c, &s],
+            stream
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        )
+        .is_err()
+    );
     settle(&c, &s);
     assert_eq!(
         s.layer.closed(),
@@ -498,7 +525,7 @@ mod silent {
 
     impl<T: ConnectionComposition, F> TrackRequestStreams<T> for Marker<F> {}
     impl<T: ConnectionComposition, F> PartKeeps<T> for Marker<F> {}
-    impl<T: ConnectionComposition, F> PartStreamEnds<T> for Marker<F> {}
+    impl<T: ConnectionComposition, F> PartStreamEnds<T> for Marker<F> where Marker<F>: Numbered {}
 
     impl<F> PartStart for Marker<F> {
         type Wire = Self;
@@ -547,13 +574,13 @@ fn wt_can_follow_another_stream_part_and_precede_datagrams() {
     let server = End::<More>::new(
         layer,
         Role::Server,
-        list![
+        hatate_connection::protocol::PartLocals(list![
             (),
             (),
             Default::default(),
             Default::default(),
             Default::default()
-        ],
+        ]),
     );
     let control = client.open_unidirectional();
     control.write(&CLIENT_CONTROL);
@@ -561,7 +588,13 @@ fn wt_can_follow_another_stream_part_and_precede_datagrams() {
     connect.send.write(&wire_connect());
     let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&[&server], request.receive.next_frame::<Headers>()),
+        complete(
+            &[&server],
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     complete(&[&server], server.handle.peer_settings(|_| ())).unwrap();

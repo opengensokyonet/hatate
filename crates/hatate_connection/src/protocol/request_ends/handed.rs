@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// The receiving end of a request stream that its reader gave up
-/// ([`RequestStreamReader::into_stream`](crate::RequestStreamReader::into_stream)),
+/// ([`HttpReceive::into_stream`](crate::HttpReceive::into_stream)),
 /// on a connection that aborts requests, such as one with HTTP Datagrams.
 ///
 /// It reads as the receiving end of the QUIC layer does. The connection
@@ -116,7 +116,7 @@ where
 }
 
 /// The sending end of a request stream that its writer gave up
-/// ([`RequestStreamWriter::into_send_stream`](crate::RequestStreamWriter::into_send_stream)),
+/// ([`HttpSend::into_stream`](crate::HttpSend::into_stream)),
 /// on a connection that aborts requests, such as one with HTTP Datagrams.
 ///
 /// It writes as the sending end of the QUIC layer does. The connection keeps

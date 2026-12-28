@@ -164,7 +164,10 @@ pub async fn server(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
     if common.is_arbitrary(receive.id().get().get()) {
         return;
     }
-    let head = receive.next_frame::<Headers>().await;
+    let head = receive
+        .part_mut::<hatate_connection::Http>()
+        .next_frame::<Headers>()
+        .await;
     let Ok(Some(RequestStreamFrame::Headers(_))) = head else {
         return;
     };
@@ -198,7 +201,7 @@ pub async fn client(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
     };
     let mut request = handle.open_request().await.expect("the connection is open");
     HeadersFrame(head)
-        .encode_into(&mut request.send)
+        .encode_into(request.send.part_mut::<hatate_connection::Http>())
         .await
         .expect("a valid head");
     let mut session = Session::declare(request).expect("a request for a session");

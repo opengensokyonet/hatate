@@ -153,12 +153,12 @@ impl Case {
             server,
             Role::Server,
             ConnectionConfig::default(),
-            list![
+            hatate_connection::protocol::PartLocals(list![
                 (),
                 hatate_connection_extended_connect::Settings::default(),
                 hatate_connection_datagram::Config::default(),
                 crate::Config::default(),
-            ],
+            ]),
         )));
         let mut connection = SharedConnectionDriver::new(shared.clone());
         // SETTINGS_H3_DATAGRAM and SETTINGS_WT_ENABLED with the value 1.
@@ -177,11 +177,17 @@ impl Case {
 
         let handle = ConnectionHandle::new(shared);
         let mut accepted = complete(&mut connection, handle.accept_request()).unwrap();
-        let head = complete(&mut connection, accepted.receive.next_frame::<Headers>());
+        let head = complete(
+            &mut connection,
+            accepted
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
         assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
         let abort = accepted
             .receive
-            .http()
+            .part::<hatate_connection::Http>()
             .request_abort_handle::<WebTransportSessionsRemains>(WebTransportAuthority::grant());
         let mut session = Session::declare(accepted).unwrap();
         let accepts = Headers {

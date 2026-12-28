@@ -46,12 +46,18 @@ fn exercise(status: u16, boundary: usize) -> usize {
     let mut request = complete(&ends, handle.open_request()).unwrap();
     complete(
         &ends,
-        HeadersFrame(connect("/meet")).encode_into(&mut request.send),
+        HeadersFrame(connect("/meet"))
+            .encode_into(request.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     let mut peer = complete(&ends, s.handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&ends, peer.receive.next_frame::<Headers>()),
+        complete(
+            &ends,
+            peer.receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let mut client = Session::declare(request).unwrap();
@@ -186,7 +192,8 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
     let mut request = complete(&[&c], handle.open_request()).unwrap();
     complete(
         &[&c],
-        HeadersFrame(connect("/blocked")).encode_into(&mut request.send),
+        HeadersFrame(connect("/blocked"))
+            .encode_into(request.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     let stream = peer.accept_bidirectional().unwrap();

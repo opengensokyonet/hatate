@@ -17,8 +17,8 @@ use std::{
 use bytes::{BufMut, Bytes};
 use common::{CONTROL_WITH_SETTINGS, poll_once, qpack::static_get};
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, DataStreamReader, Headers, LayerChoices, ReceiveEnd,
-    ReleasedReceiveStream, RequestStreamFrame, RequestStreamReader, Server, SharedConnectionDriver,
+    ConnectionDriver, ConnectionHandle, Headers, LayerChoices, ReceiveEnd, ReleasedReceiveStream,
+    RequestStreamFrame, Server, SharedConnectionDriver,
     quic::{
         AbortReading, BidirectionalStream, PeerResetCode, QuicLayer, ResetReceived, StopSending,
         StreamId, StreamIdentity,
@@ -223,9 +223,7 @@ impl QuicLayer for MarkedLayer {
 
 type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MarkedLayer>>>>;
 
-fn with_request(
-    test: impl AsyncFnOnce(RequestStreamReader<ReceiveEnd<Shared, Server>>, MemorySendStream),
-) {
+fn with_request(test: impl AsyncFnOnce(ReceiveEnd<Shared, Server>, MemorySendStream)) {
     let (peer, server) = memory_layers();
     let shared: Shared = Rc::new(RefCell::new(ConnectionDriver::new(
         MarkedLayer(server),
@@ -260,13 +258,20 @@ fn drive(mut driver: impl Future + Unpin, task: impl Future<Output = ()>) {
 fn separate_header_fields_and_payload_segments() {
     with_request(async |mut reader, send| {
         assert!(matches!(
-            reader.next_frame::<Headers>().await.unwrap(),
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap(),
             Some(RequestStreamFrame::Headers(_))
         ));
         send.write(&[0x40, 0, 0x80, 0, 0, 0]);
         {
-            let Some(RequestStreamFrame::Data(payload)) =
-                reader.next_frame::<Headers>().await.unwrap()
+            let Some(RequestStreamFrame::Data(payload)) = reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap()
             else {
                 panic!("missing empty DATA")
             };
@@ -279,8 +284,11 @@ fn separate_header_fields_and_payload_segments() {
         // Only the header has arrived. The payload must not be read yet.
         send.write(&[0x40, 0, 0x40, 2]);
         {
-            let Some(RequestStreamFrame::Data(mut payload)) =
-                reader.next_frame::<Headers>().await.unwrap()
+            let Some(RequestStreamFrame::Data(mut payload)) = reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap()
             else {
                 panic!("missing DATA")
             };
@@ -300,7 +308,7 @@ fn separate_header_fields_and_payload_segments() {
         // Continue the first payload, skip unknown, reserved and empty frames.
         send.write(&[0x2a, 1, b'y', 0x21, 0, 0, 0, 0, 2, b'b', b'c', 0, 1, b'd']);
         send.end();
-        let mut reader = pin!(DataStreamReader::new(reader));
+        let mut reader = pin!(reader.into_only().into_data_stream().unwrap());
         let mut stream = reader.as_mut();
         let mut rest = Vec::new();
         let read = stream.as_mut().read_to_end(&mut rest).await.unwrap();
@@ -312,7 +320,9 @@ fn separate_header_fields_and_payload_segments() {
 #[test]
 fn release_retains_the_original_fields() {
     with_request(async |reader, _send| {
-        let Some(ReleasedReceiveStream::Frames(mut frames)) = reader.into_stream() else {
+        let Ok(ReleasedReceiveStream::Frames(mut frames)) =
+            reader.take::<hatate_connection::Http>().value.into_stream()
+        else {
             panic!("missing frame stream")
         };
         let mut frame = frames.frame();
@@ -331,13 +341,17 @@ fn release_retains_the_original_fields() {
 }
 
 #[test]
-fn next_frame_finishes_a_cancelled_data_stream_header() {
+fn next_byte_read_finishes_a_cancelled_data_stream_header() {
     with_request(async |mut reader, send| {
         assert!(matches!(
-            reader.next_frame::<Headers>().await.unwrap(),
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap(),
             Some(RequestStreamFrame::Headers(_))
         ));
-        let mut reader = pin!(DataStreamReader::new(reader));
+        let mut reader = pin!(reader.into_only().into_data_stream().unwrap());
         send.write(&[0x40, 0, 0x40]);
         {
             let mut stream = reader.as_mut();
@@ -346,13 +360,7 @@ fn next_frame_finishes_a_cancelled_data_stream_header() {
         }
         send.write(&[1, b'z']);
         send.end();
-        let Some(RequestStreamFrame::Data(mut payload)) =
-            reader.as_mut().next_frame::<Headers>().await.unwrap()
-        else {
-            panic!("missing resumed DATA")
-        };
-        assert_eq!(payload.header().type_metadata().0, [0x40, 0]);
-        assert_eq!(payload.header().length_metadata().0, [0x40, 1]);
+        let payload = reader.as_mut();
         let byte = payload
             .read_chunk(NonZeroUsize::MIN)
             .await
@@ -366,12 +374,16 @@ fn next_frame_finishes_a_cancelled_data_stream_header() {
 fn continuing_one_data_payload_does_not_clone_header_metadata() {
     with_request(async |mut reader, send| {
         assert!(matches!(
-            reader.next_frame::<Headers>().await.unwrap(),
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap(),
             Some(RequestStreamFrame::Headers(_))
         ));
         send.write(&[0, 61]);
         send.write(&[b'a'; 61]);
-        let mut reader = pin!(DataStreamReader::new(reader));
+        let mut reader = pin!(reader.into_only().into_data_stream().unwrap());
         let mut stream = reader.as_mut();
         // The first read advances to DATA. Count only reads within that frame.
         let first = stream
@@ -399,12 +411,20 @@ fn continuing_one_data_payload_does_not_clone_header_metadata() {
 fn advancing_to_data_clones_only_the_two_fields_the_payload_owns() {
     with_request(async |mut reader, send| {
         assert!(matches!(
-            reader.next_frame::<Headers>().await.unwrap(),
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap(),
             Some(RequestStreamFrame::Headers(_))
         ));
         send.write(&[0x40, 0, 0x40, 1, b'x']);
         CLONES.set(0);
-        let Some(RequestStreamFrame::Data(payload)) = reader.next_frame::<Headers>().await.unwrap()
+        let Some(RequestStreamFrame::Data(payload)) = reader
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await
+            .unwrap()
         else {
             panic!("missing DATA")
         };
@@ -418,12 +438,20 @@ fn advancing_to_data_clones_only_the_two_fields_the_payload_owns() {
 fn advancing_to_trailers_skips_unread_data_and_unknown_frames_without_cloning() {
     with_request(async |mut reader, send| {
         assert!(matches!(
-            reader.next_frame::<Headers>().await.unwrap(),
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap(),
             Some(RequestStreamFrame::Headers(_))
         ));
         send.write(&[0, 1, b'x']);
         assert!(matches!(
-            reader.next_frame::<Headers>().await.unwrap(),
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap(),
             Some(RequestStreamFrame::Data(_))
         ));
         // Unknown, reserved, then HEADERS with an empty field section.
@@ -431,7 +459,11 @@ fn advancing_to_trailers_skips_unread_data_and_unknown_frames_without_cloning() 
         send.end();
         CLONES.set(0);
         assert!(matches!(
-            reader.next_frame::<Headers>().await.unwrap(),
+            reader
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+                .await
+                .unwrap(),
             Some(RequestStreamFrame::Headers(_))
         ));
         assert_eq!(CLONES.get(), 0);

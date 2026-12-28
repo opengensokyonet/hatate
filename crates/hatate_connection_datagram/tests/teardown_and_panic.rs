@@ -16,17 +16,15 @@ use std::{
 use bytes::{Buf, Bytes};
 use hatate_connection::{
     Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, LayerChoices,
-    PseudoHeaders, ReceiveEnd, Removed, RequestStreamWriter, SendEnd, Server,
-    SharedConnectionDriver,
+    PseudoHeaders, ReceiveEnd, Removed, SendEnd, Server, SharedConnectionDriver,
     driver_declarations::LocalSide,
     error::{ConnectionEnd, ConnectionEndedError},
     quic::BidirectionalStream,
     test_support::{MemoryLayer, MemoryLayerError, memory_layers},
 };
 use hatate_connection_datagram::{
-    Config, DatagramLimitsAccess as _, DatagramLimitsError, DatagramReceiveTag, DatagramReceiver,
-    DatagramSendTag, DatagramSender, HttpDatagramControl as _, HttpDatagramReceiveComponent as _,
-    HttpDatagramSendComponent as _, NoDatagramSemanticsError, Part, SendHttpDatagramError,
+    Config, DatagramLimitsAccess as _, DatagramLimitsError, DatagramReceiver, DatagramSender,
+    HttpDatagramControl as _, NoDatagramSemanticsError, Part, SendHttpDatagramError,
     StreamDatagramsRemains,
 };
 use hatate_connection_extended_connect::Headers;
@@ -113,10 +111,12 @@ fn open(client: &ConnectionHandle<Shared>) -> (Receive<Client>, Send<Client>) {
         panic!("client opens request");
     };
     assert!(matches!(
-        poll(HeadersFrame(connect_request()).encode_into(&mut send)),
+        poll(
+            HeadersFrame(connect_request()).encode_into(send.part_mut::<hatate_connection::Http>())
+        ),
         Poll::Ready(Ok(()))
     ));
-    (receive.into_inner(), send.into_inner())
+    (receive, send)
 }
 
 fn accept(server: &ConnectionHandle<Shared>) -> (Receive<Server>, Send<Server>) {
@@ -124,7 +124,7 @@ fn accept(server: &ConnectionHandle<Shared>) -> (Receive<Server>, Send<Server>) 
     else {
         panic!("server accepts request");
     };
-    (receive.into_inner(), send.into_inner())
+    (receive, send)
 }
 
 fn send(
@@ -162,13 +162,13 @@ fn setup_pair() -> (
         client_layer,
         Role::Client,
         ConnectionConfig::default(),
-        list![(), Default::default(), Config::default()],
+        hatate_connection::protocol::PartLocals(list![(), Default::default(), Config::default()]),
     )));
     let server_shared = Rc::new(RefCell::new(ConnectionDriver::<Datagrams>::with_settings(
         server_layer,
         Role::Server,
         ConnectionConfig::default(),
-        list![(), Default::default(), Config::default()],
+        hatate_connection::protocol::PartLocals(list![(), Default::default(), Config::default()]),
     )));
     let client = ConnectionHandle::new(client_shared.clone());
     let server = ConnectionHandle::new(server_shared.clone());
@@ -208,8 +208,12 @@ fn queued_datagrams_drain_after_clean_close_and_driver_dropped() {
         settle(&client_shared, &server_shared);
         let (_server_receive, mut server_send) = accept(&server);
 
-        let mut receiver = client_receive.share_receiver();
-        let mut sender = server_send.share_sender();
+        let mut receiver = client_receive
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_receiver();
+        let mut sender = server_send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender();
         send(&mut sender, b"first").unwrap();
         send(&mut sender, b"second").unwrap();
         settle(&client_shared, &server_shared);
@@ -255,8 +259,12 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
     let (mut client_receive, mut client_send) = open(&client);
     settle(&client_shared, &server_shared);
 
-    let mut sender = client_send.share_sender();
-    let mut receiver = client_receive.share_receiver();
+    let mut sender = client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
+    let mut receiver = client_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let (rx_woken, rx_waker) = counting_waker();
     let mut rx_fut = pin!(receive(&mut receiver));
     assert!(
@@ -291,8 +299,12 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
     );
 
     // Taking new sender/receiver after panic teardown does not panic either.
-    let mut late_sender = client_send.share_sender();
-    let mut late_receiver = client_receive.share_receiver();
+    let mut late_sender = client_send
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_sender();
+    let mut late_receiver = client_receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     assert_eq!(
         late_sender.limits(),
         Err(DatagramLimitsError::ConnectionEnded {
@@ -327,8 +339,13 @@ fn receiving_end_held_without_a_receiver_retains_queued_datagrams_after_clean_te
 
         // The server sends datagrams before the client has a receiver, so at
         // teardown the complete end has the only component that receives them.
-        client_send.move_to_stream_queue().unwrap();
-        let mut sender = server_send.share_sender();
+        client_send
+            .part::<hatate_connection_datagram::Part>()
+            .move_to_stream_queue()
+            .unwrap();
+        let mut sender = server_send
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_sender();
         send(&mut sender, b"queued-1").unwrap();
         send(&mut sender, b"queued-2").unwrap();
         settle(&client_shared, &server_shared);
@@ -349,7 +366,9 @@ fn receiving_end_held_without_a_receiver_retains_queued_datagrams_after_clean_te
         }
 
         // A receiver made after teardown still drains the retained queue.
-        let mut receiver = client_receive.share_receiver();
+        let mut receiver = client_receive
+            .part_mut::<hatate_connection_datagram::Part>()
+            .share_receiver();
         let Poll::Ready(Ok(Some(one))) = poll(receive(&mut receiver)) else {
             panic!("expected first retained datagram");
         };
@@ -379,13 +398,16 @@ fn record_of_no_semantics_is_reclaimed_after_the_end_once_the_ends_and_component
         pseudo: PseudoHeaders::Response(marked(StatusCode::new(200).unwrap())),
         fields: FieldSection::new(),
     };
-    let mut writer = RequestStreamWriter::new(&mut server_send);
+    let mut writer = server_send.part_mut::<hatate_connection::Http>();
     assert!(matches!(
         poll(HeadersFrame(response).encode_into(&mut writer)),
         Poll::Ready(Ok(()))
     ));
 
-    server_send.forbid_datagrams().unwrap();
+    server_send
+        .part::<hatate_connection_datagram::Part>()
+        .forbid_datagrams()
+        .unwrap();
     server.close(ErrorCode::H3_NO_ERROR).unwrap();
     settle(&client_shared, &server_shared);
     assert_eq!(
@@ -397,7 +419,11 @@ fn record_of_no_semantics_is_reclaimed_after_the_end_once_the_ends_and_component
 
     // While the ends are held, the request still has no datagram semantics.
     assert!(matches!(
-        poll(server_receive.receive_item_unpin()),
+        poll(
+            server_receive
+                .part_mut::<hatate_connection_datagram::Part>()
+                .receive_item_unpin()
+        ),
         Poll::Ready(Err(NoDatagramSemanticsError))
     ));
     assert!(!nothing_is_kept(&server));
@@ -406,11 +432,11 @@ fn record_of_no_semantics_is_reclaimed_after_the_end_once_the_ends_and_component
     let Removed {
         value: receiving,
         rest: reading,
-    } = server_receive.take::<DatagramReceiveTag, _>();
+    } = server_receive.take::<hatate_connection_datagram::Part>();
     let Removed {
         value: sending,
         rest: writing,
-    } = server_send.take::<DatagramSendTag, _>();
+    } = server_send.take::<hatate_connection_datagram::Part>();
     drop((reading, writing));
     assert!(!nothing_is_kept(&server));
     drop(receiving);

@@ -158,7 +158,7 @@ fn a_reader_notes_the_final_response_before_the_parts_are_told() {
     };
     run(
         &mut driver,
-        HeadersFrame(head).encode_into(&mut stream.send),
+        HeadersFrame(head).encode_into(stream.send.part_mut::<crate::Http>()),
     )
     .unwrap();
     assert_eq!(NOTES.take(), [HEAD_SETTLED]);
@@ -166,7 +166,10 @@ fn a_reader_notes_the_final_response_before_the_parts_are_told() {
     let raw = peer.accept_bidirectional().unwrap();
     for (status, reached) in [("103", false), ("200", true)] {
         raw.send.write(&response(status, &[]));
-        let read = stream.receive.next_frame::<Headers>();
+        let read = stream
+            .receive
+            .part_mut::<crate::Http>()
+            .next_frame::<Headers>();
         assert!(matches!(
             run(&mut driver, read),
             Ok(Some(RequestStreamFrame::Headers(_)))
@@ -184,7 +187,10 @@ fn a_writer_notes_the_final_response_before_the_parts_are_told() {
     raw.send.write(&get());
     let mut stream = run(&mut driver, handle.accept_request()).unwrap();
     assert_eq!(record().method(), None);
-    let read = stream.receive.next_frame::<Headers>();
+    let read = stream
+        .receive
+        .part_mut::<crate::Http>()
+        .next_frame::<Headers>();
     assert!(matches!(
         run(&mut driver, read),
         Ok(Some(RequestStreamFrame::Headers(_)))
@@ -198,7 +204,7 @@ fn a_writer_notes_the_final_response_before_the_parts_are_told() {
         };
         run(
             &mut driver,
-            HeadersFrame(head).encode_into(&mut stream.send),
+            HeadersFrame(head).encode_into(stream.send.part_mut::<crate::Http>()),
         )
         .unwrap();
         assert_eq!(record().final_response_reached(), reached);

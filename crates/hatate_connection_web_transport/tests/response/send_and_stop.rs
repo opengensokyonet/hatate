@@ -102,7 +102,13 @@ fn ending_the_session_after_the_senders_loan_leaves_no_submission_outstanding() 
     });
     let mut request = complete(&ends, handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&ends, request.receive.next_frame::<Headers>()),
+        complete(
+            &ends,
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let mut session = Session::declare(request).unwrap();

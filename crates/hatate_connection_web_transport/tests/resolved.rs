@@ -12,7 +12,7 @@ use hatate_connection::{
     quic::{DatagramLayer, ResetStream, StreamIdentity},
     test_support::MemorySendStream,
 };
-use hatate_connection_datagram::{HttpDatagramReceiveComponent as _, QueueBounds};
+use hatate_connection_datagram::QueueBounds;
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::Session;
 use hatate_wire::frame::GoawayId;
@@ -171,10 +171,19 @@ fn check_target(stale: bool, late: bool, bytes: usize, reset: bool) {
     let mut request = complete(&[&c, &s], s.handle.accept_request()).unwrap();
     assert_eq!(request.receive.id(), other.send.stream_id());
     assert!(matches!(
-        complete(&[&c, &s], request.receive.next_frame::<Headers>()),
+        complete(
+            &[&c, &s],
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
-    let mut receiver = request.receive.get_mut().share_receiver();
+    let mut receiver = request
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     assert_eq!(
         poll(pin!(receive(&mut receiver))),
         std::task::Poll::Ready(Ok(Some(Bytes::from_static(b"keep"))))
@@ -271,10 +280,19 @@ fn lower_stream_datagram_waits_while_its_request_is_still_being_classified() {
     let mut first = complete(&[&c, &s], accepting).unwrap();
     assert_eq!(first.receive.id(), higher.send.stream_id());
     assert!(matches!(
-        complete(&[&c, &s], first.receive.next_frame::<Headers>()),
+        complete(
+            &[&c, &s],
+            first
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
-    let mut barrier = first.receive.get_mut().share_receiver();
+    let mut barrier = first
+        .receive
+        .part_mut::<hatate_connection_datagram::Part>()
+        .share_receiver();
     let mut second = pin!(s.handle.accept_request());
     assert!(poll(second.as_mut()).is_pending());
 
@@ -296,7 +314,13 @@ fn lower_stream_datagram_waits_while_its_request_is_still_being_classified() {
     let mut request = complete(&[&c, &s], second).unwrap();
     assert_eq!(request.receive.id(), lower.send.stream_id());
     assert!(matches!(
-        complete(&[&c, &s], request.receive.next_frame::<Headers>()),
+        complete(
+            &[&c, &s],
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let mut session = Session::declare(request).unwrap();

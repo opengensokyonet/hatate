@@ -70,7 +70,8 @@ fn a_session_goes_past_the_limits_of_the_peer_when_only_the_peer_sent_any() {
     let mut request = complete(&[&client], client.handle.open_request()).unwrap();
     complete(
         &[&client],
-        HeadersFrame(connect("/session")).encode_into(&mut request.send),
+        HeadersFrame(connect("/session"))
+            .encode_into(request.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     let mut session = Session::declare(request).unwrap();

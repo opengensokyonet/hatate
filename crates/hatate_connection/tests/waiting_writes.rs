@@ -20,8 +20,7 @@ use common::{
     Counting, Played, Reader, Writer, counting, played, poll_once, request_headers, woken,
 };
 use hatate_connection::{
-    Client, Data, HeadersFrame, HttpSendEnd, HttpSendSource, HttpSendView, LendHttpSend,
-    RequestStreamWriter, SendEnd, WriteRequestStreamError,
+    Client, Data, HeadersFrame, HttpSendSource, WriteRequestStreamError,
     driver_declarations::LocalSide,
     error::ConnectionEnd,
     quic::{BidirectionalStream, QuicLayer as _},
@@ -266,9 +265,11 @@ fn requesting() -> (Played, Reader<Client>, Writer<Client>) {
         panic!("the stream opens at once");
     };
     let head = request_headers(Method::POST, "/", &[]);
-    let written = poll_once(&mut pin!(HeadersFrame(&head).encode_into(&mut send)));
+    let written = poll_once(&mut pin!(
+        HeadersFrame(&head).encode_into(send.part_mut::<hatate_connection::Http>())
+    ));
     assert!(matches!(written, Poll::Ready(Ok(()))));
-    (played, receive, send)
+    (played, receive.into_only(), send.into_only())
 }
 
 /// Polls `write`, which waits, once: the wakes of its task.
@@ -306,7 +307,7 @@ where
 }
 
 /// A later write fails with the end as well.
-fn later_fails(writer: &mut RequestStreamWriter<SendEnd<common::Shared, Client>>) {
+fn later_fails(writer: &mut hatate_connection::HttpSend<common::Shared, Client>) {
     let later = poll_once(&mut pin!(Data(*b"late").encode_into(&mut *writer)));
     assert!(
         matches!(
@@ -406,13 +407,6 @@ fn a_frame_that_waits_for_its_payload_fails_when_the_connection_ends() {
     }
 }
 
-/// What `end` lends to one poll.
-fn lend<E: HttpSendEnd>(
-    end: &mut E,
-) -> HttpSendView<'_, <E::Family as LendHttpSend>::Connection, <E::Family as LendHttpSend>::Role> {
-    <E::Family as LendHttpSend>::http_send(Pin::new(end).view())
-}
-
 /// The operation that borrows the end anew on each poll.
 #[test]
 fn a_payload_on_the_lent_end_that_waits_fails_when_the_connection_ends() {
@@ -420,14 +414,15 @@ fn a_payload_on_the_lent_end_that_waits_fails_when_the_connection_ends() {
         for end in ENDS {
             let case = format!("{waits:?}, {end:?}");
             let (played, _reader, writer) = requesting();
-            let mut send = writer.into_inner();
+            let mut send = writer;
             let mut data = Some(EncodeOperation::new(Data(Held::new(waits))));
             let mut call = pin!(CallSlot::<HttpSendSource<common::Shared, Client>, _>::new());
             let write = std::future::poll_fn(|cx| {
-                let mut view = lend(&mut send);
-                call.as_mut()
-                    .poll_with(Pin::new(&mut view), cx, |_| data.take())
-                    .map(|written| written.expect("the operation is started"))
+                nitori_call::ReceiverAccess::poll_access(&mut send, cx, |access, cx| {
+                    call.as_mut()
+                        .poll_with(access.into_pin(), cx, |_| data.take())
+                })
+                .map(|written| written.expect("the operation is started"))
             });
             fails_with_the_end(played, end, &case, write);
         }
@@ -491,11 +486,14 @@ fn the_connection_keeps_the_waker_of_each_stream_apart() {
             panic!("the stream opens at once");
         };
         let head = request_headers(Method::POST, "/", &[]);
-        let written = poll_once(&mut pin!(HeadersFrame(&head).encode_into(&mut send)));
+        let written = poll_once(&mut pin!(
+            HeadersFrame(&head).encode_into(send.part_mut::<hatate_connection::Http>())
+        ));
         assert!(matches!(written, Poll::Ready(Ok(()))));
 
         let mut dropped = Box::pin(Data(Held::new(waits)).encode_into(&mut writer));
-        let mut stays = pin!(Data(Held::new(waits)).encode_into(&mut send));
+        let mut stays =
+            pin!(Data(Held::new(waits)).encode_into(send.part_mut::<hatate_connection::Http>()));
         let (gone, kept) = (wait(dropped.as_mut()), wait(stays.as_mut()));
         drop(dropped);
         assert_eq!(Arc::strong_count(&gone), 1, "{waits:?}");

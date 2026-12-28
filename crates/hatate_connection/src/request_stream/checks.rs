@@ -41,7 +41,10 @@ pub(super) enum Stage {
     /// After a successful response that a server wrote before it knew the
     /// request: that of a tunnel if the request turns out to be a CONNECT
     /// request, and of content otherwise.
-    ContentOrTunnel,
+    ContentOrTunnel {
+        forbid_trailers: bool,
+    },
+    NoTrailers,
     /// After the head of a CONNECT request, or the successful response to
     /// one: only DATA frames ([RFC 9114 §4.4]).
     ///
@@ -56,7 +59,9 @@ pub(super) fn data<W, L, E>(stage: Stage) -> Result<(), WriteRequestStreamError<
     match stage {
         Stage::Head => Err(WriteRequestStreamError::DataBeforeHead),
         Stage::Trailers => Err(WriteRequestStreamError::FrameAfterTrailers),
-        Stage::Content | Stage::ContentOrTunnel | Stage::Tunnel => Ok(()),
+        Stage::Content | Stage::ContentOrTunnel { .. } | Stage::NoTrailers | Stage::Tunnel => {
+            Ok(())
+        }
     }
 }
 
@@ -64,8 +69,8 @@ pub(super) fn data<W, L, E>(stage: Stage) -> Result<(), WriteRequestStreamError<
 pub(super) fn in_tunnel(stage: Stage, request: &RequestRecord) -> bool {
     match stage {
         Stage::Tunnel => true,
-        Stage::ContentOrTunnel => request.method().is_some_and(MethodClass::starts_tunnel),
-        Stage::Head | Stage::Content | Stage::Trailers => false,
+        Stage::ContentOrTunnel { .. } => request.method().is_some_and(MethodClass::starts_tunnel),
+        Stage::Head | Stage::Content | Stage::NoTrailers | Stage::Trailers => false,
     }
 }
 
@@ -81,10 +86,10 @@ pub(super) fn headers<N: AsBuf, V: AsBuf, W, L, E>(
     match stage {
         Stage::Trailers => Err(WriteRequestStreamError::FrameAfterTrailers),
         Stage::Tunnel => Err(WriteRequestStreamError::HeadersInTunnel),
-        Stage::ContentOrTunnel if in_tunnel(stage, request) => {
+        Stage::ContentOrTunnel { .. } if in_tunnel(stage, request) => {
             Err(WriteRequestStreamError::HeadersInTunnel)
         }
-        Stage::Content | Stage::ContentOrTunnel => {
+        Stage::NoTrailers | Stage::Content | Stage::ContentOrTunnel { .. } => {
             expect_kind(headers, HeadersKind::Trailers)?;
             fields(&headers.fields, false)?;
             Ok(Stage::Trailers)
@@ -142,9 +147,13 @@ fn response_head<N: AsBuf, V: AsBuf, W, L, E>(
         StatusClass::Informational => Stage::Head,
         StatusClass::Successful => match request {
             Some(method) if method.starts_tunnel() => Stage::Tunnel,
+            Some(_) if super::expected_content::forbids_trailers(status) => Stage::NoTrailers,
             Some(_) => Stage::Content,
-            None => Stage::ContentOrTunnel,
+            None => Stage::ContentOrTunnel {
+                forbid_trailers: super::expected_content::forbids_trailers(status),
+            },
         },
+        _ if super::expected_content::forbids_trailers(status) => Stage::NoTrailers,
         _ => Stage::Content,
     })
 }
@@ -224,4 +233,21 @@ fn fields<F: Field, W, L, E>(
         }
     }
     Ok(())
+}
+
+pub(super) fn before_headers<W, L, E>(
+    stage: Stage,
+    request: &RequestRecord,
+) -> Result<(), WriteRequestStreamError<W, L, E>> {
+    match stage {
+        Stage::ContentOrTunnel { .. } if request.method().is_none() => {
+            Err(WriteRequestStreamError::RequestMethodUnknown)
+        }
+        _ if in_tunnel(stage, request) => Err(WriteRequestStreamError::HeadersInTunnel),
+        Stage::NoTrailers
+        | Stage::ContentOrTunnel {
+            forbid_trailers: true,
+        } => Err(WriteRequestStreamError::TrailersForbidden),
+        _ => Ok(()),
+    }
 }

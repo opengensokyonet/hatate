@@ -163,7 +163,8 @@ fn rejected_or_undeclared_connect_discards_early_and_late_streams() {
         } else {
             complete(
                 &[&c, &s],
-                HeadersFrame(response(200)).encode_into(&mut request.server.send),
+                HeadersFrame(response(200))
+                    .encode_into(request.server.send.part_mut::<hatate_connection::Http>()),
             )
             .ok()
             .unwrap();
@@ -208,7 +209,8 @@ fn connection_limit_counts_both_kinds_across_connect_requests_and_rejects_only_n
     assert!(poll(pin!(streams.accept_unidirectional())).is_pending());
     complete(
         &[&c, &s],
-        HeadersFrame(response(404)).encode_into(&mut other.server.send),
+        HeadersFrame(response(404))
+            .encode_into(other.server.send.part_mut::<hatate_connection::Http>()),
     )
     .ok()
     .unwrap();

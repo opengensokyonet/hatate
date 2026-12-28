@@ -3,7 +3,7 @@
 use core::pin::pin;
 
 use super::*;
-use nitori_io::ReadChunkHostExt as _;
+use nitori_io::{AtEndHostExt as _, ReadChunkHostExt as _};
 
 type StreamReader = DataStreamReader<Receive<Server>>;
 
@@ -16,11 +16,6 @@ async fn read_stream(reader: Pin<&mut StreamReader>) -> Result<Vec<u8>, ReadErro
         data.extend(chunk.copy_to_bytes(chunk.remaining()));
     }
     Ok(data)
-}
-
-/// Reads the next frame that `next_frame` gives, a DATA frame to its end.
-async fn next(reader: Pin<&mut StreamReader>) -> Result<Seen, ReadError> {
-    super::next(reader.frames().await?).await
 }
 
 fn connect() -> Vec<u8> {
@@ -44,18 +39,24 @@ fn mismatch(error: &ReadError) -> (u64, u64) {
 }
 
 #[test]
-fn before_the_head_the_data_stream_is_at_its_end() {
+fn data_stream_requires_a_complete_head_and_returns_ownership() {
     let mut rig = Rig::new();
-    let bytes = [get(), data_frame(b"ab")].concat();
-    let (reader, raw) = rig.http_reader_on(Server, &bytes);
-    raw.end();
-    let mut reader = pin!(DataStreamReader::new(reader));
-    assert_eq!(rig.run(read_stream(reader.as_mut())).unwrap(), b"");
-    expect_request(rig.run(next(reader.as_mut())).unwrap());
-    assert_eq!(rig.run(read_stream(reader.as_mut())).unwrap(), b"ab");
-    assert_eq!(rig.run(next(reader.as_mut())).unwrap(), Seen::End);
+    let (mut rx, peer) = rig.http_reader_on(Server, &get());
+    assert!(matches!(
+        rx.data_stream(),
+        Err(ReadRequestStreamError::HeadPending)
+    ));
+    let Err(IntoDataStreamError {
+        mut reader,
+        source: ReadRequestStreamError::HeadPending,
+    }) = rx.into_data_stream()
+    else {
+        panic!()
+    };
+    peer.end();
+    expect_request(rig.run(super::next(&mut reader)).unwrap());
+    assert!(reader.data_stream().is_ok());
 }
-
 /// A read of the head that was dropped inside the head of its frame, or inside
 /// its section, loses the message.
 #[test]
@@ -76,39 +77,34 @@ fn the_data_stream_is_interrupted_with_the_read_of_the_head() {
             } else {
                 rig.http_unread_reader_on(Server, &head[..cut])
             };
-            let mut reader = pin!(DataStreamReader::new(reader));
+
+            let mut rx = reader;
             {
-                let mut read = Box::pin(next(reader.as_mut()));
-                assert!(rig.waits(&mut read), "{cut}");
+                let mut read = Box::pin(super::next(&mut rx));
+                assert!(rig.waits(&mut read));
             }
             raw.write(&head[cut..]);
             raw.write(&rest);
             raw.end();
-            let bytes = rig.run(read_stream(reader.as_mut()));
             if cut == 0 {
-                assert_eq!(bytes.unwrap(), b"");
-                expect_request(rig.run(next(reader.as_mut())).unwrap());
-                assert_eq!(rig.run(read_stream(reader.as_mut())).unwrap(), b"ab");
-                continue;
+                assert!(matches!(
+                    rx.data_stream(),
+                    Err(ReadRequestStreamError::HeadPending)
+                ));
+                expect_request(rig.run(super::next(&mut rx)).unwrap());
+            } else {
+                assert!(matches!(
+                    rx.data_stream(),
+                    Err(ReadRequestStreamError::Interrupted)
+                ));
+                assert!(matches!(
+                    rx.into_stream(),
+                    Err(IntoStreamError::Interrupted)
+                ));
             }
-            assert!(
-                matches!(bytes, Err(ReadRequestStreamError::Interrupted)),
-                "{cut}: {bytes:?}"
-            );
-            let bytes = rig.run(read_stream(reader.as_mut()));
-            assert!(
-                matches!(bytes, Err(ReadRequestStreamError::Failed)),
-                "{cut}: {bytes:?}"
-            );
-            let frame = rig.run(next(reader.as_mut()));
-            assert!(
-                matches!(frame, Err(ReadRequestStreamError::Failed)),
-                "{cut}: {frame:?}"
-            );
         }
     }
 }
-
 #[test]
 fn a_data_frame_over_the_content_length_stops_the_stream() {
     let mut rig = Rig::new();
@@ -120,8 +116,9 @@ fn a_data_frame_over_the_content_length_stops_the_stream() {
     .concat();
     let (reader, raw) = rig.http_reader_on(Server, &bytes);
     raw.end();
-    let mut reader = pin!(DataStreamReader::new(reader));
-    expect_request(rig.run(next(reader.as_mut())).unwrap());
+    let mut reader = reader;
+    expect_request(rig.run(super::next(&mut reader)).unwrap());
+    let mut reader = pin!(reader.into_data_stream().unwrap());
     let error = rig.run(read_stream(reader.as_mut())).unwrap_err();
     assert_eq!(mismatch(&error), (3, 4));
     assert_eq!(error.error_code(), Some(ErrorCode::H3_MESSAGE_ERROR));
@@ -146,13 +143,14 @@ fn trailers_before_the_content_length_is_reached_make_the_message_malformed() {
     let mut rig = Rig::new();
     let (reader, raw) = rig.http_reader_on(Server, &bytes);
     raw.end();
-    let mut reader = pin!(DataStreamReader::new(reader));
-    expect_request(rig.run(next(reader.as_mut())).unwrap());
+    let mut reader = reader;
+    expect_request(rig.run(super::next(&mut reader)).unwrap());
+    let mut reader = pin!(reader.into_data_stream().unwrap());
     let error = rig.run(read_stream(reader.as_mut())).unwrap_err();
     assert_eq!(mismatch(&error), (4, 3));
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
     assert!(matches!(
-        rig.run(next(reader.as_mut())),
+        rig.run(read_stream(reader.as_mut())),
         Err(ReadRequestStreamError::Failed)
     ));
     // Found by `next_frame` at the trailers.
@@ -175,8 +173,9 @@ fn the_stream_ending_before_the_content_length_is_reached_fails_the_data_stream(
     let bytes = [request_with(&[("content-length", "4")]), data_frame(b"abc")].concat();
     let (reader, raw) = rig.http_reader_on(Server, &bytes);
     raw.end();
-    let mut reader = pin!(DataStreamReader::new(reader));
-    expect_request(rig.run(next(reader.as_mut())).unwrap());
+    let mut reader = reader;
+    expect_request(rig.run(super::next(&mut reader)).unwrap());
+    let mut reader = pin!(reader.into_data_stream().unwrap());
     let error = rig.run(read_stream(reader.as_mut())).unwrap_err();
     assert_eq!(mismatch(&error), (4, 3));
 }
@@ -193,12 +192,13 @@ fn the_tunnel_of_a_connect_is_read_as_the_data_stream() {
     .concat();
     let (reader, raw) = rig.http_reader_on(Server, &bytes);
     raw.end();
-    let mut reader = pin!(DataStreamReader::new(reader));
-    let Seen::Headers(_) = rig.run(next(reader.as_mut())).unwrap() else {
+    let mut reader = reader;
+    let Seen::Headers(_) = rig.run(super::next(&mut reader)).unwrap() else {
         panic!("the head");
     };
+    let mut reader = pin!(reader.into_data_stream().unwrap());
     assert_eq!(rig.run(read_stream(reader.as_mut())).unwrap(), b"abcd");
-    assert_eq!(rig.run(next(reader.as_mut())).unwrap(), Seen::End);
+
     rig.settle();
     assert_eq!(rig.closed_with(), None);
 }
@@ -209,8 +209,9 @@ fn headers_in_the_tunnel_fail_the_connection_from_the_data_stream() {
     let bytes = [connect(), data_frame(b"ab"), trailers(&[("x-t", "v")])].concat();
     let (reader, raw) = rig.http_reader_on(Server, &bytes);
     raw.end();
-    let mut reader = pin!(DataStreamReader::new(reader));
-    rig.run(next(reader.as_mut())).unwrap();
+    let mut reader = reader;
+    rig.run(super::next(&mut reader)).unwrap();
+    let mut reader = pin!(reader.into_data_stream().unwrap());
     match rig.run(read_stream(reader.as_mut())) {
         Err(ReadRequestStreamError::UnexpectedFrame { source }) => {
             assert_eq!(source, FrameOrderError::FrameInTunnel);
@@ -227,8 +228,9 @@ fn a_data_frame_cut_short_fails_the_connection_from_the_data_stream() {
     let bytes = [get(), vec![0x00, 0x05, b'a', b'b']].concat();
     let (reader, raw) = rig.http_reader_on(Server, &bytes);
     raw.end();
-    let mut reader = pin!(DataStreamReader::new(reader));
-    expect_request(rig.run(next(reader.as_mut())).unwrap());
+    let mut reader = reader;
+    expect_request(rig.run(super::next(&mut reader)).unwrap());
+    let mut reader = pin!(reader.into_data_stream().unwrap());
     let error = rig.run(read_stream(reader.as_mut())).unwrap_err();
     assert!(
         matches!(error, ReadRequestStreamError::Truncated),
@@ -254,8 +256,9 @@ fn waiting_in_a_head_after(
 ) -> (Pin<Box<StreamReader>>, MemorySendStream) {
     let bytes = [head, data_frame(b"ab"), vec![next]].concat();
     let (reader, raw) = rig.http_reader_on(Server, &bytes);
-    let mut reader = Box::pin(DataStreamReader::new(reader));
-    expect_request(rig.run(next_boxed(&mut reader)).unwrap());
+    let mut reader = reader;
+    expect_request(rig.run(super::next(&mut reader)).unwrap());
+    let mut reader = Box::pin(reader.into_data_stream().unwrap());
     let mut stream = reader.as_mut();
     let first = rig
         .run(stream.as_mut().read_chunk(most()))
@@ -268,83 +271,15 @@ fn waiting_in_a_head_after(
     (reader, raw)
 }
 
-async fn next_boxed(reader: &mut Pin<Box<StreamReader>>) -> Result<Seen, ReadError> {
-    next(reader.as_mut()).await
-}
-
-#[test]
-fn next_frame_completes_a_read_of_the_data_stream_and_gives_the_frame_it_read() {
-    // The read of the data stream was in the middle of the head of a DATA
-    // frame: the frame was not given, and is, with all of its payload.
-    let mut rig = Rig::new();
-    let (mut reader, raw) = waiting_in_a_head(&mut rig, 0x00);
-    raw.write(&[0x02, b'c', b'd']);
-    raw.write(&data_frame(b"e"));
-    raw.end();
-    assert_eq!(
-        rig.run(next(reader.as_mut())).unwrap(),
-        Seen::Data(b"cd".to_vec())
-    );
-    assert_eq!(
-        rig.run(next(reader.as_mut())).unwrap(),
-        Seen::Data(b"e".to_vec())
-    );
-    assert_eq!(rig.run(next(reader.as_mut())).unwrap(), Seen::End);
-    // It read the head of the trailers: they are given.
-    let mut rig = Rig::new();
-    let (mut reader, raw) = waiting_in_a_head(&mut rig, 0x01);
-    let trailers = trailers(&[("x-t", "v")]);
-    raw.write(&trailers[1..]);
-    raw.end();
-    let Seen::Headers(trailers) = rig.run(next(reader.as_mut())).unwrap() else {
-        panic!("the trailers");
-    };
-    assert_eq!(trailers.fields.len(), 1);
-    assert_eq!(rig.run(next(reader.as_mut())).unwrap(), Seen::End);
-}
-
-#[test]
-fn next_frame_gives_the_failure_of_the_read_it_takes_over() {
-    let mut rig = Rig::new();
-    let (mut reader, raw) = waiting_in_a_head(&mut rig, 0x00);
-    // The stream ends in the middle of the head.
-    raw.end();
-    let error = rig.run(next(reader.as_mut())).unwrap_err();
-    assert!(
-        matches!(error, ReadRequestStreamError::Truncated),
-        "{error:?}"
-    );
-    assert!(matches!(
-        rig.run(next(reader.as_mut())),
-        Err(ReadRequestStreamError::Failed)
-    ));
-    rig.settle();
-    assert_eq!(rig.closed_with(), Some(ErrorCode::H3_FRAME_ERROR));
-}
-
-#[test]
-fn the_receiving_end_in_the_middle_of_a_head_is_not_given() {
-    let mut rig = Rig::new();
-    let (mut reader, raw) = waiting_in_a_head(&mut rig, 0x00);
-    raw.write(&[0x02, b'c', b'd']);
-    // What comes next cannot be told apart from the rest of the head.
-    assert!(reader.as_mut().take_stream().is_none());
-    assert_eq!(raw.stopped(), Some(ErrorCode::H3_NO_ERROR));
-    assert!(matches!(
-        rig.run(read_stream(reader.as_mut())),
-        Err(ReadRequestStreamError::Failed)
-    ));
-}
-
 #[test]
 fn the_data_stream_reads_on_from_a_payload_that_next_frame_gave() {
     let mut rig = Rig::new();
     let bytes = [get(), data_frame(b"abcde"), data_frame(b"xy")].concat();
     let (reader, raw) = rig.http_reader_on(Server, &bytes);
     raw.end();
-    let mut reader = pin!(DataStreamReader::new(reader));
-    expect_request(rig.run(next(reader.as_mut())).unwrap());
-    let frame = rig.run(reader.as_mut().next_frame::<Headers>()).unwrap();
+    let mut reader = reader;
+    expect_request(rig.run(super::next(&mut reader)).unwrap());
+    let frame = rig.run(reader.next_frame::<Headers>()).unwrap();
     let Some(RequestStreamFrame::Data(mut payload)) = frame else {
         panic!("a DATA frame");
     };
@@ -353,8 +288,8 @@ fn the_data_stream_reads_on_from_a_payload_that_next_frame_gave() {
         .unwrap()
         .unwrap();
     assert_eq!(part.chunk.as_ref(), b"ab");
+    let mut reader = pin!(reader.into_data_stream().unwrap());
     assert_eq!(rig.run(read_stream(reader.as_mut())).unwrap(), b"cdexy");
-    assert_eq!(rig.run(next(reader.as_mut())).unwrap(), Seen::End);
 }
 
 #[test]
@@ -370,48 +305,13 @@ fn stop_sending_drops_a_read_in_progress_and_stops_the_peer() {
         Err(ReadRequestStreamError::Failed)
     ));
     assert!(matches!(
-        rig.run(next(reader.as_mut())),
+        rig.run(reader.as_mut().at_end()),
         Err(ReadRequestStreamError::Failed)
     ));
     rig.settle();
     assert_eq!(rig.closed_with(), None);
 }
 
-#[test]
-fn the_receiving_end_is_taken_at_the_frame_the_reader_is_at() {
-    let mut rig = Rig::new();
-    let bytes = [get(), data_frame(b"ab"), data_frame(b"cd")].concat();
-    let (reader, raw) = rig.http_reader_on(Server, &bytes);
-    let mut reader = pin!(DataStreamReader::new(reader));
-    let id = reader.id();
-    expect_request(rig.run(next(reader.as_mut())).unwrap());
-    {
-        let mut stream = reader.as_mut();
-        let part = rig
-            .run(stream.as_mut().read_chunk(most()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(part.chunk.as_ref(), b"ab");
-    }
-    let Some(ReleasedReceiveStream::Frames(mut frames)) = reader.as_mut().take_stream() else {
-        panic!("the frames");
-    };
-    assert_eq!(frames.payload_remaining(), 0);
-    let next_frame = rig
-        .run(frames.next_frame::<OnReceiver, _>())
-        .unwrap()
-        .expect("a frame");
-    assert_eq!(next_frame.length().get().get(), 2);
-    assert_eq!(raw.stopped(), None);
-    assert!(matches!(
-        rig.run(read_stream(reader.as_mut())),
-        Err(ReadRequestStreamError::Failed)
-    ));
-    assert_eq!(reader.id(), id);
-    assert!(reader.as_mut().take_stream().is_none());
-}
-
-/// Ambiguous, and so not compiling, for a type that is `Unpin`.
 trait AmbiguousIfUnpin<A> {
     fn some_item() {}
 }

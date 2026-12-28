@@ -21,7 +21,6 @@
 //!     test_support::{MemoryLayer, memory_layers},
 //! };
 //! use hatate_wire::Role;
-//! use nitori_driver::nitori_hetero::list::list;
 //!
 //! /// HTTP/3 with WebTransport.
 //! struct Mine;
@@ -40,12 +39,7 @@
 //!     layer,
 //!     Role::Server,
 //!     ConnectionConfig::default(),
-//!     list![
-//!         (),
-//!         hatate_connection_extended_connect::Settings::default(),
-//!         hatate_connection_datagram::Config::default(),
-//!         hatate_connection_web_transport::Config::default(),
-//!     ],
+//!     ConnectionDriver::<Mine>::default_locals(),
 //! );
 //! ```
 //!

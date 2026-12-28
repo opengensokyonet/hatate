@@ -162,8 +162,8 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Hooks {
 type Driver = SharedConnectionDriver<Shared<Hooked>>;
 type Handle = ConnectionHandle<Shared<Hooked>>;
 type Stream<R> = BidirectionalStream<
-    hatate_connection::RequestStreamReader<hatate_connection::ReceiveEnd<Shared<Hooked>, R>>,
-    hatate_connection::RequestStreamWriter<hatate_connection::SendEnd<Shared<Hooked>, R>>,
+    hatate_connection::ReceiveEnd<Shared<Hooked>, R>,
+    hatate_connection::SendEnd<Shared<Hooked>, R>,
 >;
 
 fn server_reading(
@@ -247,7 +247,13 @@ fn a_server_tells_what_the_head_it_decoded_says() {
         ),
     ] {
         let (mut driver, _handle, mut stream, _raw) = server_reading(lines);
-        let read = drive(&mut [&mut driver], stream.receive.next_frame::<Headers>());
+        let read = drive(
+            &mut [&mut driver],
+            stream
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
         assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
         assert_eq!(seen(), [head]);
     }
@@ -257,7 +263,13 @@ fn a_server_tells_what_the_head_it_decoded_says() {
 fn a_malformed_head_settles_nothing() {
     let (mut driver, _handle, mut stream, _raw) =
         server_reading(&[(b":method", b"GET"), (b":path", b"/")]);
-    let read = drive(&mut [&mut driver], stream.receive.next_frame::<Headers>());
+    let read = drive(
+        &mut [&mut driver],
+        stream
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     assert!(read.is_err());
     assert_eq!(seen(), []);
 }
@@ -268,22 +280,42 @@ fn a_malformed_head_settles_nothing() {
 fn an_abort_as_the_request_head_settles_leaves_the_head() {
     let (mut driver, _handle, mut stream, raw) = server_reading(GET);
     ABORT_AT.set(Some(AbortAt::Head));
-    let read = drive(&mut [&mut driver], stream.receive.next_frame::<Headers>());
+    let read = drive(
+        &mut [&mut driver],
+        stream
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
     assert_eq!(raw.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(raw.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
-    let read = drive(&mut [&mut driver], stream.receive.next_frame::<Headers>());
+    let read = drive(
+        &mut [&mut driver],
+        stream
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     assert!(matches!(
         read,
-        Err(ReadRequestStreamError::DatagramWithoutSemantics)
+        Err(ReadRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        })
     ));
     let written = drive(
         &mut [&mut driver],
-        HeadersFrame(status(200)).encode_into(&mut stream.send),
+        HeadersFrame(status(200)).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
     );
     assert!(matches!(
         written,
-        Err(WriteRequestStreamError::DatagramWithoutSemantics)
+        Err(WriteRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        })
     ));
 }
 
@@ -294,7 +326,8 @@ fn a_head_that_is_not_encoded_settles_nothing() {
         let (mut driver, _peer, mut stream, _raw) = client_opening(settings);
         let refused = drive(
             &mut [&mut driver],
-            HeadersFrame(extended(b"example.com")).encode_into(&mut stream.send),
+            HeadersFrame(extended(b"example.com"))
+                .encode_into(stream.send.part_mut::<hatate_connection::Http>()),
         );
         match refused {
             Err(WriteRequestStreamError::SettingsPending) => assert!(pending),
@@ -304,7 +337,7 @@ fn a_head_that_is_not_encoded_settles_nothing() {
         assert_eq!(seen(), []);
         drive(
             &mut [&mut driver],
-            HeadersFrame(ordinary()).encode_into(&mut stream.send),
+            HeadersFrame(ordinary()).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         assert_eq!(seen(), [Seen::Ordinary]);
@@ -318,7 +351,7 @@ fn a_head_written_after_one_that_failed_settles_again() {
     for head in [extended(b"example.com"), ordinary()] {
         let written = drive(
             &mut [&mut driver],
-            HeadersFrame(head).encode_into(&mut stream.send),
+            HeadersFrame(head).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
         );
         assert!(matches!(
             written,
@@ -346,7 +379,7 @@ fn only_the_final_response_is_told() {
     let (mut driver, _peer, mut stream, raw) = client_opening(ENABLED);
     drive(
         &mut [&mut driver],
-        HeadersFrame(ordinary()).encode_into(&mut stream.send),
+        HeadersFrame(ordinary()).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert_eq!(seen(), [Seen::Ordinary]);
@@ -363,7 +396,13 @@ fn only_the_final_response_is_told() {
             content_field: Some(ContentField::Length),
         }],
     ] {
-        let read = drive(&mut [&mut driver], stream.receive.next_frame::<Headers>());
+        let read = drive(
+            &mut [&mut driver],
+            stream
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
         assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
         assert_eq!(seen(), told);
     }
@@ -371,13 +410,13 @@ fn only_the_final_response_is_told() {
     let (mut driver, _handle, mut stream, _raw) = server_reading(GET);
     drive(
         &mut [&mut driver],
-        HeadersFrame(status(103)).encode_into(&mut stream.send),
+        HeadersFrame(status(103)).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert_eq!(seen(), []);
     drive(
         &mut [&mut driver],
-        HeadersFrame(status(204)).encode_into(&mut stream.send),
+        HeadersFrame(status(204)).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert_eq!(
@@ -395,15 +434,25 @@ fn an_abort_at_the_final_response_fails_the_operation_that_handles_it() {
     let (mut driver, _peer, mut stream, raw) = client_opening(ENABLED);
     drive(
         &mut [&mut driver],
-        HeadersFrame(ordinary()).encode_into(&mut stream.send),
+        HeadersFrame(ordinary()).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     raw.send.write(&wire_headers(&[(b":status", b"200")]));
     ABORT_AT.set(Some(AbortAt::FinalResponse));
-    let read = drive(&mut [&mut driver], stream.receive.next_frame::<Headers>());
+    let read = drive(
+        &mut [&mut driver],
+        stream
+            .receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>(),
+    );
     assert!(matches!(
         read,
-        Err(ReadRequestStreamError::DatagramWithoutSemantics)
+        Err(ReadRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        })
     ));
     assert_eq!(raw.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(raw.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
@@ -413,11 +462,15 @@ fn an_abort_at_the_final_response_fails_the_operation_that_handles_it() {
     ABORT_AT.set(Some(AbortAt::FinalResponse));
     let written = drive(
         &mut [&mut driver],
-        HeadersFrame(status(200)).encode_into(&mut stream.send),
+        HeadersFrame(status(200)).encode_into(stream.send.part_mut::<hatate_connection::Http>()),
     );
     assert!(matches!(
         written,
-        Err(WriteRequestStreamError::DatagramWithoutSemantics)
+        Err(WriteRequestStreamError::RequestAborted {
+            source: hatate_connection::RequestAbortedError {
+                reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics
+            }
+        })
     ));
     assert!(raw.receive.read_available().is_empty());
     assert_eq!(raw.send.stopped(), Some(H3_DATAGRAM_ERROR));

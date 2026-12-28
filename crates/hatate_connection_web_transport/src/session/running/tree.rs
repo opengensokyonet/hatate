@@ -1,22 +1,14 @@
 //! The session is a driver in its own right. Its root owns one CONNECT
 //! stream, independent of the lifetime of the HTTP/3 connection tree.
 use super::{Progress, WebTransportConnection, Work};
-use core::{
-    future::poll_fn,
-    marker::PhantomData,
-    pin::{Pin, pin},
-    task::{Context, Waker},
-};
-use hatate_connection::{
-    RequestStreamRole,
-    driver_declarations::{StoppedClock, Wakes},
-};
+use core::{future::poll_fn, marker::PhantomData, pin::pin, task::Waker};
+use hatate_connection::{RequestStreamRole, driver_declarations::StoppedClock};
 use nitori_call::{LentAccess, call};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds as _},
     component::{ArgsOf, Build, Component, Part, PartList},
     composition,
-    driver::Driver,
+    driver::{Driver, OuterWake},
     export_needs,
     id::Numbered,
     need::{Mut, Pos, View},
@@ -115,10 +107,6 @@ composition! {
 /// caller can lend out the driver for operations on a different stream.
 pub(super) struct Resident<S: WebTransportConnection + 'static, R: RequestStreamRole> {
     driver: Driver<Tree<S, R>>,
-    /// The waker of the last [`advance`](Self::advance). The driver keeps it
-    /// as well, and drops it while the session is borrowed, which is then not
-    /// the last.
-    outer: Option<Waker>,
     /// Whether an operation unwound through the driver. It is not entered
     /// again: it would drop its tree there and then.
     unwound: bool,
@@ -127,33 +115,34 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Resident<S, R> {
     pub(super) fn new(work: Work<S, R>) -> Self {
         Self {
             driver: Driver::new(StoppedClock, Some(work), list![()], 0),
-            outer: None,
             unwound: false,
         }
     }
-    pub(super) fn advance(&mut self, cx: &mut Context<'_>, wakes: &mut Wakes) {
+    pub(super) fn advance(&mut self, waker: &mut Option<Waker>, outer: &mut OuterWake) {
         if self.unwound {
             return;
         }
-        match &mut self.outer {
-            Some(outer) => wakes.replace(outer, cx.waker()),
-            none => *none = Some(cx.waker().clone()),
-        }
+        let waker = waker.take().expect("one poll");
         self.unwound = true;
-        let _ = Pin::new(&mut self.driver).poll(cx);
+        let _ = self.driver.with_deferred_wake(outer).poll(waker);
         self.unwound = false;
     }
-    /// The waker of the task that drives the session, once.
-    pub(super) const fn take_outer(&mut self) -> Option<Waker> {
-        self.outer.take()
+    pub(super) fn end(&mut self, outer: &mut OuterWake) {
+        self.driver.with_deferred_wake(outer).end()
     }
-    pub(super) fn lend<T>(&mut self, f: impl FnOnce(&mut Work<S, R>) -> T) -> Option<T> {
+
+    pub(super) fn lend<T>(
+        &mut self,
+        outer: &mut OuterWake,
+        f: impl FnOnce(&mut Work<S, R>) -> T,
+    ) -> Option<T> {
         if self.unwound {
             return None;
         }
         self.unwound = true;
         let lent = self
             .driver
+            .with_deferred_wake(outer)
             .lend::<Root<S, R>, Mut<Work<S, R>>, _>(
                 &nitori_driver::structure::KeyAddress::here(),
                 f,

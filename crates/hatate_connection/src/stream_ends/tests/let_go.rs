@@ -7,19 +7,14 @@ use core::{
 use std::panic::{catch_unwind, panic_any};
 
 use hatate_wire::error_code::ErrorCode;
-use nitori_driver::{
-    id::{False, True},
-    nitori_hetero::{List, list::list},
-};
+use nitori_driver::nitori_hetero::{List, list::list};
 use nitori_sync::IsExclusive as _;
 
 use super::{Choices, Counted, Log, connection, handle};
 use crate::{
     ConnectionDriver, ConnectionHandle, ReceiveEnd, Removed, SendEnd, Server,
     SharedConnection as _,
-    protocol::stream_ends::{
-        MatchCapability, StreamEndCapabilities, StreamEndPart, StreamEndParts, finish_part,
-    },
+    protocol::stream_ends::{StreamEndPart, StreamEndParts, finish_part},
     quic::{ResetStream as _, StopSending as _, StreamId, StreamIdentity as _},
     test_support::{MemoryLayer, MemoryReceiveStream, MemorySendStream},
     unwinding::Steps,
@@ -130,28 +125,22 @@ struct Holds {
 }
 
 /// The capability of the component with the stream.
+#[derive(nitori_driver::id::Numbered)]
 struct Holding;
-impl MatchCapability<Holds> for Holding {}
-
-impl StreamEndCapabilities for Holds {
-    type ProvidesReceiveItem = False;
-    type ProvidesSendItem = False;
-    type HasConnection = True;
-}
-
 /// The code of a stream that is let go of, and that of one on a connection
 /// that did not end.
 const USUAL: ErrorCode = ErrorCode::H3_NO_ERROR;
 const ALIVE: ErrorCode = ErrorCode::H3_REQUEST_CANCELLED;
 
 impl StreamEndPart<Counted> for Holds {
+    type Part = Holding;
     type LocalDrop = Option<Held>;
 
-    fn connection(&self) -> Option<&ConnectionHandle<Counted>> {
-        Some(&self.connection)
+    fn connection(&self) -> &ConnectionHandle<Counted> {
+        &self.connection
     }
-    fn stream_id(&self) -> Option<StreamId> {
-        Some(self.stream)
+    fn stream_id(&self) -> StreamId {
+        self.stream
     }
     fn connection_identity(&self) -> Option<ConnectionIdentity> {
         self.identity
@@ -165,6 +154,7 @@ impl StreamEndPart<Counted> for Holds {
     }
     fn prepare_in_driver(
         &mut self,
+        _: crate::stream_ends::Dropping<Self>,
         driver: Option<&mut ConnectionDriver<Choices>>,
         local: &mut Option<Held>,
     ) {
@@ -208,7 +198,7 @@ impl StreamEndPart<Counted> for Holds {
 
 impl Drop for Holds {
     fn drop(&mut self) {
-        finish_part(self);
+        finish_part(self, ());
     }
 }
 
@@ -315,7 +305,7 @@ fn an_end_borrows_the_connection_once_for_all_its_components() {
     let case = Case::new();
     let (first, first_peer) = case.holds("first", Telling::Plain);
     let (second, second_peer) = case.holds("second", Telling::Plain);
-    drop(end(list![first, (), second]));
+    drop(end(list![first, second]));
     assert_eq!(case.borrows(), 1);
     assert_eq!(
         case.done(),
@@ -337,8 +327,8 @@ fn an_end_borrows_the_connection_once_for_all_its_components() {
 fn an_end_with_nothing_to_tell_does_not_borrow_the_connection() {
     let case = Case::new();
     let (component, peer) = case.holds("only", Telling::Nothing);
-    drop(end(list![(), component]));
-    drop(end(list![(), ()]));
+    drop(end(list![component]));
+    drop(end(list![]));
     assert_eq!(case.borrows(), 0);
     assert_eq!(case.done(), [Stopped("only"), dropped("only")]);
     assert_eq!(peer.stopped(), Some(USUAL));
@@ -365,20 +355,28 @@ fn components_in_a_second_segment_let_go_as_well() {
     let case = Case::new();
     let (first, _first_peer) = case.holds("first", Telling::Panics);
     let (last, last_peer) = case.holds("last", Telling::Plain);
-    let end = end(list![first, (), (), (), (), (), (), (), last]);
+    let middle = || case.holds("middle", Telling::Plain).0;
+    let end = end(list![
+        first,
+        middle(),
+        middle(),
+        middle(),
+        middle(),
+        middle(),
+        middle(),
+        last
+    ]);
     assert_eq!(panic_of(|| drop(end)), "first");
     assert_eq!(case.borrows(), 1);
-    assert_eq!(
-        case.done(),
-        [
-            told("first"),
-            told("last"),
-            Stopped("first"),
-            dropped("first"),
-            Stopped("last"),
-            dropped("last"),
-        ]
+    let names = [
+        "first", "middle", "middle", "middle", "middle", "middle", "middle", "last",
+    ];
+    let expected = names.into_iter().map(told).chain(
+        names
+            .into_iter()
+            .flat_map(|name| [Stopped(name), dropped(name)]),
     );
+    assert_eq!(case.done(), expected.collect::<Vec<_>>());
     assert_eq!(last_peer.stopped(), Some(ALIVE));
 }
 
@@ -387,10 +385,10 @@ fn a_component_taken_out_lets_go_on_its_own_and_the_end_does_not_repeat_it() {
     let case = Case::new();
     let (component, _peer) = case.holds("taken", Telling::Plain);
     let id = component.stream;
-    let whole = end(list![(), component]);
+    let whole = end(list![component]);
     assert_eq!(whole.stream_id(), id);
     assert!(whole.is_exclusive());
-    let Removed { value, rest } = whole.take::<Holding, _>();
+    let Removed { value, rest } = whole.take::<Holding>();
     assert_eq!(case.done(), [], "it still holds the stream");
     drop(value);
     assert_eq!(case.borrows(), 1);
@@ -408,10 +406,8 @@ fn the_rest_lets_go_before_the_component_that_was_taken_out() {
     let case = Case::new();
     let (first, _first_peer) = case.holds("first", Telling::Plain);
     let (second, _second_peer) = case.holds("second", Telling::Plain);
-    // The end finds both by the capability, so the position is given.
-    let whole = end(list![first, second]);
-    let Removed { value, rest } =
-        whole.take::<Holding, nitori_driver::nitori_hetero::position::In<1>>();
+    let whole = end(list![second, first]);
+    let Removed { value, rest } = whole.take::<Holding>();
     assert_eq!(value.name, "second");
     drop(rest);
     assert_eq!(case.borrows(), 1);
@@ -518,7 +514,7 @@ fn a_sending_end_resets_its_streams_when_a_waker_or_a_component_panics() {
         }
         let (first, first_peer) = case.sends("first", Telling::Plain);
         let (second, second_peer) = case.sends("second", telling);
-        let end = SendEnd::<Counted, Server, _>::from_parts(list![first, (), second]);
+        let end = SendEnd::<Counted, Server, _>::from_parts(list![first, second]);
         assert_eq!(panic_of(|| drop(end)), panic);
         assert_eq!(case.borrows(), 1);
         assert_eq!(
@@ -658,7 +654,7 @@ fn asking_again_whether_a_component_tells_changes_nothing() {
 fn nothing_is_told_twice_after_the_components_let_go() {
     let case = Case::new();
     let (first, _peer) = case.holds("only", Telling::Plain);
-    let mut parts: List![(), Holds] = list![(), first];
+    let mut parts: List![Holds] = list![first];
     super::super::parts::finish_parts::<Counted, _>(&mut parts);
     assert!(!parts.needs_driver());
     assert_eq!(case.done().len(), 3);

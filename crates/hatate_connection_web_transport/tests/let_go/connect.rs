@@ -57,15 +57,23 @@ impl Case {
         let mut request = complete(&ends, handle.open_request()).unwrap();
         complete(
             &ends,
-            HeadersFrame(connect("/session")).encode_into(&mut request.send),
+            HeadersFrame(connect("/session"))
+                .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         let mut accepted = complete(&ends, server.handle.accept_request()).unwrap();
-        let head = complete(&ends, accepted.receive.next_frame::<Headers>());
+        let head = complete(
+            &ends,
+            accepted
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>(),
+        );
         assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
         complete(
             &ends,
-            HeadersFrame(response(200)).encode_into(&mut accepted.send),
+            HeadersFrame(response(200))
+                .encode_into(accepted.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
         let mut session = Session::declare(request).unwrap();
@@ -118,9 +126,18 @@ fn the_end_of_a_session_wakes_a_blocked_capsule_outside_its_state() {
         match ends {
             Ends::Finish | Ends::Reset => {
                 if let Ends::Finish = ends {
-                    request.send.finish().unwrap();
+                    request
+                        .send
+                        .take::<hatate_connection::Http>()
+                        .value
+                        .finish()
+                        .unwrap();
                 } else {
-                    request.send.reset(ErrorCode::H3_REQUEST_CANCELLED);
+                    request
+                        .send
+                        .take::<hatate_connection::Http>()
+                        .value
+                        .reset(ErrorCode::H3_REQUEST_CANCELLED);
                 }
                 settle(&client, &server);
                 assert!(poll(pin!(&mut driver)).is_ready());
@@ -151,7 +168,7 @@ fn stopping_the_connect_stream_wakes_a_read_outside_the_state_of_the_session() {
     // A DATA frame that is longer than what came of it.
     complete(
         &ends,
-        Data(DirectAccess(first)).encode_into(&mut request.send),
+        Data(DirectAccess(first)).encode_into(request.send.part_mut::<hatate_connection::Http>()),
     )
     .unwrap();
     assert!(poll(pin!(&mut session.driver)).is_pending());
@@ -200,7 +217,10 @@ fn an_abort_wakes_a_blocked_data_stream_outside_the_state_of_the_session() {
 /// Reads what the session writes on the CONNECT stream, until it ends.
 async fn read_to_end(receive: &mut common::Reader<Wt, Server>) -> Result<(), ()> {
     loop {
-        let frame = receive.next_frame::<Headers>().await;
+        let frame = receive
+            .part_mut::<hatate_connection::Http>()
+            .next_frame::<Headers>()
+            .await;
         let Some(frame) = frame.map_err(drop)? else {
             return Ok(());
         };

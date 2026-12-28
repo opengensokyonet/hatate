@@ -11,8 +11,8 @@ use crate::{
 };
 use core::{future::poll_fn, pin::pin, task::Poll};
 use hatate_connection::{
-    BuildHeaders, Client, CollectHeaders, ReadRequestStreamError, RequestStreamReader,
-    RequestStreamRole, RequestStreamWriter, Server, WriteRequestStreamError,
+    BuildHeaders, Client, CollectHeaders, ReadRequestStreamError, RequestStreamRole, Server,
+    WriteRequestStreamError,
     frame::IntoHeaders,
     protocol::{HeadersWritten, Selected, SendRequest, read_response_with},
     quic::StreamId,
@@ -182,7 +182,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 matches!(&self.writer, ConnectWriter::Open(writer) if writer.is_abandoned())
             }
             Role::Client => match &mut self.reader {
-                super::ConnectReader::Handshake {
+                super::ConnectReader {
                     reader: Some(reader),
                 } => reader.is_abandoned(),
                 _ => false,
@@ -278,7 +278,7 @@ impl<S: WebTransportConnection> Session<S, Client> {
         self.check_handshake()?;
         let handshake = Handshake::new(self);
         let session = &mut *handshake.session;
-        let super::ConnectReader::Handshake {
+        let super::ConnectReader {
             reader: Some(reader),
         } = &mut session.reader
         else {
@@ -289,7 +289,7 @@ impl<S: WebTransportConnection> Session<S, Client> {
         // What is known here follows without waiting for anything.
         let mut settled = None;
         let head = read_response_with::<_, S, B, SessionNeeds<S::Composition>>(
-            &mut RequestStreamReader::new(&mut *reader),
+            reader,
             WebTransportAuthority::grant(),
             |_, status, field| settled = Some((state_for_final_response(status), field)),
         )
@@ -309,7 +309,12 @@ impl<S: WebTransportConnection> Session<S, Client> {
         match settled {
             Some((SessionState::Established, Some(field))) => {
                 session.end = Some(super::SessionEnd::ReadFailed);
-                RequestStreamReader::new(reader).stop_sending(ErrorCode::H3_MESSAGE_ERROR);
+                session
+                    .reader
+                    .reader
+                    .take()
+                    .expect("receiving a response")
+                    .stop_sending(ErrorCode::H3_MESSAGE_ERROR);
                 session.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
                 return Err(ReadResponseError::ForbiddenField {
                     source: prohibited(field),
@@ -356,7 +361,7 @@ impl<S: WebTransportConnection> Session<S, Server> {
             unreachable!("a declared session holds the writer")
         };
         let stream = session.id;
-        let mut writer = RequestStreamWriter::new(writer);
+
         // The connection learns the status as the writer takes it. It settles a
         // refusal there and then, which holds even if the writer fails after.
         let mut taken = None;

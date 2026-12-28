@@ -81,7 +81,13 @@ fn an_early_datagram_survives_driver_drop_as_soon_as_the_response_is_visible() {
     });
     let mut request = complete(&ends, handle.accept_request()).unwrap();
     assert!(matches!(
-        complete(&ends, request.receive.next_frame::<Headers>()),
+        complete(
+            &ends,
+            request
+                .receive
+                .part_mut::<hatate_connection::Http>()
+                .next_frame::<Headers>()
+        ),
         Ok(Some(RequestStreamFrame::Headers(_)))
     ));
     let mut session = Session::declare(request).unwrap();

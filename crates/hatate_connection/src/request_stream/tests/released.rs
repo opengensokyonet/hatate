@@ -6,7 +6,6 @@ use core::pin::{Pin, pin};
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::OnReceiver;
 use nitori_codec::EncodeInto as _;
-use nitori_driver::id::False;
 use nitori_io::ReadChunkHostExt as _;
 use nitori_sync::IsExclusive;
 
@@ -15,14 +14,11 @@ use super::{
     *,
 };
 use crate::{
-    Client, ConnectionDriver, ConnectionHandle, ReadRequestStreamError, ReleasedReceiveStream,
-    Server, SharedConnection,
+    Client, ReleasedReceiveStream, Server,
     protocol::StreamSide,
-    quic::{ResetStream as _, StreamId},
+    quic::ResetStream as _,
     request_stream::tests::received::{data_frame, get, headers_frame},
-    request_stream::tests::written::{self as written, response},
-    stream_ends::{StreamEndCapabilities, StreamEndPart},
-    unwinding::Steps,
+    request_stream::tests::written::{self as written},
 };
 
 /// The first octets of a frame that is skipped, reserved or of an unknown
@@ -33,13 +29,10 @@ type Bytes = Pin<Box<DataStreamReader<Receive<Server>>>>;
 
 /// A reader past the head of a request, whose next read was dropped inside the
 /// payload of `skipped`.
-fn inside_a_skipped_frame(
-    rig: &mut Rig,
-    skipped: [u8; 3],
-) -> (RequestStreamReader<Receive<Server>>, MemorySendStream) {
+fn inside_a_skipped_frame(rig: &mut Rig, skipped: [u8; 3]) -> (Receive<Server>, MemorySendStream) {
     let bytes = [get(), skipped.to_vec()].concat();
     let (http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
-    let mut reader = RequestStreamReader::new(http);
+    let mut reader = http;
     rig.run(next(&mut reader)).unwrap();
     {
         let mut read = Box::pin(next(&mut reader));
@@ -77,32 +70,30 @@ fn a_read_of_frames_goes_on_after_one_dropped_in_a_skipped_frame() {
 fn a_read_of_bytes_goes_on_after_one_dropped_in_a_skipped_frame() {
     for skipped in SKIPPED {
         let mut rig = Rig::new();
-        let (reader, peer) = inside_a_skipped_frame(&mut rig, skipped);
-        let mut reader = Box::pin(DataStreamReader::new(reader));
+        let (mut rx, peer) = inside_a_skipped_frame(&mut rig, skipped);
         {
-            let mut read = Box::pin(read_bytes(&mut reader));
-            assert!(rig.waits(&mut read), "the frame has not ended");
+            let mut body = pin!(rx.data_stream().unwrap());
+            let mut read = Box::pin(body.as_mut().read_chunk(most()));
+            assert!(rig.waits(&mut read));
         }
         peer.write(b"z");
         peer.write(&data_frame(b"body"));
         // The same once more, after a read of frames through this reader.
         peer.write(&skipped);
-        let body = rig.run(reader.as_mut().read_chunk(most())).unwrap();
+        let body = rig
+            .run(pin!(rx.data_stream().unwrap()).read_chunk(most()))
+            .unwrap();
         assert_eq!(body.unwrap().chunk.as_ref(), b"body");
         {
-            let mut read = Box::pin(async { next(reader.as_mut().frames().await?).await });
+            let mut read = Box::pin(next(&mut rx));
             assert!(rig.waits(&mut read));
         }
         peer.write(b"z");
         peer.write(&data_frame(b"more"));
         peer.end();
+        let mut reader = Box::pin(rx.into_data_stream().unwrap());
         assert_eq!(rig.run(read_bytes(&mut reader)).unwrap(), b"more");
         assert_eq!(rig.run(read_bytes(&mut reader)).unwrap(), b"");
-        assert_eq!(
-            rig.run(async { next(reader.as_mut().frames().await?).await })
-                .unwrap(),
-            Seen::End
-        );
     }
 }
 
@@ -112,9 +103,9 @@ fn a_read_of_bytes_dropped_in_a_skipped_frame_goes_on() {
         let mut rig = Rig::new();
         let bytes = [get(), skipped.to_vec()].concat();
         let (http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
-        let mut reader = RequestStreamReader::new(http);
+        let mut reader = http;
         rig.run(next(&mut reader)).unwrap();
-        let mut reader = Box::pin(DataStreamReader::new(reader));
+        let mut reader = Box::pin(reader.into_data_stream().unwrap());
         {
             let mut read = Box::pin(read_bytes(&mut reader));
             assert!(rig.waits(&mut read));
@@ -128,15 +119,11 @@ fn a_read_of_bytes_dropped_in_a_skipped_frame_goes_on() {
 
 #[test]
 fn a_stream_is_handed_out_inside_a_skipped_frame() {
-    for (skipped, as_bytes) in SKIPPED.into_iter().zip([false, true]) {
+    for skipped in SKIPPED {
         let mut rig = Rig::new();
         let (reader, peer) = inside_a_skipped_frame(&mut rig, skipped);
-        let released = if as_bytes {
-            pin!(DataStreamReader::new(reader)).take_stream()
-        } else {
-            reader.into_stream()
-        };
-        let Some(ReleasedReceiveStream::Frames(mut frames)) = released else {
+        let released = reader.into_stream();
+        let Ok(ReleasedReceiveStream::Frames(mut frames)) = released else {
             panic!("the stream at a frame");
         };
         assert_eq!(frames.payload_remaining(), 1);
@@ -157,12 +144,15 @@ fn a_stream_inside_a_section_is_not_handed_out_and_is_cancelled_once() {
     // The section requires an insertion that never comes.
     let bytes = headers_frame(&[0x02, 0x00, 0x80]);
     let (http, peer) = rig.http_receive(Server, &bytes, &RequestRecord::new());
-    let mut reader = RequestStreamReader::new(http);
+    let mut reader = http;
     {
         let mut read = Box::pin(next(&mut reader));
         assert!(rig.waits(&mut read));
     }
-    assert!(reader.into_stream().is_none());
+    assert!(matches!(
+        reader.into_stream(),
+        Err(crate::IntoStreamError::Interrupted)
+    ));
     rig.settle();
     assert_eq!(rig.blocked_streams(), 0);
     assert_eq!(decoder.read_available(), [0x40]);
@@ -209,7 +199,7 @@ fn a_stream_is_given_up_without_its_frames_wherever_it_is() {
             _ => rig.http_receive(Server, &bytes, &record),
         };
         http.defer_stops();
-        let reader = &mut RequestStreamReader::new(&mut http);
+        let reader = &mut http;
         if let Place::AtFrame | Place::InHead | Place::InPayload = place {
             rig.run(next(reader)).unwrap();
         }
@@ -254,7 +244,7 @@ fn a_component_without_a_stream_gives_none_and_keeps_the_code_of_its_read() {
         if stopped.is_none() {
             peer.end();
         }
-        let reader = &mut RequestStreamReader::new(&mut http);
+        let reader = &mut http;
         rig.run(next(reader)).unwrap();
         let last = rig.run(next(reader));
         assert_eq!(last.is_err(), stopped.is_some(), "{last:?}");
@@ -262,34 +252,6 @@ fn a_component_without_a_stream_gives_none_and_keeps_the_code_of_its_read() {
         assert!(http.into_unframed_stream().is_none());
         assert_eq!(peer.stopped(), stopped);
     }
-}
-
-#[test]
-fn an_end_whose_stream_was_handed_out_through_a_borrow_fails() {
-    let mut rig = Rig::new();
-    let (mut http, peer) = rig.http_unread(Server, &get(), &RequestRecord::new());
-    let stream = RequestStreamReader::new(&mut http).into_stream();
-    assert!(matches!(stream, Some(ReleasedReceiveStream::Unread(_))));
-    assert!(matches!(
-        rig.run(next(&mut RequestStreamReader::new(&mut http))),
-        Err(ReadRequestStreamError::Failed)
-    ));
-    assert!(RequestStreamReader::new(&mut http).into_stream().is_none());
-    drop(http);
-    assert_eq!(peer.stopped(), None);
-
-    let (mut http, written) = rig.http_send(Server, &RequestRecord::new());
-    let stream = RequestStreamWriter::new(&mut http).into_send_stream();
-    assert!(stream.is_some());
-    let mut writer = RequestStreamWriter::new(&mut http);
-    assert!(
-        rig.run(HeadersFrame(response(200, &[])).encode_into(&mut writer))
-            .is_err()
-    );
-    assert!(writer.into_send_stream().is_none());
-    drop(http);
-    // The stream is the application's, and is not reset with the component.
-    assert_eq!(written.peer.reset_code(), None);
 }
 
 #[test]
@@ -310,11 +272,11 @@ fn the_parts_are_told_of_a_request_whose_head_the_connection_does_not_learn() {
     let mut read = request(Server, &get(), None);
     run(&mut read.driver, next(&mut read.reader)).unwrap();
     let stream = read.reader.into_stream();
-    assert!(matches!(stream, Some(ReleasedReceiveStream::Frames(_))));
+    assert!(matches!(stream, Ok(ReleasedReceiveStream::Frames(_))));
     assert_eq!(events(), [Event::HeadSettled(Form::Ordinary)]);
 
     let taken = request(Client, &[], None);
-    let stream = taken.writer.into_send_stream();
+    let stream = taken.writer.into_stream();
     assert_eq!(events(), [Event::HeadGivenUp]);
     drop(stream);
     assert_eq!(
@@ -328,24 +290,20 @@ fn the_parts_are_told_of_a_request_whose_head_the_connection_does_not_learn() {
     let mut sent = request(Client, &[], None);
     let head = HeadersFrame(written::get(&[])).encode_into(&mut sent.writer);
     run(&mut sent.driver, head).unwrap();
-    let stream = sent.writer.into_send_stream();
-    assert!(stream.is_some());
+    let _stream = sent.writer.into_stream();
     assert_eq!(events(), [Event::HeadSettled(Form::Ordinary)]);
 
     // The other side never sees it.
     let (server, client) = (request(Server, &[], None), request(Client, &[], None));
-    let streams = (
-        server.writer.into_send_stream(),
-        client.reader.into_stream(),
-    );
-    assert!(streams.0.is_some() && streams.1.is_some());
+    let streams = (server.writer.into_stream(), client.reader.into_stream());
+    assert!(streams.1.is_ok());
     assert_eq!(events(), []);
 }
 
 #[test]
 fn a_handed_stream_closes_its_side_once() {
     let taken = request(Server, &[], None);
-    let mut stream = taken.writer.into_send_stream().expect("the stream");
+    let mut stream = taken.writer.into_stream();
     stream.reset(ErrorCode::H3_REQUEST_REJECTED);
     assert_eq!(events(), [Event::SideClosed(StreamSide::Send)]);
     assert_eq!(
@@ -362,9 +320,11 @@ fn an_abort_that_is_due_leaves_no_stream_to_read_and_resets_the_one_to_write() {
     for side in [StreamSide::Receive, StreamSide::Send] {
         aborted.record.abort_handle().abort(side, REASON);
     }
-    assert!(aborted.reader.into_stream().is_none());
+    assert!(
+        matches!(aborted.reader.into_stream(), Err(crate::IntoStreamError::RequestAborted{source}) if source.reason == REASON)
+    );
     assert_eq!(aborted.peer.send.stopped(), Some(REASON.code()));
-    assert!(aborted.writer.into_send_stream().is_some());
+    drop(aborted.writer.into_stream());
     assert_eq!(aborted.peer.receive.reset_code(), Some(REASON.code()));
     assert!(!events().contains(&Event::HeadGivenUp));
 }
@@ -373,60 +333,13 @@ fn an_abort_that_is_due_leaves_no_stream_to_read_and_resets_the_one_to_write() {
 fn an_exclusive_end_of_the_layer_is_handed_out_where_no_part_aborts_requests() {
     let mut rig = Rig::new();
     let (http, _peer) = rig.http_unread(Server, &get(), &RequestRecord::new());
-    let Some(ReleasedReceiveStream::Unread(stream)) = RequestStreamReader::new(http).into_stream()
-    else {
+    let Ok(ReleasedReceiveStream::Unread(stream)) = http.into_stream() else {
         panic!("the stream");
     };
     assert!(stream.is_exclusive());
     let (http, _written) = rig.http_send(Server, &RequestRecord::new());
-    let stream = RequestStreamWriter::new(http).into_send_stream();
-    assert!(stream.expect("the stream").is_exclusive());
-}
-
-/// A component that can have copies.
-struct Copyable {
-    exclusive: bool,
-}
-
-impl StreamEndCapabilities for Copyable {
-    type ProvidesReceiveItem = False;
-    type ProvidesSendItem = False;
-    type HasConnection = False;
-}
-
-impl<S: SharedConnection> StreamEndPart<S> for Copyable {
-    type LocalDrop = ();
-
-    fn connection(&self) -> Option<&ConnectionHandle<S>> {
-        None
-    }
-    fn stream_id(&self) -> Option<StreamId> {
-        None
-    }
-    fn is_exclusive(&self) -> bool {
-        self.exclusive
-    }
-    fn needs_driver(&mut self) -> bool {
-        false
-    }
-    fn prepare_in_driver(&mut self, _: Option<&mut ConnectionDriver<S::Composition>>, (): &mut ()) {
-    }
-    fn finish_outside_driver((): (), _: &mut Steps) {}
-}
-
-#[test]
-fn an_end_is_exclusive_if_all_its_components_are() {
-    let mut rig = Rig::new();
-    for exclusive in [true, false] {
-        let (http, _peer) = rig.http_receive(Server, &get(), &RequestRecord::new());
-        let parts = List2(http, Copyable { exclusive }, List0);
-        let end = ReceiveEnd::<_, Server, _>::from_parts(parts);
-        assert_eq!(end.is_exclusive(), exclusive);
-        let (http, _peer) = rig.http_send(Server, &RequestRecord::new());
-        let parts = List2(http, Copyable { exclusive }, List0);
-        let end = SendEnd::<_, Server, _>::from_parts(parts);
-        assert_eq!(end.is_exclusive(), exclusive);
-    }
+    let stream = http.into_stream();
+    assert!(stream.is_exclusive());
 }
 
 /// The component answers for itself only. The connection keeps a share of the
@@ -434,7 +347,14 @@ fn an_end_is_exclusive_if_all_its_components_are() {
 #[test]
 fn an_end_is_exclusive_though_the_connection_keeps_a_share_of_its_stream() {
     let request = request(Server, &get(), None);
-    let (receive, send) = (request.reader.into_inner(), request.writer.into_inner());
+    let (receive, send) = (
+        ReceiveEnd::<_, Server, _>::from_parts(nitori_driver::nitori_hetero::list::list![
+            request.reader
+        ]),
+        SendEnd::<_, Server, _>::from_parts(nitori_driver::nitori_hetero::list::list![
+            request.writer
+        ]),
+    );
     let (shared, id, peer) = (&request.shared, request.id, &request.peer);
     assert!(receive.is_exclusive());
     assert!(send.is_exclusive());

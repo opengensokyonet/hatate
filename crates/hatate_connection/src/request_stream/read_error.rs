@@ -11,7 +11,7 @@ use crate::error::{
     StreamReadError,
 };
 
-/// Why [`RequestStreamReader::next_frame`] gave no frame, or why a read of
+/// Why [`HttpReceive::next_frame`] gave no frame, or why a read of
 /// the content failed, from a [`DataPayload`](crate::DataPayload) or a
 /// [`DataStreamReader`](crate::DataStreamReader).
 ///
@@ -37,7 +37,7 @@ use crate::error::{
 /// ([`ReceiveError`](crate::quic::ReceiveError)): it is the source of
 /// [`Stream`](Self::Stream), with the code of the peer's RESET_STREAM in it.
 ///
-/// [`RequestStreamReader::next_frame`]: crate::RequestStreamReader::next_frame
+/// [`HttpReceive::next_frame`]: crate::HttpReceive::next_frame
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum ReadRequestStreamError<E> {
@@ -144,31 +144,22 @@ pub enum ReadRequestStreamError<E> {
     /// no more.
     #[snafu(display("an earlier read was dropped before it completed"))]
     Interrupted,
+    /// Resume the unfinished DATA payload with a data stream.
+    #[snafu(display("unread DATA payload"))]
+    UnreadDataPayload,
+    /// The request or final response head has not been read yet.
+    #[snafu(display("message head pending"))]
+    HeadPending,
     /// An earlier read failed, or the reader was stopped, and it reads no
     /// more.
     #[snafu(display("an earlier read failed, or the reader was stopped"))]
     Failed,
-    /// This request has no HTTP datagram semantics, but a datagram arrived
-    /// while its receiving direction was open ([RFC 9297 §2]). The connection
-    /// finds that from the head of a request that is not an extended CONNECT,
-    /// unless the application answers for its datagrams. Of an extended CONNECT
-    /// request only the application says so. No response decides it.
-    /// Finding it after a datagram came aborts the request as a later arrival
-    /// does. The connection then requests that the peer stop sending with
-    /// H3_DATAGRAM_ERROR at once if the receiving direction is open, whoever
-    /// holds it, and wakes a read that waits. It aborts the opposite direction
-    /// the same way.
-    ///
-    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-    #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]
-    DatagramWithoutSemantics,
-    /// A protocol part aborted the stream because the peer did not keep to
-    /// the flow control of a WebTransport session. The connection then
-    /// requests that the peer stop sending with
-    /// [`WT_FLOW_CONTROL_ERROR`](hatate_wire_web_transport::WT_FLOW_CONTROL_ERROR)
-    /// at once if the receiving direction is open, whoever holds it.
-    #[snafu(display("the stream was aborted for a WebTransport flow control error"))]
-    WtFlowControl,
+    /// A protocol part aborted this request.
+    #[snafu(display("request aborted"))]
+    RequestAborted {
+        /// The protocol cause.
+        source: crate::RequestAbortedError,
+    },
 }
 
 /// The code of the failure of the connection or of the stream that the error
@@ -178,11 +169,8 @@ pub enum ReadRequestStreamError<E> {
 /// reads no more.
 impl<E> ReadRequestStreamError<E> {
     pub(crate) fn aborted(reason: crate::protocol::RequestAbort) -> Self {
-        match reason {
-            crate::protocol::RequestAbort::DatagramWithoutSemantics => {
-                Self::DatagramWithoutSemantics
-            }
-            crate::protocol::RequestAbort::WtFlowControl => Self::WtFlowControl,
+        Self::RequestAborted {
+            source: crate::RequestAbortedError { reason },
         }
     }
 }
@@ -195,8 +183,8 @@ impl<E> ErrorCodeOf<ErrorCode> for ReadRequestStreamError<E> {
             Self::UnexpectedFrame { .. } => Some(ErrorCode::H3_FRAME_UNEXPECTED),
             Self::PushNotAllowed => Some(ErrorCode::H3_ID_ERROR),
             Self::Incomplete => Some(ErrorCode::H3_REQUEST_INCOMPLETE),
-            Self::DatagramWithoutSemantics => Some(hatate_wire_datagram::H3_DATAGRAM_ERROR),
-            Self::WtFlowControl => Some(hatate_wire_web_transport::WT_FLOW_CONTROL_ERROR),
+            Self::RequestAborted { source } => Some(source.reason.code()),
+            Self::UnreadDataPayload | Self::HeadPending => None,
             Self::Malformed { .. } => Some(ErrorCode::H3_MESSAGE_ERROR),
             Self::Decompression { .. } | Self::TooManyBlockedStreams => {
                 Some(QpackErrorCode::DecompressionFailed.into())
@@ -206,5 +194,18 @@ impl<E> ErrorCodeOf<ErrorCode> for ReadRequestStreamError<E> {
             | Self::Interrupted
             | Self::Failed => None,
         }
+    }
+}
+
+/// Why a protocol part stopped this request.
+#[derive(Debug, Snafu)]
+#[snafu(display("request aborted by protocol part ({reason:?})"))]
+pub struct RequestAbortedError {
+    /// The first cause for this direction.
+    pub reason: crate::protocol::RequestAbort,
+}
+impl ErrorCodeOf<ErrorCode> for RequestAbortedError {
+    fn error_code(&self) -> Option<ErrorCode> {
+        Some(self.reason.code())
     }
 }

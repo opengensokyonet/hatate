@@ -4,7 +4,7 @@
 //!
 //! A [`Headers`] is what one HEADERS frame holds: the head of a request, an
 //! informational or the final response, or the trailers of a message. What
-//! [`RequestStreamReader`](crate::RequestStreamReader) gives has been checked
+//! [`HttpReceive`](crate::HttpReceive) gives has been checked
 //! against the rules of [RFC 9114 §4.2], [RFC 9114 §4.3] and [RFC 9114
 //! §4.1.2] that a single field section can break, so converting it into the
 //! head of `iku_semantics` only moves its parts. A `Headers` that is made by

@@ -27,7 +27,7 @@ use crate::{
     test_support::{MemoryWriteError, closed_by_peer},
 };
 
-type Writer = RequestStreamWriter<Send<Server>>;
+type Writer = Send<Server>;
 type WriteError<L, E> = WriteRequestStreamError<MemoryWriteError, L, E>;
 
 /// What a payload waits for.
@@ -130,7 +130,7 @@ impl End {
 fn responding() -> (Rig, Writer, Written) {
     let mut rig = Rig::new();
     let (http, written) = rig.http_send(Server, &RequestRecord::new());
-    let mut writer = RequestStreamWriter::new(http);
+    let mut writer = http;
     rig.run(HeadersFrame(response(200, &[])).encode_into(&mut writer))
         .unwrap();
     written.take();

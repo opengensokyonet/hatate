@@ -14,9 +14,8 @@ use bytes::Bytes;
 use hatate_connection::{
     Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, HttpReceive,
     HttpSend, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd, Removed,
-    RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamRole,
-    RequestStreamWriter, SendEnd, Server, SharedConnection, SharedConnectionDriver,
-    WriteRequestStreamError,
+    RequestPseudoHeaders, RequestStreamFrame, RequestStreamRole, SendEnd, Server, SharedConnection,
+    SharedConnectionDriver, WriteRequestStreamError,
     error::StreamReadError,
     protocol::PartLocals,
     quic::{BidirectionalStream, DatagramLayer as _, QuicLayer as _, StreamId},
@@ -34,17 +33,14 @@ use iku_semantics::{
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_codec::EncodeInto as _;
-use nitori_driver::nitori_hetero::{
-    list::{List0, List3, list},
-    sum::Sum2,
-};
+use nitori_driver::nitori_hetero::sum::Sum2;
 use nitori_io::{Value, prelude::*};
 use sakuya_var_int::VarInt;
 
 use crate::{
-    Config, DatagramControlError, DatagramReceive, DatagramReceiveTag, DatagramReceiver,
-    DatagramSend, DatagramSendTag, HttpDatagramControl, NoDatagramSemanticsError, QueueBounds,
-    SendHttpDatagramError, StopReceivingDatagrams as _,
+    Config, DatagramControlError, DatagramReceive, DatagramReceiver, DatagramSend,
+    HttpDatagramControl, NoDatagramSemanticsError, QueueBounds, SendHttpDatagramError,
+    StopReceivingDatagrams as _,
 };
 
 mod answering;
@@ -108,7 +104,9 @@ struct End {
 
 impl End {
     fn new(layer: MemoryLayer, role: Role, extended: Settings, config: Config) -> Self {
-        let locals: PartLocals<Mine> = list![(), extended, config, ()];
+        let mut locals: PartLocals<Mine> = ConnectionDriver::<Mine>::default_locals();
+        *locals.part_mut::<hatate_connection_extended_connect::Part, _>() = extended;
+        *locals.part_mut::<crate::Part, _>() = config;
         let shared = Counted {
             driver: Rc::new(RefCell::new(ConnectionDriver::with_settings(
                 Numbering::new(layer.clone()),
@@ -151,15 +149,15 @@ impl End {
         let Removed {
             value: receive,
             rest: reading,
-        } = receive.into_inner().take::<DatagramReceiveTag, _>();
+        } = receive.take::<crate::Part>();
         let Removed {
             value: send,
             rest: writing,
-        } = send.into_inner().take::<DatagramSendTag, _>();
+        } = send.take::<crate::Part>();
         Ends {
             id: receive.stream(),
-            reader: RequestStreamReader::new(reading),
-            writer: RequestStreamWriter::new(writing),
+            reader: reading.into_only(),
+            writer: writing.into_only(),
             receive,
             send,
         }
@@ -167,19 +165,11 @@ impl End {
 }
 
 /// A request stream as the connection gives it.
-type Stream<R> = BidirectionalStream<
-    RequestStreamReader<ReceiveEnd<Counted, R>>,
-    RequestStreamWriter<SendEnd<Counted, R>>,
->;
+type Stream<R> = BidirectionalStream<ReceiveEnd<Counted, R>, SendEnd<Counted, R>>;
 
 /// What reads the frames of a request once its datagrams were taken out.
-type Reader<R> =
-    RequestStreamReader<ReceiveEnd<Counted, R, List3<HttpReceive<Counted, R>, (), (), List0>>>;
-
-/// What writes them.
-type Writer<R> =
-    RequestStreamWriter<SendEnd<Counted, R, List3<HttpSend<Counted, R>, (), (), List0>>>;
-
+type Reader<R> = HttpReceive<Counted, R>;
+type Writer<R> = HttpSend<Counted, R>;
 /// What an endpoint has of a request.
 struct Ends<R: RequestStreamRole> {
     id: StreamId,
@@ -274,9 +264,12 @@ impl Pair {
     ) -> Result<(), WriteFailure> {
         match self.complete(HeadersFrame(headers).encode_into(&mut ends.writer)) {
             Ok(()) => Ok(()),
-            Err(WriteRequestStreamError::DatagramWithoutSemantics) => {
-                Err(WriteFailure::DatagramWithoutSemantics)
-            }
+            Err(WriteRequestStreamError::RequestAborted {
+                source:
+                    hatate_connection::RequestAbortedError {
+                        reason: hatate_connection::protocol::RequestAbort::DatagramWithoutSemantics,
+                    },
+            }) => Err(WriteFailure::DatagramWithoutSemantics),
             Err(other) => panic!("the frame could not be written: {other:?}"),
         }
     }
@@ -287,7 +280,7 @@ impl Pair {
         let Some(RequestStreamFrame::Headers(head)) = frame else {
             panic!("a head comes");
         };
-        let Ok(head) = head.headers;
+        let Ok(head) = head;
         match head.pseudo {
             PseudoHeaders::Response(status) => Some(status.value.get()),
             _ => None,
@@ -441,4 +434,20 @@ fn response(status: u16) -> Headers {
         pseudo: PseudoHeaders::Response(allow(StatusCode::new(status).unwrap())),
         fields: FieldSection::new(),
     }
+}
+
+#[test]
+fn configuring_one_part_keeps_other_parts_at_their_defaults() {
+    use hatate_connection_extended_connect::Part as Extended;
+    let mut locals = ConnectionDriver::<Mine>::default_locals();
+    let datagrams = locals.part_mut::<crate::Part, _>();
+    assert_eq!(*datagrams, Config::default());
+    datagrams.h3_datagram = None;
+    assert_eq!(*locals.part_mut::<Extended, _>(), Settings::default());
+    locals.part_mut::<Extended, _>().enable_connect_protocol = None;
+    assert_eq!(locals.part_mut::<crate::Part, _>().h3_datagram, None);
+    assert_eq!(
+        locals.part_mut::<crate::Part, _>().stream_queue,
+        Config::default().stream_queue
+    );
 }
