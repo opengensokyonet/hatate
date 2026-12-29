@@ -39,14 +39,14 @@ nitori_hetero = { version = "0.0.0", git = "https://github.com/opengensokyonet/n
 nitori_sync = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "af8f4df4169d83df1ed39c8a52fc29ca0a35e4f7", default-features = false }
 nitori_tlv = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "af8f4df4169d83df1ed39c8a52fc29ca0a35e4f7" }
 kasen_handshake = { version = "0.0.0", git = "https://github.com/opengensokyonet/kasen", rev = "da1acd7fc856d590cf3d7a4f107fc429e53b8ba1", default-features = false }
-iku_capsule = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3caf99925cb33a0556e70ee7033d112d59a91406", default-features = false }
-iku_pseudo_headers = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3caf99925cb33a0556e70ee7033d112d59a91406", default-features = false }
-iku_pseudo_headers_extended_connect = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3caf99925cb33a0556e70ee7033d112d59a91406", default-features = false }
-iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3caf99925cb33a0556e70ee7033d112d59a91406", default-features = false }
-iku_semantics_extended_connect = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3caf99925cb33a0556e70ee7033d112d59a91406", default-features = false }
-iku_structured_fields = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3caf99925cb33a0556e70ee7033d112d59a91406", default-features = false }
-iku_web_transport = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3caf99925cb33a0556e70ee7033d112d59a91406", default-features = false }
-iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3caf99925cb33a0556e70ee7033d112d59a91406", default-features = false }
+iku_capsule = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3c9c5ae25aa5db6d8c8ba683939f642b72e32a7d", default-features = false }
+iku_pseudo_headers = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3c9c5ae25aa5db6d8c8ba683939f642b72e32a7d", default-features = false }
+iku_pseudo_headers_extended_connect = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3c9c5ae25aa5db6d8c8ba683939f642b72e32a7d", default-features = false }
+iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3c9c5ae25aa5db6d8c8ba683939f642b72e32a7d", default-features = false }
+iku_semantics_extended_connect = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3c9c5ae25aa5db6d8c8ba683939f642b72e32a7d", default-features = false }
+iku_structured_fields = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3c9c5ae25aa5db6d8c8ba683939f642b72e32a7d", default-features = false }
+iku_web_transport = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3c9c5ae25aa5db6d8c8ba683939f642b72e32a7d", default-features = false }
+iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "3c9c5ae25aa5db6d8c8ba683939f642b72e32a7d", default-features = false }
 sakuya_connection = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "c3e68a60ea2751bbe322b4ad790fb87652d73ab2" }
 sakuya_connection_datagram = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "c3e68a60ea2751bbe322b4ad790fb87652d73ab2" }
 sakuya_connection_defaults = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "c3e68a60ea2751bbe322b4ad790fb87652d73ab2" }
