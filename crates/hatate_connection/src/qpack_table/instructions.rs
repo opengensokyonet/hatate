@@ -6,11 +6,9 @@
 //! Increment is not queued: it is made when the instructions are taken, from
 //! the insertions the encoder has not been told of.
 //!
-//! The queue is limited only while the call that writes is held up: while it
-//! waits for the stream to open or for the peer to give the stream room to
-//! write ([`DecoderInstructions::finish_write`]). Otherwise the instructions
-//! queued since its last turn are taken at its next one, however many they
-//! are.
+//! Waking the writer does not free queue space. Each batch takes at most
+//! the queue limit plus one Insert Count Increment. While the writer sends
+//! that batch, at most another queue's worth of instructions can accumulate.
 //!
 //! [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
 use alloc::{collections::VecDeque, vec::Vec};
@@ -33,9 +31,7 @@ use snafu::Snafu;
 
 use crate::{quic::StreamId, wakes::Wakes};
 
-/// More instructions wait to be written than the connection puts up with,
-/// while the write of the earlier ones is held up: the peer does not let the
-/// decoder stream drain while it keeps opening streams.
+/// The decoder instruction queue is full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(display("more than {maximum} decoder instructions wait to be written"))]
 pub(crate) struct DecoderBacklogError {
@@ -94,7 +90,7 @@ pub(crate) struct DecoderInstructions {
 }
 
 impl DecoderInstructions {
-    /// No instruction waits, and `maximum` may while the write is held up.
+    /// Starts with room for at most `maximum` pending instructions.
     /// The call that writes starts busy, for it has the stream to open.
     pub(crate) const fn new(maximum: usize, wakes: Wakes) -> Self {
         Self {
@@ -107,7 +103,7 @@ impl DecoderInstructions {
     }
 
     fn push(&mut self, instruction: Queued) -> Result<(), DecoderBacklogError> {
-        if matches!(self.writer, Writer::Busy) && self.queue.len() >= self.maximum {
+        if self.queue.len() >= self.maximum {
             return Err(DecoderBacklogError {
                 maximum: self.maximum,
             });
@@ -326,29 +322,38 @@ mod tests {
     }
 
     #[test]
-    fn more_instructions_than_the_maximum_queue_while_nothing_is_held_up() {
+    fn waking_the_writer_does_not_free_queue_space() {
         let mut instructions = DecoderInstructions::new(2, Wakes::default());
-        // The call that writes waits for instructions: it is not held up.
         assert_eq!(octets(&mut instructions, 0), None);
-        for number in 0..5 {
-            instructions.cancel(stream(number * 4)).unwrap();
-        }
+        assert!(matches!(instructions.writer, Writer::Waiting(Some(_))));
+        instructions.cancel(stream(0)).unwrap();
+        assert!(matches!(instructions.writer, Writer::Waiting(None)));
+        instructions.acknowledge(stream(4), 1).unwrap();
         assert_eq!(
-            octets(&mut instructions, 0),
-            Some(vec![0x40, 0x44, 0x48, 0x4c, 0x50])
+            instructions.cancel(stream(8)),
+            Err(DecoderBacklogError { maximum: 2 })
         );
-        // It is held up again once it has taken the octets, until it has
-        // written them.
-        instructions.cancel(stream(24)).unwrap();
-        instructions.cancel(stream(28)).unwrap();
-        assert!(instructions.cancel(stream(32)).is_err());
+        assert_eq!(octets(&mut instructions, 1), Some(vec![0x40, 0x84]));
         instructions.finish_write();
-        assert_eq!(octets(&mut instructions, 0), Some(vec![0x58, 0x5c]));
+        instructions.cancel(stream(8)).unwrap();
+        assert_eq!(octets(&mut instructions, 1), Some(vec![0x48]));
+    }
+
+    #[test]
+    fn a_zero_limit_rejects_before_taking_the_waiting_waker() {
+        let mut instructions = DecoderInstructions::new(0, Wakes::default());
+        assert_eq!(octets(&mut instructions, 0), None);
+        assert_eq!(
+            instructions.acknowledge(stream(0), 1),
+            Err(DecoderBacklogError { maximum: 0 })
+        );
+        assert!(matches!(instructions.writer, Writer::Waiting(Some(_))));
+        assert!(instructions.queue.is_empty());
     }
 
     #[test]
     fn the_room_of_many_instructions_is_let_go_of_once_they_are_taken() {
-        let mut instructions = DecoderInstructions::new(2, Wakes::default());
+        let mut instructions = DecoderInstructions::new(1000, Wakes::default());
         assert_eq!(octets(&mut instructions, 0), None);
         for number in 0..1000 {
             instructions.cancel(stream(number * 4)).unwrap();

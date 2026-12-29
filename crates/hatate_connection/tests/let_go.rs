@@ -193,6 +193,18 @@ fn the_settings_wake_the_tasks_that_wait_for_them_outside_the_connection() {
     assert!(matches!(probe(SECOND, second), Poll::Ready(Ok(()))));
 }
 
+#[test]
+fn missing_settings_drop_the_unused_callback_outside_the_connection() {
+    let case = Case::new();
+    let handle = case.handle.clone();
+    let mut wait = Box::pin(handle.peer_settings(|_| ()));
+    assert!(probe(FIRST, wait.as_mut()).is_pending());
+    assert_eq!(DROPPED.get(), 0);
+    assert_eq!(handle.with_peer_settings(move |_| drop(wait)), None);
+    assert_eq!(DROPPED.get(), 1);
+    assert_eq!(woken(FIRST), 0);
+}
+
 /// A wait that another task takes over leaves the connection with the waker of
 /// that task alone, and a wait that is dropped with none.
 #[test]

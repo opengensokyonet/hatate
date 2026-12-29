@@ -175,8 +175,7 @@ where
     fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
         driver.lend::<ProtocolNeeds<T, SessionsOf<T>>, _>(
             |list_pat![sessions, datagrams, _peer, _local]| {
-                sessions.side_closed(stream, side);
-                if sessions.state(stream) == SessionState::Declared {
+                if sessions.side_closed(stream, side) {
                     datagrams.request(stream).close_datagrams_for_protocol(true);
                 }
             },

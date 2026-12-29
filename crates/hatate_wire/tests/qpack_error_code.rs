@@ -14,14 +14,26 @@ mod common;
 
 use common::{Collected, run, table_capacity};
 use hatate_qpack::{
-    decoder_instruction::{DecoderStream, DecoderStreamLimits},
-    encoder_instruction::{EncoderStream, EncoderStreamLimits},
+    decoder_instruction::{
+        DecodeDecoderInstructionError as Decoder, DecoderStream, DecoderStreamLimits,
+    },
+    encoder_instruction::{
+        DecodeEncoderInstructionError as Encoder, DecodeLiteralError as Literal, EncoderStream,
+        EncoderStreamLimits,
+    },
+    huffman::DecodeError as Huffman,
+    instruction::{NumberError as Number, OctetError as Octet},
+    integer::ReadError as Integer,
 };
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use hatate_wire_qpack::{
     QpackErrorCode,
-    stream::{QpackDecoderStream, QpackEncoderStream},
+    stream::{
+        CriticalStreamError, DecodeQpackEncoderInstructionError, QpackDecoderStream,
+        QpackEncoderStream,
+    },
 };
+use nitori_io::calls::ReadArrayError;
 
 fn encoder_error() -> Option<ErrorCode> {
     Some(QpackErrorCode::EncoderStreamError.into())
@@ -35,13 +47,11 @@ fn closed() -> Option<ErrorCode> {
     Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM)
 }
 
-/// How reading ended: Ok at the end of a stream that is not critical, or the
-/// code of the first failure.
-type Ended = Result<(), Option<ErrorCode>>;
+type Critical = CriticalStreamError<!>;
 
 /// Reads every instruction of a stream that is not critical within
 /// `max_wire` and `max_decoded`, until the stream ends or fails.
-fn encoder_plain(wire: &[u8], max_wire: usize, max_decoded: usize) -> Ended {
+fn encoder_plain(wire: &[u8], max_wire: usize, max_decoded: usize) -> Result<(), Encoder<!>> {
     let mut reader = EncoderStream::new(
         wire,
         EncoderStreamLimits {
@@ -53,24 +63,24 @@ fn encoder_plain(wire: &[u8], max_wire: usize, max_decoded: usize) -> Ended {
         match run(reader.next_instruction::<Collected, Vec<u8>, (), _>()).0 {
             Ok(Some(_)) => {}
             Ok(None) => break Ok(()),
-            Err(error) => break Err(error.error_code()),
+            Err(error) => break Err(error),
         }
     }
 }
 
 /// Reads every instruction of a critical encoder stream within the limits
 /// of a table of `capacity` octets, until the stream fails.
-fn encoder_critical(wire: &[u8], capacity: u64) -> Ended {
+fn encoder_critical(wire: &[u8], capacity: u64) -> DecodeQpackEncoderInstructionError<Critical> {
     let mut reader = QpackEncoderStream::new(wire);
     reader.set_max_table_capacity(table_capacity(capacity));
     loop {
         if let Err(error) = run(reader.next_instruction::<Collected, Vec<u8>, (), _>()).0 {
-            break Err(error.error_code());
+            break error;
         }
     }
 }
 
-fn decoder_plain(wire: &[u8], max_wire: usize) -> Ended {
+fn decoder_plain(wire: &[u8], max_wire: usize) -> Result<(), Decoder<!>> {
     let mut reader = DecoderStream::new(
         wire,
         DecoderStreamLimits {
@@ -81,19 +91,19 @@ fn decoder_plain(wire: &[u8], max_wire: usize) -> Ended {
         match run(reader.next_instruction()).0 {
             Ok(Some(_)) => {}
             Ok(None) => break Ok(()),
-            Err(error) => break Err(error.error_code()),
+            Err(error) => break Err(error),
         }
     }
 }
 
-fn decoder_critical(wire: &[u8], max_wire: usize) -> Ended {
+fn decoder_critical(wire: &[u8], max_wire: usize) -> Decoder<Critical> {
     let mut reader = QpackDecoderStream::new(wire);
     reader.set_limits(DecoderStreamLimits {
         max_wire_len: max_wire,
     });
     loop {
         if let Err(error) = run(reader.next_instruction()).0 {
-            break Err(error.error_code());
+            break error;
         }
     }
 }
@@ -107,124 +117,205 @@ fn endless(first: u8) -> Vec<u8> {
     wire
 }
 
-/// What the encoder stream reads of `wire` on both kinds of stream, with
-/// limits no instruction here reaches: 64 decoded octets, from a capacity of
-/// 96 on the critical stream.
-fn encoder(wire: &[u8]) -> (Ended, Ended) {
-    (encoder_plain(wire, 300, 64), encoder_critical(wire, 96))
-}
-
-fn decoder(wire: &[u8]) -> (Ended, Ended) {
-    (decoder_plain(wire, 16), decoder_critical(wire, 16))
+// Check the wire action before looking through the critical stream wrapper.
+// Match the very same typed cause on both streams, even when their codes differ.
+macro_rules! check_encoder {
+    ($wire:expr, $capacity:expr, $plain_code:expr, $cause:pat $(if $guard:expr)?) => {{
+        let wire = &$wire[..];
+        let capacity = $capacity;
+        let limits = EncoderStreamLimits::for_table_capacity(table_capacity(capacity).value().get());
+        let plain = encoder_plain(wire, limits.max_wire_len, limits.max_decoded_len).unwrap_err();
+        let critical = encoder_critical(wire, capacity);
+        assert_eq!(plain.error_code(), $plain_code, "{wire:?}");
+        assert_eq!(critical.error_code(), encoder_error(), "{wire:?}");
+        assert!(matches!(&plain, $cause $(if $guard)?), "{plain:?}");
+        assert!(matches!(critical.instruction_error(), $cause $(if $guard)?), "{critical:?}");
+    }};
 }
 
 #[test]
 fn an_instruction_that_cannot_be_interpreted_is_an_encoder_stream_error() {
-    let cases: [(&str, Vec<u8>); 11] = [
-        // An integer that goes on for more than ten continuation bytes, in
-        // Set Dynamic Table Capacity and in a name index.
-        ("capacity integer", endless(0x3f)),
-        ("name index integer", endless(0xff)),
-        // A static name index the table does not have.
-        ("static name", vec![0xff, 0x25, 0x00]),
-        // A Huffman name that is the EOS code, that has more than seven bits
-        // of padding, and whose padding is not the prefix of the EOS code.
-        ("Huffman EOS", vec![0x64, 0xff, 0xff, 0xff, 0xff, 0x00]),
-        ("Huffman excess padding", vec![0x62, 0x1f, 0xff, 0x00]),
-        ("Huffman invalid padding", vec![0x61, 0x18, 0x00]),
-        // The same in a value after a name reference.
+    check_encoder!(
+        endless(0x3f),
+        96,
+        encoder_error(),
+        Encoder::Capacity {
+            source: Number::Integer {
+                source: Integer::Overflow
+            }
+        }
+    );
+    check_encoder!(
+        endless(0xff),
+        96,
+        encoder_error(),
+        Encoder::NameIndex {
+            source: Number::Integer {
+                source: Integer::Overflow
+            }
+        }
+    );
+    check_encoder!([0xff, 0x25, 0x00], 96, encoder_error(),
+        Encoder::StaticName { source } if source.index() == 100);
+
+    // A bad name may end with or without another byte for the value.
+    for (wire, expected) in [
         (
-            "Huffman value EOS",
-            vec![0xc1, 0x84, 0xff, 0xff, 0xff, 0xff],
+            &[0x64, 0xff, 0xff, 0xff, 0xff, 0x00][..],
+            Huffman::EndOfString,
         ),
-        // The ending of a literal found after its last decoded byte: 'a' is
-        // 00011, so the padding after it is 000, which is not the prefix of
-        // the EOS code; a second octet of ones is more than seven bits of
-        // padding. In a name and in a value.
-        ("Huffman name ending", vec![0x61, 0x18]),
-        ("Huffman name excess ending", vec![0x62, 0x1f, 0xff]),
-        ("Huffman value ending", vec![0x41, b'x', 0x81, 0x18]),
+        (&[0x62, 0x1f, 0xff, 0x00], Huffman::ExcessPadding),
+        (&[0x61, 0x18, 0x00], Huffman::InvalidPadding),
+        (&[0x61, 0x18], Huffman::InvalidPadding),
+        (&[0x62, 0x1f, 0xff], Huffman::ExcessPadding),
+    ] {
+        check_encoder!(wire, 96, encoder_error(),
+            Encoder::Name { source: Literal::Huffman { source } } if source == &expected);
+    }
+    for (wire, expected) in [
         (
-            "Huffman value excess ending",
-            vec![0x41, b'x', 0x82, 0x1f, 0xff],
+            &[0xc1, 0x84, 0xff, 0xff, 0xff, 0xff][..],
+            Huffman::EndOfString,
         ),
-    ];
-    for (name, wire) in cases {
-        let (plain, critical) = encoder(&wire);
-        assert_eq!(plain, Err(encoder_error()), "{name}: not critical");
-        assert_eq!(critical, Err(encoder_error()), "{name}: critical");
+        (&[0x41, b'x', 0x81, 0x18], Huffman::InvalidPadding),
+        (&[0x41, b'x', 0x82, 0x1f, 0xff], Huffman::ExcessPadding),
+    ] {
+        check_encoder!(wire, 96, encoder_error(),
+            Encoder::Value { source: Literal::Huffman { source } } if source == &expected);
     }
 }
 
 #[test]
 fn a_limit_of_the_callers_choice_has_no_code_on_the_encoder_stream() {
-    // The wire budget, in the first octet and in the integer after it; the
-    // decoded budget, for a literal name that is too long.
-    for (wire, max_wire, max_decoded) in [
-        (&[0x3f, 0xbd, 0x01][..], 1, 64),
-        (&[0x3f, 0xbd, 0x01], 2, 64),
-        (&[0x45, b'a', b'b', b'c', b'd', b'e', 0x00], 64, 2),
-    ] {
-        assert_eq!(
-            encoder_plain(wire, max_wire, max_decoded),
-            Err(None),
-            "{wire:?}"
-        );
+    for (limit, required) in [(1, 2), (2, 3)] {
+        let error = encoder_plain(&[0x3f, 0xbd, 0x01], limit, 64).unwrap_err();
+        assert_eq!(error.error_code(), None);
+        assert!(matches!(error, Encoder::Capacity {
+            source: Number::Continuation { source: Octet::WireLimit { source } }
+        } if (source.required(), source.limit()) == (required, limit)));
     }
+    let error = encoder_plain(b"\x45abcde\x00", 64, 2).unwrap_err();
+    assert_eq!(error.error_code(), None);
+    assert!(matches!(error, Encoder::Name {
+        source: Literal::DecodedLength { source }
+    } if (source.length(), source.remaining()) == (5, 2)));
 }
 
 #[test]
 fn an_insertion_beyond_the_table_capacity_is_an_encoder_stream_error_on_the_critical_stream() {
-    let defaults = hatate_qpack::encoder_instruction::EncoderStreamLimits::default();
-    for (case, wire) in [
-        // A raw name of one octet, with no dynamic table: its decoded length.
-        ("raw name", &[0x41, b'x', 0x00][..]),
-        // A Huffman name of one decoded octet: found as it is decoded.
-        ("Huffman name", &[0x61, 0x1f, 0x00]),
-        // A raw value of 200 octets after a name reference: its wire length.
-        ("value wire", &[0xc1, 0x7f, 0x49]),
-        // A name length of at least 31, before its next digit: the least
-        // wire length the octets read allow.
-        ("name lower bound", &[0x5f, 0xff]),
-    ] {
-        // The limits of a capacity of 0, the default of both streams.
-        assert_eq!(
-            encoder_plain(wire, defaults.max_wire_len, defaults.max_decoded_len),
-            Err(None),
-            "{case}: not critical"
-        );
-        assert_eq!(
-            encoder_critical(wire, 0),
-            Err(encoder_error()),
-            "{case}: critical"
-        );
-    }
+    check_encoder!([0x41, b'x', 0x00], 0, None,
+        Encoder::Name { source: Literal::DecodedLength { source } }
+        if (source.length(), source.remaining()) == (1, 0));
+    check_encoder!(
+        [0x61, 0x1f, 0x00],
+        0,
+        None,
+        Encoder::Name {
+            source: Literal::Huffman {
+                source: Huffman::OutputTooLong { limit: 0 }
+            }
+        }
+    );
+    // The least possible size exceeds the wire limit before the final digit.
+    check_encoder!([0xc1, 0x7f, 0x49], 0, None,
+        Encoder::Value { source: Literal::WireLimit { source } }
+        if (source.required(), source.limit()) == (130, 22));
+    check_encoder!([0x5f, 0xff], 0, None,
+        Encoder::Name { source: Literal::WireLimit { source } }
+        if (source.required(), source.limit()) == (34, 22));
     // A capacity that leaves room for the raw name admits it.
-    assert_eq!(encoder_critical(&[0x41, b'x', 0x00], 33), Err(closed()));
+    assert_encoder_boundary(encoder_critical(&[0x41, b'x', 0x00], 33));
+}
+
+fn assert_closed_octet(error: &Octet<Critical>) {
+    assert!(matches!(
+        error,
+        Octet::Read {
+            source: ReadArrayError::Receiver {
+                source: Critical::Closed,
+                completed: 0
+            }
+        }
+    ));
+}
+
+fn assert_integer_end(plain: Number<!>, critical: &Number<Critical>) {
+    let Number::Continuation {
+        source: Octet::Read {
+            source: ReadArrayError::Incomplete { source },
+        },
+    } = plain
+    else {
+        panic!("{plain:?}")
+    };
+    assert_eq!((source.completed(), source.expected()), (0, 1));
+    let Number::Continuation { source } = critical else {
+        panic!("{critical:?}")
+    };
+    assert_closed_octet(source);
+}
+
+fn assert_encoder_boundary(error: DecodeQpackEncoderInstructionError<Critical>) {
+    assert_eq!(error.error_code(), closed());
+    let Encoder::Prefix { source } = error.instruction_error() else {
+        panic!("{error:?}")
+    };
+    assert_closed_octet(source);
 }
 
 #[test]
 fn the_end_of_the_encoder_stream_is_closed_if_critical_and_has_no_code_if_not() {
-    // At a boundary the stream that is not critical ends well.
-    assert_eq!(encoder(&[0x25, 0x01]), (Ok(()), Err(closed())));
-    assert_eq!(encoder(&[]), (Ok(()), Err(closed())));
-    // Inside an instruction: in an integer, a raw name, a value, a Huffman
-    // name.
-    for wire in [
-        &[0x3f][..],
-        &[0x42, b'a'],
-        &[0x42, b'a', b'b', 0x02, b'x'],
-        &[0xc1, 0x02, b'x'],
-        &[0x62, 0x1f],
+    for wire in [&[0x25, 0x01][..], &[]] {
+        encoder_plain(wire, 300, 64).unwrap();
+        assert_encoder_boundary(encoder_critical(wire, 96));
+    }
+    let plain = encoder_plain(&[0x3f], 300, 64).unwrap_err();
+    let critical = encoder_critical(&[0x3f], 96);
+    assert_eq!(plain.error_code(), None);
+    assert_eq!(critical.error_code(), closed());
+    let Encoder::Capacity { source } = plain else {
+        panic!("{plain:?}")
+    };
+    let Encoder::Capacity { source: critical } = critical.instruction_error() else {
+        panic!("{critical:?}")
+    };
+    assert_integer_end(source, critical);
+    for (wire, name) in [
+        (&[0x42, b'a'][..], true),
+        (&[0x42, b'a', b'b', 0x02, b'x'], false),
+        (&[0xc1, 0x02, b'x'], false),
+        (&[0x62, 0x1f], true),
     ] {
-        assert_eq!(encoder(wire), (Err(None), Err(closed())), "{wire:?}");
+        let plain = encoder_plain(wire, 300, 64).unwrap_err();
+        let critical = encoder_critical(wire, 96);
+        assert_eq!(plain.error_code(), None);
+        assert_eq!(critical.error_code(), closed());
+        let (Encoder::Name { source } | Encoder::Value { source }) = &plain else {
+            panic!("{plain:?}")
+        };
+        assert_eq!(matches!(plain, Encoder::Name { .. }), name);
+        assert!(matches!(source, Literal::Truncated { missing } if missing.get() == 1));
+        assert_eq!(
+            matches!(critical.instruction_error(), Encoder::Name { .. }),
+            name
+        );
+        assert!(matches!(
+            critical.instruction_error(),
+            Encoder::Name {
+                source: Literal::Read {
+                    source: Critical::Closed
+                }
+            } | Encoder::Value {
+                source: Literal::Read {
+                    source: Critical::Closed
+                }
+            }
+        ));
     }
 }
 
 #[test]
 fn an_abandoned_encoder_stream_has_no_code() {
-    // An instruction that cannot be interpreted, then the next read: it is
-    // Interrupted, on both kinds of stream.
     let wire = [0xff, 0x25, 0x00, 0x20];
     let mut plain = EncoderStream::new(
         &wire[..],
@@ -237,28 +328,39 @@ fn an_abandoned_encoder_stream_has_no_code() {
         .0
         .unwrap_err();
     assert_eq!(first.error_code(), encoder_error());
-    assert_eq!(
-        run(plain.next_instruction::<Collected, Vec<u8>, (), _>())
-            .0
-            .err()
-            .unwrap()
-            .error_code(),
-        None
-    );
+    assert!(matches!(first, Encoder::StaticName { source } if source.index() == 100));
+    let next = run(plain.next_instruction::<Collected, Vec<u8>, (), _>())
+        .0
+        .unwrap_err();
+    assert_eq!(next.error_code(), None);
+    assert!(matches!(next, Encoder::Interrupted));
+
     let mut critical = QpackEncoderStream::new(&wire[..]);
     critical.set_max_table_capacity(table_capacity(96));
     let first = run(critical.next_instruction::<Collected, Vec<u8>, (), _>())
         .0
         .unwrap_err();
     assert_eq!(first.error_code(), encoder_error());
-    assert_eq!(
-        run(critical.next_instruction::<Collected, Vec<u8>, (), _>())
-            .0
-            .err()
-            .unwrap()
-            .error_code(),
-        None
+    assert!(
+        matches!(first.instruction_error(), Encoder::StaticName { source } if source.index() == 100)
     );
+    let next = run(critical.next_instruction::<Collected, Vec<u8>, (), _>())
+        .0
+        .unwrap_err();
+    assert_eq!(next.error_code(), None);
+    assert!(matches!(next.instruction_error(), Encoder::Interrupted));
+}
+
+macro_rules! check_decoder {
+    ($wire:expr, $limit:expr, $code:expr, $cause:pat $(if $guard:expr)?) => {{
+        let wire = &$wire[..];
+        let plain = decoder_plain(wire, $limit).unwrap_err();
+        let critical = decoder_critical(wire, $limit);
+        assert_eq!(plain.error_code(), $code);
+        assert_eq!(critical.error_code(), $code);
+        assert!(matches!(&plain, $cause $(if $guard)?), "{plain:?}");
+        assert!(matches!(&critical, $cause $(if $guard)?), "{critical:?}");
+    }};
 }
 
 #[test]
@@ -281,57 +383,94 @@ fn an_instruction_that_cannot_be_interpreted_is_a_decoder_stream_error() {
         )),
     )
     .unwrap();
-    let cases: [(&str, Vec<u8>); 6] = [
-        // Insert Count Increment of zero.
-        ("zero increment", vec![0x00]),
-        // A stream ID that is not a stream ID.
-        ("acknowledgment stream", acknowledgment),
-        ("cancellation stream", cancellation),
-        // An integer that goes on for more than ten continuation bytes.
-        ("increment integer", endless(0x3f)),
-        ("acknowledgment integer", endless(0xff)),
-        ("cancellation integer", endless(0x7f)),
-    ];
-    for (name, wire) in cases {
-        let (plain, critical) = decoder(&wire);
-        assert_eq!(plain, Err(decoder_error()), "{name}: not critical");
-        assert_eq!(critical, Err(decoder_error()), "{name}: critical");
-    }
+    check_decoder!([0x00], 16, decoder_error(), Decoder::ZeroIncrement);
+    check_decoder!(acknowledgment, 16, decoder_error(),
+        Decoder::AcknowledgmentStream { source } if source.value() == 1u64 << 62);
+    check_decoder!(cancellation, 16, decoder_error(),
+        Decoder::CancellationStream { source } if source.value() == 1u64 << 62);
+    check_decoder!(
+        endless(0x3f),
+        16,
+        decoder_error(),
+        Decoder::IncrementNumber {
+            source: Number::Integer {
+                source: Integer::Overflow
+            }
+        }
+    );
+    check_decoder!(
+        endless(0xff),
+        16,
+        decoder_error(),
+        Decoder::AcknowledgmentNumber {
+            source: Number::Integer {
+                source: Integer::Overflow
+            }
+        }
+    );
+    check_decoder!(
+        endless(0x7f),
+        16,
+        decoder_error(),
+        Decoder::CancellationNumber {
+            source: Number::Integer {
+                source: Integer::Overflow
+            }
+        }
+    );
 }
 
 #[test]
 fn a_limit_the_end_and_an_abandoned_decoder_stream_are_not_interpretation_failures() {
-    // The wire budget.
-    assert_eq!(decoder_plain(&[0x3f, 0x00], 1), Err(None));
-    assert_eq!(decoder_critical(&[0x3f, 0x00], 1), Err(None));
-    // The end at a boundary and inside an integer.
-    assert_eq!(decoder(&[0x84]), (Ok(()), Err(closed())));
-    assert_eq!(decoder(&[]), (Ok(()), Err(closed())));
-    assert_eq!(decoder(&[0x3f]), (Err(None), Err(closed())));
-    assert_eq!(decoder(&[0x84, 0x7f, 0x80]), (Err(None), Err(closed())));
-    // After a failure the stream is abandoned.
+    check_decoder!([0x3f, 0x00], 1, None,
+        Decoder::IncrementNumber { source: Number::Continuation { source: Octet::WireLimit { source } } }
+        if (source.required(), source.limit()) == (2, 1));
+    for wire in [&[0x84][..], &[]] {
+        decoder_plain(wire, 16).unwrap();
+        let error = decoder_critical(wire, 16);
+        assert_eq!(error.error_code(), closed());
+        let Decoder::Prefix { source } = error else {
+            panic!("{error:?}")
+        };
+        assert_closed_octet(&source);
+    }
+    for (wire, increment) in [(&[0x3f][..], true), (&[0x84, 0x7f, 0x80], false)] {
+        let plain = decoder_plain(wire, 16).unwrap_err();
+        let critical = decoder_critical(wire, 16);
+        assert_eq!(plain.error_code(), None);
+        assert_eq!(critical.error_code(), closed());
+        match (increment, plain, critical) {
+            (
+                true,
+                Decoder::IncrementNumber { source },
+                Decoder::IncrementNumber { source: critical },
+            )
+            | (
+                false,
+                Decoder::CancellationNumber { source },
+                Decoder::CancellationNumber { source: critical },
+            ) => assert_integer_end(source, &critical),
+            other => panic!("{other:?}"),
+        }
+    }
     let mut plain = DecoderStream::new(&[0x3f][..], DecoderStreamLimits { max_wire_len: 16 });
-    assert!(run(plain.next_instruction()).0.is_err());
-    assert_eq!(
-        run(plain.next_instruction()).0.err().unwrap().error_code(),
-        None
-    );
+    let first = run(plain.next_instruction()).0.unwrap_err();
+    assert_eq!(first.error_code(), None);
+    assert!(matches!(
+        first,
+        Decoder::IncrementNumber {
+            source: Number::Continuation { .. }
+        }
+    ));
+    let next = run(plain.next_instruction()).0.unwrap_err();
+    assert_eq!(next.error_code(), None);
+    assert!(matches!(next, Decoder::Interrupted));
     let mut critical = QpackDecoderStream::new(&[0x00][..]);
     critical.set_limits(DecoderStreamLimits { max_wire_len: 16 });
-    assert_eq!(
-        run(critical.next_instruction())
-            .0
-            .err()
-            .unwrap()
-            .error_code(),
-        decoder_error()
-    );
-    assert_eq!(
-        run(critical.next_instruction())
-            .0
-            .err()
-            .unwrap()
-            .error_code(),
-        None
-    );
+    let first = run(critical.next_instruction()).0.unwrap_err();
+    assert_eq!(first.error_code(), decoder_error());
+    assert!(matches!(first, Decoder::ZeroIncrement));
+    let next = run(critical.next_instruction()).0.unwrap_err();
+    assert_eq!(next.error_code(), None);
+    assert!(matches!(next, Decoder::Interrupted));
 }

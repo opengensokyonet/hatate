@@ -6,7 +6,7 @@ use iku_semantics::status::StatusCode;
 use sakuya_var_int::VarInt;
 
 use super::{AnotherSession, WebTransportSessions};
-use crate::SessionState;
+use crate::{SessionEnd, SessionState};
 
 fn stream(id: u32) -> StreamId {
     StreamId::new(VarInt::from_u32(id))
@@ -193,21 +193,48 @@ fn only_the_open_sides_of_the_session_are_aborted_for_flow_control() {
     );
     assert_eq!(sessions.take_flow_control_aborts(), []);
 
-    // A side that closed before the declaration, or after it.
+    // A side that closed after the declaration needs no further abort.
     for (closed, open) in [(receive, send), (send, receive)] {
+        let mut sessions = new();
+        sessions
+            .declare(stream(0), RequestAbortHandle::for_test())
+            .unwrap();
+        sessions.side_closed(stream(0), closed);
+        sessions.abort_for_flow_control(stream(0));
+        assert_eq!(sessions.take_flow_control_aborts(), [(stream(0), open)]);
+    }
+}
+
+#[test]
+fn either_closed_side_prevents_establishment_and_releases_the_slot() {
+    for side in [StreamSide::Receive, StreamSide::Send] {
         for before in [true, false] {
-            let mut sessions = new();
+            let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
+                hatate_connection::test_support::memory_layers().0,
+                crate::EarlyStreams::default(),
+                Default::default,
+            );
+            sessions.streams.delivered(stream(0));
             if before {
-                sessions.side_closed(stream(0), closed);
+                sessions.side_closed(stream(0), side);
             }
-            sessions
+            let end = sessions
                 .declare(stream(0), RequestAbortHandle::for_test())
                 .unwrap();
-            if !before {
-                sessions.side_closed(stream(0), closed);
+            if before {
+                assert_eq!(end, Some(SessionEnd::ConnectClosed));
+                assert!(!sessions.keeps(stream(0)));
+            } else {
+                assert_eq!(end, None);
+                assert!(sessions.side_closed(stream(0), side));
             }
-            sessions.abort_for_flow_control(stream(0));
-            assert_eq!(sessions.take_flow_control_aborts(), [(stream(0), open)]);
+            assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
+            sessions.final_response(stream(0), status(200));
+            assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
+            assert_eq!(
+                sessions.declare(stream(4), RequestAbortHandle::for_test()),
+                Ok(None)
+            );
         }
     }
 }

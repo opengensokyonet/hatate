@@ -207,17 +207,14 @@ pub enum ConnectionError {
         /// Why the table cannot take it.
         source: EncoderInstructionError,
     },
-    /// The instructions of this endpoint's decoder pile up unwritten on the
-    /// QPACK decoder stream ([RFC 9204 §4.4]): a write to it is held up, the
-    /// peer not giving the stream room, while the peer goes on opening
-    /// streams, which this endpoint takes as too much load
-    /// ([RFC 9114 §8.1]).
+    /// The QPACK decoder instruction queue ([RFC 9204 §4.4]) exceeded
+    /// its limit, which this endpoint treats as excessive load ([RFC 9114 §8.1]).
     ///
     /// [RFC 9114 §8.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1
     /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
     #[snafu(display("more than {limit} instructions of the QPACK decoder wait to be written"))]
     QpackDecoderBacklog {
-        /// The most instructions that may wait while a write is held up.
+        /// The most instructions that may wait in the queue.
         limit: usize,
     },
     /// The QPACK decoder stream of the peer failed.

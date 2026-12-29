@@ -1,7 +1,8 @@
 //! The session drives one response at a time until the final one.
 use super::{
     ClosingSession, ConnectWriter, ReceiveErrorOf, RejectedSession, RunningSession, SendErrorOf,
-    Session, SessionState, TerminatedSessionError, WebTransportConnection, WtDatagramReceiver,
+    Session, SessionEnd, SessionState, TerminatedSessionError, WebTransportConnection,
+    WtDatagramReceiver,
 };
 use crate::{
     connection::SessionNeeds,
@@ -282,16 +283,22 @@ fn commit<'w, S: WebTransportConnection>(
     receiver.with_session(|loan| {
         written = poll();
         if matches!(&written, Poll::Ready(written) if written.complete()) {
-            *phase = state_for_final_response(status);
-            match loan {
+            *phase = match loan {
                 Ok(mut loan) => {
                     loan.owner.final_response(stream, status);
-                    loan.datagrams.wake_receivers();
+                    let state = loan.owner.state(stream);
+                    if state == SessionState::Established {
+                        loan.datagrams.wake_receivers();
+                    } else {
+                        loan.datagrams.close_datagrams_for_protocol(true);
+                    }
+                    state
                 }
                 Err(ended) => {
                     ended.kept.final_response(stream, status);
+                    ended.kept.state(stream)
                 }
-            }
+            };
         }
     });
     written
@@ -338,11 +345,12 @@ impl<S: WebTransportConnection + 'static> Session<S, Client> {
         // The connection settles the session, its streams and its datagrams as
         // the head is decoded, before anything else on it sees the response.
         // What is known here follows without waiting for anything.
+        let stream = session.id;
         let mut settled = None;
         let head = exchange(read_response_with::<_, S, B, SessionNeeds<S::Composition>>(
             reader,
             WebTransportAuthority::grant(),
-            |_, status, field| settled = Some((status, field)),
+            |sessions, status, field| settled = Some((status, field, sessions.state(stream))),
         ))
         .await
         .context(read_response_error::ReadSnafu);
@@ -369,11 +377,9 @@ impl<S: WebTransportConnection + 'static> Session<S, Client> {
                 return Err(ResponseError::Terminated { source });
             }
         };
-        if let Some((status, field)) = settled {
-            let state = state_for_final_response(status);
-            if state == SessionState::Established
-                && let Some(field) = field
-            {
+        if let Some((status, field, state)) = settled {
+            let accepts = state_for_final_response(status) == SessionState::Established;
+            if accepts && let Some(field) = field {
                 let _ = core::pin::Pin::new(&mut self).abort(ErrorCode::H3_MESSAGE_ERROR);
                 return Err(ResponseError::Terminated {
                     source: ReadResponseError::ForbiddenField {
@@ -381,11 +387,19 @@ impl<S: WebTransportConnection + 'static> Session<S, Client> {
                     },
                 });
             }
+            if accepts && state != SessionState::Established {
+                return Err(ResponseError::Terminated {
+                    source: TerminatedSessionError {
+                        end: SessionEnd::ConnectClosed,
+                    }
+                    .into(),
+                });
+            }
             self.phase = state;
         }
         Ok(ReadResponse {
             headers,
-            handshake: self.outcome(settled.map(|(status, _)| status)),
+            handshake: self.outcome(settled.map(|(status, ..)| status)),
         })
     }
 }
@@ -500,6 +514,12 @@ impl<S: WebTransportConnection + 'static> Session<S, Server> {
         })
         .await;
         sent.into_result()?;
+        if session.phase != SessionState::Established {
+            return Err(TerminatedSessionError {
+                end: SessionEnd::ConnectClosed,
+            }
+            .into());
+        }
         Ok(final_status)
     }
 }

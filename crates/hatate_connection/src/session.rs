@@ -310,8 +310,8 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>>
 /// instructions are the ones the readers of the request streams queue and the
 /// Insert Count Increment the insertions call for; they are written in the
 /// order they were queued. This call writes on its own, so that a peer that
-/// leaves the decoder stream without room holds up nothing else; what piles
-/// up while a write is held up, or the stream is yet to be opened, is limited
+/// leaves the decoder stream without room holds up nothing else. The queue
+/// limit applies even while this call waits to be scheduled after a wake
 /// ([`QpackDecoderBacklog`]).
 ///
 /// When the stream cannot be opened or written, the connection fails with

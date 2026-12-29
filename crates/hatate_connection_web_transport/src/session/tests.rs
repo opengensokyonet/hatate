@@ -142,7 +142,7 @@ impl Wake for Woken {
 }
 
 #[test]
-fn a_direction_that_closes_ends_the_datagrams_of_a_declared_session_but_not_the_session() {
+fn closing_either_direction_ends_pending_operations_but_keeps_the_cleanup_slot() {
     type Close = fn(Pin<&mut Session<Connection, Server>>, ErrorCode);
     let code = ErrorCode::H3_REQUEST_CANCELLED;
     let closes: [Close; 2] = [
@@ -173,11 +173,38 @@ fn a_direction_that_closes_ends_the_datagrams_of_a_declared_session_but_not_the_
         let waker = Waker::from(woken.clone());
         let cx = &mut Context::from_waker(&waker);
         assert!(waiting.as_mut().poll(cx).is_pending());
+        let shared = session.share();
+        let mut uni = pin!(shared.accept_unidirectional());
+        let mut bi = pin!(shared.accept_bidirectional());
+        let uni_woken = Arc::<Woken>::default();
+        let bi_woken = Arc::<Woken>::default();
+        let uni_waker = Waker::from(uni_woken.clone());
+        let bi_waker = Waker::from(bi_woken.clone());
+        assert!(
+            uni.as_mut()
+                .poll(&mut Context::from_waker(&uni_waker))
+                .is_pending()
+        );
+        assert!(
+            bi.as_mut()
+                .poll(&mut Context::from_waker(&bi_waker))
+                .is_pending()
+        );
         woken.0.store(false, Ordering::Relaxed);
 
         close(session.as_mut(), code);
         assert!(woken.0.load(Ordering::Relaxed), "the receiver still waits");
         assert!(matches!(waiting.poll(cx), Poll::Ready(Ok(None))));
+        assert!(uni_woken.0.load(Ordering::Relaxed));
+        assert!(bi_woken.0.load(Ordering::Relaxed));
+        assert!(matches!(
+            uni.poll(cx),
+            Poll::Ready(Err(crate::StreamsEndedError))
+        ));
+        assert!(matches!(
+            bi.poll(cx),
+            Poll::Ready(Err(crate::StreamsEndedError))
+        ));
         assert!(matches!(
             sender.sync_send_unpin(Bytes::from_static(b"late"), ()),
             Err(SendError::Receiver {
@@ -195,5 +222,67 @@ fn a_direction_that_closes_ends_the_datagrams_of_a_declared_session_but_not_the_
         drop(session);
         let (_opened, accepted) = request(&ends);
         assert!(Session::declare(accepted).is_ok());
+    }
+}
+
+#[test]
+fn success_cannot_establish_a_session_after_connect_closed() {
+    for server_read_fin in [true, false] {
+        let (client, server) = memory_layers();
+        let ends = [
+            End::new(client, Role::Client),
+            End::new(server, Role::Server),
+        ];
+        let (opened, accepted) = request(&ends);
+        let mut local = Session::declare(opened).unwrap();
+        let mut remote = Session::declare(accepted).unwrap();
+        local.writer.finish().unwrap();
+        let accepts = Headers {
+            pseudo: PseudoHeaders::Response(WithIndexing {
+                value: iku_semantics::status::StatusCode::new(200).unwrap(),
+                indexing: FieldIndexing::Allow,
+            }),
+            fields: FieldSection::new(),
+        };
+        if server_read_fin {
+            let reader = remote.reader.reader.as_mut().unwrap();
+            assert!(
+                complete(&ends, reader.next_frame::<Headers>())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                complete(&ends, remote.write_response(accepts)),
+                Err(ResponseError::Terminated {
+                    source: WriteResponseError::Inactive {
+                        source: TerminatedSessionError {
+                            end: SessionEnd::ConnectClosed
+                        }
+                    }
+                })
+            ));
+            drop(local);
+        } else {
+            // Only the client knows about FIN. The server can still accept,
+            // but reading its 200 must not establish the local session.
+            let Handshake::Established(_remote) =
+                complete(&ends, remote.write_response(accepts)).unwrap()
+            else {
+                panic!("expected server acceptance")
+            };
+            assert!(matches!(
+                complete(&ends, local.read_response::<ResponseHeaders>()),
+                Err(ResponseError::Terminated {
+                    source: ReadResponseError::Inactive {
+                        source: TerminatedSessionError {
+                            end: SessionEnd::ConnectClosed
+                        }
+                    }
+                })
+            ));
+        }
+        let (opened, accepted) = request(&ends);
+        let _client = Session::declare(opened).unwrap();
+        let _server = Session::declare(accepted).unwrap();
     }
 }

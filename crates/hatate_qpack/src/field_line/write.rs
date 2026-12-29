@@ -65,7 +65,8 @@ pub fn write_field_line<S: Buf, H: Buf>(
     line: FieldLine<S, H>,
 ) -> Result<(), WriteError> {
     let prepared = Prepared::new(line)?;
-    transfer(dst, prepared.len, core::iter::once(prepared.buf))?;
+    InsufficientCapacityError::check(prepared.len, dst.remaining_mut())?;
+    dst.put(prepared.buf);
     Ok(())
 }
 
@@ -243,89 +244,12 @@ impl<S: Buf, H: Buf> Prepared<S, H> {
     }
 }
 
-/// Submit all measured representations in one `BufMut` operation. A
-/// segmented destination may report a more conservative capacity after its
-/// cursor moves.
-fn transfer<B: Buf>(
-    dst: &mut impl BufMut,
-    required: u128,
-    bufs: impl Iterator<Item = B>,
-) -> Result<(), InsufficientCapacityError> {
-    InsufficientCapacityError::check(required, dst.remaining_mut())?;
-    // The check bounds the total by the destination's usize capacity.
-    dst.put(Sequence::new(bufs, required as usize));
-    Ok(())
-}
-
-/// Consecutive buffers as one, with their total length known in advance.
-struct Sequence<I, B> {
-    current: Option<B>,
-    rest: I,
-    remaining: usize,
-}
-
-impl<B: Buf, I: Iterator<Item = B>> Sequence<I, B> {
-    fn new(mut bufs: I, remaining: usize) -> Self {
-        let current = bufs.next();
-        let mut sequence = Self {
-            current,
-            rest: bufs,
-            remaining,
-        };
-        sequence.settle();
-        sequence
-    }
-
-    // Keep a current buffer with octets left, so that `chunk` is nonempty
-    // while octets remain.
-    fn settle(&mut self) {
-        while self
-            .current
-            .as_ref()
-            .is_some_and(|buf| !buf.has_remaining())
-        {
-            self.current = self.rest.next();
-        }
-    }
-}
-
-impl<B: Buf, I: Iterator<Item = B>> Buf for Sequence<I, B> {
-    fn remaining(&self) -> usize {
-        self.remaining
-    }
-
-    fn chunk(&self) -> &[u8] {
-        match &self.current {
-            Some(current) => current.chunk(),
-            None => &[],
-        }
-    }
-
-    fn advance(&mut self, mut count: usize) {
-        assert!(
-            count <= self.remaining,
-            "advance past the end of the sequence"
-        );
-        self.remaining -= count;
-        while count > 0 {
-            let current = self
-                .current
-                .as_mut()
-                .expect("the measured length covers every buffer");
-            let step = count.min(current.remaining());
-            current.advance(step);
-            count -= step;
-            self.settle();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn raw_literals_reach_the_transfer_as_whole_borrowed_chunks() {
+    fn raw_literals_remain_whole_borrowed_chunks() {
         let name = [b'n'; 1024];
         let value = [b'x'; 8192];
         let line = FieldLine::<&[u8], &[u8]>::LiteralWithLiteralName {

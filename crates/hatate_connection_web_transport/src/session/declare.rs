@@ -22,7 +22,7 @@ use iku_capsule::CapsuleMessageFieldError;
 use snafu::IntoError as _;
 
 use super::{
-    ConnectReader, ConnectWriter, Request, Session, SessionState,
+    ConnectReader, ConnectWriter, Request, Session, SessionEnd, SessionState,
     datagrams::{WtDatagramReceiver, WtDatagramSender},
 };
 use crate::{
@@ -71,6 +71,10 @@ where
     /// reads the server's SETTINGS with [`ConnectionHandle::peer_settings`];
     /// the transport parameters are the layer's to tell.
     ///
+    /// If either CONNECT direction has already closed, the returned session
+    /// has ended with [`SessionEnd::ConnectClosed`] (draft §6). It occupies no
+    /// slot. Early streams are aborted and queued datagrams discarded.
+    ///
     /// # Errors
     ///
     /// Checks follow the order of the [`DeclareSessionError`] variants,
@@ -91,10 +95,6 @@ where
     /// can try again once the other copies have been released, provided
     /// the final response has not been reached. An end whose stream was handed
     /// out stays shared.
-    ///
-    /// If a side of the stream closed before, the datagrams that came early are
-    /// dropped, and none is received or sent after that. The final response
-    /// decides as usual whether the session is established.
     ///
     /// Omit Content-Length (including zero) and Content-Type on requests
     /// for WebTransport. A server receiving either must treat the request
@@ -121,9 +121,10 @@ where
     /// [`ConnectionHandle::peer_settings`]: hatate_connection::ConnectionHandle::peer_settings
     pub fn declare(request: Request<S, R>) -> Result<Self, DeclareSessionError<S, R>> {
         let mut ends = Ends::of(request);
-        if let Err(refusal) = ends.reserve() {
-            return Err(ends.refused(refusal));
-        }
+        let end = match ends.reserve() {
+            Ok(end) => end,
+            Err(refusal) => return Err(ends.refused(refusal)),
+        };
         // The session keeps copies of the components for datagrams, whose
         // other holder is dropped with the rest of each end.
         let stream = ends.send_http().id();
@@ -138,7 +139,7 @@ where
                 reader: Some(receive.take::<Http>().value),
             },
             writer: ConnectWriter::Open(send.take::<Http>().value),
-            end: None,
+            end,
             phase: SessionState::Declared,
             datagram_sender: WtDatagramSender::new(sender, stream),
             datagram_receiver: WtDatagramReceiver::new(receiver),
@@ -185,7 +186,7 @@ where
 
     /// Checks the request, and takes the session of the connection and the
     /// datagrams of the request, in one operation of the connection.
-    fn reserve(&self) -> Result<(), RefusalOf<S>> {
+    fn reserve(&self) -> Result<Option<SessionEnd>, RefusalOf<S>> {
         let send = self.send_http();
         if !send.is_paired_with(self.receive_http()) {
             return Err(Refusal::MismatchedRequest);
@@ -258,16 +259,14 @@ where
                         .map_err(Refusal::LayerEnded)?,
                 }
                 .check(R::ROLE)?;
-                sessions
+                let end = sessions
                     .declare(stream, abort)
                     .map_err(|AnotherSession| Refusal::AnotherSession(R::ROLE))?;
                 datagrams.take_over();
-                if !sessions.streams.open_sides(stream).both() {
-                    // As if the side closed now. A final response may still
-                    // establish the session, which has no datagrams then.
+                if end.is_some() {
                     datagrams.close_datagrams_for_protocol(true);
                 }
-                Ok(())
+                Ok(end)
             },
         )
     }

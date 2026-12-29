@@ -17,8 +17,27 @@ use nitori_codec::{DecodeFrom, DecodeOn, Poison, Whole};
 use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 
+type Field<M> = Value<VarIntField<VarInt>, M>;
+
+/// Check the type before requesting any more bytes from the stream.
+/// The returned constructor retains its original width and metadata.
+fn checked_head<L: FrameSetOn<K>, K: StreamKind, M>(
+    role: Role,
+    r#type: Field<M>,
+) -> Result<impl FnOnce(Field<M>) -> Head<L, K, M>, UnexpectedFrameTypeError> {
+    let frame_type = check_frame_type::<L, K>(r#type.value.get(), role)?;
+    // invariant: the frame type is the value that was read at this width.
+    let value =
+        VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");
+    let checked = Value {
+        value,
+        metadata: r#type.metadata,
+    };
+    Ok(move |length| FrameHeader::from_parts(checked, length))
+}
+
 /// Reads the Length of the frame whose Type `r#type` was read, after
-/// checking the type, or `None` at the end of the stream.
+/// checking the type.
 pub(super) async fn read_after_type<
     L: FrameSetOn<K>,
     K: StreamKind,
@@ -27,23 +46,14 @@ pub(super) async fn read_after_type<
 >(
     io: &mut I,
     role: Role,
-    r#type: Value<VarIntField<VarInt>, M>,
+    r#type: Field<M>,
 ) -> Result<Head<L, K, M>, ReadFrameHeadError<<I::Family as Read>::Error>> {
-    let frame_type = check_frame_type::<L, K>(r#type.value.get(), role)
+    let head = checked_head::<L, K, _>(role, r#type)
         .map_err(|source| ReadFrameHeadError::Unexpected { source })?;
     let length = read_length(&mut *io)
         .await
         .map_err(|source| ReadFrameHeadError::Frame { source })?;
-    // invariant: the frame type is the value that was read at this width.
-    let value =
-        VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");
-    Ok(FrameHeader::from_parts(
-        Value {
-            value,
-            metadata: r#type.metadata,
-        },
-        length,
-    ))
+    Ok(head(length))
 }
 
 /// The bytes to read as a `Whole`. The list selects the syntax. A
@@ -53,10 +63,7 @@ pub(super) async fn read_after_type<
 enum NextHeadBytes<L, M> {
     End,
     Signal(VarInt, PhantomData<fn() -> L>),
-    Frame {
-        r#type: Value<VarIntField<VarInt>, M>,
-        length: Value<VarIntField<VarInt>, M>,
-    },
+    Frame { r#type: Field<M>, length: Field<M> },
 }
 
 impl<'x, S, L: FrameSet, M> DecodeOn<&'x mut S> for NextHeadBytes<L, M>
@@ -125,15 +132,6 @@ where
         }
         NextHeadBytes::Frame { r#type, length } => (r#type, length),
     };
-    let frame_type = check_frame_type::<L, K>(r#type.value.get(), role).map_err(unexpected)?;
-    // invariant: the frame type is the value that was read at this width.
-    let value =
-        VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");
-    Ok(Some(FrameHeader::from_parts(
-        Value {
-            value,
-            metadata: r#type.metadata,
-        },
-        length,
-    )))
+    let head = checked_head::<L, K, _>(role, r#type).map_err(unexpected)?;
+    Ok(Some(head(length)))
 }

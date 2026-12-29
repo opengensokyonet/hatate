@@ -13,7 +13,7 @@ use iku_semantics::status::{StatusClass, StatusCode};
 use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 
 use crate::{
-    SessionState,
+    SessionEnd, SessionState,
     arrivals::{Arrived, OpenSides, SessionStreams},
 };
 use hatate_connection::quic::WtLayer;
@@ -143,7 +143,10 @@ fn apply_final_response(
     let Some(session) = slot.as_mut().filter(|session| session.stream == stream) else {
         return false;
     };
-    if state_for_final_response(status) == SessionState::Established {
+    if session.phase == Phase::Declared
+        && session.open.both()
+        && state_for_final_response(status) == SessionState::Established
+    {
         session.phase = Phase::Established;
         return false;
     }
@@ -193,7 +196,8 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
 
     /// Keeps the session that the application declares on the request
     /// stream `stream`, before its final response. `abort` is that of the
-    /// request.
+    /// request. A CONNECT side already closed ends the session immediately
+    /// (draft §6), without reserving the slot.
     ///
     /// # Errors
     ///
@@ -202,11 +206,15 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
         &mut self,
         stream: StreamId,
         abort: RequestAbortHandle,
-    ) -> Result<(), AnotherSession> {
+    ) -> Result<Option<SessionEnd>, AnotherSession> {
+        let open = self.streams.open_sides(stream);
+        if !open.both() {
+            self.streams.inactive(stream);
+            return Ok(Some(SessionEnd::ConnectClosed));
+        }
         if self.session.is_some() {
             return Err(AnotherSession);
         }
-        let open = self.streams.open_sides(stream);
         self.streams.claim(stream);
         self.session = Some(KeptSession {
             stream,
@@ -216,15 +224,16 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
             open,
             abort,
         });
-        Ok(())
+        Ok(None)
     }
 
-    /// `side` of the request stream `stream` closed.
-    pub(crate) fn side_closed(&mut self, stream: StreamId, side: StreamSide) {
+    /// `side` closed. Returns whether this ended the handshake waits.
+    pub(crate) fn side_closed(&mut self, stream: StreamId, side: StreamSide) -> bool {
         self.streams.side_closed(stream, side);
         if let Some(session) = self.of(stream) {
             session.open.close(side);
         }
+        self.unanswered(stream)
     }
 
     /// Aborts the sides of the CONNECT stream `stream` that are open, because

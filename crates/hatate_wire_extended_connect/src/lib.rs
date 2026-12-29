@@ -39,8 +39,8 @@ use snafu::Snafu;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Part;
 
-/// SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08): 0 or 1. 1 lets the client use
-/// Extended CONNECT; a server's own setting has no effect
+/// SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08) is 0 or 1. Receiving 1 lets
+/// a client use Extended CONNECT. A setting received by a server has no effect
 /// ([RFC 8441 §3]).
 ///
 /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3

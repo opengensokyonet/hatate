@@ -652,22 +652,28 @@ mod tests {
 
     #[test]
     fn instructions_that_wait_beyond_the_limit_fail_the_connection_with_h3_excessive_load() {
-        let mut tables = tables();
-        let mut closing = Closing::default();
-        for number in 0..crate::MAXIMUM_PENDING_DECODER_INSTRUCTIONS {
-            tables.cancel_stream(&mut closing, stream(u32::try_from(number).unwrap()));
-        }
-        assert_eq!(closing.reason, None);
-        tables.cancel_stream(&mut closing, stream(5000));
-        let Some(CloseReason::Failure(error)) = closing.reason else {
-            panic!("the connection fails");
-        };
-        assert_eq!(
-            error,
-            ConnectionError::QpackDecoderBacklog {
-                limit: crate::MAXIMUM_PENDING_DECODER_INSTRUCTIONS
+        for waiting in [false, true] {
+            let mut tables = tables();
+            if waiting {
+                let cx = Context::from_waker(Waker::noop());
+                assert!(tables.poll_instruction_octets(&cx).is_pending());
             }
-        );
-        assert_eq!(error.code(), ErrorCode::H3_EXCESSIVE_LOAD);
+            let mut closing = Closing::default();
+            for number in 0..crate::MAXIMUM_PENDING_DECODER_INSTRUCTIONS {
+                tables.cancel_stream(&mut closing, stream(u32::try_from(number).unwrap()));
+            }
+            assert_eq!(closing.reason, None);
+            tables.cancel_stream(&mut closing, stream(5000));
+            let Some(CloseReason::Failure(error)) = closing.reason else {
+                panic!("the connection fails");
+            };
+            assert_eq!(
+                error,
+                ConnectionError::QpackDecoderBacklog {
+                    limit: crate::MAXIMUM_PENDING_DECODER_INSTRUCTIONS
+                }
+            );
+            assert_eq!(error.code(), ErrorCode::H3_EXCESSIVE_LOAD);
+        }
     }
 }

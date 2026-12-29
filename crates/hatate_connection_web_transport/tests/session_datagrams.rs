@@ -18,7 +18,10 @@ use common::{
 use hatate_connection::{Data, HeadersFrame, WriteRequestStreamError, quic::DatagramLayer as _};
 use hatate_connection_datagram::{SendHttpDatagramError, StopReceivingDatagrams as _};
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{DeclareSessionError, Session, StreamsEndedError};
+use hatate_connection_web_transport::{
+    DeclareSessionError, OpenError, ResponseError, Session, SessionEnd, StreamAccessError,
+    StreamsEndedError, TerminatedSessionError, WriteResponseError,
+};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_codec::EncodeInto as _;
@@ -507,10 +510,12 @@ fn assert_without_datagrams(
 }
 
 #[test]
-fn a_side_that_closed_before_the_declaration_ends_the_datagrams() {
+fn a_fin_before_declaration_ends_the_session_and_discards_early_arrivals() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let mut request = request_streams(&client, &server, connect("/early"));
+    let early = client.layer.open_bidirectional();
+    early.send.write(&[0x40, 0x41, 0, b'x']);
     client
         .layer
         .send_datagram(Bytes::from_static(b"\x00early"))
@@ -536,10 +541,45 @@ fn a_side_that_closed_before_the_declaration_ends_the_datagrams() {
     assert!(ended.is_none());
     settle(&client, &server);
     let remote = Session::declare(request.server).unwrap();
-    assert_without_datagrams(&remote.share());
-    let remote = crate::common::running(write_response(&ends, remote, response(200)));
-    assert_without_datagrams(&remote.session);
+    let shared = remote.share();
+    assert_without_datagrams(&shared);
+    assert_eq!(early.send.stopped(), Some(WT_SESSION_GONE));
+    assert_eq!(early.receive.reset_code(), Some(WT_SESSION_GONE));
+    assert!(matches!(
+        poll(pin!(shared.open_unidirectional())),
+        Poll::Ready(Err(OpenError::Access {
+            source: StreamAccessError::Ended { .. }
+        }))
+    ));
+    assert!(matches!(
+        poll(pin!(shared.open_bidirectional())),
+        Poll::Ready(Err(OpenError::Access {
+            source: StreamAccessError::Ended { .. }
+        }))
+    ));
+    assert!(matches!(
+        poll(pin!(shared.accept_unidirectional())),
+        Poll::Ready(Err(StreamsEndedError))
+    ));
+    assert!(matches!(
+        poll(pin!(shared.accept_bidirectional())),
+        Poll::Ready(Err(StreamsEndedError))
+    ));
+    let next = request_streams(&client, &server, connect("/next"));
+    let next = Session::declare(next.server).unwrap();
+    assert!(matches!(
+        complete(&ends, remote.write_response(response(200))),
+        Err(ResponseError::Terminated {
+            source: WriteResponseError::Inactive {
+                source: TerminatedSessionError {
+                    end: SessionEnd::ConnectClosed
+                }
+            }
+        })
+    ));
+    let _running = crate::common::running(write_response(&ends, next, response(200)));
 }
+
 #[test]
 fn a_response_that_failed_before_the_declaration_ends_the_datagrams() {
     for status in [103, 200] {

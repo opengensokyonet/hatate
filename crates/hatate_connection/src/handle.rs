@@ -449,8 +449,14 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             &hatate_wire::settings::set::Settings<crate::protocol::SettingList<S::Composition>>,
         ) -> R,
     ) -> Option<R> {
-        self.shared
-            .operate(|driver| driver.with_settings_received(|settings| settings.map(read)))
+        // Dropping an unused callback may borrow this connection again.
+        let mut read = Some(read);
+        self.shared.operate(|driver| {
+            driver.with_settings_received(|settings| {
+                let settings = settings?;
+                read.take().map(|read| read(settings))
+            })
+        })
     }
 
     /// Waits for the peer's SETTINGS frame ([RFC 9114 §7.2.4]), then runs

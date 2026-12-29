@@ -62,7 +62,8 @@ pin_project_lite::pin_project! {
     /// status settles the handshake even if the builder fails.
     ///
     /// A valid 2xx response other than 204, 205 or 206 establishes the
-    /// session. The request and the accepting response must omit
+    /// session only while both CONNECT directions remain open.
+    /// The request and the accepting response must omit
     /// Content-Length and Content-Type (RFC 9297 §3.2).
     /// The client receives [`Handshake::Established`] on reading the
     /// successful head. The server receives it when local QUIC accepts the
@@ -410,6 +411,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ClosingSession<S, R> {
 /// operation keeps its original error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionEnd {
+    /// A CONNECT direction was already closed before establishment.
+    /// The connection tracks the closure independently of its cause.
+    ConnectClosed,
     /// The peer sent WT_CLOSE_SESSION or ended its CONNECT stream with FIN.
     /// A subsequent error reading the tail does not change this cause.
     PeerClosed,
