@@ -78,6 +78,9 @@ enum Writer {
 pub(crate) struct DecoderInstructions {
     maximum: usize,
     queue: VecDeque<Queued>,
+    /// Number of queued Section Acknowledgments, bounded in every writer state
+    /// because peer-sent field sections drive them.
+    acknowledgments: usize,
     /// The Known Received Count the peer's encoder has from this decoder: the
     /// insertions that the Insert Count Increments written so far, and the
     /// Section Acknowledgments, count ([RFC 9204 §2.1.4]).
@@ -96,25 +99,18 @@ impl DecoderInstructions {
         Self {
             maximum,
             queue: VecDeque::new(),
+            acknowledgments: 0,
             told: 0,
             writer: Writer::Busy,
             wakes,
         }
     }
 
-    fn push(&mut self, instruction: Queued) -> Result<(), DecoderBacklogError> {
-        if self.queue.len() >= self.maximum {
-            return Err(DecoderBacklogError {
-                maximum: self.maximum,
-            });
-        }
-        self.queue.push_back(instruction);
-        self.wake();
-        Ok(())
-    }
-
     /// Queues the Section Acknowledgment for a field section on `stream`
     /// whose Required Insert Count is not 0 ([RFC 9204 §4.4.1]).
+    ///
+    /// Bounded in every writer state so peer-driven dynamic-table sections
+    /// cannot grow the backlog unboundedly while the writer is waiting to run.
     ///
     /// # Errors
     ///
@@ -126,22 +122,44 @@ impl DecoderInstructions {
         stream: StreamId,
         required_insert_count: u64,
     ) -> Result<(), DecoderBacklogError> {
-        self.push(Queued::Acknowledgment {
+        if self.acknowledgments >= self.maximum
+            || (matches!(self.writer, Writer::Busy) && self.queue.len() >= self.maximum)
+        {
+            return Err(DecoderBacklogError {
+                maximum: self.maximum,
+            });
+        }
+        self.acknowledgments += 1;
+        self.queue.push_back(Queued::Acknowledgment {
             stream,
             required_insert_count,
-        })
+        });
+        self.wake();
+        Ok(())
     }
 
     /// Queues the Stream Cancellation for `stream`, whose reading was
     /// stopped or which was reset ([RFC 9204 §4.4.2]).
     ///
+    /// Bounded only while the writer is held up (`Writer::Busy`), so a local
+    /// burst of dropped readers before the driver polls next does not fail a
+    /// healthy connection with `H3_EXCESSIVE_LOAD`.
+    ///
     /// # Errors
     ///
-    /// [`DecoderBacklogError`], when too many instructions wait.
+    /// [`DecoderBacklogError`], when the write is held up and too many
+    /// instructions wait.
     ///
     /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
     pub(crate) fn cancel(&mut self, stream: StreamId) -> Result<(), DecoderBacklogError> {
-        self.push(Queued::Cancellation { stream })
+        if matches!(self.writer, Writer::Busy) && self.queue.len() >= self.maximum {
+            return Err(DecoderBacklogError {
+                maximum: self.maximum,
+            });
+        }
+        self.queue.push_back(Queued::Cancellation { stream });
+        self.wake();
+        Ok(())
     }
 
     pub(super) const fn wakes_mut(&mut self) -> &mut Wakes {
@@ -197,6 +215,7 @@ impl DecoderInstructions {
                 }
             });
         }
+        self.acknowledgments = 0;
         self.queue.shrink_to(KEPT_ROOM);
         if let Some(untold) = inserted.checked_sub(self.told).and_then(NonZeroU64::new) {
             self.told = inserted;
@@ -322,21 +341,29 @@ mod tests {
     }
 
     #[test]
-    fn waking_the_writer_does_not_free_queue_space() {
+    fn waking_the_writer_still_bounds_acknowledgments_but_allows_local_cancellation_bursts() {
         let mut instructions = DecoderInstructions::new(2, Wakes::default());
         assert_eq!(octets(&mut instructions, 0), None);
         assert!(matches!(instructions.writer, Writer::Waiting(Some(_))));
+        // Local cancellation bursts are not capped while the writer is waiting.
         instructions.cancel(stream(0)).unwrap();
         assert!(matches!(instructions.writer, Writer::Waiting(None)));
-        instructions.acknowledge(stream(4), 1).unwrap();
+        instructions.cancel(stream(4)).unwrap();
+        instructions.cancel(stream(8)).unwrap();
+        // Peer-driven section acknowledgments remain capped even while waiting.
+        instructions.acknowledge(stream(12), 1).unwrap();
+        instructions.acknowledge(stream(16), 2).unwrap();
         assert_eq!(
-            instructions.cancel(stream(8)),
+            instructions.acknowledge(stream(20), 3),
             Err(DecoderBacklogError { maximum: 2 })
         );
-        assert_eq!(octets(&mut instructions, 1), Some(vec![0x40, 0x84]));
+        assert_eq!(
+            octets(&mut instructions, 2),
+            Some(vec![0x40, 0x44, 0x48, 0x8c, 0x90])
+        );
         instructions.finish_write();
-        instructions.cancel(stream(8)).unwrap();
-        assert_eq!(octets(&mut instructions, 1), Some(vec![0x48]));
+        instructions.acknowledge(stream(20), 3).unwrap();
+        assert_eq!(octets(&mut instructions, 3), Some(vec![0x94]));
     }
 
     #[test]
