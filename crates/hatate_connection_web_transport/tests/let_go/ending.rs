@@ -96,9 +96,13 @@ fn before_its_end(
     // the connection. It reads on, and does `then` at the reset.
     let again = waker.clone();
     WHAT.set(Some(Box::new(move || {
-        WHAT.set(Some(Box::new(then)));
         let cx = &mut Context::from_waker(&again);
         assert!(reading.as_mut().poll(cx).is_pending());
+        // Keep the read registered until the reset wakes it.
+        WHAT.set(Some(Box::new(move || {
+            drop(reading);
+            then();
+        })));
     })));
     let mut driver = Box::pin(SharedConnectionDriver::new(client.shared.clone()));
     first_peer.grant_write(100);

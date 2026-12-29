@@ -1,7 +1,7 @@
 //! A prefix that the resets the transport chooses keep, once it is written.
-use super::{End, MemorySendStream, Pipe, lock, waiting::Copied, waiting::register};
+use super::{End, MemorySendStream, Pipe, lock, waiting::Copied, waiting::slot};
 use crate::quic::RequirePrefix;
-use core::task::Context;
+use core::task::Waker;
 use hatate_wire::error_code::ErrorCode;
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
@@ -76,15 +76,15 @@ impl Pipe {
     /// leave the caller's bytes alone while there is no room.
     pub(super) fn write_allowance(
         &mut self,
-        copy: &Copied,
-        cx: &Context<'_>,
+        copy: &mut Copied,
+        task: &mut Waker,
         wanted: usize,
     ) -> Option<usize> {
         let Some(budget) = &mut self.budget else {
             return Some(wanted);
         };
         if budget.left == 0 {
-            register(&mut budget.waiting, copy, cx);
+            core::mem::swap(slot(&mut budget.waiting, copy), task);
             return None;
         }
         Some(wanted.min(budget.left))

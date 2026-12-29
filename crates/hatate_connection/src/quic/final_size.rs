@@ -55,8 +55,8 @@ pub trait PeerFinalSize {
     /// meantime, only the latest is given.
     ///
     /// Each handle keeps one waker for this, apart from those of its reads and
-    /// its other waits; a later call replaces it. The transport may wake it while
-    /// it holds its own state, so a waker must not use the stream.
+    /// its other waits; a later call replaces it. The transport wakes tasks and
+    /// drops replaced wakers outside all locks and connection borrows.
     ///
     /// # Errors
     ///
@@ -83,8 +83,8 @@ pub trait LocalFinalSize {
     /// comes after them.
     ///
     /// Each handle keeps one waker for this, apart from those of its writes and
-    /// its other waits; a later call replaces it. The transport may wake it while
-    /// it holds its own state, so a waker must not use the stream.
+    /// its other waits; a later call replaces it. The transport wakes tasks and
+    /// drops replaced wakers outside all locks and connection borrows.
     ///
     /// # Errors
     ///
@@ -120,8 +120,8 @@ pub trait LargestReceivedOffset {
     ///
     /// Each handle keeps one waker for this, apart from those of its reads and
     /// its other waits; a later call replaces it, and `offset` with it. The task
-    /// may be woken before the offset is reached. The transport may wake it
-    /// while it holds its own state, so a waker must not use the stream.
+    /// may be woken before the offset is reached. The transport wakes tasks
+    /// and drops replaced wakers outside all locks and connection borrows.
     ///
     /// # Errors
     ///

@@ -73,9 +73,7 @@ extern crate alloc;
 pub mod decoder_instruction;
 pub mod encoder_instruction;
 pub mod field_line;
-pub mod huffman;
 pub mod instruction;
-pub mod integer;
 #[doc(hidden)]
 pub mod progress;
 pub mod section;
@@ -84,33 +82,4 @@ pub mod string_literal;
 #[cfg(test)]
 mod test_support;
 
-/// An encoded value cannot fit in the supplied destination.
-#[derive(Debug, PartialEq, Eq, snafu::Snafu)]
-#[snafu(display("encoding requires {required} bytes but only {available} are available"))]
-pub struct InsufficientCapacityError {
-    required: u128,
-    available: usize,
-}
-
-impl InsufficientCapacityError {
-    fn check(required: u128, available: usize) -> Result<(), Self> {
-        if required > available as u128 {
-            Err(Self {
-                required,
-                available,
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    /// The size of the complete encoding in octets.
-    pub const fn required(&self) -> u128 {
-        self.required
-    }
-
-    /// Space available before writing.
-    pub const fn available(&self) -> usize {
-        self.available
-    }
-}
+pub use iku_field_coding::{InsufficientCapacityError, huffman, integer};

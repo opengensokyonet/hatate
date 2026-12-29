@@ -164,8 +164,25 @@ fn a_frame_out_of_place_is_refused_and_the_buffer_keeps_its_bytes() {
             "{error:?}"
         );
         assert_eq!(buffer.buffer(), b"ab");
+        // A failed flush seals the unit. The next write must retry it
+        // unchanged, even though there is still room in the storage.
+        let error = rig
+            .run(buffer.as_mut().write_all(&b"cd"[..], ()))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            WriteAllError::Receiver {
+                source: WriteRequestStreamError::DataBeforeHead,
+                completed: 0,
+            }
+        ));
+        assert_eq!(buffer.buffer(), b"ab");
+    }
+    {
         // A full storage that a write must write out first is refused too.
-        rig.run(buffer.as_mut().write_all(&b"cd"[..], ())).unwrap();
+        let mut buffer = pin!(buffer::<4, _>(&mut open.writer));
+        rig.run(buffer.as_mut().write_all(&b"abcd"[..], ()))
+            .unwrap();
         let error = rig
             .run(buffer.as_mut().write_all(&b"e"[..], ()))
             .unwrap_err();

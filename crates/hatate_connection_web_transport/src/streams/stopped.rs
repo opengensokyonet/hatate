@@ -68,13 +68,6 @@ impl<S: WebTransportConnection> Send<S> {
     /// stream header. No application bytes or FIN are submitted. Cancelling
     /// the wait leaves the writer available for more data.
     ///
-    /// # Waker contract
-    ///
-    /// As with [`quic::Committed`] and [`quic::LocalFinalSize`], QUIC may wake the
-    /// task while it still holds stream or connection state. The executor
-    /// must not synchronously re-enter this stream or its connection when
-    /// waking or dropping the [`Waker`]. Schedule the task for a later poll.
-    ///
     /// # Errors
     ///
     /// [`StoppedError`] distinguishes a local end, transport confirmation,

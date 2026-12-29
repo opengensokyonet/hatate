@@ -24,7 +24,12 @@ use sakuya_stream_v1::connection::{
 use sakuya_var_int::VarInt;
 use sakuya_wire_v1::stream_id::Directionality;
 
-use crate::{codes::http3_code, mapped::Mapped, receive::ReceiveAdapter, send::SendAdapter};
+use crate::{
+    codes::http3_code,
+    mapped::Mapped,
+    receive::{Observations, ReceiveAdapter},
+    send::SendAdapter,
+};
 
 /// An established layer of a sakuya connection as the layer an HTTP/3
 /// connection runs on.
@@ -55,27 +60,22 @@ impl<L> LayerAdapter<L> {
 }
 
 type Failure<L> = LayerEndedError<<L as ConnectionCloseCause>::CloseCause>;
-type Receive<L> = ReceiveAdapter<<L as OpenStreams>::ReceiveStream>;
+type Receive<L> = ReceiveAdapter<<L as OpenStreams>::ReceiveStream, Observations<L>>;
 type Send<L> = SendAdapter<<L as OpenStreams>::SendStream>;
 type Writer<L> = StreamWriter<<L as OpenStreams>::SendStream>;
 /// Both ends of a stream, as sakuya gives them.
 type Halves<L> = (Writer<L>, <L as OpenStreams>::ReceiveStream);
 
-fn receive<L: OpenStreams>(
-    given: Result<L::ReceiveStream, Failure<L>>,
-) -> Result<Receive<L>, Failure<L>> {
-    given.map(ReceiveAdapter::new)
-}
-
 fn send<L: OpenStreams>(given: Result<Writer<L>, Failure<L>>) -> Result<Send<L>, Failure<L>> {
     given.map(SendAdapter::new)
 }
 
-fn both<L: OpenStreams>(
+fn both<L: OpenStreams + EstablishedLayerEnded>(
+    layer: L,
     given: Result<Halves<L>, Failure<L>>,
 ) -> Result<BidirectionalStream<Receive<L>, Send<L>>, Failure<L>> {
     given.map(|(writer, reader)| BidirectionalStream {
-        receive: ReceiveAdapter::new(reader),
+        receive: ReceiveAdapter::new(reader, layer),
         send: SendAdapter::new(writer),
     })
 }
@@ -159,16 +159,18 @@ where
     type ReceiveStream = Receive<L>;
     type SendStream = Send<L>;
     type DefaultShare = SyncShare;
-    type AcceptUnidirectional<'a> = Mapped<L::AcceptUni, Result<Receive<L>, Failure<L>>>;
+    type AcceptUnidirectional<'a> = impl Future<Output = Result<Receive<L>, Failure<L>>>;
     type OpenUnidirectional<'a> = Mapped<L::OpenUni, Result<Send<L>, Failure<L>>>;
     type AcceptBidirectional<'a> =
-        Mapped<L::AcceptBi, Result<BidirectionalStream<Receive<L>, Send<L>>, Failure<L>>>;
+        impl Future<Output = Result<BidirectionalStream<Receive<L>, Send<L>>, Failure<L>>>;
     type OpenBidirectional<'a> =
-        Mapped<L::OpenBi, Result<BidirectionalStream<Receive<L>, Send<L>>, Failure<L>>>;
+        impl Future<Output = Result<BidirectionalStream<Receive<L>, Send<L>>, Failure<L>>>;
     type Ended<'a> = Mapped<L::Ended<'a>, LayerEnd>;
 
     fn accept_unidirectional(&self) -> Self::AcceptUnidirectional<'_> {
-        Mapped::new(self.layer.accept_uni(), receive::<L>)
+        let layer = self.layer.clone();
+        let stream = self.layer.accept_uni();
+        async move { Ok(ReceiveAdapter::new(stream.await?, layer)) }
     }
 
     fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
@@ -176,11 +178,15 @@ where
     }
 
     fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_> {
-        Mapped::new(self.layer.accept_bi(), both::<L>)
+        let layer = self.layer.clone();
+        let stream = self.layer.accept_bi();
+        async move { both::<L>(layer, stream.await) }
     }
 
     fn open_bidirectional(&self) -> Self::OpenBidirectional<'_> {
-        Mapped::new(self.layer.open_bi(), both::<L>)
+        let layer = self.layer.clone();
+        let stream = self.layer.open_bi();
+        async move { both::<L>(layer, stream.await) }
     }
 
     fn close(&self, code: ErrorCode) {

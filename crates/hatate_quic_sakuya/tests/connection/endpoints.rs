@@ -319,8 +319,7 @@ pub fn memory_network() -> MemoryNetwork<TokioClock> {
     )
 }
 
-/// Connections whose streams and datagram queues belong to the connection, as by
-/// default.
+/// Connections whose streams and datagram queues belong to the connection.
 pub mod owned {
     use super::*;
 
@@ -328,6 +327,7 @@ pub mod owned {
     sakuya_connection_defaults::host_choices!(impl for Choices {
         common {
             type ApplicationError = Http3Close;
+            type Streams = v1::streams::owned::OwnedStreamSetFamily;
         }
     });
     include!("endpoints/composed.rs");

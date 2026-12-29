@@ -25,7 +25,7 @@ pub(crate) struct WaiterKey(NonZeroU64);
 ///
 /// All are woken together, and register again if they still have to wait.
 pub(crate) struct Waiters {
-    next: NonZeroU64,
+    next: Option<NonZeroU64>,
     /// By number, as they registered.
     wakers: Vec<(WaiterKey, Waker)>,
 }
@@ -33,7 +33,7 @@ pub(crate) struct Waiters {
 impl Waiters {
     pub(crate) const fn new() -> Self {
         Self {
-            next: NonZeroU64::MIN,
+            next: Some(NonZeroU64::MIN),
             wakers: Vec::new(),
         }
     }
@@ -50,10 +50,13 @@ impl Waiters {
             wakes.replace(&mut self.wakers[index].1, waker);
             return;
         }
-        let new = WaiterKey(self.next);
+        // Woken handles may still hold old keys, even after a broadcast.
+        let Some(number) = self.next else {
+            panic!("waiter keys exhausted");
+        };
+        let new = WaiterKey(number);
         self.wakers.push((new, waker.clone()));
-        // One number for each registration cannot use up 64 bits.
-        self.next = self.next.saturating_add(1);
+        self.next = number.checked_add(1);
         *key = Some(new);
     }
 
@@ -112,4 +115,43 @@ impl<S: SharedConnection> Drop for Wait<'_, S> {
                 .operate(|driver| driver.waits_no_more(self.what, key));
         }
     }
+}
+
+#[test]
+fn exhaustion_preserves_the_last_registration_and_never_recycles_keys() {
+    use core::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
+
+    let mut waiters = Waiters::new();
+    waiters.next = NonZeroU64::new(u64::MAX - 1);
+    let mut wakes = Wakes::of_connection();
+    let (mut first, mut last) = (None, None);
+    waiters.register(&mut first, Waker::noop(), &mut wakes);
+    waiters.register(&mut last, Waker::noop(), &mut wakes);
+    assert_ne!(first, last);
+    assert_eq!(last, Some(WaiterKey(NonZeroU64::MAX)));
+
+    let mut fresh = None;
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            waiters.register(&mut fresh, Waker::noop(), &mut wakes);
+        }))
+        .is_err()
+    );
+    assert_eq!(fresh, None);
+    waiters.register(&mut last, Waker::noop(), &mut wakes);
+    waiters.withdraw(first.unwrap(), &mut wakes);
+    assert_eq!(waiters.wakers.len(), 1);
+    assert_eq!(Some(waiters.wakers[0].0), last);
+
+    waiters.wake_all(&mut wakes);
+    let stale = last;
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            waiters.register(&mut last, Waker::noop(), &mut wakes);
+        }))
+        .is_err()
+    );
+    assert_eq!(last, stale);
+    assert!(waiters.wakers.is_empty());
 }

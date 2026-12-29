@@ -2,8 +2,10 @@
 use core::{
     num::NonZeroUsize,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
+
+use std::sync::{Arc, OnceLock};
 
 use bytes::BufMut;
 use hatate_connection::quic::{
@@ -14,43 +16,98 @@ use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use nitori_call::{Receiver, ReceiverFamily};
 use nitori_io::{ChunkSegment, Min, Read, ReadChunk, ReadSegment, Skip};
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
-use sakuya_connection::prelude::{self as sakuya, RemoteTermination};
+use sakuya_connection::{
+    prelude as sakuya,
+    v1::application_handles::stream::{OffsetProgress, PeerEnd, ResetWhen},
+};
 use sakuya_stream_v1::{
     connection::LayerEndedError,
-    receive::{read::ReadError, remote_reset::RemoteResetFacts},
+    receive::{read::LiveReadError as ReadError, remote_reset::RemoteResetFacts},
+    waker_registration::{WakerRegistration, WakerRegistry},
 };
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
 use crate::codes::{application_code, http3_code, stream_id};
 
-/// A stream's reader as the receiving end an HTTP/3 connection reads.
-#[derive(Clone, Debug)]
-pub struct ReceiveAdapter<E> {
-    reader: E,
+mod observations;
+mod progress;
+pub use observations::Observations;
+use progress::Progress;
+
+pin_project_lite::pin_project! {
+    /// One native reader view and the local reset observers it can notify.
+    pub struct ReceiveView<'a, V> {
+        #[pin]
+        inner: V,
+        progress: &'a mut Progress,
+    }
 }
 
-impl<E> ReceiveAdapter<E> {
-    pub(crate) const fn new(reader: E) -> Self {
-        Self { reader }
+/// A stream's reader as the receiving end an HTTP/3 connection reads.
+///
+/// Each visit lends one native I/O view. The adapter also notifies reset
+/// observers of local delivery and abandonment. The layer supplies the last
+/// possible wake for an unreachable peer target.
+pub struct ReceiveAdapter<E, W = ()> {
+    reader: E,
+    observations: W,
+    progress: Progress,
+    size: Option<Box<E>>,
+    offset: Option<Box<E>>,
+}
+
+impl<E, L: sakuya::EstablishedLayerEnded> ReceiveAdapter<E, Observations<L>> {
+    pub(crate) fn new(reader: E, layer: L) -> Self {
+        Self {
+            reader,
+            observations: Observations::new(layer),
+            progress: Progress::Exclusive(None),
+            size: None,
+            offset: None,
+        }
+    }
+}
+
+impl<E: Clone, W: Clone> Clone for ReceiveAdapter<E, W> {
+    fn clone(&self) -> Self {
+        Self {
+            reader: self.reader.clone(),
+            observations: self.observations.clone(),
+            progress: self.progress.clone(),
+            size: None,
+            offset: None,
+        }
+    }
+}
+
+impl<E: core::fmt::Debug, W> core::fmt::Debug for ReceiveAdapter<E, W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReceiveAdapter")
+            .field("reader", &self.reader)
+            .finish_non_exhaustive()
     }
 }
 
 impl<E: ReceiverFamily> ReceiverFamily for ReceiveAdapter<E> {
     type ReceiverView<'v>
-        = E::ReceiverView<'v>
+        = ReceiveView<'v, E::ReceiverView<'v>>
     where
         Self: 'v;
 }
 
-impl<E: Receiver + Unpin> Receiver for ReceiveAdapter<E> {
+impl<E: Receiver + Unpin, W: Unpin> Receiver for ReceiveAdapter<E, W> {
     type Family = ReceiveAdapter<E::Family>;
 
     fn view<'v>(self: Pin<&'v mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'v>
     where
         Self::Family: 'v,
     {
-        Pin::new(&mut self.get_mut().reader).view()
+        let this = self.get_mut();
+        ReceiveView {
+            inner: Pin::new(&mut this.reader).view(),
+            progress: &mut this.progress,
+        }
     }
 }
 
@@ -98,7 +155,12 @@ where
     where
         Self: 'visit,
     {
-        E::poll_read(host, cx, destination).map_err(|source| ReceiveStreamError { source })
+        let view = host.project();
+        let result = E::poll_read(view.inner, cx, destination);
+        if result.is_ready() {
+            view.progress.notify();
+        }
+        result.map_err(|source| ReceiveStreamError { source })
     }
 }
 
@@ -116,7 +178,12 @@ where
     where
         Self: 'visit,
     {
-        E::poll_read_chunk(host, cx, maximum).map_err(|source| ReceiveStreamError { source })
+        let view = host.project();
+        let result = E::poll_read_chunk(view.inner, cx, maximum);
+        if result.is_ready() {
+            view.progress.notify();
+        }
+        result.map_err(|source| ReceiveStreamError { source })
     }
 }
 
@@ -134,17 +201,22 @@ where
     where
         Self: 'visit,
     {
-        E::poll_skip(host, cx, maximum).map_err(|source| ReceiveStreamError { source })
+        let view = host.project();
+        let result = E::poll_skip(view.inner, cx, maximum);
+        if result.is_ready() {
+            view.progress.notify();
+        }
+        result.map_err(|source| ReceiveStreamError { source })
     }
 }
 
-impl<E: sakuya::StreamIdAccess> StreamIdentity for ReceiveAdapter<E> {
+impl<E: sakuya::StreamIdAccess, W> StreamIdentity for ReceiveAdapter<E, W> {
     fn stream_id(&self) -> StreamId {
         stream_id(self.reader.stream_id())
     }
 }
 
-impl<E: sakuya::StopStream> StopSending for ReceiveAdapter<E> {
+impl<E: sakuya::StopStream, W> StopSending for ReceiveAdapter<E, W> {
     fn stop_sending(&mut self, code: ErrorCode) {
         // It fails when there is nothing to stop any more, or when the peer
         // was asked with another code before, which stays.
@@ -152,95 +224,100 @@ impl<E: sakuya::StopStream> StopSending for ReceiveAdapter<E> {
     }
 }
 
-impl<E: sakuya::AbortReading + sakuya::IsReadingEnded> AbortReading for ReceiveAdapter<E> {
+impl<E: sakuya::AbortReading + sakuya::ReadProgress, W> AbortReading for ReceiveAdapter<E, W> {
     fn abort_reading(&mut self, code: ErrorCode) {
         self.reader.abort_reading(application_code(code));
+        self.progress.notify();
     }
 
     fn reading_ended(&self) -> bool {
-        self.reader.is_reading_ended()
+        self.reader.reading_ended().unwrap_or(true)
     }
 }
 
-impl<E, X> ResetReceived for ReceiveAdapter<E>
+impl<E, R, C, F, L> ResetReceived for ReceiveAdapter<E, Observations<L>>
 where
-    E: sakuya::ResetReceived<Error = X>,
-    X: core::error::Error + 'static,
+    L: sakuya::EstablishedLayerEnded<CloseCause = C> + Clone,
+    E: sakuya::PeerReceive<CloseCause = C, Reset = F>
+        + sakuya::ReadProgress
+        + Unpin
+        + Receiver<Family: Read<Error = ReadError<R, C, F>>>,
+    F: RemoteResetFacts,
+    ReadError<R, C, F>: core::error::Error + 'static,
 {
-    type Error = ReceiveStreamError<X>;
+    type Error = ReceiveStreamError<ReadError<R, C, F>>;
 
     fn poll_reset_received(&mut self, cx: &mut Context<'_>) -> Poll<Self::Error> {
-        self.reader
-            .poll_reset_received(cx)
-            .map(|source| ReceiveStreamError { source })
+        // Subscribe before the snapshot. Another share can read the last
+        // reliable byte or abandon the stream without changing peer facts.
+        self.progress.register(cx.waker());
+        let result = self.poll_failure(cx);
+        if result.is_ready() {
+            self.progress.clear();
+            self.reader.withdraw_peer_wait();
+            self.observations.reset = None;
+        }
+        result.map(|source| ReceiveStreamError { source })
     }
 }
 
-const fn peer_termination(end: RemoteTermination) -> PeerTermination {
-    match end {
-        RemoteTermination::Fin { final_size } => PeerTermination::Fin { final_size },
-        RemoteTermination::Reset {
-            final_size,
-            owed_end,
-        } => PeerTermination::Reset {
-            final_size,
-            reliable_size: owed_end,
-        },
-    }
-}
-
-const fn remote_termination(end: PeerTermination) -> RemoteTermination {
-    match end {
-        PeerTermination::Fin { final_size } => RemoteTermination::Fin { final_size },
-        PeerTermination::Reset {
-            final_size,
-            reliable_size,
-        } => RemoteTermination::Reset {
-            final_size,
-            owed_end: reliable_size,
-        },
-    }
-}
-
-impl<E, C> PeerFinalSize for ReceiveAdapter<E>
+impl<E, R, C, F, L> ReceiveAdapter<E, Observations<L>>
 where
-    E: sakuya::RemoteFinalSize<CloseCause = C>,
-    LayerEndedError<C>: core::error::Error + 'static,
+    L: sakuya::EstablishedLayerEnded<CloseCause = C> + Clone,
+    E: sakuya::PeerReceive<CloseCause = C, Reset = F>
+        + sakuya::ReadProgress
+        + Unpin
+        + Receiver<Family: Read<Error = ReadError<R, C, F>>>,
+    F: RemoteResetFacts,
 {
-    type Error = LayerEndedError<C>;
-
-    fn poll_final_size(
-        &mut self,
-        cx: &mut Context<'_>,
-        known: Option<PeerTermination>,
-    ) -> Poll<Result<PeerTermination, Self::Error>> {
-        self.reader
-            .poll_final_size(cx, known.map(remote_termination))
-            .map_ok(peer_termination)
+    fn poll_failure(&mut self, cx: &mut Context<'_>) -> Poll<ReadError<R, C, F>> {
+        if self.reader.reading_ended().unwrap_or(true) {
+            // Only a settled reader is probed. An empty read then gives the
+            // actual failure, including local abandonment, and never waits.
+            let view = Pin::new(&mut self.reader).view();
+            let mut empty: &mut [u8] = &mut [];
+            if let Poll::Ready(Err(error)) =
+                E::Family::poll_read(core::pin::pin!(view), cx, &mut empty)
+            {
+                return Poll::Ready(error);
+            }
+            // A settled EOF remains normal, even if the transport also
+            // has reset facts that its read policy suppressed.
+            self.reader.withdraw_peer_wait();
+            return self
+                .observations
+                .poll_reset_end(cx)
+                .map(|source| ReadError::LayerEnded { source });
+        }
+        let delivered = match self.reader.delivered_end() {
+            Ok(end) => end,
+            Err(source) => return Poll::Ready(ReadError::LayerEnded { source }),
+        };
+        // A reliable reset becomes observable once its prefix is delivered.
+        let when = VarInt::new(delivered.get() + 1).map_or(ResetWhen::Any, ResetWhen::OwedBelow);
+        let source = match self.reader.poll_peer_reset(cx, when) {
+            Poll::Ready(Err(source)) => source,
+            Poll::Ready(Ok(Some(reset))) => {
+                return Poll::Ready(ReadError::Reset {
+                    reset,
+                    complete: delivered == reset.final_size(),
+                });
+            }
+            Poll::Ready(Ok(None)) => core::task::ready!(self.observations.poll_reset_end(cx)),
+            Poll::Pending => return Poll::Pending,
+        };
+        Poll::Ready(ReadError::LayerEnded { source })
     }
 }
 
-impl<E, C> LargestReceivedOffset for ReceiveAdapter<E>
-where
-    E: sakuya::AccountedEnd<CloseCause = C>,
-    LayerEndedError<C>: core::error::Error + 'static,
-{
-    type Error = LayerEndedError<C>;
-
-    fn largest_received_offset(&self) -> Result<VarInt, Self::Error> {
-        self.reader.accounted_end()
-    }
-
-    fn poll_received_beyond(
-        &mut self,
-        cx: &mut Context<'_>,
-        offset: VarInt,
-    ) -> Poll<Result<VarInt, Self::Error>> {
-        self.reader.poll_accounted_beyond(cx, offset)
+fn peer_reset(reset: impl RemoteResetFacts) -> PeerTermination {
+    PeerTermination::Reset {
+        final_size: reset.final_size(),
+        reliable_size: reset.owed_end(),
     }
 }
 
-impl<E, R, C, F> PeerResetCode<ReceiveStreamError<ReadError<R, C, F>>> for ReceiveAdapter<E>
+impl<E, R, C, F, W> PeerResetCode<ReceiveStreamError<ReadError<R, C, F>>> for ReceiveAdapter<E, W>
 where
     F: RemoteResetFacts,
     ReadError<R, C, F>: core::error::Error + 'static,
@@ -253,20 +330,27 @@ where
     }
 }
 
-impl<E: IsExclusive> IsExclusive for ReceiveAdapter<E> {
+impl<E: IsExclusive, W> IsExclusive for ReceiveAdapter<E, W> {
     fn is_exclusive(&self) -> bool {
-        self.reader.is_exclusive()
+        self.progress.is_exclusive(&self.reader)
     }
 }
 
-impl<R, E> IntoShared<R> for ReceiveAdapter<E>
+impl<R, E, L> IntoShared<R> for ReceiveAdapter<E, Observations<L>>
 where
+    L: sakuya::EstablishedLayerEnded,
     E: IntoShared<R>,
-    ReceiveAdapter<E::Shared>: SatisfiesShare<R>,
+    ReceiveAdapter<E::Shared, Observations<L>>: SatisfiesShare<R>,
 {
-    type Shared = ReceiveAdapter<E::Shared>;
+    type Shared = ReceiveAdapter<E::Shared, Observations<L>>;
 
     fn into_shared(self) -> Self::Shared {
-        ReceiveAdapter::new(self.reader.into_shared())
+        ReceiveAdapter {
+            reader: self.reader.into_shared(),
+            observations: self.observations,
+            progress: self.progress.into_shared(),
+            size: None,
+            offset: None,
+        }
     }
 }

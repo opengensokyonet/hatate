@@ -77,9 +77,9 @@ pub trait Committed {
     /// It can be called before the direction is ended. It is pending then, and
     /// the end that comes later, through whichever clone, wakes the task once
     /// it is acknowledged. Each handle keeps one waker for this wait; polling
-    /// again replaces the earlier waker. The QUIC layer may wake the
-    /// registered waker while borrowed. The waker must not reenter the stream
-    /// end or the underlying connection.
+    /// again replaces the earlier waker. The transport wakes tasks and drops
+    /// replaced wakers only after releasing its locks and returning the
+    /// outermost connection borrow.
     fn poll_committed(
         &mut self,
         cx: &mut core::task::Context<'_>,

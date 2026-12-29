@@ -8,6 +8,7 @@ description = "QPACK field line representations for HTTP/3"
 
 [dependencies]
 bytes.workspace = true
+iku_field_coding.workspace = true
 nitori_bytes.workspace = true
 nitori_call.workspace = true
 nitori_codec.workspace = true

@@ -99,6 +99,38 @@ async fn received_beyond<T: LargestReceivedOffset>(
     poll_fn(|cx| stream.poll_received_beyond(cx, VarInt::from_u32(offset))).await
 }
 
+#[derive(Default)]
+struct Notifications(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Notifications {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct Probe {
+    count: std::sync::Arc<Notifications>,
+    task: std::task::Waker,
+}
+
+fn probe() -> Probe {
+    let count = std::sync::Arc::new(Notifications::default());
+    Probe {
+        task: count.clone().into(),
+        count,
+    }
+}
+
+impl Probe {
+    fn cx(&self) -> std::task::Context<'_> {
+        std::task::Context::from_waker(&self.task)
+    }
+
+    fn woken(&self) -> bool {
+        self.count.0.load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
+}
+
 /// The final size of a stream and how far its data reaches, told without a read.
 async fn check_sizes<C, S>(client: &C, server: &S)
 where
@@ -106,6 +138,71 @@ where
     S: WtLayer<SyncShare>,
 {
     let size = VarInt::from_u32;
+
+    // Distinct observations on the same handle must all survive, even
+    // though the underlying transport has one slot per direction.
+    let (sending, receiving) = open(client, server, None, b"start").await;
+    let (mut sending, mut receiving) = (sending.into_shared(), receiving.into_shared());
+    let (ack, local, peer, offset, failure) = (probe(), probe(), probe(), probe(), probe());
+    assert!(sending.poll_committed(&mut ack.cx()).is_pending());
+    assert!(sending.poll_final_size(&mut local.cx()).is_pending());
+    assert!(receiving.poll_final_size(&mut peer.cx(), None).is_pending());
+    assert!(
+        receiving
+            .poll_received_beyond(&mut offset.cx(), size(5))
+            .is_pending()
+    );
+    assert!(
+        receiving
+            .poll_reset_received(&mut failure.cx())
+            .is_pending()
+    );
+    sending
+        .write_all_unpin(&b"end"[..], ())
+        .await
+        .unwrap_or_else(|_| panic!("the stream takes the remaining data"));
+    // An ordinary reset may discard bytes that have not gone on the wire.
+    assert_eq!(
+        received_beyond(&mut receiving.clone(), 7).await.unwrap(),
+        size(8)
+    );
+    sending.reset(CODE);
+    assert_eq!(
+        committed(&mut sending.clone()).await,
+        CommittedEnd::Reset {
+            code: CODE,
+            reliable_size: VarInt::ZERO,
+        }
+    );
+    for task in [&ack, &local, &peer, &offset, &failure] {
+        assert!(task.woken());
+    }
+    assert_eq!(local_size(&mut sending).await.unwrap(), size(8));
+    assert_eq!(received_beyond(&mut receiving, 5).await.unwrap(), size(8));
+    assert_eq!(
+        reset_code::<S>(&poll_fn(|cx| receiving.poll_reset_received(cx)).await),
+        Some(CODE)
+    );
+
+    let (_sending, mut exclusive) = open(client, server, None, b"single").await;
+    let same = probe();
+    assert!(exclusive.poll_reset_received(&mut same.cx()).is_pending());
+    exclusive.abort_reading(CODE);
+    assert!(same.woken());
+    assert!(exclusive.poll_reset_received(&mut same.cx()).is_ready());
+
+    // A local abort also releases the reset observer, without waiting
+    // for the peer to react to STOP_SENDING.
+    let (_sending, receiving) = open(client, server, None, b"abandon").await;
+    let mut receiving = receiving.into_shared();
+    let abort = probe();
+    assert!(receiving.poll_reset_received(&mut abort.cx()).is_pending());
+    receiving.clone().abort_reading(CODE);
+    assert!(abort.woken());
+    let Poll::Ready(error) = receiving.poll_reset_received(&mut abort.cx()) else {
+        panic!("a locally abandoned stream cannot wait for a reset");
+    };
+    assert_eq!(reset_code::<S>(&error), None);
 
     // the end of a stream of which nothing is read
     let (sending, receiving) = open(client, server, None, b"header").await;
@@ -159,6 +256,18 @@ where
             .await
             .is_pending();
         assert!(waits, "the end is known");
+        if let Some(length) = kept {
+            let prefix = probe();
+            assert!(receiving.poll_reset_received(&mut prefix.cx()).is_pending());
+            let mut other = receiving.clone();
+            assert_eq!(
+                other.skip_unpin(length as usize).await.unwrap(),
+                Some(length as usize)
+            );
+            assert!(prefix.woken());
+            let error = poll_fn(|cx| receiving.poll_reset_received(cx)).await;
+            assert_eq!(reset_code::<S>(&error), Some(CODE));
+        }
     }
 
     // the transport's answer to a reader that gave up
@@ -320,6 +429,24 @@ where
 
     check_sizes(&client, &server).await;
 
+    // No peer update can reach either target. Only layer closure can
+    // finish these waits, and a ready query must not replace the other.
+    let (mut finished, received) = open(&client, &server, None, b"done").await;
+    let mut received = received.into_shared();
+    finished.reset(CODE);
+    let known = peer_end(&mut received, None).await.unwrap();
+    let (unchanged, unreachable) = (probe(), probe());
+    assert!(
+        received
+            .poll_final_size(&mut unchanged.cx(), Some(known))
+            .is_pending()
+    );
+    assert!(
+        received
+            .poll_received_beyond(&mut unreachable.cx(), VarInt::MAX)
+            .is_pending()
+    );
+
     // what the peer takes, and the end of the layer
     let (sized, sized_end) = open(&client, &server, None, b"sized").await;
     let mut sized = sized.into_shared();
@@ -352,6 +479,9 @@ where
             reason: CloseReason::Local(close)
         }
     );
+    assert!(unchanged.woken() && unreachable.woken());
+    assert!(peer_end(&mut received, Some(known)).await.is_err());
+    assert!(received_beyond(&mut received, 4).await.is_err());
     // no end of the stream came before that of the layer
     assert!(local.await.unwrap() && peer.await.unwrap() && beyond.await.unwrap());
     // what one handle was told stays, for the others too

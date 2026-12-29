@@ -1,6 +1,5 @@
 //! The sending end of a stream.
 use core::{
-    future::Future as _,
     num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll},
@@ -18,14 +17,14 @@ use nitori_io::{Filled, LentBuffer, Write, WriteLent, WriteLentResult, WriteSegm
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 use sakuya_connection::{
     prelude::{self as sakuya, CloseStream, StreamSendOptions},
-    v1::application_handles::stream::{AllAcknowledgedError, StreamWriter},
+    v1::application_handles::stream::{ConfirmedEnd, LocalSend, StreamWriter},
 };
 use sakuya_connection_reset_stream_at as reliable;
+use sakuya_stream_reset_stream_at::send::ConfirmedResetAt;
 use sakuya_stream_v1::{
     connection::LayerEndedError,
     send::{StreamResetError, finish::CloseError, write::WriteError},
     send_options::SendOptions,
-    waker_registration::WakerRegistration,
 };
 use sakuya_var_int::VarInt;
 use snafu::{ResultExt as _, Snafu};
@@ -35,8 +34,9 @@ use crate::codes::{application_code, http3_code, stream_id};
 /// A stream's writer as the sending end an HTTP/3 connection writes.
 pub struct SendAdapter<E: StreamSendOptions> {
     writer: StreamWriter<E>,
-    /// The wait of `poll_committed`, which each clone has for itself.
-    committed: Option<WakerRegistration>,
+    /// Final size and confirmation share one wait in sakuya. Keep a separate
+    /// share only while a final size observer is pending.
+    size: Option<Box<StreamWriter<E>>>,
     /// The acknowledged end, once a handle was told it: sakuya can forget it
     /// with the layer. Handles have it in common from `into_shared` on.
     end: Option<Arc<OnceLock<CommittedEnd>>>,
@@ -46,7 +46,7 @@ impl<E: StreamSendOptions> SendAdapter<E> {
     pub(crate) const fn new(writer: StreamWriter<E>) -> Self {
         Self {
             writer,
-            committed: None,
+            size: None,
             end: None,
         }
     }
@@ -244,7 +244,12 @@ where
 
 impl<E: StreamSendOptions + IsExclusive> IsExclusive for SendAdapter<E> {
     fn is_exclusive(&self) -> bool {
-        self.writer.is_exclusive()
+        // A pending size wait holds an internal clone. Count application
+        // handles through the acknowledgement shared by those handles only.
+        self.end.as_ref().map_or_else(
+            || self.writer.is_exclusive(),
+            |end| Arc::strong_count(end) == 1,
+        )
     }
 }
 
@@ -298,35 +303,20 @@ where
     }
 }
 
-impl<E, C> SendAdapter<E>
-where
-    E: StreamSendOptions + CloseStream<CloseCause = C> + reliable::ResetStreamAt,
-{
-    /// Asks sakuya, which knows the end only until the layer ends.
-    fn poll_acknowledged_end(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<CommittedEnd, LayerEndedError<C>>> {
-        let acknowledged = reliable::ResetStreamAt::poll_reliable_acknowledged(
-            &mut self.writer,
-            &mut self.committed,
-            cx,
-        );
-        let Poll::Ready(reliable_size) = acknowledged? else {
-            return Poll::Pending;
-        };
-        // The size alone does not tell a normal end from a reset. The wait
-        // for the whole stream does, and is over for either end by now.
-        let whole = core::pin::pin!(self.writer.all_acknowledged()).poll(cx);
-        debug_assert!(whole.is_ready(), "the acknowledged stream is over");
-        whole.map(|end| match end {
-            Ok(()) => Ok(CommittedEnd::Fin),
-            Err(AllAcknowledgedError::Reset { source }) => Ok(CommittedEnd::Reset {
-                code: http3_code(reset_code(source)),
-                reliable_size,
-            }),
-            Err(AllAcknowledgedError::LayerEnded { source }) => Err(source),
-        })
+fn committed_end(end: ConfirmedEnd<ConfirmedResetAt>) -> CommittedEnd {
+    match end {
+        ConfirmedEnd::Fin => CommittedEnd::Fin,
+        ConfirmedEnd::Reset(ConfirmedResetAt::Plain(code)) => CommittedEnd::Reset {
+            code: http3_code(code),
+            reliable_size: VarInt::ZERO,
+        },
+        ConfirmedEnd::Reset(ConfirmedResetAt::Reliable {
+            code,
+            reliable_size,
+        }) => CommittedEnd::Reset {
+            code: http3_code(code),
+            reliable_size,
+        },
     }
 }
 
@@ -335,18 +325,18 @@ where
 /// lost with the layer.
 impl<E, C> Committed for SendAdapter<E>
 where
-    E: StreamSendOptions + CloseStream<CloseCause = C> + reliable::ResetStreamAt,
+    E: StreamSendOptions + LocalSend<CloseCause = C, Reset = ConfirmedResetAt>,
     LayerEndedError<C>: core::error::Error + 'static,
 {
     type Error = LayerEndedError<C>;
 
     fn poll_committed(&mut self, cx: &mut Context<'_>) -> Poll<Result<CommittedEnd, Self::Error>> {
-        let known = Arc::clone(self.end.get_or_insert_default());
+        let known = self.end.get_or_insert_default();
         if let Some(end) = known.get() {
             return Poll::Ready(Ok(*end));
         }
-        self.poll_acknowledged_end(cx).map(|end| match end {
-            Ok(end) => Ok(*known.get_or_init(|| end)),
+        self.writer.poll_confirmed(cx).map(|end| match end {
+            Ok(end) => Ok(*known.get_or_init(|| committed_end(end.end))),
             // Another handle may have been told the end in the meantime.
             Err(ended) => known.get().copied().ok_or(ended),
         })
@@ -355,19 +345,20 @@ where
 
 impl<E, C> LocalFinalSize for SendAdapter<E>
 where
-    E: StreamSendOptions + sakuya::LocalFinalSize<CloseCause = C>,
+    E: StreamSendOptions + LocalSend<CloseCause = C>,
+    StreamWriter<E>: Clone,
     LayerEndedError<C>: core::error::Error + 'static,
 {
     type Error = LayerEndedError<C>;
 
     fn poll_final_size(&mut self, cx: &mut Context<'_>) -> Poll<Result<VarInt, Self::Error>> {
-        sakuya::LocalFinalSize::poll_final_size(&mut self.writer, cx)
-    }
-}
-
-fn reset_code(reset: StreamResetError) -> sakuya_wire_v1::application_error::ApplicationErrorCode {
-    match reset {
-        StreamResetError::Local { reset_code, .. }
-        | StreamResetError::ForStopSending { reset_code, .. } => reset_code,
+        let writer = self
+            .size
+            .get_or_insert_with(|| Box::new(self.writer.clone()));
+        let result = writer.poll_final_size(cx);
+        if result.is_ready() {
+            self.size = None;
+        }
+        result
     }
 }

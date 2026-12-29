@@ -4,7 +4,7 @@ use sakuya_var_int::VarInt;
 
 use super::{
     End, MemoryReadError, MemoryReceiveStream, MemorySendStream, MemoryWriteError, Pipe, Waiting,
-    lock, register,
+    lock, waiting::slot,
 };
 use crate::quic::{LargestReceivedOffset, LocalFinalSize, PeerFinalSize, PeerTermination};
 
@@ -98,6 +98,8 @@ impl PeerFinalSize for MemoryReceiveStream {
         cx: &mut Context<'_>,
         known: Option<PeerTermination>,
     ) -> Poll<Result<PeerTermination, MemoryReadError>> {
+        // Swap under the lock and release the previous task after the guard.
+        let mut task = cx.waker().clone();
         let mut pipe = lock(&self.pipe);
         if let Some(failure) = pipe.receiving_failure() {
             return Poll::Ready(Err(failure));
@@ -105,7 +107,7 @@ impl PeerFinalSize for MemoryReceiveStream {
         match pipe.peer_termination() {
             Some(end) if known != Some(end) => Poll::Ready(Ok(end)),
             _ => {
-                register(&mut pipe.sizes.peer_end, &self.copy, cx);
+                core::mem::swap(slot(&mut pipe.sizes.peer_end, &mut self.copy), &mut task);
                 Poll::Pending
             }
         }
@@ -128,6 +130,7 @@ impl LargestReceivedOffset for MemoryReceiveStream {
         cx: &mut Context<'_>,
         offset: VarInt,
     ) -> Poll<Result<VarInt, MemoryReadError>> {
+        let mut task = cx.waker().clone();
         let mut pipe = lock(&self.pipe);
         if let Some(failure) = pipe.receiving_failure() {
             return Poll::Ready(Err(failure));
@@ -136,7 +139,7 @@ impl LargestReceivedOffset for MemoryReceiveStream {
         if received > offset {
             return Poll::Ready(Ok(received));
         }
-        register(&mut pipe.sizes.received, &self.copy, cx);
+        core::mem::swap(slot(&mut pipe.sizes.received, &mut self.copy), &mut task);
         Poll::Pending
     }
 }
@@ -145,11 +148,47 @@ impl LocalFinalSize for MemorySendStream {
     type Error = MemoryWriteError;
 
     fn poll_final_size(&mut self, cx: &mut Context<'_>) -> Poll<Result<VarInt, MemoryWriteError>> {
+        let mut task = cx.waker().clone();
         let mut pipe = lock(&self.pipe);
         let result = pipe.local_end();
         if result.is_pending() {
-            register(&mut pipe.sizes.local_end, &self.copy, cx);
+            core::mem::swap(slot(&mut pipe.sizes.local_end, &mut self.copy), &mut task);
         }
         result
+    }
+}
+
+// A cancelled handle leaves no observer on the pipe. Return the displaced
+// tasks from the locked scope, since dropping one can drop another handle.
+impl Drop for MemorySendStream {
+    fn drop(&mut self) {
+        if self.copy.registered() {
+            let _tasks = {
+                let mut pipe = lock(&self.pipe);
+                [
+                    self.copy.withdraw(&mut pipe.observers),
+                    self.copy.withdraw(&mut pipe.sizes.local_end),
+                    pipe.budget
+                        .as_mut()
+                        .and_then(|budget| self.copy.withdraw(&mut budget.waiting)),
+                ]
+            };
+        }
+    }
+}
+
+impl Drop for MemoryReceiveStream {
+    fn drop(&mut self) {
+        if self.copy.registered() {
+            let _tasks = {
+                let mut pipe = lock(&self.pipe);
+                [
+                    self.copy.withdraw(&mut pipe.readers),
+                    self.copy.withdraw(&mut pipe.reset_waiters),
+                    self.copy.withdraw(&mut pipe.sizes.peer_end),
+                    self.copy.withdraw(&mut pipe.sizes.received),
+                ]
+            };
+        }
     }
 }

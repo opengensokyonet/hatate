@@ -2,7 +2,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     sync::atomic::{AtomicU64, Ordering},
-    task::{Context, Waker},
+    task::Waker,
 };
 
 use super::super::locked::wake_each;
@@ -10,11 +10,16 @@ use super::super::locked::wake_each;
 /// The copies of an end that wait, each with the task that polled it last.
 pub(super) type Waiting = Vec<(u64, Waker)>;
 
-pub(super) fn register(waiting: &mut Waiting, copy: &Copied, cx: &Context<'_>) {
-    match waiting.iter_mut().find(|(id, _)| *id == copy.id) {
-        Some((_, waker)) => waker.clone_from(cx.waker()),
-        None => waiting.push((copy.id, cx.waker().clone())),
-    }
+pub(super) fn slot<'a>(waiting: &'a mut Waiting, copy: &mut Copied) -> &'a mut Waker {
+    copy.registered = true;
+    let index = waiting
+        .iter()
+        .position(|(id, _)| *id == copy.id)
+        .unwrap_or_else(|| {
+            waiting.push((copy.id, Waker::noop().clone()));
+            waiting.len() - 1
+        });
+    &mut waiting[index].1
 }
 
 pub(super) fn wake_all(waiting: Waiting) {
@@ -26,6 +31,7 @@ pub(super) fn wake_all(waiting: Waiting) {
 pub(super) struct Copied {
     owners: Arc<()>,
     id: u64,
+    registered: bool,
 }
 
 impl Copied {
@@ -33,8 +39,20 @@ impl Copied {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self {
             owners,
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            registered: false,
+            id: NEXT
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .unwrap_or_else(|_| panic!("pipe handle IDs exhausted")),
         }
+    }
+
+    pub(super) fn registered(&self) -> bool {
+        self.registered
+    }
+
+    pub(super) fn withdraw(&self, waiting: &mut Waiting) -> Option<Waker> {
+        let index = waiting.iter().position(|(id, _)| *id == self.id)?;
+        Some(waiting.remove(index).1)
     }
 
     pub(super) fn is_only(&self) -> bool {

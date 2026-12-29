@@ -103,6 +103,7 @@
 //! [RFC 9001 §5.7]: https://www.rfc-editor.org/rfc/rfc9001.html#section-5.7
 //! [RFC 9114 §7.2.4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4.2
 #![forbid(unsafe_code)]
+#![feature(impl_trait_in_assoc_type)]
 #![warn(missing_docs)]
 
 mod codes;
@@ -115,5 +116,5 @@ mod send;
 pub use datagrams::DatagramHandles;
 pub use layer::LayerAdapter;
 pub use mapped::Mapped;
-pub use receive::{ReceiveAdapter, ReceiveStreamError};
+pub use receive::{ReceiveAdapter, ReceiveStreamError, ReceiveView};
 pub use send::{SendAdapter, SendStreamError};

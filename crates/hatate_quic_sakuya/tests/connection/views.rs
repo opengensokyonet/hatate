@@ -11,7 +11,7 @@ use bytes::BufMut as _;
 use hatate_connection::quic::{
     FinishSending as _, PeerStopCode, SendError, StopSending as _, WtLayer,
 };
-use hatate_quic_sakuya::ReceiveAdapter;
+use hatate_quic_sakuya::{ReceiveAdapter, ReceiveView};
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::{Receiver, ReceiverFamily};
 use nitori_io::{Filled, LentOutcome, Read, Skip, Write, WriteLent};
@@ -105,14 +105,14 @@ where
 }
 
 // Require the actual inner view and native Skip, independently of ReadChunk.
-fn skip_prefix<E>(reader: &mut ReceiveAdapter<E>)
+fn skip_prefix<E, W: Unpin>(reader: &mut ReceiveAdapter<E, W>)
 where
     E: Receiver<Family = E>
         + ReceiverFamily
         + Skip<Count = usize, Error: std::error::Error + 'static>
         + Unpin,
 {
-    let view: E::ReceiverView<'_> = Pin::new(reader).view();
+    let view: ReceiveView<'_, E::ReceiverView<'_>> = Pin::new(reader).view();
     let mut view = pin!(view);
     let cx = &mut Context::from_waker(Waker::noop());
     let skipped = ReceiveAdapter::<E>::poll_skip(view.as_mut(), cx, 2usize);

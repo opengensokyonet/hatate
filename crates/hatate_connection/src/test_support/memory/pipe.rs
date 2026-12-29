@@ -2,12 +2,13 @@
 //! reads, and the two ends of a stream.
 mod committed;
 mod final_size;
+mod loan;
 mod prefix;
 mod waiting;
 use final_size::SizeWaiters;
 pub use prefix::MemoryPrefixError;
 use prefix::Prefix;
-use waiting::{Copied, Waiting, register, wake_all};
+use waiting::{Copied, Waiting, slot, wake_all};
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
@@ -110,7 +111,7 @@ pub(super) struct Pipe {
     senders: alloc::sync::Weak<()>,
     receivers: alloc::sync::Weak<()>,
     wake_during_poll: bool,
-    observer: Option<Waker>,
+    observers: Waiting,
     /// The tasks to wake once the pipe is not locked.
     woken: Vec<Waker>,
 }
@@ -223,7 +224,7 @@ impl Pipe {
     }
 
     pub(super) fn wake_writers(&mut self) {
-        self.woken.extend(self.observer.take());
+        self.wake_observers();
         self.wake_local_end();
         if let Some(budget) = &mut self.budget {
             let waiting = budget.waiting.drain(..);
@@ -467,6 +468,7 @@ impl nitori_io::AtEnd for MemoryReceiveStream {
         Self: 'v,
     {
         let this = host.get_pin_mut().get_mut();
+        let mut task = cx.waker().clone();
         let mut pipe = lock(&this.pipe);
         if let Some(error) = pipe.read_failure() {
             return Poll::Ready(Err(error));
@@ -477,7 +479,7 @@ impl nitori_io::AtEnd for MemoryReceiveStream {
         if pipe.reads_end() {
             return Poll::Ready(Ok(true));
         }
-        register(&mut pipe.readers, &this.copy, cx);
+        core::mem::swap(slot(&mut pipe.readers, &mut this.copy), &mut task);
         Poll::Pending
     }
 }
@@ -496,6 +498,7 @@ impl Read for MemoryReceiveStream {
     {
         let this = host.get_pin_mut().get_mut();
         operation_begins();
+        let mut task = cx.waker().clone();
         let mut pipe = lock(&this.pipe);
         if let Some(error) = pipe.read_failure() {
             return Poll::Ready(Err(error));
@@ -504,7 +507,7 @@ impl Read for MemoryReceiveStream {
             if pipe.reads_end() {
                 return Poll::Ready(Ok(None));
             }
-            register(&mut pipe.readers, &this.copy, cx);
+            core::mem::swap(slot(&mut pipe.readers, &mut this.copy), &mut task);
             return Poll::Pending;
         }
         let count = pipe.deliverable().min(destination.remaining_mut());
@@ -531,6 +534,7 @@ impl ReadChunk for MemoryReceiveStream {
     {
         let this = host.get_pin_mut().get_mut();
         operation_begins();
+        let mut task = cx.waker().clone();
         let mut pipe = lock(&this.pipe);
         if let Some(error) = pipe.read_failure() {
             return Poll::Ready(Err(error));
@@ -539,7 +543,7 @@ impl ReadChunk for MemoryReceiveStream {
             if pipe.reads_end() {
                 return Poll::Ready(Ok(None));
             }
-            register(&mut pipe.readers, &this.copy, cx);
+            core::mem::swap(slot(&mut pipe.readers, &mut this.copy), &mut task);
             return Poll::Pending;
         }
         let count = pipe.deliverable().min(maximum.get());
@@ -564,6 +568,7 @@ impl Skip for MemoryReceiveStream {
     {
         let this = host.get_pin_mut().get_mut();
         operation_begins();
+        let mut task = cx.waker().clone();
         let mut pipe = lock(&this.pipe);
         if let Some(error) = pipe.read_failure() {
             return Poll::Ready(Err(error));
@@ -573,7 +578,7 @@ impl Skip for MemoryReceiveStream {
             if pipe.reads_end() {
                 return Poll::Ready(Ok(None));
             }
-            register(&mut pipe.readers, &this.copy, cx);
+            core::mem::swap(slot(&mut pipe.readers, &mut this.copy), &mut task);
             return Poll::Pending;
         }
         let count = allowed.min(pipe.deliverable());
@@ -608,11 +613,12 @@ impl ResetReceived for MemoryReceiveStream {
     type Error = MemoryReadError;
 
     fn poll_reset_received(&mut self, cx: &mut Context<'_>) -> Poll<MemoryReadError> {
+        let mut task = cx.waker().clone();
         let mut pipe = lock(&self.pipe);
         if let Some(failure) = pipe.failure() {
             return Poll::Ready(failure);
         }
-        register(&mut pipe.reset_waiters, &self.copy, cx);
+        core::mem::swap(slot(&mut pipe.reset_waiters, &mut self.copy), &mut task);
         Poll::Pending
     }
 }
@@ -770,9 +776,10 @@ impl Write<()> for MemorySendStream {
             return Poll::Ready(Ok(None));
         }
         operation_begins();
+        let mut task = cx.waker().clone();
         let mut pipe = lock(&this.pipe);
         pipe.writable()?;
-        let Some(count) = pipe.write_allowance(&this.copy, cx, count) else {
+        let Some(count) = pipe.write_allowance(&mut this.copy, &mut task, count) else {
             return Poll::Pending;
         };
         if let Some(budget) = &mut pipe.budget {
@@ -944,49 +951,5 @@ impl MemorySendStream {
     /// direction.
     pub fn receiving_handles(&self) -> usize {
         lock(&self.pipe).receivers.strong_count()
-    }
-
-    /// A loan for the test adapter. The lock protects only this direction.
-    pub fn poll_test_loan<T, A, F>(
-        &mut self,
-        cx: &mut Context<'_>,
-        wanted: NonZeroUsize,
-        fill: F,
-    ) -> Poll<nitori_io::WriteLentResult<Self, (), T, A>>
-    where
-        F: for<'b> FnOnce(
-            &mut nitori_io::LentBuffer<&'b mut [u8]>,
-        ) -> Result<nitori_io::Filled<T, ()>, A>,
-    {
-        use nitori_io::{Filled, LentBuffer, LentOutcome, LentSegment};
-        let mut pipe = lock(&self.pipe);
-        pipe.writable()?;
-        let mut storage = [0u8; 8];
-        let Some(n) = pipe.write_allowance(&self.copy, cx, wanted.get().min(storage.len())) else {
-            return Poll::Pending;
-        };
-        let granted = NonZeroUsize::new(n).expect("positive quota");
-        let mut lent = LentBuffer::new(&mut storage[..n], granted).expect("exact grant");
-        let outcome = match fill(&mut lent) {
-            Err(value) => LentOutcome::GaveUp(value),
-            Ok(Filled { value, options: () }) => {
-                if let Some(count) = NonZeroUsize::new(lent.filled()) {
-                    if let Some(budget) = &mut pipe.budget {
-                        budget.left -= count.get();
-                    }
-                    pipe.data.extend(&storage[..count.get()]);
-                    pipe.wake_reader();
-                    pipe.answer_stop();
-                    LentOutcome::Kept(LentSegment {
-                        count,
-                        report: (),
-                        value,
-                    })
-                } else {
-                    LentOutcome::NotKept(value)
-                }
-            }
-        };
-        Poll::Ready(Ok(Some(outcome)))
     }
 }

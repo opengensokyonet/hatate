@@ -16,14 +16,14 @@ pub(crate) struct WaiterKey(NonZeroU64);
 /// through [`Wakes`], which wakes or drops them when nothing borrows the
 /// connection.
 pub(super) struct Waiters {
-    next: NonZeroU64,
+    next: Option<NonZeroU64>,
     wakers: Vec<(WaiterKey, Waker)>,
 }
 
 impl Waiters {
     pub(super) const fn new() -> Self {
         Self {
-            next: NonZeroU64::MIN,
+            next: Some(NonZeroU64::MIN),
             wakers: Vec::new(),
         }
     }
@@ -41,10 +41,13 @@ impl Waiters {
             wakes.replace(kept, waker);
             return;
         }
-        let new = WaiterKey(self.next);
+        // Woken handles may still hold old keys, even after a broadcast.
+        let Some(number) = self.next else {
+            panic!("waiter keys exhausted");
+        };
+        let new = WaiterKey(number);
         self.wakers.push((new, waker.clone()));
-        // One number for each registration cannot use up 64 bits.
-        self.next = self.next.saturating_add(1);
+        self.next = number.checked_add(1);
         *key = Some(new);
     }
 

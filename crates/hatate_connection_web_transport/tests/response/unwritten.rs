@@ -231,7 +231,7 @@ fn what_follows_a_header_that_was_refused_does_not_go_before_the_end_of_the_stre
         }
         // The end of the first stream wakes a task that uses the second.
         let result = Rc::new(RefCell::new(None));
-        let what = {
+        let mut what = {
             let (result, peer) = (result.clone(), peer.clone());
             move || {
                 assert_eq!(peer.reset_code(), None);
@@ -273,12 +273,16 @@ fn what_follows_a_header_that_was_refused_does_not_go_before_the_end_of_the_stre
                 .is_pending()
         );
         WOKEN.set(Some(Box::new(move || {
-            WOKEN.set(Some(Box::new(what)));
             assert!(
                 read.as_mut()
                     .poll(&mut Context::from_waker(&again))
                     .is_pending()
             );
+            // Dropping this reader would withdraw its reset wake.
+            WOKEN.set(Some(Box::new(move || {
+                drop(read);
+                what();
+            })));
         })));
         assert!(poll(driver.as_mut()).is_pending());
         assert_eq!(result.take(), Some(true), "{then:?}");
