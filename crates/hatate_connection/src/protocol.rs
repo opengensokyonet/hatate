@@ -12,7 +12,10 @@ pub mod request_ends;
 pub mod stream_ends;
 #[doc(hidden)]
 pub mod streams;
-use crate::{ConnectionChoices, Http};
+use crate::{
+    ConnectionChoices, Http, LayerOf,
+    quic::{LocalTransportError, QuicLayer},
+};
 use alloc::vec::Vec;
 use hatate_wire::{
     Role,
@@ -41,6 +44,7 @@ pub trait ConnectionComposition: Sized + 'static {
     type Choices: ConnectionChoices;
     /// The ordered protocol contributions.
     type Protocol: Fold<Self::Choices, (), Output: Selection>
+        + CheckTransport<LayerOf<Self::Choices>, <Self::Protocol as PartListStart>::Locals>
         + NonEmpty<Head = Http, Tail: streams::Routes<crate::LayerOf<Self::Choices>>>
         + PartListStart<
             Wires: SettingsOf<Settings: WireSettings<Setting: 'static, Slots: Unpin + 'static>>
@@ -130,6 +134,10 @@ pub trait PartStart {
     type Wire: SettingsPart + ErrorCodePart;
     /// The parameters the host gives this part when the connection starts.
     type Local: Default + DivideLocal<Self::SettingsLocal, Self::DriverArgs>;
+    /// Checks transport prerequisites of explicitly enabled settings, via
+    /// [`CheckTransport`]. The default `()` requires no transport extensions.
+    /// A part's default local parameters must always need no optional features.
+    type TransportCheck = ();
     /// The parameters of [`Local`](Self::Local) that the slots are filled
     /// from: all of them by default.
     type SettingsLocal = Self::Local;
@@ -254,8 +262,30 @@ fn push_parameters<P: PartStart>(
     driver_args
 }
 
+/// Checks part parameters against this endpoint's QUIC handshake before
+/// building SETTINGS, driver arguments or queues. A list visits the parts
+/// in composition order, borrowing their parameters in place.
+pub trait CheckTransport<Y: QuicLayer, Local> {
+    /// # Errors
+    ///
+    /// Returns the first missing transport parameter or layer failure.
+    fn check_transport(layer: &Y, local: &Local) -> Result<(), LocalTransportError<Y::Error>>;
+}
+
+impl<Y: QuicLayer, Local> CheckTransport<Y, Local> for () {
+    fn check_transport(_: &Y, _: &Local) -> Result<(), LocalTransportError<Y::Error>> {
+        Ok(())
+    }
+}
+
 macro_rules! part_list_settings {
     (empty $empty:path) => {
+        impl<Y: QuicLayer> CheckTransport<Y, $empty> for $empty {
+            fn check_transport(_: &Y, _: &$empty) -> Result<(), LocalTransportError<Y::Error>> {
+                Ok(())
+            }
+        }
+
         impl PartListStart for $empty {
             type Locals = $empty;
             type Wires = $empty;
@@ -270,6 +300,26 @@ macro_rules! part_list_settings {
     };
     (segment $krate:ident::list::$shape:ident; $r:ident $tail:ident;
      ($head:ident $first:ident) $(($ty:ident $value:ident))*) => {
+        impl<Layer: QuicLayer, $head: PartStart, $($ty: PartStart,)* $r: FullList + PartListStart>
+            CheckTransport<Layer, $krate::list::$shape<$head::Local, $($ty::Local,)* $r::Locals>>
+            for $krate::list::$shape<$head, $($ty,)* $r>
+        where
+            $r::Locals: FullList,
+            $head::TransportCheck: CheckTransport<Layer, $head::Local>,
+            $($ty::TransportCheck: CheckTransport<Layer, $ty::Local>,)*
+            $r: CheckTransport<Layer, $r::Locals>,
+        {
+            fn check_transport(
+                layer: &Layer,
+                locals: &$krate::list::$shape<$head::Local, $($ty::Local,)* $r::Locals>,
+            ) -> Result<(), LocalTransportError<Layer::Error>> {
+                let $krate::list::$shape($first, $($value,)* $tail) = locals;
+                $head::TransportCheck::check_transport(layer, $first)?;
+                $($ty::TransportCheck::check_transport(layer, $value)?;)*
+                $r::check_transport(layer, $tail)
+            }
+        }
+
         impl<$head: PartStart, $($ty: PartStart,)* $r: FullList + PartListStart>
             PartListStart for $krate::list::$shape<$head, $($ty,)* $r>
         where

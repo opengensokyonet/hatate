@@ -103,11 +103,24 @@ pub use sending::{AwaitCommitError, Commitment, ResetError, Send};
 use sending::{SendPhase, WriteFailure, WriteFamily, catch_up};
 pub use shared::SharedSession;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamResets {
+    Reliable,
+    Plain,
+}
+
+impl StreamResets {
+    fn prefix(self, length: VarInt) -> Option<VarInt> {
+        (self == Self::Reliable).then_some(length)
+    }
+}
+
 // A data stream refers to its session without retaining the application's
 // datagram handles or the CONNECT stream.
 pub(crate) struct SessionAddress<S: WebTransportConnection> {
     pub(crate) connection: ConnectionHandle<S>,
     pub(crate) session: StreamId,
+    pub(crate) resets: StreamResets,
 }
 
 impl<S: WebTransportConnection> Clone for SessionAddress<S> {
@@ -115,6 +128,7 @@ impl<S: WebTransportConnection> Clone for SessionAddress<S> {
         Self {
             connection: self.connection.clone(),
             session: self.session,
+            resets: self.resets,
         }
     }
 }
@@ -154,7 +168,7 @@ impl<E> End<E> {
 }
 struct Sending<W> {
     end: End<W>,
-    header_len: VarInt,
+    prefix: Option<VarInt>,
     /// The transport took no more of the header. The stream is reset, or is
     /// about to be, and no reset can keep the header.
     refused: bool,
@@ -453,14 +467,14 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             id,
             Some(Sending {
                 end: End::new(io.clone()),
-                header_len: head,
+                prefix: self.resets.prefix(head),
                 refused,
             }),
         );
         Send {
             streams: self.clone(),
             io,
-            head,
+            head: self.resets.prefix(head).unwrap_or(VarInt::ZERO),
             phase: SendPhase::Open,
             asked: None,
             awaited: false,

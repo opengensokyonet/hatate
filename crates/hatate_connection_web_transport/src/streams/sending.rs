@@ -4,7 +4,7 @@ use core::mem;
 
 use super::*;
 
-/// Why a reliable reset could not be requested.
+/// Why a reset could not be requested.
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum ResetError<E> {
@@ -22,6 +22,9 @@ pub enum ResetError<E> {
     /// the transport has yet to take the whole stream header.
     #[snafu(display("no application data was written yet"))]
     Unwritten,
+    /// Draft-02/07 sessions cannot retain application bytes in a reset.
+    #[snafu(display("draft-02/07 WebTransport only supports a zero reset offset"))]
+    UnsupportedOffset,
     /// QUIC could not honor the requested code or reliable prefix.
     #[snafu(display("the reliable reset was rejected"))]
     Stream {
@@ -55,7 +58,7 @@ pub enum Commitment {
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum AwaitCommitError<E> {
-    /// The application has requested neither FIN nor a reliable reset.
+    /// The application has requested neither FIN nor a reset.
     #[snafu(display("the send direction is still open"))]
     StillOpen,
     /// QUIC observed a different end, for instance a reset replacing a FIN.
@@ -104,7 +107,7 @@ impl<S: WebTransportConnection> Drop for Confirmation<'_, S> {
 
 /// The application writer of a WebTransport data stream. Dropping it
 /// before [`finish`](Self::finish) or [`reset_at`](Self::reset_at) requests
-/// a reset with application code zero, keeping the header reliable.
+/// a reset with application code zero. Only draft-17 retains the header.
 pub struct Send<S: WebTransportConnection> {
     pub(super) streams: SessionAddress<S>,
     pub(super) io: Writer<S>,
@@ -152,7 +155,7 @@ impl<S: WebTransportConnection> Send<S> {
     pub fn id(&self) -> StreamId {
         self.io.stream_id()
     }
-    /// Wait for QUIC to confirm the requested FIN or reliable reset.
+    /// Wait for QUIC to confirm the requested FIN or reset.
     /// This does not imply that the peer application consumed the bytes.
     /// Cancelling this wait leaves the writer and the requested end intact.
     ///
@@ -315,7 +318,8 @@ impl<S: WebTransportConnection> Send<S> {
         }
         Ok(())
     }
-    /// Reset with this application code while retaining the first
+    /// Draft-02/07 sessions only accept offset zero and send a plain reset.
+    /// Otherwise reset with this application code while retaining the first
     /// `offset` application bytes. The writer adds the size of any
     /// WebTransport header sent in this direction.
     ///
@@ -326,11 +330,15 @@ impl<S: WebTransportConnection> Send<S> {
     ///
     /// [`ResetError`] if the session ended, the resulting reliable size
     /// overflows or is past what was written, or QUIC refuses the reset.
+    /// A nonzero draft-02/07 offset returns [`ResetError::UnsupportedOffset`].
     pub fn reset_at(
         &mut self,
         code: StreamErrorCode,
         offset: VarInt,
     ) -> Result<(), ResetError<quic::ResetError<Layer<S>>>> {
+        if self.streams.resets == StreamResets::Plain && offset != VarInt::ZERO {
+            return Err(ResetError::UnsupportedOffset);
+        }
         let reliable =
             VarInt::new(self.head.get() + offset.get()).map_err(|_| ResetError::Offset)?;
         let id = self.id();
@@ -346,13 +354,22 @@ impl<S: WebTransportConnection> Send<S> {
         })??;
         if header == HeaderState::Waits {
             self.phase = SendPhase::Reset;
-            self.asked = Some(Ending::Reset(code.http_code(), reliable));
+            self.asked = Some(Ending::Reset(
+                code.http_code(),
+                self.streams.resets.prefix(reliable),
+            ));
             return Ok(());
         }
         // As for a finish.
         catch_up(header, &mut self.asked, &mut self.io);
         let before = mem::replace(&mut self.phase, SendPhase::Reset);
-        let reset = self.io.reset_stream_at(code.http_code(), reliable);
+        let reset = match self.streams.resets {
+            StreamResets::Reliable => self.io.reset_stream_at(code.http_code(), reliable),
+            StreamResets::Plain => {
+                self.io.reset(code.http_code());
+                Ok(())
+            }
+        };
         if reset.is_err() {
             self.phase = before;
         }
@@ -423,22 +440,20 @@ impl<S: WebTransportConnection> Drop for Send<S> {
             if self.phase == SendPhase::Open {
                 return Some(sending);
             }
-            let observer = confirmed::Observer::new(sending.end.quic, sending.header_len);
+            let observer = confirmed::Observer::new(sending.end.quic, sending.prefix);
             b.live.detached.push(id, observer);
             b.live.wake_driver();
             None
         });
         if let Ok(Some(Sending {
             mut end,
-            header_len: head,
+            prefix: head,
             ..
         })) = sending
         {
             // A STOP can have caused QUIC to reset already, including
             // with a different code. Either way the app has let go.
-            let _ = end
-                .quic
-                .reset_stream_at(StreamErrorCode::new(0).http_code(), head);
+            Ending::Reset(StreamErrorCode::new(0).http_code(), head).end(&mut end.quic);
         }
     }
 }

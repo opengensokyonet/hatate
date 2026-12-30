@@ -16,16 +16,18 @@
 //! hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
 //!
 //! let (_, layer) = memory_layers();
+//! let mut locals = ConnectionDriver::<Mine>::default_locals();
+//! *locals.part_mut::<Part, _>() = Settings::enabled();
 //! let driver = ConnectionDriver::<Mine>::with_settings(
 //!     layer,
 //!     Role::Server,
 //!     ConnectionConfig::default(),
-//!     ConnectionDriver::<Mine>::default_locals(),
-//! );
+//!     locals,
+//! ).unwrap();
 //! ```
 //!
-//! The server advertises extended CONNECT by default. Give the extension's
-//! [`Settings`] to omit the setting or explicitly disable it. A client never
+//! Servers omit the setting by default. Use [`Settings::enabled`] to advertise
+//! extended CONNECT. A client never
 //! sends the setting, whatever it is given. The server accepts an extended
 //! request only after writing its enabling SETTINGS frame.
 //!
@@ -62,14 +64,15 @@ macro_rules! __extended_connect_part_entry {
 pub use crate::__extended_connect_part_entry as Part;
 
 /// The setting a server sends when extended CONNECT is selected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     /// Omit the setting with `None`. An explicit zero disables the extension.
     pub enable_connect_protocol: Option<EnableConnectProtocol>,
 }
 
-impl Default for Settings {
-    fn default() -> Self {
+impl Settings {
+    /// Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 on a server.
+    pub fn enabled() -> Self {
         Self {
             enable_connect_protocol: Some(EnableConnectProtocol::new(true)),
         }
@@ -192,4 +195,21 @@ where
         )
         .flatten()
     }
+}
+
+#[test]
+fn only_an_enabled_server_fills_the_connect_slot() {
+    use nitori_driver::nitori_hetero::list::list;
+    assert_eq!(
+        Part::local_slots(Settings::default(), Role::Server),
+        list![None]
+    );
+    assert_eq!(
+        Part::local_slots(Settings::enabled(), Role::Client),
+        list![None]
+    );
+    assert_eq!(
+        Part::local_slots(Settings::enabled(), Role::Server),
+        list![Some(Keyed::new(EnableConnectProtocol::new(true)))]
+    );
 }

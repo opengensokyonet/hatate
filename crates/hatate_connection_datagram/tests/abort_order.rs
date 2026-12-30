@@ -26,8 +26,8 @@ use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
     method::Method,
-    protocol::Protocol,
     status::StatusCode,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_codec::EncodeInto as _;
@@ -92,16 +92,19 @@ impl Case {
             Role::Client => (client, server),
             Role::Server => (server, client),
         };
-        let shared = Rc::new(RefCell::new(ConnectionDriver::<Datagrams>::with_settings(
-            layer,
-            role,
-            ConnectionConfig::default(),
-            hatate_connection::protocol::PartLocals(list![
-                (),
-                Default::default(),
-                Config::default()
-            ]),
-        )));
+        let shared = Rc::new(RefCell::new(
+            ConnectionDriver::<Datagrams>::with_settings(
+                layer,
+                role,
+                ConnectionConfig::default(),
+                hatate_connection::protocol::PartLocals(list![
+                    (),
+                    hatate_connection_extended_connect::Settings::enabled(),
+                    Config::enabled()
+                ]),
+            )
+            .unwrap(),
+        ));
         let handle = ConnectionHandle::new(shared.clone());
         let mut driver = SharedConnectionDriver::new(shared.clone());
         // Control stream, SETTINGS, ENABLE_CONNECT_PROTOCOL = 1, H3_DATAGRAM = 1.
@@ -137,7 +140,7 @@ impl Case {
     {
         let connect = ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
-            protocol: field(Protocol::from_static("u").unwrap()),
+            protocol: field(Token::from_static("u").unwrap()),
             scheme: field(Scheme::HTTPS),
             authority: Some(field(Authority::new(b"x").unwrap())),
             path: field(PathAndQuery::ROOT),

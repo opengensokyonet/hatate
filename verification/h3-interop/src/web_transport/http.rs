@@ -14,6 +14,10 @@ use nitori_hetero::list::list;
 
 use crate::{composition::DATAGRAM_BYTES, dial, listen};
 
+pub(super) type StartError<L> = hatate_connection::quic::LocalTransportError<
+    <Layer<L> as hatate_connection::quic::QuicLayer>::Error,
+>;
+
 /// The layer with datagrams of an established layer of sakuya.
 type Layer<L> = LayerAdapter<L, DatagramHandles<L>>;
 
@@ -45,33 +49,33 @@ macro_rules! http3 {
             /// be of use.
             pub(super) fn start(
                 layer: $layer,
-            ) -> (ConnectionHandle<$shared>, SharedConnectionDriver<$shared>) {
+            ) -> Result<(ConnectionHandle<$shared>, SharedConnectionDriver<$shared>), StartError<$layer>> {
                 let queue = QueueBounds {
                     bytes: DATAGRAM_BYTES,
                 };
                 let shared = Arc::new(Mutex::new(ConnectionDriver::<Self>::with_settings(
-                    LayerAdapter::with_datagrams(layer),
+                    LayerAdapter::try_with_datagrams(layer)?,
                     $role,
                     ConnectionConfig::default(),
                     hatate_connection::protocol::PartLocals(list![
                         (),
-                        hatate_connection_extended_connect::Settings::default(),
+                        hatate_connection_extended_connect::Settings::enabled(),
                         hatate_connection_datagram::Config {
                             stream_queue: queue,
                             unclaimed: queue,
-                            ..Default::default()
+                            ..hatate_connection_datagram::Config::enabled()
                         },
                         hatate_connection_web_transport::Config {
                             early: EarlyStreams {
                                 limit: EARLY_STREAMS,
                                 ..Default::default()
                             },
-                            ..Default::default()
+                            ..hatate_connection_web_transport::Config::enabled()
                         },
                     ]),
-                )));
+                )?));
                 let driver = SharedConnectionDriver::new(shared.clone());
-                (ConnectionHandle::new(shared), driver)
+                Ok((ConnectionHandle::new(shared), driver))
             }
         }
     };

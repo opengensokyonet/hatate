@@ -34,9 +34,9 @@ pub enum ServerRequirement {
 /// SETTINGS_WT_ENABLED is not among them: the setting "has no meaning when
 /// sent by a client; a server MUST ignore it" ([draft §3.1]). A client of a
 /// draft version still sends it, and a server does not refuse a session over
-/// its value or its absence. A server of several draft versions would read
-/// which of them the client offers from the setting's code point
-/// ([draft §7.1]); this crate has one.
+/// its value or its absence ([draft §7.1]). The application selects
+/// [`crate::Session::declare_draft02`] explicitly for the browser handshake.
+/// Only that entry point omits the reset_stream_at requirement.
 ///
 /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
 /// [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
@@ -205,6 +205,16 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         /// The two ends of the stream.
         request: Request<S, R>,
     },
+    /// A transport parameter required by this version was not advertised
+    /// locally. Neither stream direction was stopped or reset.
+    #[snafu(display("this endpoint cannot declare the requested WebTransport version"))]
+    LocalTransport {
+        /// Which local prerequisite is missing.
+        source:
+            hatate_connection::quic::LocalTransportError<<LayerOf<S::Choices> as QuicLayer>::Error>,
+        /// The unchanged request, for instance to send an HTTP rejection.
+        request: Request<S, R>,
+    },
     /// The server's SETTINGS or transport parameters fall short of what
     /// WebTransport requires, or a client did not send SETTINGS_H3_DATAGRAM
     /// itself.
@@ -298,6 +308,10 @@ impl<S: WebTransportConnection, R: RequestStreamRole> fmt::Debug for DeclareSess
             Self::SettingsPending { .. } => {
                 f.debug_struct("SettingsPending").finish_non_exhaustive()
             }
+            Self::LocalTransport { source, .. } => f
+                .debug_struct("LocalTransport")
+                .field("source", source)
+                .finish_non_exhaustive(),
             Self::LayerEnded { error, .. } => f
                 .debug_struct("LayerEnded")
                 .field("error", error)

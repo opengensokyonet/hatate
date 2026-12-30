@@ -133,14 +133,14 @@ impl<S: WebTransportConnection> Writing<'_, S> {
         });
         if let Some(Sending {
             mut end,
-            header_len: head,
+            prefix: head,
             refused,
         }) = self.end.take()
         {
             // The session ended while this direction was lent. QUIC has
             // decided what the fill kept and released the writable region.
             if !refused {
-                let _ = end.quic.reset_stream_at(WT_SESSION_GONE, head);
+                Ending::Reset(WT_SESSION_GONE, head).end(&mut end.quic);
             }
             false
         } else {

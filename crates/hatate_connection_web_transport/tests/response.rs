@@ -246,6 +246,9 @@ impl hatate_connection::quic::PeerStreamLimit for LimitedLayer {
 impl DatagramLayer for LimitedLayer {
     type DatagramMetadata = ();
     type ReceiveDatagram<'a> = <MemoryLayer as DatagramLayer>::ReceiveDatagram<'a>;
+    fn local_advertises_datagrams(&self) -> Result<bool, Self::Error> {
+        self.inner.local_advertises_datagrams()
+    }
     fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, Self::Error> {
         self.inner.datagram_frame_limits()
     }
@@ -257,6 +260,9 @@ impl DatagramLayer for LimitedLayer {
     }
 }
 impl ResetStreamAtLayer for LimitedLayer {
+    fn local_advertises_reset_stream_at(&self) -> Result<bool, Self::Error> {
+        self.inner.local_advertises_reset_stream_at()
+    }
     fn peer_advertises_reset_stream_at(&self) -> Result<bool, Self::Error> {
         self.inner.peer_advertises_reset_stream_at()
     }
@@ -337,17 +343,20 @@ impl Rig {
             target: stream.send.stream_id(),
             window: window.clone(),
         };
-        let driver = Rc::new(RefCell::new(ConnectionDriver::<LimitedWt>::with_settings(
-            layer,
-            Role::Server,
-            ConnectionConfig::default(),
-            hatate_connection::protocol::PartLocals(list![
-                (),
-                hatate_connection_extended_connect::Settings::default(),
-                hatate_connection_datagram::Config::default(),
-                hatate_connection_web_transport::Config::default()
-            ]),
-        )));
+        let driver = Rc::new(RefCell::new(
+            ConnectionDriver::<LimitedWt>::with_settings(
+                layer,
+                Role::Server,
+                ConnectionConfig::default(),
+                hatate_connection::protocol::PartLocals(list![
+                    (),
+                    hatate_connection_extended_connect::Settings::enabled(),
+                    hatate_connection_datagram::Config::enabled(),
+                    hatate_connection_web_transport::Config::enabled()
+                ]),
+            )
+            .unwrap(),
+        ));
         let handle = ConnectionHandle::new(driver.clone());
         assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
         let control = peer.open_unidirectional();

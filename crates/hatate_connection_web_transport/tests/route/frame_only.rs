@@ -81,12 +81,20 @@ fn a_control_only_frame_is_rejected_on_both_released_and_managed_requests() {
     let client = End::<WithControlFrame>::new(
         c,
         Role::Client,
-        hatate_connection::protocol::PartLocals(list![(), (), Default::default()]),
+        hatate_connection::protocol::PartLocals(list![
+            (),
+            (),
+            hatate_connection_extended_connect::Settings::enabled()
+        ]),
     );
     let server = End::<WithControlFrame>::new(
         s,
         Role::Server,
-        hatate_connection::protocol::PartLocals(list![(), (), Default::default()]),
+        hatate_connection::protocol::PartLocals(list![
+            (),
+            (),
+            hatate_connection_extended_connect::Settings::enabled()
+        ]),
     );
     let ends = [&client, &server];
     complete(&ends, client.handle.peer_settings(|_| ())).unwrap();

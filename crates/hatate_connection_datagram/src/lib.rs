@@ -19,16 +19,19 @@
 //! hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
 //!
 //! let (_, layer) = memory_layers();
+//! let mut locals = ConnectionDriver::<Mine>::default_locals();
+//! *locals.part_mut::<Part, _>() = Config::enabled();
 //! let driver = ConnectionDriver::<Mine>::with_settings(
 //!     layer,
 //!     Role::Server,
 //!     ConnectionConfig::default(),
-//!     ConnectionDriver::<Mine>::default_locals(),
-//! );
+//!     locals,
+//! ).unwrap();
 //! ```
 //!
-//! Both endpoints send SETTINGS_H3_DATAGRAM with the value 1 by default
-//! ([RFC 9297 §2.1.1]); HTTP datagrams are sent once both did.
+//! Both endpoints omit SETTINGS_H3_DATAGRAM by default. Use [`Config::enabled`]
+//! on each endpoint. HTTP datagrams can be sent once both have advertised
+//! the value 1 ([RFC 9297 §2.1.1]).
 //!
 //! # Sending and receiving
 //!
@@ -241,7 +244,7 @@ use hatate_connection::{
         DivideLocal, DividedLocal, PartStart,
         streams::{Class, Receive, StreamExtension},
     },
-    quic::{DatagramLayer, QuicLayer},
+    quic::{DatagramLayer, LocalTransportError, QuicLayer},
 };
 use hatate_wire::{
     Role,
@@ -357,10 +360,23 @@ where
     type Output = Previous;
 }
 
+impl<Y: DatagramLayer> hatate_connection::protocol::CheckTransport<Y, Config> for Part {
+    fn check_transport(layer: &Y, local: &Config) -> Result<(), LocalTransportError<Y::Error>> {
+        if local.h3_datagram.is_some_and(|setting| setting.enabled())
+            && !layer
+                .local_advertises_datagrams()
+                .map_err(|error| LocalTransportError::LayerEnded { error })?
+        {
+            return Err(LocalTransportError::DatagramsDisabled);
+        }
+        Ok(())
+    }
+}
+
 /// What the host gives HTTP Datagrams when the connection starts: the
 /// setting this endpoint sends, and the bounds of the datagrams the connection
 /// keeps for the application.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     /// SETTINGS_H3_DATAGRAM, which both endpoints send: `None` leaves it
     /// out. The connection keeps the datagrams of the peer only while this
@@ -377,13 +393,12 @@ pub struct Config {
     pub unclaimed: QueueBounds,
 }
 
-impl Default for Config {
-    /// SETTINGS_H3_DATAGRAM with the value 1, and the default bounds.
-    fn default() -> Self {
+impl Config {
+    /// Advertise SETTINGS_H3_DATAGRAM = 1 with the default queue bounds.
+    pub fn enabled() -> Self {
         Self {
             h3_datagram: Some(H3Datagram::new(true)),
-            stream_queue: QueueBounds::default(),
-            unclaimed: QueueBounds::default(),
+            ..Self::default()
         }
     }
 }
@@ -443,6 +458,7 @@ impl<Y: QuicLayer, C: Class, L> Receive<Y, C, L> for Part {
 impl PartStart for Part {
     type Wire = hatate_wire_datagram::Part;
     type Local = Config;
+    type TransportCheck = Self;
     type SettingsLocal = Option<H3Datagram>;
     type DriverArgs = DatagramDriverArgs;
     /// A datagram for a request without semantics aborts the request, whether

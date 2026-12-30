@@ -42,7 +42,7 @@ use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
     method::Method,
-    protocol::Protocol,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use libfuzzer_sys::fuzz_target;
@@ -282,7 +282,7 @@ fn request(kind: u8) -> (Request, Headers) {
             Request::Connect,
             Sum2::V1(ExtendedConnect {
                 method_indexing: FieldIndexing::Allow,
-                protocol: allow(Protocol::from_static("websocket").unwrap()),
+                protocol: allow(Token::from_static("websocket").unwrap()),
                 scheme: allow(Scheme::HTTPS),
                 authority: Some(authority()),
                 path: allow(PathAndQuery::ROOT),
@@ -661,7 +661,8 @@ fuzz_target!(|data: &[u8]| {
                 enable_connect_protocol: Some(EnableConnectProtocol::new(common.extended)),
             }
         ]),
-    );
+    )
+    .unwrap();
     let mut endpoint = Endpoint::new(own, driver);
     let accepted = Accepted::default();
     if role == Role::Server {

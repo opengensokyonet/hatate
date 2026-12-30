@@ -43,12 +43,15 @@ fn complete<F: Future>(connection: &mut SharedConnectionDriver<Shared>, future: 
 #[test]
 fn the_driver_reader_writer_and_their_capsule_operations_are_send() {
     let (peer, layer) = memory_layers();
-    let shared = Arc::new(Mutex::new(ConnectionDriver::<Wt>::with_settings(
-        layer,
-        Role::Server,
-        ConnectionConfig::default(),
-        Locals::default().list(),
-    )));
+    let shared = Arc::new(Mutex::new(
+        ConnectionDriver::<Wt>::with_settings(
+            layer,
+            Role::Server,
+            ConnectionConfig::default(),
+            Locals::default().list(),
+        )
+        .unwrap(),
+    ));
     let handle = ConnectionHandle::new(shared.clone());
     let mut connection = SharedConnectionDriver::new(shared);
     assert!(poll(Pin::new(&mut connection)).is_pending());

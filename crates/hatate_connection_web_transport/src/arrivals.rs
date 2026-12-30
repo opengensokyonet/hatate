@@ -10,8 +10,8 @@ use hatate_connection::{
         streams::{Receive, StreamExtension},
     },
     quic::{
-        BidirectionalStream, Metadata, QuicLayer, ResetStreamAt, ResetStreamAtLayer, StopSending,
-        StreamId, StreamIdentity, WtLayer,
+        BidirectionalStream, Metadata, QuicLayer, ResetStream, ResetStreamAt, ResetStreamAtLayer,
+        StopSending, StreamId, StreamIdentity, WtLayer,
     },
 };
 use hatate_wire::{
@@ -27,7 +27,7 @@ use hatate_wire_web_transport::{
 };
 use sakuya_var_int::VarInt;
 
-use crate::{Part, SessionState};
+use crate::{Part, SessionState, streams::StreamResets};
 
 #[cfg(test)]
 mod tests;
@@ -47,8 +47,15 @@ impl<Y: ResetStreamAtLayer> StreamExtension<Y> for Part {
         server.find::<WtEnabled>().is_some_and(|s| s.enabled())
     }
     fn interrupted_bidirectional(mut send: Y::SendStream) {
-        // The reverse direction carries no WT header or application bytes.
-        let _ = send.reset_stream_at(ErrorCode::H3_STREAM_CREATION_ERROR, VarInt::ZERO);
+        reset_reply(&mut send, ErrorCode::H3_STREAM_CREATION_ERROR);
+    }
+}
+
+// An unclaimed stream has no negotiated reset mode. The reply carries no
+// header or data, so a plain reset is safe if the transport refuses RESET_STREAM_AT.
+fn reset_reply(send: &mut (impl ResetStream + ResetStreamAt), code: ErrorCode) {
+    if send.reset_stream_at(code, VarInt::ZERO).is_err() {
+        send.reset(code);
     }
 }
 
@@ -99,12 +106,17 @@ impl<Y: ResetStreamAtLayer> Arrived<Y> {
         self.id().get().get() & 1 == 0
     }
     pub fn reject(self, code: ErrorCode) {
+        self.reject_with(code, StreamResets::Reliable);
+    }
+    pub(crate) fn reject_with(self, code: ErrorCode, resets: StreamResets) {
         match self {
             Self::Uni(mut s) => s.io.stop_sending(code),
             Self::Bi(mut stream) => {
                 stream.receive.io.stop_sending(code);
-                // The responder's direction has no header.
-                let _ = stream.send.reset_stream_at(code, VarInt::ZERO);
+                match resets {
+                    StreamResets::Reliable => reset_reply(&mut stream.send, code),
+                    StreamResets::Plain => stream.send.reset(code),
+                }
             }
         }
     }
@@ -186,6 +198,8 @@ pub(crate) struct SessionStreams<Y: WtLayer<R>, R> {
     delivered: BTreeMap<StreamId, OpenSides>,
     early: VecDeque<Arrived<Y>>,
     pub(crate) live: crate::streams::ActiveStreams<Y, R>,
+    // Only for the claimed session. Unclaimed arrivals have no negotiated version.
+    resets: StreamResets,
     limit: usize,
     prefer_declared: bool,
     pub(crate) uni: IncomingQueue<Uni<Y>>,
@@ -202,6 +216,7 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
             limit: early.limit,
             prefer_declared: early.prefer_declared,
             live: crate::streams::ActiveStreams::new(&wakes),
+            resets: StreamResets::Reliable,
             uni: IncomingQueue::new(wakes()),
             bi: IncomingQueue::new(wakes()),
         }
@@ -250,6 +265,10 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
                 && let Some(older) = self.early.pop_front()
             {
                 self.live.reject(older, WT_BUFFERED_STREAM_REJECTED);
+            } else if state == SessionState::Declared {
+                return self
+                    .live
+                    .reject_with(s, WT_BUFFERED_STREAM_REJECTED, self.resets);
             } else {
                 return self.live.reject(s, WT_BUFFERED_STREAM_REJECTED);
             }
@@ -276,7 +295,8 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
             }
         }
     }
-    pub(crate) fn claim(&mut self, id: StreamId) {
+    pub(crate) fn claim(&mut self, id: StreamId, resets: StreamResets) {
+        self.resets = resets;
         self.drain_early(id, true);
     }
     pub(crate) fn establish(&mut self) {
@@ -301,7 +321,8 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
             self.live.reject(Arrived::Uni(s), WT_SESSION_GONE);
         }
         for stream in core::mem::take(&mut self.bi.queue) {
-            self.live.reject(Arrived::Bi(stream), WT_SESSION_GONE);
+            self.live
+                .reject_with(Arrived::Bi(stream), WT_SESSION_GONE, self.resets);
         }
         self.live.end();
         self.uni.tasks.wake();

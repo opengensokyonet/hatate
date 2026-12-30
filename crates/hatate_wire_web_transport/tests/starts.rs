@@ -583,3 +583,14 @@ fn a_claim_for_one_direction_cannot_be_used_to_read_the_other() {
     mismatch!(CB, STREAM);
     mismatch!(SB, STREAM);
 }
+
+#[test]
+fn a_caller_can_name_and_bound_both_read_futures() {
+    use hatate_wire::stream::part::{StreamPart, StreamSet};
+    use nitori_call::DirectAccess;
+
+    type Input<'a> = &'a mut DirectAccess<&'a [u8]>;
+    fn check<F: Future + Send>() {}
+    check::<<Wt as StreamPart<CB, Parts>>::Reading<Input<'_>, ()>>();
+    check::<<Parts as StreamSet<CB, Parts>>::Reading<Input<'_>, ()>>();
+}

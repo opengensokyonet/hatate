@@ -283,18 +283,21 @@ fn poll_driver(driver: &mut ConnectionDriver<Probed>) -> Poll<ConnectionEnd> {
 #[test]
 fn a_driver_part_is_built_from_its_arguments_and_its_call_runs() {
     let (_, server) = memory_layers();
-    let shared: Shared = Rc::new(RefCell::new(ConnectionDriver::with_settings(
-        server,
-        Role::Server,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            ProbeLocal {
-                value: 7,
-                fail_on_settings: false
-            }
-        ]),
-    )));
+    let shared: Shared = Rc::new(RefCell::new(
+        ConnectionDriver::with_settings(
+            server,
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                ProbeLocal {
+                    value: 7,
+                    fail_on_settings: false
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
     let handle = ConnectionHandle::new(shared.clone());
     // Built when the connection is made, before it is polled.
     assert_eq!(probe(&handle), Some((7, false)));
@@ -336,7 +339,8 @@ fn run_with_settings(local: ProbeLocal) -> (ConnectionDriver<Probed>, Option<Con
         Role::Server,
         ConnectionConfig::default(),
         hatate_connection::protocol::PartLocals(list![(), local]),
-    );
+    )
+    .unwrap();
     let (mut end, mut client_end) = (None, None);
     for round in 0..12 {
         if round == 10 && end.is_none() {

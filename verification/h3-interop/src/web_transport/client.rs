@@ -67,6 +67,10 @@ enum ClientError {
     /// The connection is not established.
     #[snafu(display("the connection failed"))]
     Establish { source: EstablishError },
+    #[snafu(display("cannot start HTTP/3 on this QUIC layer"))]
+    StartHttp {
+        source: super::http::StartError<dial::EstablishedLayer>,
+    },
     /// There is no session.
     #[snafu(display("there is no session"))]
     OpenSession { source: OpenSessionError },
@@ -118,7 +122,7 @@ async fn connection(
         let layer = dial::established(1, &handle)
             .await
             .context(EstablishSnafu)?;
-        let (http, driver) = ClientHttp3::start(layer);
+        let (http, driver) = ClientHttp3::start(layer).context(StartHttpSnafu)?;
         dialer.tasks.spawn_local(async move {
             let end = driver.await;
             eprintln!("client: HTTP/3 ended: {}", http3::describe(&end));

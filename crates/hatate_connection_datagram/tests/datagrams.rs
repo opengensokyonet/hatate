@@ -20,6 +20,8 @@ mod semantics;
 mod split;
 #[path = "datagrams/untouched.rs"]
 mod untouched;
+#[path = "datagrams/wake.rs"]
+mod wake;
 
 use std::{
     cell::{Cell, RefCell},
@@ -58,8 +60,8 @@ use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
     method::Method,
-    protocol::Protocol,
     status::StatusCode,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_call::{DirectAccess, Receiver};
@@ -91,12 +93,15 @@ struct End<T: ConnectionComposition> {
 
 impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
     fn new(layer: MemoryLayer, role: Role, locals: PartLocals<T>) -> Self {
-        let shared = Rc::new(RefCell::new(ConnectionDriver::<T>::with_settings(
-            layer.clone(),
-            role,
-            ConnectionConfig::default(),
-            locals,
-        )));
+        let shared = Rc::new(RefCell::new(
+            ConnectionDriver::<T>::with_settings(
+                layer.clone(),
+                role,
+                ConnectionConfig::default(),
+                locals,
+            )
+            .unwrap(),
+        ));
         Self {
             handle: ConnectionHandle::new(shared.clone()),
             shared,
@@ -128,16 +133,24 @@ fn pair<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
     )
 }
 
-/// A client and a server of [`Datagrams`] with the default parameters.
+/// A client and a server of [`Datagrams`] with datagrams enabled and the default queue bounds.
 fn default_pair() -> (End<Datagrams>, End<Datagrams>) {
-    configured_pair(Config::default(), Config::default())
+    configured_pair(Config::enabled(), Config::enabled())
 }
 
 /// A client and a server of [`Datagrams`] with parameters for HTTP Datagrams.
 fn configured_pair(client: Config, server: Config) -> (End<Datagrams>, End<Datagrams>) {
     pair(
-        hatate_connection::protocol::PartLocals(list![(), Default::default(), client]),
-        hatate_connection::protocol::PartLocals(list![(), Default::default(), server]),
+        hatate_connection::protocol::PartLocals(list![
+            (),
+            hatate_connection_extended_connect::Settings::enabled(),
+            client
+        ]),
+        hatate_connection::protocol::PartLocals(list![
+            (),
+            hatate_connection_extended_connect::Settings::enabled(),
+            server
+        ]),
     )
 }
 
@@ -215,7 +228,7 @@ fn request() -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
-            protocol: allow(Protocol::from_static("unlisted").unwrap()),
+            protocol: allow(Token::from_static("unlisted").unwrap()),
             scheme: allow(Scheme::HTTPS),
             authority: Some(allow(Authority::new(b"example.com").unwrap())),
             path: allow(PathAndQuery::ROOT),
@@ -424,8 +437,8 @@ where
 #[test]
 fn both_roles_send_and_receive() {
     let (client, server) = pair::<Plain>(
-        hatate_connection::protocol::PartLocals(list![(), Config::default()]),
-        hatate_connection::protocol::PartLocals(list![(), Config::default()]),
+        hatate_connection::protocol::PartLocals(list![(), Config::enabled()]),
+        hatate_connection::protocol::PartLocals(list![(), Config::enabled()]),
     );
     settle(&client, &server);
     let opened = complete(&client, &server, client.handle.open_request()).unwrap();
@@ -534,9 +547,9 @@ fn a_full_stream_queue_drops_the_datagram_that_comes() {
         stream_queue: QueueBounds {
             bytes: 2 * hatate_connection_datagram::DATAGRAM_OVERHEAD + 6,
         },
-        ..Config::default()
+        ..Config::enabled()
     };
-    let (client, server) = configured_pair(Config::default(), two);
+    let (client, server) = configured_pair(Config::enabled(), two);
     let mut streams = request_streams(&client, &server);
     streams
         .server_receive
@@ -653,11 +666,8 @@ fn a_sender_whose_writer_finished_has_its_sending_side_closed() {
 
 #[test]
 fn neither_end_sends_when_one_did_not_enable_datagrams() {
-    let none = Config {
-        h3_datagram: None,
-        ..Config::default()
-    };
-    let (client, server) = configured_pair(Config::default(), none);
+    let none = Config::default();
+    let (client, server) = configured_pair(Config::enabled(), none);
     let mut streams = request_streams(&client, &server);
     assert_eq!(
         send(
@@ -793,83 +803,6 @@ fn a_datagram_of_a_request_waiting_to_be_accepted_waits_for_it() {
         panic!("the datagram waited for the stream");
     };
     assert_eq!(bytes(received), b"waiting");
-}
-
-#[test]
-fn a_waiting_receiver_and_its_clone_are_woken_when_a_datagram_comes() {
-    let (client, server) = default_pair();
-    let mut streams = request_streams(&client, &server);
-    let mut first = streams
-        .server_receive
-        .part_mut::<hatate_connection_datagram::Part>()
-        .share_receiver();
-    let mut second = first.clone();
-    let (first_woken, first_waker) = CountingWaker::new();
-    let (second_woken, second_waker) = CountingWaker::new();
-    let mut first_waiting = pin!(receive(&mut first));
-    let mut second_waiting = pin!(receive(&mut second));
-    assert!(poll_with(first_waiting.as_mut(), &first_waker).is_pending());
-    assert!(poll_with(second_waiting.as_mut(), &second_waker).is_pending());
-    send(
-        &mut streams
-            .client_send
-            .part_mut::<hatate_connection_datagram::Part>()
-            .share_sender(),
-        Bytes::from_static(b"one"),
-    )
-    .unwrap();
-    settle(&client, &server);
-    assert_eq!((first_woken.woken(), second_woken.woken()), (1, 1));
-    let Poll::Ready(Ok(Some(received))) = poll_with(first_waiting.as_mut(), &first_waker) else {
-        panic!("the datagram is queued");
-    };
-    assert_eq!(bytes(received), b"one");
-    assert!(poll_with(second_waiting.as_mut(), &second_waker).is_pending());
-}
-
-#[test]
-fn a_waiting_receiver_is_woken_when_the_receiving_side_closes() {
-    let (client, server) = default_pair();
-    let Streams {
-        client_receive: _client_receive,
-        client_send,
-        mut server_receive,
-        server_send: _server_send,
-    } = request_streams(&client, &server);
-    let mut receiver = server_receive
-        .part_mut::<hatate_connection_datagram::Part>()
-        .share_receiver();
-    let (woken, waker) = CountingWaker::new();
-    let mut waiting = pin!(receive(&mut receiver));
-    assert!(poll_with(waiting.as_mut(), &waker).is_pending());
-    finish(client_send);
-    read_to_end(&client, &server, &mut server_receive);
-    assert_eq!(woken.woken(), 1);
-    assert!(matches!(
-        poll_with(waiting.as_mut(), &waker),
-        Poll::Ready(Ok(None))
-    ));
-}
-
-#[test]
-fn a_waiting_receiver_is_woken_when_the_connection_ends() {
-    let (client, server) = default_pair();
-    let mut streams = request_streams(&client, &server);
-    let mut receiver = streams
-        .client_receive
-        .part_mut::<hatate_connection_datagram::Part>()
-        .share_receiver();
-    let (woken, waker) = CountingWaker::new();
-    let mut waiting = pin!(receive(&mut receiver));
-    assert!(poll_with(waiting.as_mut(), &waker).is_pending());
-    client.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
-    settle(&client, &server);
-    assert!(client.ended.get());
-    assert_eq!(woken.woken(), 1);
-    assert!(matches!(
-        poll_with(waiting.as_mut(), &waker),
-        Poll::Ready(Ok(None))
-    ));
 }
 
 #[test]

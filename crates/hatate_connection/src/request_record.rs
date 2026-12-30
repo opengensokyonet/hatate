@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use iku_semantics::{
     field::{Field, FieldName, FieldSection},
     method::Method,
-    protocol::Protocol,
+    token::Token,
 };
 
 /// A content field an extension can exclude from a CONNECT message.
@@ -138,7 +138,7 @@ impl RequestFacts {
 /// What the head of an extended CONNECT request says.
 pub(crate) struct ExtendedConnectFacts {
     /// The value of `:protocol`.
-    pub(crate) protocol: Protocol,
+    pub(crate) protocol: Token,
     /// The rest, which the record of the request keeps.
     pub(crate) marks: ExtendedConnectMarks,
 }
@@ -431,7 +431,7 @@ mod tests {
 
     fn extended(marks: ExtendedConnectMarks) -> RequestFacts {
         RequestFacts::ExtendedConnect(ExtendedConnectFacts {
-            protocol: Protocol::new(bytes::Bytes::from_static(b"websocket")).unwrap(),
+            protocol: Token::new(bytes::Bytes::from_static(b"websocket")).unwrap(),
             marks,
         })
     }

@@ -376,32 +376,38 @@ fn connection_end_failed_tears_down_tree_and_keeps_summary() {
     let client_drops = Arc::new(AtomicUsize::new(0));
     let server_drops = Arc::new(AtomicUsize::new(0));
     let (client_layer, server_layer) = memory_layers();
-    let client_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
-        client_layer.clone(),
-        Role::Client,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: client_drops,
-                panic_on_poll: None,
-                panic_on_take_kept: None,
-            }
-        ]),
-    )));
-    let server_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
-        server_layer,
-        Role::Server,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: server_drops.clone(),
-                panic_on_poll: None,
-                panic_on_take_kept: None,
-            }
-        ]),
-    )));
+    let client_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            client_layer.clone(),
+            Role::Client,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: client_drops,
+                    panic_on_poll: None,
+                    panic_on_take_kept: None,
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
+    let server_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            server_layer,
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: server_drops.clone(),
+                    panic_on_poll: None,
+                    panic_on_take_kept: None,
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
     let server = ConnectionHandle::new(server_shared.clone());
 
     settle_drivers(&client_shared, &server_shared);
@@ -438,19 +444,22 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
     let drops = Arc::new(AtomicUsize::new(0));
     let panic_switch = Arc::new(tracker::PanicSwitch::default());
     let (peer_layer, layer) = memory_layers();
-    let driver_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
-        layer.clone(),
-        Role::Server,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: drops.clone(),
-                panic_on_poll: Some(panic_switch.clone()),
-                panic_on_take_kept: None,
-            }
-        ]),
-    )));
+    let driver_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            layer.clone(),
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: drops.clone(),
+                    panic_on_poll: Some(panic_switch.clone()),
+                    panic_on_take_kept: None,
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
     let handle = ConnectionHandle::new(driver_shared.clone());
 
     assert!(
@@ -482,32 +491,38 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
 fn panicking_proof_on_lend_connection_with_and_on_ended_connections() {
     let drops = Arc::new(AtomicUsize::new(0));
     let (client_layer, server_layer) = memory_layers();
-    let client_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
-        client_layer,
-        Role::Client,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: drops.clone(),
-                panic_on_poll: None,
-                panic_on_take_kept: None,
-            }
-        ]),
-    )));
-    let server_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
-        server_layer,
-        Role::Server,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: Arc::new(AtomicUsize::new(0)),
-                panic_on_poll: None,
-                panic_on_take_kept: None,
-            }
-        ]),
-    )));
+    let client_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            client_layer,
+            Role::Client,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: drops.clone(),
+                    panic_on_poll: None,
+                    panic_on_take_kept: None,
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
+    let server_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            server_layer,
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: Arc::new(AtomicUsize::new(0)),
+                    panic_on_poll: None,
+                    panic_on_take_kept: None,
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
     let client = ConnectionHandle::new(client_shared.clone());
 
     settle_drivers(&client_shared, &server_shared);
@@ -559,19 +574,22 @@ fn a_panic_on_another_thread_tears_down_cleanly_also_when_it_poisons_the_mutex()
 fn panic_on_another_thread(poisons: bool) {
     let drops = Arc::new(AtomicUsize::new(0));
     let (_peer, layer) = memory_layers();
-    let shared = Arc::new(Mutex::new(ConnectionDriver::<Tracked>::with_settings(
-        layer.clone(),
-        Role::Server,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: drops.clone(),
-                panic_on_poll: None,
-                panic_on_take_kept: None,
-            }
-        ]),
-    )));
+    let shared = Arc::new(Mutex::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            layer.clone(),
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: drops.clone(),
+                    panic_on_poll: None,
+                    panic_on_take_kept: None,
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
     let handle = ConnectionHandle::new(shared.clone());
     let mut driver = SharedConnectionDriver::new(shared.clone());
     assert!(
@@ -609,32 +627,38 @@ fn panic_on_another_thread(poisons: bool) {
 fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
     let drops = Arc::new(AtomicUsize::new(0));
     let (client_layer, server_layer) = memory_layers();
-    let client_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
-        client_layer.clone(),
-        Role::Client,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: drops.clone(),
-                panic_on_poll: None,
-                panic_on_take_kept: None,
-            }
-        ]),
-    )));
-    let server_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
-        server_layer,
-        Role::Server,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: Arc::new(AtomicUsize::new(0)),
-                panic_on_poll: None,
-                panic_on_take_kept: None,
-            }
-        ]),
-    )));
+    let client_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            client_layer.clone(),
+            Role::Client,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: drops.clone(),
+                    panic_on_poll: None,
+                    panic_on_take_kept: None,
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
+    let server_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            server_layer,
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: Arc::new(AtomicUsize::new(0)),
+                    panic_on_poll: None,
+                    panic_on_take_kept: None,
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
     let client = ConnectionHandle::new(client_shared.clone());
 
     settle_drivers(&client_shared, &server_shared);
@@ -738,19 +762,22 @@ fn take_kept_panic_unwinds_into_panicked_and_wakes_accept_and_peer_settings() {
     let drops = Arc::new(AtomicUsize::new(0));
     let panic_on_take_kept = Arc::new(AtomicBool::new(false));
     let (_peer_layer, layer) = memory_layers();
-    let shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
-        layer,
-        Role::Server,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: drops.clone(),
-                panic_on_poll: None,
-                panic_on_take_kept: Some(panic_on_take_kept.clone()),
-            }
-        ]),
-    )));
+    let shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            layer,
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: drops.clone(),
+                    panic_on_poll: None,
+                    panic_on_take_kept: Some(panic_on_take_kept.clone()),
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
     let handle = ConnectionHandle::new(shared.clone());
     let mut driver = SharedConnectionDriver::new(shared.clone());
     assert!(

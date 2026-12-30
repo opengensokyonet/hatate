@@ -242,11 +242,11 @@ impl<T: Duty> Duties<T> {
 /// The observer of the FIN of a direction that the application let go of.
 pub(super) struct Observer<W> {
     writer: W,
-    head: VarInt,
+    head: Option<VarInt>,
 }
 
 impl<W> Observer<W> {
-    pub(super) fn new(writer: W, head: VarInt) -> Self {
+    pub(super) fn new(writer: W, head: Option<VarInt>) -> Self {
         Self { writer, head }
     }
 }
@@ -258,8 +258,8 @@ impl<W: Committed> Duty for Observer<W> {
 }
 
 impl<W: Committed + ResetStreamAt> Duties<Observer<W>> {
-    /// Gives the writers and the length of their stream headers, to reset.
-    pub(super) fn end(&mut self) -> impl Iterator<Item = (W, VarInt)> + use<W> {
+    /// Gives the writers and their optional reliable prefix lengths, to reset.
+    pub(super) fn end(&mut self) -> impl Iterator<Item = (W, Option<VarInt>)> + use<W> {
         self.take().map(|Observer { writer, head }| (writer, head))
     }
 }

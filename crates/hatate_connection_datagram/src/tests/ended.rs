@@ -89,12 +89,12 @@ fn a_request_without_semantics_stays_so() {
 #[test]
 fn what_was_lost_before_is_still_told() {
     let pair = Pair::with(
-        Config::default(),
+        Config::enabled(),
         Config {
             unclaimed: QueueBounds {
                 bytes: crate::DATAGRAM_OVERHEAD + 5,
             },
-            ..Config::default()
+            ..Config::enabled()
         },
     );
     let mut client = pair.open();

@@ -7,10 +7,13 @@ use nitori_sync::IsExclusive as _;
 use hatate_connection::protocol::stream_ends::{Component, ReceiveParts, SendParts};
 use hatate_connection::{
     ConnectionEnded, Http, HttpReceive, HttpSend, LayerOf, ReceiveEnd, RequestStreamRole, SendEnd,
-    SharedConnection,
+    Server, SharedConnection,
     error::ConnectionEndedError,
     protocol::stream_ends::StreamEndPart as _,
-    quic::{BidirectionalStream, DatagramLayer as _, QuicLayer, ResetStreamAtLayer as _},
+    quic::{
+        BidirectionalStream, DatagramLayer as _, LocalTransportError, QuicLayer,
+        ResetStreamAtLayer as _,
+    },
 };
 use hatate_connection_datagram::{DatagramReceive, DatagramSend};
 use hatate_connection_datagram::{Part as DatagramPart, ProtocolLoan, Takeover};
@@ -28,9 +31,43 @@ use super::{
 use crate::{
     connection::{SessionsOf, WebTransportConnection},
     sessions::{AnotherSession, WebTransportAuthority, WebTransportSessionsRemains},
+    streams::StreamResets,
 };
 
 mod error;
+
+impl<S: WebTransportConnection> Session<S, Server>
+where
+    ReceiveParts<S, Server>: Component<S, Http, Item = HttpReceive<S, Server>>
+        + Component<S, DatagramPart, Item = DatagramReceive<S>>,
+    SendParts<S, Server>: Component<S, Http, Item = HttpSend<S, Server>>
+        + Component<S, DatagramPart, Item = DatagramSend<S>>,
+{
+    /// Declare a server session for the draft-02/07 browser handshake
+    /// used by Chrome (QUICHE) and Firefox (Neqo).
+    ///
+    /// Besides extended CONNECT and H3_DATAGRAM, the server
+    /// advertises draft-02 ENABLE_WEBTRANSPORT (`0x2b603742 = 1`) and draft-07
+    /// MAX_SESSIONS (`0xc671706a = 1`) separately. The application checks
+    /// `:protocol = webtransport` and negotiates the draft-02 response header,
+    /// as in the `browser_interop` example. For `webtransport-h3` use
+    /// [`Self::declare`] instead. There is no automatic fallback.
+    ///
+    /// These sessions use RESET_STREAM without a reliable prefix, even for
+    /// locally opened streams. A reset may therefore discard the stream header.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::declare`], except neither endpoint needs `reset_stream_at`
+    /// and the server need not advertise draft-17 WT_ENABLED. Leave the
+    /// WebTransport settings at their defaults on a browser-only server.
+    /// Both HTTP and QUIC datagrams remain mandatory.
+    pub fn declare_draft02(
+        request: Request<S, Server>,
+    ) -> Result<Self, DeclareSessionError<S, Server>> {
+        Self::declare_with(request, StreamResets::Plain)
+    }
+}
 
 use error::declare_session_error;
 pub use error::{ClientRequirement, DeclareDatagramError, DeclareSessionError, ServerRequirement};
@@ -46,7 +83,9 @@ where
     /// is a WebTransport session, before its final response: a server once
     /// its reader read the head of the request, a client once its writer
     /// wrote it ([draft §3.2]). What the `:protocol` pseudo-header field of
-    /// the request names is the application's to judge.
+    /// the request names is the application's to judge. For draft-17, check
+    /// for `webtransport-h3`. Both endpoints must advertise `reset_stream_at`
+    /// and a nonzero `max_datagram_frame_size`.
     ///
     /// The session takes both ends of the stream, and answers for the
     /// datagrams of the request from then on (RFC 9297 §2): those that came
@@ -90,7 +129,9 @@ where
     /// or the request has no `:authority` ([draft §3.2]), the request included a field the Capsule Protocol
     /// forbids, the request has no datagram semantics or the application used
     /// its datagrams, another holder can operate either direction or its datagrams,
-    /// the peer's SETTINGS have not arrived, or the layer ended. A shared request retains
+    /// the peer's SETTINGS have not arrived, the layer ended, or a required
+    /// local transport parameter was missing ([`DeclareSessionError::LocalTransport`]).
+    /// A shared request retains
     /// its queue and takes no session slot. The application
     /// can try again once the other copies have been released, provided
     /// the final response has not been reached. An end whose stream was handed
@@ -120,8 +161,15 @@ where
     /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
     /// [`ConnectionHandle::peer_settings`]: hatate_connection::ConnectionHandle::peer_settings
     pub fn declare(request: Request<S, R>) -> Result<Self, DeclareSessionError<S, R>> {
+        Self::declare_with(request, StreamResets::Reliable)
+    }
+
+    fn declare_with(
+        request: Request<S, R>,
+        resets: StreamResets,
+    ) -> Result<Self, DeclareSessionError<S, R>> {
         let mut ends = Ends::of(request);
-        let end = match ends.reserve() {
+        let end = match ends.reserve(resets) {
             Ok(end) => end,
             Err(refusal) => return Err(ends.refused(refusal)),
         };
@@ -134,6 +182,7 @@ where
         let Ends { receive, send } = ends;
         let mut session = Self {
             id: stream,
+            resets,
             connection,
             reader: ConnectReader {
                 reader: Some(receive.take::<Http>().value),
@@ -186,7 +235,7 @@ where
 
     /// Checks the request, and takes the session of the connection and the
     /// datagrams of the request, in one operation of the connection.
-    fn reserve(&self) -> Result<Option<SessionEnd>, RefusalOf<S>> {
+    fn reserve(&self, resets: StreamResets) -> Result<Option<SessionEnd>, RefusalOf<S>> {
         let send = self.send_http();
         if !send.is_paired_with(self.receive_http()) {
             return Err(Refusal::MismatchedRequest);
@@ -240,6 +289,12 @@ where
                     return Err(Refusal::SharedRequest);
                 }
                 let peer = peer.settings().ok_or(Refusal::SettingsPending)?;
+                crate::check_local_transport(&sessions.layer, resets).map_err(
+                    |error| match error {
+                        LocalTransportError::LayerEnded { error } => Refusal::LayerEnded(error),
+                        source => Refusal::LocalTransport(source),
+                    },
+                )?;
                 Requirements {
                     sent_wt_enabled,
                     sent_h3_datagram: datagrams.sent_h3_datagram(),
@@ -253,14 +308,15 @@ where
                         .datagram_frame_limits()
                         .map_err(Refusal::LayerEnded)?
                         .is_some(),
-                    reset_stream_at: sessions
-                        .layer
-                        .peer_advertises_reset_stream_at()
-                        .map_err(Refusal::LayerEnded)?,
+                    reset_stream_at: resets == StreamResets::Plain
+                        || sessions
+                            .layer
+                            .peer_advertises_reset_stream_at()
+                            .map_err(Refusal::LayerEnded)?,
                 }
-                .check(R::ROLE)?;
+                .check(R::ROLE, resets)?;
                 let end = sessions
-                    .declare(stream, abort)
+                    .declare(stream, abort, resets)
                     .map_err(|AnotherSession| Refusal::AnotherSession(R::ROLE))?;
                 datagrams.take_over();
                 if end.is_some() {
@@ -345,6 +401,10 @@ where
                 let request = self.into_request();
                 error::SettingsPendingSnafu { request }.build()
             }
+            Refusal::LocalTransport(source) => error::LocalTransportSnafu {
+                request: self.into_request(),
+            }
+            .into_error(source),
             Refusal::LayerEnded(layer) => error::LayerEndedSnafu {
                 error: layer,
                 request: self.into_request(),
@@ -406,6 +466,7 @@ enum Refusal<E> {
     SharedRequest,
     SettingsPending,
     LayerEnded(E),
+    LocalTransport(LocalTransportError<E>),
     ServerRequirementNotMet(ServerRequirement),
     ClientRequirementNotMet(ClientRequirement),
     AnotherSession(Role),
@@ -439,7 +500,7 @@ fn first_unmet<T, const N: usize>(requirements: [(bool, T); N]) -> Option<T> {
 
 impl Requirements {
     /// Whether an endpoint in `role` can declare a session.
-    fn check<E>(&self, role: Role) -> Result<(), Refusal<E>> {
+    fn check<E>(&self, role: Role, resets: StreamResets) -> Result<(), Refusal<E>> {
         match role {
             Role::Client => first_unmet([
                 (self.wt_enabled, ServerRequirement::WtEnabled),
@@ -467,7 +528,10 @@ impl Requirements {
                 //
                 // [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
                 if let Some(requirement) = first_unmet([
-                    (self.sent_wt_enabled, ServerRequirement::WtEnabled),
+                    (
+                        resets == StreamResets::Plain || self.sent_wt_enabled,
+                        ServerRequirement::WtEnabled,
+                    ),
                     (self.sent_h3_datagram, ServerRequirement::H3Datagram),
                 ]) {
                     return Err(Refusal::ServerRequirementNotMet(requirement));

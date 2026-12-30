@@ -23,7 +23,7 @@
 ///     Role::Server,
 ///     ConnectionConfig::default(),
 ///     ConnectionDriver::<Mine>::default_locals(),
-/// );
+/// ).unwrap();
 /// ```
 ///
 /// An extension such as `hatate_connection_extended_connect` is listed after

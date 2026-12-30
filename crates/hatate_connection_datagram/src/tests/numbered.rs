@@ -62,6 +62,9 @@ impl DatagramLayer for Numbering {
     type DatagramMetadata = u64;
     type ReceiveDatagram<'a> = impl Future<Output = Result<Value<Bytes, u64>, Self::Error>> + 'a;
 
+    fn local_advertises_datagrams(&self) -> Result<bool, Self::Error> {
+        self.layer.local_advertises_datagrams()
+    }
     fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, Self::Error> {
         self.layer.datagram_frame_limits()
     }

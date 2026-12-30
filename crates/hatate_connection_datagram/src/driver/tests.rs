@@ -69,7 +69,8 @@ fn server(config: Config) -> (MemoryLayer, Shared) {
         Role::Server,
         ConnectionConfig::default(),
         hatate_connection::protocol::PartLocals(list![(), config]),
-    );
+    )
+    .unwrap();
     (client, Rc::new(RefCell::new(driver)))
 }
 
@@ -129,13 +130,15 @@ fn exchange<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
         Role::Client,
         ConnectionConfig::default(),
         client,
-    );
+    )
+    .unwrap();
     let mut server = ConnectionDriver::<T>::with_settings(
         server_layer,
         Role::Server,
         ConnectionConfig::default(),
         server,
-    );
+    )
+    .unwrap();
     assert_eq!(settle(&mut client), None);
     assert_eq!(settle(&mut server), None);
     assert_eq!(settle(&mut client), None);
@@ -143,10 +146,10 @@ fn exchange<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
 }
 
 #[test]
-fn both_ends_send_the_setting_with_the_value_one_by_default() {
+fn both_ends_send_the_setting_with_the_value_one_when_enabled() {
     let (mut client, mut server) = exchange::<Datagrams>(
-        hatate_connection::protocol::PartLocals(list![(), Config::default()]),
-        hatate_connection::protocol::PartLocals(list![(), Config::default()]),
+        hatate_connection::protocol::PartLocals(list![(), Config::enabled()]),
+        hatate_connection::protocol::PartLocals(list![(), Config::enabled()]),
     );
     assert_eq!(
         peer_h3_datagram(&mut client),
@@ -159,14 +162,11 @@ fn both_ends_send_the_setting_with_the_value_one_by_default() {
 }
 
 #[test]
-fn a_config_without_the_setting_leaves_it_out() {
-    let none = Config {
-        h3_datagram: None,
-        ..Config::default()
-    };
+fn default_config_omits_the_setting() {
+    let none = Config::default();
     let (mut client, mut server) = exchange::<Datagrams>(
         hatate_connection::protocol::PartLocals(list![(), none]),
-        hatate_connection::protocol::PartLocals(list![(), Config::default()]),
+        hatate_connection::protocol::PartLocals(list![(), Config::enabled()]),
     );
     assert_eq!(peer_h3_datagram(&mut server), Some(None));
     assert_eq!(
@@ -179,8 +179,16 @@ fn a_config_without_the_setting_leaves_it_out() {
 #[test]
 fn the_part_follows_extended_connect() {
     let (mut client, mut server) = exchange::<Both>(
-        hatate_connection::protocol::PartLocals(list![(), Default::default(), Config::default()]),
-        hatate_connection::protocol::PartLocals(list![(), Default::default(), Config::default()]),
+        hatate_connection::protocol::PartLocals(list![
+            (),
+            hatate_connection_extended_connect::Settings::enabled(),
+            Config::enabled()
+        ]),
+        hatate_connection::protocol::PartLocals(list![
+            (),
+            hatate_connection_extended_connect::Settings::enabled(),
+            Config::enabled()
+        ]),
     );
     assert_eq!(
         peer_h3_datagram(&mut client),
@@ -214,7 +222,7 @@ fn open_request(
 
 #[test]
 fn unclaimed_datagrams_move_when_the_application_says_so_after_accept() {
-    let (client, shared) = server(Config::default());
+    let (client, shared) = server(Config::enabled());
     client.send_datagram(datagram(0, b"early")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(kept(&shared, stream(0)), (None, vec![stream(0)]));
@@ -300,7 +308,7 @@ fn the_full_quic_stream_count_includes_the_last_ordinal() {
     layer.reject_zero_rtt();
     assert!(layer.peer_limit(Bidirectional).is_err());
 
-    let (client, shared) = server(Config::default());
+    let (client, shared) = server(Config::enabled());
     client
         .send_datagram(Bytes::from_static(&[
             0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -313,7 +321,7 @@ fn the_full_quic_stream_count_includes_the_last_ordinal() {
 #[test]
 fn a_queued_datagram_cannot_turn_layer_end_into_an_id_error() {
     use hatate_connection::quic::{CloseReason, ConnectionClose, LayerEnd, QuicLayer as _};
-    let (client, shared) = server(Config::default());
+    let (client, shared) = server(Config::enabled());
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     client.limit_bidirectional_streams(0);
     client.send_datagram(datagram(0, b"queued")).unwrap();
@@ -371,7 +379,7 @@ fn final_response() -> Headers {
 
 #[test]
 fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
-    let (client, shared) = server(Config::default());
+    let (client, shared) = server(Config::enabled());
     let opened = open_request(&client);
     client.send_datagram(datagram(0, b"early")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
@@ -431,7 +439,7 @@ fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
 
 #[test]
 fn a_datagram_after_the_final_response_aborts_at_once() {
-    let (client, shared) = server(Config::default());
+    let (client, shared) = server(Config::enabled());
     let opened = open_request(&client);
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     let handle = ConnectionHandle::new(shared.clone());
@@ -468,7 +476,7 @@ fn a_datagram_after_the_final_response_aborts_at_once() {
 
 #[test]
 fn a_closed_stream_is_forgotten_and_its_datagrams_dropped() {
-    let (client, shared) = server(Config::default());
+    let (client, shared) = server(Config::enabled());
     let _opened = open_request(&client);
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     let handle = ConnectionHandle::new(shared.clone());
@@ -501,10 +509,15 @@ fn status_frame(index: u8) -> [u8; 5] {
 #[test]
 fn a_client_forbidding_datagrams_after_an_informational_response_aborts_both_ends() {
     let (client, server) = memory_layers();
-    let shared: Shared = Rc::new(RefCell::new(ConnectionDriver::<Datagrams>::new(
-        client,
-        Role::Client,
-    )));
+    let shared: Shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Datagrams>::with_settings(
+            client,
+            Role::Client,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![(), Config::enabled()]),
+        )
+        .unwrap(),
+    ));
     let handle = ConnectionHandle::new(shared.clone());
     let Poll::Ready(Ok(BidirectionalStream {
         receive: mut reader,
@@ -573,7 +586,7 @@ fn aborted_after_the_response() -> (
     Reader,
     Writer,
 ) {
-    let (client, shared) = server(Config::default());
+    let (client, shared) = server(Config::enabled());
     let opened = open_request(&client);
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     let handle = ConnectionHandle::new(shared.clone());
@@ -640,7 +653,7 @@ fn giving_the_streams_up_after_an_abort_leaves_its_code() {
 
 #[test]
 fn without_an_abort_a_dropped_writer_resets_with_h3_request_cancelled() {
-    let (client, shared) = server(Config::default());
+    let (client, shared) = server(Config::enabled());
     let opened = open_request(&client);
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     let handle = ConnectionHandle::new(shared.clone());
@@ -659,3 +672,31 @@ fn without_an_abort_a_dropped_writer_resets_with_h3_request_cancelled() {
 }
 
 mod declarations;
+
+#[test]
+fn a_local_transport_mismatch_fails_before_starting_http() {
+    use hatate_connection::quic::LocalTransportError;
+    let (peer, local) = memory_layers();
+    // The peer observes the local endpoint's advertised frame limit.
+    peer.set_datagram_frame_limits(None);
+    let start = |config| {
+        ConnectionDriver::<Datagrams>::with_settings(
+            local.clone(),
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![(), config]),
+        )
+    };
+    assert!(matches!(
+        start(Config::enabled()),
+        Err(LocalTransportError::DatagramsDisabled)
+    ));
+    assert!(peer.accept_unidirectional().is_none());
+    assert!(start(Config::default()).is_ok());
+    local.reject_zero_rtt();
+    assert!(matches!(
+        start(Config::enabled()),
+        Err(LocalTransportError::LayerEnded { .. })
+    ));
+    assert!(start(Config::default()).is_ok());
+}

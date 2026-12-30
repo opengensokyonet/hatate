@@ -15,7 +15,7 @@ use sakuya_connection::{
         close::{ApplicationClose, LocalCloseCause, TransportClose},
     },
 };
-use sakuya_connection_reset_stream_at::PeerResetStreamAt;
+use sakuya_connection_reset_stream_at::{LocalResetStreamAt, PeerResetStreamAt};
 use sakuya_stream_v1::connection::{
     ApplicationImmediateClose, CloseReason as SakuyaCloseReason, ImmediateClose,
     LayerEnd as SakuyaLayerEnd, LayerEndedError, TransportImmediateClose,
@@ -37,7 +37,7 @@ use crate::{
 /// `L` is the handle of the layer. `D` is what the layer sends and receives
 /// datagrams through: nothing after [`new`](Self::new), the layer's
 /// [`DatagramHandles`](crate::DatagramHandles) after
-/// [`with_datagrams`](Self::with_datagrams).
+/// [`try_with_datagrams`](Self::try_with_datagrams).
 ///
 /// It closes the connection through the layer
 /// ([`CloseLayerConnection`]), so an HTTP/3 connection that is still busy with
@@ -236,12 +236,16 @@ where
     }
 }
 
-/// Only for a composition that announces `reset_stream_at` itself.
+/// Query the two independent advertisements on the established layer.
 impl<L, D> ResetStreamAtLayer for LayerAdapter<L, D>
 where
     Self: QuicLayer<Error = LayerEndedError<L::CloseCause>, SendStream: ResetStreamAt>,
-    L: PeerResetStreamAt,
+    L: LocalResetStreamAt + PeerResetStreamAt,
 {
+    fn local_advertises_reset_stream_at(&self) -> Result<bool, Self::Error> {
+        self.layer.local_advertises_reset_stream_at()
+    }
+
     fn peer_advertises_reset_stream_at(&self) -> Result<bool, Self::Error> {
         self.layer.peer_supports_reset_stream_at()
     }

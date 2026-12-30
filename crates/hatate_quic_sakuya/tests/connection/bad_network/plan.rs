@@ -130,6 +130,7 @@ impl Dice {
     fn limits(&mut self) -> Limits {
         let stream_data = self.of(&[2_000, 8_000, 30_000]);
         Limits {
+            reset_stream_at: true,
             // sometimes one stream can use up most of what the connection has
             data: stream_data * self.of(&[1, 2, 4]) + 4_000,
             stream_data,

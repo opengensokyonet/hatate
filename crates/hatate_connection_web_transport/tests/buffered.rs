@@ -24,14 +24,14 @@ fn pair(limit: usize) -> (End<Wt>, End<Wt>) {
             Role::Server,
             hatate_connection::protocol::PartLocals(list![
                 (),
-                Default::default(),
-                Default::default(),
+                hatate_connection_extended_connect::Settings::enabled(),
+                hatate_connection_datagram::Config::enabled(),
                 Config {
                     early: hatate_connection_web_transport::EarlyStreams {
                         limit,
                         prefer_declared: true
                     },
-                    ..Config::default()
+                    ..Config::enabled()
                 }
             ]),
         ),
@@ -261,18 +261,18 @@ fn selecting_which_stream_to_refuse_never_selects_which_datagram_to_drop() {
             Role::Server,
             hatate_connection::protocol::PartLocals(list![
                 (),
-                Default::default(),
+                hatate_connection_extended_connect::Settings::enabled(),
                 DatagramConfig {
                     stream_queue: one,
                     unclaimed: one,
-                    ..Default::default()
+                    ..DatagramConfig::enabled()
                 },
                 Config {
                     early: EarlyStreams {
                         limit: 1,
                         prefer_declared
                     },
-                    ..Default::default()
+                    ..Config::enabled()
                 }
             ]),
         );

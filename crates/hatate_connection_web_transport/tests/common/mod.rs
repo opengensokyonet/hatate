@@ -44,8 +44,8 @@ use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldLine, FieldName, FieldSection, FieldValue, WithIndexing},
     method::Method,
-    protocol::Protocol,
     status::StatusCode,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_call::Receiver;
@@ -111,12 +111,15 @@ pub struct End<T: ConnectionComposition> {
 
 impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
     pub fn new(layer: MemoryLayer, role: Role, locals: PartLocals<T>) -> Self {
-        let shared = Rc::new(RefCell::new(ConnectionDriver::<T>::with_settings(
-            layer.clone(),
-            role,
-            ConnectionConfig::default(),
-            locals,
-        )));
+        let shared = Rc::new(RefCell::new(
+            ConnectionDriver::<T>::with_settings(
+                layer.clone(),
+                role,
+                ConnectionConfig::default(),
+                locals,
+            )
+            .unwrap(),
+        ));
         Self {
             handle: ConnectionHandle::new(shared.clone()),
             shared,
@@ -136,17 +139,25 @@ impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
 }
 
 /// The parameters of the parts of [`Wt`].
-#[derive(Default)]
 pub struct Locals {
     pub datagram: DatagramConfig,
     pub web_transport: Settings,
+}
+
+impl Default for Locals {
+    fn default() -> Self {
+        Self {
+            datagram: DatagramConfig::enabled(),
+            web_transport: hatate_connection_web_transport::Config::enabled().settings,
+        }
+    }
 }
 
 impl Locals {
     pub fn list(self) -> PartLocals<Wt> {
         hatate_connection::protocol::PartLocals(list![
             (),
-            hatate_connection_extended_connect::Settings::default(),
+            hatate_connection_extended_connect::Settings::enabled(),
             self.datagram,
             hatate_connection_web_transport::Config {
                 settings: self.web_transport,
@@ -263,7 +274,7 @@ pub fn connect_with_scheme(scheme: Scheme, path: &'static str) -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
-            protocol: allow(Protocol::from_static("webtransport-h3").unwrap()),
+            protocol: allow(Token::from_static("webtransport-h3").unwrap()),
             scheme: allow(scheme),
             authority: Some(allow(Authority::new(b"example.com").unwrap())),
             path: allow(PathAndQuery::from_static(path).unwrap()),

@@ -64,7 +64,7 @@ enum Seen {
     Ordinary,
     Connect,
     Extended {
-        protocol: Protocol,
+        protocol: Token,
         https: bool,
         authority: bool,
         content_field: Option<ContentField>,
@@ -175,7 +175,15 @@ fn server_reading(
     MemoryBidirectionalStream,
 ) {
     let (peer, server) = memory_layers();
-    let (mut driver, handle) = share(ConnectionDriver::<Hooked>::new(server, Role::Server));
+    let (mut driver, handle) = share(
+        ConnectionDriver::<Hooked>::with_settings(
+            server,
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![(), Settings::enabled(), ()]),
+        )
+        .unwrap(),
+    );
     let raw = peer.open_bidirectional();
     raw.send.write(&wire_headers(lines));
     let stream = drive(&mut [&mut driver], handle.accept_request()).unwrap();
@@ -226,7 +234,7 @@ fn a_server_tells_what_the_head_it_decoded_says() {
         (b"content-type", b"text/plain"),
     ];
     let websocket = |content_field| Seen::Extended {
-        protocol: Protocol::from_static("websocket").unwrap(),
+        protocol: Token::from_static("websocket").unwrap(),
         https: true,
         authority: true,
         content_field,
@@ -239,7 +247,7 @@ fn a_server_tells_what_the_head_it_decoded_says() {
         (
             other,
             Seen::Extended {
-                protocol: Protocol::from_static("other").unwrap(),
+                protocol: Token::from_static("other").unwrap(),
                 https: false,
                 authority: false,
                 content_field: Some(ContentField::Type),
@@ -359,7 +367,7 @@ fn a_head_written_after_one_that_failed_settles_again() {
         ));
     }
     let websocket = Seen::Extended {
-        protocol: Protocol::from_static("websocket").unwrap(),
+        protocol: Token::from_static("websocket").unwrap(),
         https: true,
         authority: true,
         content_field: None,

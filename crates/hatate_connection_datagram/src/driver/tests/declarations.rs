@@ -2,7 +2,7 @@
 //! come meanwhile.
 use hatate_connection_extended_connect::Headers as ExtendedHeaders;
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
-use iku_semantics::{field::FieldSection, protocol::Protocol};
+use iku_semantics::{field::FieldSection, token::Token};
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_driver::nitori_hetero::sum::Sum2;
 use nitori_io::{calls::SendError, prelude::*};
@@ -38,8 +38,13 @@ fn extended_server(config: Config) -> (MemoryLayer, Shared<Both>) {
         server,
         Role::Server,
         ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![(), Default::default(), config]),
-    );
+        hatate_connection::protocol::PartLocals(list![
+            (),
+            hatate_connection_extended_connect::Settings::enabled(),
+            config
+        ]),
+    )
+    .unwrap();
     (client, Rc::new(RefCell::new(driver)))
 }
 
@@ -55,7 +60,7 @@ fn accept<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
 
 #[test]
 fn undecided_datagrams_survive_copies_and_a_server_response() {
-    let (client, shared) = extended_server(Config::default());
+    let (client, shared) = extended_server(Config::enabled());
     client.send_datagram(datagram(0, b"A")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(kept(&shared, stream(0)), (None, vec![stream(0)]));
@@ -111,10 +116,19 @@ fn allow<T>(value: T) -> WithIndexing<T> {
 #[test]
 fn undecided_datagrams_do_not_change_a_client_response() {
     let (client, server) = memory_layers();
-    let shared: Shared<Both> = Rc::new(RefCell::new(ConnectionDriver::<Both>::new(
-        client,
-        Role::Client,
-    )));
+    let shared: Shared<Both> = Rc::new(RefCell::new(
+        ConnectionDriver::<Both>::with_settings(
+            client,
+            Role::Client,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                hatate_connection_extended_connect::Settings::enabled(),
+                Config::enabled()
+            ]),
+        )
+        .unwrap(),
+    ));
     // SETTINGS with extended CONNECT and HTTP Datagrams.
     let control = server.open_unidirectional();
     control.write(&[0x00, 0x04, 0x04, 0x08, 0x01, 0x33, 0x01]);
@@ -126,7 +140,7 @@ fn undecided_datagrams_do_not_change_a_client_response() {
     let head = ExtendedHeaders {
         pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
-            protocol: allow(Protocol::from_static("u").unwrap()),
+            protocol: allow(Token::from_static("u").unwrap()),
             scheme: allow(Scheme::HTTPS),
             authority: Some(allow(Authority::new(b"x").unwrap())),
             path: allow(PathAndQuery::ROOT),
@@ -165,7 +179,7 @@ fn undecided_datagrams_do_not_change_a_client_response() {
 #[test]
 fn a_get_and_a_datagram_meet_in_either_order() {
     for early in [true, false] {
-        let (client, shared) = server(Config::default());
+        let (client, shared) = server(Config::enabled());
         let opened = open_request(&client);
         if early {
             client.send_datagram(datagram(0, b"A")).unwrap();
@@ -251,7 +265,7 @@ fn a_loss_between_dispatch_and_accept_keeps_no_payload_but_still_counts() {
             unclaimed: QueueBounds {
                 bytes: crate::DATAGRAM_OVERHEAD + 1,
             },
-            ..Config::default()
+            ..Config::enabled()
         };
         let (client, shared) = server(config);
         let opened = open_request(&client);
@@ -298,7 +312,7 @@ fn a_loss_between_dispatch_and_accept_keeps_no_payload_but_still_counts() {
 #[test]
 fn undecided_a_component_apart_from_its_end_can_forbid_before_the_first_response() {
     for receive_first in [false, true] {
-        let (client, shared) = extended_server(Config::default());
+        let (client, shared) = extended_server(Config::enabled());
         let opened = client.open_bidirectional();
         opened.send.write(EXTENDED_CONNECT);
         assert_eq!(settle(&mut shared.borrow_mut()), None);
@@ -356,7 +370,7 @@ fn undecided_a_component_apart_from_its_end_can_forbid_before_the_first_response
 
 #[test]
 fn undecided_a_receive_uses_the_datagrams_and_a_send_that_must_wait_does_not() {
-    let (client, shared) = server(Config::default());
+    let (client, shared) = server(Config::enabled());
     let _opened = open_request(&client);
     client.send_datagram(datagram(0, b"retained")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
@@ -400,7 +414,7 @@ fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction()
             unclaimed: QueueBounds {
                 bytes: crate::DATAGRAM_OVERHEAD + 8,
             },
-            ..Config::default()
+            ..Config::enabled()
         };
         let (client, shared) = server(local);
         let handle = ConnectionHandle::new(shared.clone());
@@ -474,7 +488,7 @@ fn a_non_request_gives_back_an_eviction_mark_and_unclaimed_capacity() {
             unclaimed: crate::QueueBounds {
                 bytes: crate::DATAGRAM_OVERHEAD + 3,
             },
-            ..Config::default()
+            ..Config::enabled()
         });
         let handle = ConnectionHandle::new(shared.clone());
         if refused_before_read {
@@ -518,7 +532,7 @@ fn a_non_request_gives_back_an_eviction_mark_and_unclaimed_capacity() {
 
 #[test]
 fn sharing_datagrams_and_releasing_nonfinal_handles_does_not_enter_the_driver() {
-    let (client, shared) = server(Config::default());
+    let (client, shared) = server(Config::enabled());
     let _source = open_request(&client);
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     let request = accept(&shared);

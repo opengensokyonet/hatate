@@ -1,6 +1,6 @@
 //! What the components say of their message and of the request.
 use hatate_wire::error_code::ErrorCode;
-use iku_semantics::{method::Method, protocol::Protocol};
+use iku_semantics::{method::Method, token::Token};
 use nitori_codec::EncodeInto as _;
 
 use super::{
@@ -115,7 +115,7 @@ fn a_reader_is_abandoned_once_a_read_stopped_inside_a_frame() {
 
 fn extended_connect(marks: ExtendedConnectMarks) -> RequestFacts {
     RequestFacts::ExtendedConnect(ExtendedConnectFacts {
-        protocol: Protocol::new(bytes::Bytes::from_static(b"websocket")).unwrap(),
+        protocol: Token::new(bytes::Bytes::from_static(b"websocket")).unwrap(),
         marks,
     })
 }

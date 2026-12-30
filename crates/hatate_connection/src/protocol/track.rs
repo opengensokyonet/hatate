@@ -6,7 +6,7 @@ use crate::{
     ConnectionComposition, ConnectionDriver, Http, quic::StreamId, request_record::ContentField,
     wakes::Wakes,
 };
-use iku_semantics::{protocol::Protocol, status::StatusCode};
+use iku_semantics::{status::StatusCode, token::Token};
 use nitori_driver::nitori_hetero::list::{FullList, for_list_shapes};
 
 /// What the head of a request says that a protocol part decides on: a server
@@ -21,7 +21,7 @@ pub enum SettledRequestHead<'a> {
     /// CONNECT with the `:protocol` pseudo-header field, extended CONNECT.
     ExtendedConnect {
         /// The value of `:protocol`.
-        protocol: &'a Protocol,
+        protocol: &'a Token,
         /// Whether `:scheme` is `https`.
         https: bool,
         /// Whether the head has an `:authority`.

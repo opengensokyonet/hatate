@@ -121,10 +121,10 @@ fn a_complete_end_moves_the_datagrams_to_a_queue_of_the_stream() {
             bytes: crate::DATAGRAM_OVERHEAD + 5,
         };
         let pair = Pair::with(
-            Config::default(),
+            Config::enabled(),
             Config {
                 unclaimed: one,
-                ..Config::default()
+                ..Config::enabled()
             },
         );
         let (_client, mut ends) = complete_ends(&pair);

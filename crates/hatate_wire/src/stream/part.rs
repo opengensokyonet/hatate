@@ -62,6 +62,10 @@ pub trait StreamPart<C: StreamClass, L> {
     /// The failures of reading what follows the value, from a source whose
     /// failures are `E`.
     type ReadError<E>;
+    /// The future returned by [`read`](Self::read) on access `I` with metadata `M`.
+    type Reading<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>: Future<
+        Output = Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>>,
+    >;
 
     /// Replaces the IO of the part's stream while keeping its state.
     fn map_stream_io<I, U, M>(
@@ -88,12 +92,11 @@ pub trait StreamPart<C: StreamClass, L> {
     /// A stream that carries frames reads their heads as
     /// `nitori_codec::Whole` values on a poison state of its own
     /// (`nitori_codec::Poisonable`), which `io` need not keep.
-    #[allow(clippy::type_complexity)] // The part's stream and failure on `I`.
     fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Self::Claimed,
         field: Value<VarIntField<VarInt>, M>,
         io: I,
-    ) -> impl Future<Output = Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>>>;
+    ) -> Self::Reading<I, M>;
 }
 
 /// What a list of parts makes of the start of a stream of class `C`.
@@ -113,6 +116,10 @@ pub trait StreamSet<C: StreamClass, L> {
     type Stream<I, M>: Sum;
     /// A failure of a part of this list.
     type ReadError<E>: Sum;
+    /// The future returned by [`read`](Self::read) on access `I` with metadata `M`.
+    type Reading<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>: Future<
+        Output = Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>>,
+    >;
 
     /// Replaces the IO of the claimed stream while keeping its state.
     fn map_stream_io<I, U, M>(
@@ -124,12 +131,11 @@ pub trait StreamSet<C: StreamClass, L> {
     fn judge(value: VarInt, skipped: bool) -> StreamVerdict<Self::Claimed, Self::Rejection>;
 
     /// Reads what follows `claimed`, as the part that claims it does.
-    #[allow(clippy::type_complexity)] // The part's stream and failure on `I`.
     fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Self::Claimed,
         field: Value<VarIntField<VarInt>, M>,
         io: I,
-    ) -> impl Future<Output = Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>>>;
+    ) -> Self::Reading<I, M>;
 }
 
 impl<C: StreamClass, L> StreamSet<C, L> for List0 {
@@ -146,11 +152,14 @@ impl<C: StreamClass, L> StreamSet<C, L> for List0 {
         StreamVerdict::NotClaimed
     }
 
-    async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+    type Reading<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone> =
+        core::future::Ready<Result<Sum0, Sum0>>;
+
+    fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Sum0,
         _field: Value<VarIntField<VarInt>, M>,
         _io: I,
-    ) -> Result<Sum0, Sum0> {
+    ) -> Self::Reading<I, M> {
         match claimed {}
     }
 }
@@ -205,18 +214,27 @@ macro_rules! stream_set {
                 }
             }
 
-            async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+            type Reading<
+                I: ReceiverAccess<Family: Read<Metadata = M>>,
+                M: Combine + Unpin + Clone,
+            > = impl Future<Output = Result<
+                Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>
+            >>;
+
+            fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
                 claimed: Self::Claimed,
                 field: Value<VarIntField<VarInt>, M>,
                 io: I,
-            ) -> Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>> {
-                match Tail::Claimed::split_head::<$head::Claimed>(claimed) {
-                    Ok(first) => $head::read(first, field, io).await
-                        .map(Tail::Stream::<I, M>::inject_head)
-                        .map_err(Tail::ReadError::<<I::Family as Read>::Error>::inject_head),
-                    Err(rest) => Tail::read(rest, field, io).await
-                        .map(Sum::inject_tail::<$head::Stream<I, M>>)
-                        .map_err(Sum::inject_tail::<$head::ReadError<<I::Family as Read>::Error>>),
+            ) -> Self::Reading<I, M> {
+                async move {
+                    match Tail::Claimed::split_head::<$head::Claimed>(claimed) {
+                        Ok(first) => $head::read(first, field, io).await
+                            .map(Tail::Stream::<I, M>::inject_head)
+                            .map_err(Tail::ReadError::<<I::Family as Read>::Error>::inject_head),
+                        Err(rest) => Tail::read(rest, field, io).await
+                            .map(Sum::inject_tail::<$head::Stream<I, M>>)
+                            .map_err(Sum::inject_tail::<$head::ReadError<<I::Family as Read>::Error>>),
+                    }
                 }
             }
         }

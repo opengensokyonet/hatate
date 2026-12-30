@@ -200,7 +200,7 @@ fn a_rejected_request_goes_again_on_the_layer_that_follows() {
         let sessions = resumable().await;
         // less than the client remembers, so the server rejects 0-RTT
         let service = Service {
-            max_datagram_frame_size: VarInt::from_u32(1200),
+            max_datagram_frame_size: Some(VarInt::from_u32(1200)),
             ..Service::default()
         };
         let Started { client, server, .. } = &rejected(&sessions, service).await;

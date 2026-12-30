@@ -41,9 +41,9 @@ use iku_semantics::field::{FieldNameError, FieldSection, FieldValueError};
 use iku_semantics::head::RequestControlError;
 use iku_semantics::host::HostFieldError;
 use iku_semantics::method::MethodError;
-use iku_semantics::protocol::ProtocolError;
 use iku_semantics::status::ParseStatusCodeError;
 use iku_semantics::target::{DoubleSlashPathError, MissingAuthorityError};
+use iku_semantics::token::TokenError;
 use iku_uri::{AuthorityError, PathAndQueryError, SchemeError};
 use snafu::{ResultExt, Snafu};
 
@@ -374,11 +374,11 @@ pub enum MalformedMessageError {
     /// An extended request must use CONNECT (RFC 8441 §4).
     #[snafu(display("a request with :protocol must use CONNECT"))]
     ProtocolWithoutConnect,
-    /// `:protocol` is not a protocol (RFC 8441 §4, RFC 9220 §3).
+    /// `:protocol` is not a single token (RFC 8441 §4, RFC 9220 §3).
     #[snafu(display(":protocol is not valid"))]
     InvalidProtocol {
         /// What is wrong with it.
-        source: ProtocolError,
+        source: TokenError,
     },
     /// A CONNECT request without `:protocol` has no `:authority` (§4.4).
     #[snafu(display("the CONNECT request has no :authority"))]

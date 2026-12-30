@@ -8,6 +8,7 @@ mod close_reasons;
 mod credit;
 mod endpoints;
 mod ends;
+mod local_transport;
 mod views;
 mod zero_rtt;
 
@@ -44,8 +45,8 @@ use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
     method::Method,
-    protocol::Protocol,
     status::StatusCode,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_call::Receiver;
@@ -58,7 +59,7 @@ use nitori_io::{
 };
 use nitori_sync::RefCellSynchronization;
 use sakuya_connection::prelude::*;
-use sakuya_connection_datagram::application::Datagrams;
+use sakuya_connection_datagram::application::{Datagrams, LocalDatagrams};
 use sakuya_endpoint_v1::config::BindingDeclarations;
 use sakuya_stream_v1::{
     connection::{CloseReason, ImmediateClose},
@@ -81,8 +82,13 @@ fn options(urgency: u8) -> Options {
 type Layer<C> = LayerAdapter<Established<C>, DatagramHandles<Established<C>>>;
 
 /// The layer of the handle that sakuya gives.
-fn quic_layer<L: Datagrams + Clone>(handle: &L) -> LayerAdapter<L, DatagramHandles<L>> {
-    LayerAdapter::with_datagrams(handle.clone())
+fn quic_layer<L: Datagrams + LocalDatagrams + Clone>(
+    handle: &L,
+) -> LayerAdapter<L, DatagramHandles<L>>
+where
+    L::CloseCause: Debug,
+{
+    LayerAdapter::try_with_datagrams(handle.clone()).unwrap()
 }
 
 /// The configuration of HTTP/3 on that layer.
@@ -113,7 +119,7 @@ macro_rules! http3 {
             /// Starts HTTP/3 on `layer`, driven by a task of its own.
             #[allow(dead_code, reason = "some of the compositions are always configured")]
             fn start(layer: Layer<$sakuya>) -> Http3Handle<Self> {
-                Self::start_with(layer, hatate_connection_datagram::Config::default())
+                Self::start_with(layer, hatate_connection_datagram::Config::enabled())
             }
 
             /// Starts HTTP/3 with `datagrams` for HTTP datagrams.
@@ -140,11 +146,11 @@ macro_rules! http3 {
                     config,
                     hatate_connection::protocol::PartLocals(list![
                         (),
-                        hatate_connection_extended_connect::Settings::default(),
+                        hatate_connection_extended_connect::Settings::enabled(),
                         datagrams,
-                        hatate_connection_web_transport::Config::default(),
+                        hatate_connection_web_transport::Config::enabled(),
                     ]),
-                )));
+                ).unwrap()));
                 let driver = SharedConnectionDriver::new(shared.clone());
                 assert_send(&driver);
                 let driving = spawn_local(driver);
@@ -193,7 +199,7 @@ fn connect_with(protocol: &'static str) -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
-            protocol: allow(Protocol::from_static(protocol).unwrap()),
+            protocol: allow(Token::from_static(protocol).unwrap()),
             scheme: allow(Scheme::HTTPS),
             authority: Some(allow(Authority::new(b"example.com").unwrap())),
             path: allow(PathAndQuery::from_static("/resource").unwrap()),

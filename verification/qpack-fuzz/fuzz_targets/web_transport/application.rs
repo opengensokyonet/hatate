@@ -23,8 +23,8 @@ use hatate_wire::error_code::ErrorCode;
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
-    protocol::Protocol,
     status::StatusCode,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use iku_web_transport::{ApplicationErrorMessage, CloseSession};
@@ -195,7 +195,7 @@ pub async fn client(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
     let head = Headers {
         pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
-            protocol: allow(Protocol::from_static("webtransport-h3").unwrap()),
+            protocol: allow(Token::from_static("webtransport-h3").unwrap()),
             scheme: allow(Scheme::HTTPS),
             authority: Some(allow(Authority::new(b"a").unwrap())),
             path: allow(PathAndQuery::ROOT),

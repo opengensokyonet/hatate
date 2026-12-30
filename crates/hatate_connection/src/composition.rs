@@ -7,12 +7,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
-use hatate_wire::{
-    Role,
-    error_code::ErrorCode,
-    frame::GoawayId,
-    settings::{Setting, UnknownSetting},
-};
+use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 
 use nitori_driver::{
     call::{Composition, PartsOf, RootOf},
@@ -30,17 +25,17 @@ use nitori_driver::{
 use crate::{
     ConnectionComposition, LayerOf,
     clock::StoppedClock,
-    config::{ConnectionConfig, ReservedValuePolicyOf},
+    config::ReservedValuePolicyOf,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     protocol::{
-        PartDriverArgs, PartLocals, SettingList, StartedParts, TrackRequestStreams, start_parts,
+        PartDriverArgs, SettingList, TrackRequestStreams,
         streams::{NotRequest, StreamReady},
     },
     qpack_table::{QpackTables, QpackTablesOf},
     quic::StreamId,
     request::{__nitori_CallKind_ReadRequestStart, ReadRequestStart},
-    reserved_values::{ReservedValues, distinct_settings},
+    reserved_values::ReservedValues,
     session::{
         __nitori_CallKind_Accept, __nitori_CallKind_AcceptRequests, __nitori_CallKind_Closer,
         __nitori_CallKind_LocalStreams, __nitori_CallKind_SendDecoderInstructions,
@@ -61,6 +56,7 @@ pub(crate) mod host;
 mod peer;
 mod qpack;
 mod request_ends;
+mod start;
 mod teardown;
 mod waiting_writes;
 pub(crate) use teardown::Released;
@@ -378,93 +374,6 @@ impl<T: ConnectionComposition> Drop for ConnectionDriver<T> {
 }
 
 impl<T: ConnectionComposition> ConnectionDriver<T> {
-    /// Returns the defaults for every part. Use [`PartLocals::part_mut`]
-    /// to configure one part before calling [`Self::with_settings`].
-    pub fn default_locals() -> PartLocals<T> {
-        PartLocals::default()
-    }
-    /// A connection of an endpoint in `role` on `layer` with default
-    /// [`ConnectionConfig`], which opens its control and QPACK streams and
-    /// accepts the peer's when first polled.
-    pub fn new(layer: LayerOf<T::Choices>, role: Role) -> Self
-    where
-        crate::EncoderPolicyOf<T::Choices>: Default,
-        crate::DecoderOriginsOf<T::Choices>: Default,
-        ReservedValuePolicyOf<T::Choices>: Default,
-    {
-        Self::with_config(layer, role, ConnectionConfig::default())
-    }
-
-    /// A connection of an endpoint in `role` on `layer` with `config`.
-    pub fn with_config(
-        layer: LayerOf<T::Choices>,
-        role: Role,
-        config: ConnectionConfig<T::Choices>,
-    ) -> Self {
-        Self::with_settings(layer, role, config, Self::default_locals())
-    }
-
-    /// Start a connection with the parameters of its protocol parts.
-    ///
-    /// `local` holds the [`PartStart::Local`] of every part, in the order
-    /// of the composition's parts, and `HTTP/3` itself takes `()`. Each part
-    /// fills its settings from its parameters and the `role` of this
-    /// endpoint; the SETTINGS frame holds the settings of HTTP/3 followed by
-    /// those of the parts, in the order of the parts, and the reserved ones
-    /// that the [`ReservedValuePolicy`] of `config` gives. A part that fills no
-    /// slot, such as extended CONNECT on a client, adds no setting. A part
-    /// that brings a driver part builds it from its share of its parameters
-    /// ([`PartStart::DriverArgs`]).
-    ///
-    /// [`ReservedValuePolicy`]: crate::ReservedValuePolicy
-    /// [`PartStart::Local`]: crate::protocol::PartStart::Local
-    /// [`PartStart::DriverArgs`]: crate::protocol::PartStart::DriverArgs
-    pub fn with_settings(
-        layer: LayerOf<T::Choices>,
-        role: Role,
-        config: ConnectionConfig<T::Choices>,
-        local: PartLocals<T>,
-    ) -> Self {
-        let StartedParts {
-            mut settings,
-            driver_args,
-        } = start_parts::<T>(local, role);
-        let mut reserved_values = config.reserved_values;
-        settings
-            .frame
-            .extend(distinct_settings(&mut reserved_values).into_iter().map(
-                |(identifier, value)| Setting::Unknown(UnknownSetting::reserved(identifier, value)),
-            ));
-        let wakes = Wakes::of_connection();
-        let start = ConnectionStart::new(
-            layer.clone(),
-            role,
-            config.qpack,
-            settings.frame,
-            reserved_values,
-            wakes.sibling(),
-        );
-        Self {
-            local_settings: settings.table,
-            layer: Some(layer),
-            tree: Tree::Running(Driver::new(
-                StoppedClock,
-                start,
-                T::Driver::driver_args(driver_args),
-                WakePriority::Ordinary,
-            )),
-            role,
-            opening: Waiters::new(),
-            writes: WaitingWrites::default(),
-            released: Kept::new(wakes),
-            parts_later: false,
-            entered: false,
-            held: 0,
-            unwound: false,
-            completed: false,
-        }
-    }
-
     /// Which connection this drives, for a component of a request stream that
     /// may be one of another connection. Not stable.
     #[doc(hidden)]

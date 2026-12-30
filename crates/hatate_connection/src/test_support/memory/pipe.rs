@@ -50,6 +50,8 @@ pub(super) enum End {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(module)]
 pub enum MemoryResetError {
+    /// The peer did not advertise `reset_stream_at`.
+    NotSupportedByPeer,
     /// The end has already been acknowledged.
     Committed,
     /// The connection is closed.
@@ -85,6 +87,7 @@ pub(super) struct Pipe {
     pub(super) reset_reply_on_stop: bool,
     // Rejection applies to the sending side even without a write limit.
     sender: usize,
+    peer_reset_stream_at: bool,
     rejected: bool,
     budget: Option<WriteBudget>,
     // Copies of the receiving end can wait at once.
@@ -201,9 +204,10 @@ impl Pipe {
         Some(MemoryReadError::Reset { code })
     }
 
-    pub(super) fn new(sender: usize) -> Self {
+    pub(super) fn new(sender: usize, peer_reset_stream_at: bool) -> Self {
         Self {
             sender,
+            peer_reset_stream_at,
             ..Self::default()
         }
     }
@@ -293,6 +297,9 @@ impl Pipe {
     fn reset_at(&mut self, code: ErrorCode, size: VarInt) -> Result<(), MemoryResetError> {
         if self.write_layer_ended() {
             return Err(MemoryResetError::Closed);
+        }
+        if !self.peer_reset_stream_at {
+            return Err(MemoryResetError::NotSupportedByPeer);
         }
         if self.acknowledged {
             return Err(MemoryResetError::Committed);

@@ -3,6 +3,10 @@
 //! requirements each role checks of the other, and their establishment or
 //! rejection by the final response (draft-ietf-webtrans-http3-17 §3).
 mod common;
+#[path = "sessions/draft02.rs"]
+mod draft02;
+#[path = "sessions/local.rs"]
+mod local;
 
 use bytes::Bytes;
 use common::{

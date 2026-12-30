@@ -165,6 +165,7 @@ pin_project_lite::pin_project! {
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     pub struct Session<S: WebTransportConnection, R: RequestStreamRole> {
         id: StreamId,
+        resets: crate::streams::StreamResets,
         connection: ConnectionHandle<S>,
         #[pin]
         reader: ConnectReader<S, R>,
@@ -492,6 +493,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         crate::streams::SessionAddress {
             connection: self.connection.clone(),
             session: self.id,
+            resets: self.resets,
         }
     }
 

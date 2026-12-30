@@ -267,10 +267,10 @@ fn everything_that_ends_the_datagrams_wakes_every_receiver() {
 #[test]
 fn the_datagrams_dropped_before_the_request_was_accepted_are_counted() {
     let pair = Pair::with(
-        Config::default(),
+        Config::enabled(),
         Config {
             unclaimed: bounds(2),
-            ..Config::default()
+            ..Config::enabled()
         },
     );
     let mut first = pair.open();
@@ -303,10 +303,10 @@ fn the_datagrams_dropped_before_the_request_was_accepted_are_counted() {
 #[test]
 fn early_evictions_accumulate_across_arrival_and_are_released_on_accept() {
     let pair = Pair::with(
-        Config::default(),
+        Config::enabled(),
         Config {
             unclaimed: bounds(1),
-            ..Config::default()
+            ..Config::enabled()
         },
     );
     for quarter in 0..32 {
@@ -333,9 +333,9 @@ fn unknown_client_requests_never_occupy_the_client_buffer_or_loss_table() {
     let pair = Pair::with(
         Config {
             unclaimed: bounds(1),
-            ..Config::default()
+            ..Config::enabled()
         },
-        Config::default(),
+        Config::enabled(),
     );
     for quarter in 0..64 {
         pair.datagram_to_client(quarter, b"unknown");
@@ -378,10 +378,10 @@ fn datagrams_that_are_dropped_with_the_connection_wake_the_receivers() {
 #[test]
 fn a_datagram_that_was_dropped_before_the_request_was_accepted_still_aborts_it() {
     let pair = Pair::with(
-        Config::default(),
+        Config::enabled(),
         Config {
             unclaimed: bounds(1),
-            ..Config::default()
+            ..Config::enabled()
         },
     );
     let (mut first, mut second) = (pair.open(), pair.open());
@@ -402,10 +402,10 @@ fn a_datagram_that_was_dropped_before_the_request_was_accepted_still_aborts_it()
 #[test]
 fn the_count_of_a_stream_that_carries_no_request_is_forgotten() {
     let pair = Pair::with(
-        Config::default(),
+        Config::enabled(),
         Config {
             unclaimed: bounds(1),
-            ..Config::default()
+            ..Config::enabled()
         },
     );
     let stream = pair.client.layer.open_bidirectional();

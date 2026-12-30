@@ -6,13 +6,17 @@ use core::{
 };
 
 use bytes::Bytes;
-use hatate_connection::quic::{DatagramFrameLimits, DatagramLayer, QuicLayer, SendDatagramError};
+use hatate_connection::quic::{
+    DatagramFrameLimits, DatagramLayer, LocalTransportError, QuicLayer, SendDatagramError,
+};
 use nitori_call::Receiver;
 use nitori_io::{
     ReceiveItem, Value,
     calls::{SendError, SendHostExt as _},
 };
-use sakuya_connection_datagram::application::{self as sakuya, DatagramWriter, Datagrams};
+use sakuya_connection_datagram::application::{
+    self as sakuya, DatagramWriter, Datagrams, LocalDatagrams,
+};
 use sakuya_stream_v1::connection::LayerEndedError;
 
 use crate::layer::LayerAdapter;
@@ -43,22 +47,37 @@ impl<L: Datagrams> core::fmt::Debug for DatagramHandles<L> {
     }
 }
 
-impl<L: Datagrams> LayerAdapter<L, DatagramHandles<L>> {
-    /// The layer of `layer`, with its datagrams: for a composition that
-    /// announces a `max_datagram_frame_size` other than 0 itself.
-    pub fn with_datagrams(layer: L) -> Self {
+fn advertised<L: LocalDatagrams>(layer: &L) -> Result<bool, LayerEndedError<L::CloseCause>> {
+    Ok(layer
+        .local_max_datagram_frame_size()?
+        .is_some_and(|size| size.get() != sakuya_var_int::VarInt::ZERO))
+}
+
+impl<L: Datagrams + LocalDatagrams> LayerAdapter<L, DatagramHandles<L>> {
+    /// Check this layer before obtaining a datagram writer or reader.
+    ///
+    /// # Errors
+    ///
+    /// The layer ended or this endpoint omitted `max_datagram_frame_size`
+    /// or sent zero. Use [`LayerAdapter::new`] for HTTP/3 without datagrams.
+    pub fn try_with_datagrams(
+        layer: L,
+    ) -> Result<Self, LocalTransportError<LayerEndedError<L::CloseCause>>> {
+        if !advertised(&layer).map_err(|error| LocalTransportError::LayerEnded { error })? {
+            return Err(LocalTransportError::DatagramsDisabled);
+        }
         let datagrams = DatagramHandles {
             writer: layer.datagram_writer(),
             reader: layer.datagram_reader(),
         };
-        Self { layer, datagrams }
+        Ok(Self { layer, datagrams })
     }
 }
 
 impl<L, C> DatagramLayer for LayerAdapter<L, DatagramHandles<L>>
 where
     Self: QuicLayer<Error = LayerEndedError<C>>,
-    L: Datagrams<CloseCause = C> + sakuya_connection::prelude::PeerStreamLimit,
+    L: Datagrams<CloseCause = C> + LocalDatagrams + sakuya_connection::prelude::PeerStreamLimit,
     DatagramWriter<L::SendCapability>: Clone,
 {
     /// What the side reads of a datagram: a server, whether it came in 0-RTT.
@@ -67,6 +86,10 @@ where
         = ReceiveDatagram<L::Reader>
     where
         Self: 'a;
+
+    fn local_advertises_datagrams(&self) -> Result<bool, Self::Error> {
+        advertised(&self.layer)
+    }
 
     /// Preserve support for datagrams even when the advertised frame
     /// size leaves no room for a positive payload.

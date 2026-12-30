@@ -476,6 +476,26 @@ fn the_peer_advertises_reset_stream_at_unless_a_test_says_it_does_not() {
     assert_eq!(client.peer_advertises_reset_stream_at(), Ok(true));
 }
 
+#[test]
+fn unsupported_reliable_reset_leaves_the_reply_open_for_a_plain_reset() {
+    use crate::quic::ResetStreamAt as _;
+
+    let (client, server) = memory_layers();
+    server.set_peer_advertises_reset_stream_at(false);
+    let stream = client.open_bidirectional();
+    let mut reply = server.accept_bidirectional().unwrap().send;
+    let code = ErrorCode::H3_REQUEST_CANCELLED;
+    assert_eq!(
+        reply.reset_stream_at(code, VarInt::ZERO),
+        Err(MemoryResetError::NotSupportedByPeer)
+    );
+    assert_eq!(stream.receive.reset_code(), None);
+    assert_eq!(stream.receive.final_size(), None);
+    reply.reset(code);
+    assert_eq!(stream.receive.reset_code(), Some(code));
+    assert_eq!(stream.receive.reliable_size(), None);
+}
+
 mod abort;
 mod final_size;
 mod prefix;

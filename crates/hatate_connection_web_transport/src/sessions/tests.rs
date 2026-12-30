@@ -6,7 +6,7 @@ use iku_semantics::status::StatusCode;
 use sakuya_var_int::VarInt;
 
 use super::{AnotherSession, WebTransportSessions};
-use crate::{SessionEnd, SessionState};
+use crate::{SessionEnd, SessionState, streams::StreamResets::Reliable};
 
 fn stream(id: u32) -> StreamId {
     StreamId::new(VarInt::from_u32(id))
@@ -24,14 +24,14 @@ fn a_session_is_established_by_a_2xx_final_response() {
         Default::default,
     );
     sessions
-        .declare(stream(0), RequestAbortHandle::for_test())
+        .declare(stream(0), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
     assert_eq!(sessions.state(stream(0)), SessionState::Declared);
     assert!(!sessions.final_response(stream(0), status(200)));
     assert_eq!(sessions.state(stream(0)), SessionState::Established);
     // It is kept: another is refused.
     assert_eq!(
-        sessions.declare(stream(4), RequestAbortHandle::for_test()),
+        sessions.declare(stream(4), RequestAbortHandle::for_test(), Reliable),
         Err(AnotherSession)
     );
 }
@@ -44,12 +44,12 @@ fn a_session_is_rejected_by_another_final_response_and_forgotten() {
         Default::default,
     );
     sessions
-        .declare(stream(0), RequestAbortHandle::for_test())
+        .declare(stream(0), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
     assert!(sessions.final_response(stream(0), status(404)));
     assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
     sessions
-        .declare(stream(4), RequestAbortHandle::for_test())
+        .declare(stream(4), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
 }
 
@@ -62,7 +62,7 @@ fn a_session_is_rejected_by_204_205_and_206() {
             Default::default,
         );
         sessions
-            .declare(stream(0), RequestAbortHandle::for_test())
+            .declare(stream(0), RequestAbortHandle::for_test(), Reliable)
             .unwrap();
         assert!(sessions.final_response(stream(0), status(code)));
         assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
@@ -77,7 +77,7 @@ fn the_final_response_of_another_request_leaves_the_session() {
         Default::default,
     );
     sessions
-        .declare(stream(0), RequestAbortHandle::for_test())
+        .declare(stream(0), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
     assert!(!sessions.final_response(stream(4), status(500)));
     assert_eq!(sessions.state(stream(0)), SessionState::Declared);
@@ -91,22 +91,22 @@ fn a_session_is_forgotten_once_neither_end_of_its_stream_is_held() {
         Default::default,
     );
     sessions
-        .declare(stream(0), RequestAbortHandle::for_test())
+        .declare(stream(0), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
     sessions.final_response(stream(0), status(200));
     sessions.released(stream(0), StreamSide::Send);
     assert_eq!(
-        sessions.declare(stream(4), RequestAbortHandle::for_test()),
+        sessions.declare(stream(4), RequestAbortHandle::for_test(), Reliable),
         Err(AnotherSession)
     );
     sessions.released(stream(4), StreamSide::Receive);
     assert_eq!(
-        sessions.declare(stream(4), RequestAbortHandle::for_test()),
+        sessions.declare(stream(4), RequestAbortHandle::for_test(), Reliable),
         Err(AnotherSession)
     );
     sessions.released(stream(0), StreamSide::Receive);
     sessions
-        .declare(stream(4), RequestAbortHandle::for_test())
+        .declare(stream(4), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
 }
 
@@ -118,7 +118,7 @@ fn a_session_that_is_never_answered_keeps_its_place_until_it_is_terminated() {
         Default::default,
     );
     sessions
-        .declare(stream(0), RequestAbortHandle::for_test())
+        .declare(stream(0), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
     assert!(!sessions.unanswered(stream(4)));
     assert_eq!(sessions.state(stream(0)), SessionState::Declared);
@@ -126,12 +126,12 @@ fn a_session_that_is_never_answered_keeps_its_place_until_it_is_terminated() {
     assert!(!sessions.unanswered(stream(0)));
     assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
     assert_eq!(
-        sessions.declare(stream(4), RequestAbortHandle::for_test()),
+        sessions.declare(stream(4), RequestAbortHandle::for_test(), Reliable),
         Err(AnotherSession)
     );
     sessions.terminated(stream(0));
     sessions
-        .declare(stream(4), RequestAbortHandle::for_test())
+        .declare(stream(4), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
     // An established session was answered.
     sessions.final_response(stream(4), status(200));
@@ -147,17 +147,17 @@ fn a_terminated_session_is_forgotten() {
         Default::default,
     );
     sessions
-        .declare(stream(0), RequestAbortHandle::for_test())
+        .declare(stream(0), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
     sessions.final_response(stream(0), status(200));
     sessions.terminated(stream(4));
     assert_eq!(
-        sessions.declare(stream(4), RequestAbortHandle::for_test()),
+        sessions.declare(stream(4), RequestAbortHandle::for_test(), Reliable),
         Err(AnotherSession)
     );
     sessions.terminated(stream(0));
     sessions
-        .declare(stream(4), RequestAbortHandle::for_test())
+        .declare(stream(4), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
     // The ends of the terminated session's stream are released later.
     sessions.released(stream(0), StreamSide::Send);
@@ -180,7 +180,7 @@ fn only_the_open_sides_of_the_session_are_aborted_for_flow_control() {
 
     let mut sessions = new();
     sessions
-        .declare(stream(0), RequestAbortHandle::for_test())
+        .declare(stream(0), RequestAbortHandle::for_test(), Reliable)
         .unwrap();
     // Another request is no session.
     sessions.abort_for_flow_control(stream(4));
@@ -197,7 +197,7 @@ fn only_the_open_sides_of_the_session_are_aborted_for_flow_control() {
     for (closed, open) in [(receive, send), (send, receive)] {
         let mut sessions = new();
         sessions
-            .declare(stream(0), RequestAbortHandle::for_test())
+            .declare(stream(0), RequestAbortHandle::for_test(), Reliable)
             .unwrap();
         sessions.side_closed(stream(0), closed);
         sessions.abort_for_flow_control(stream(0));
@@ -219,7 +219,7 @@ fn either_closed_side_prevents_establishment_and_releases_the_slot() {
                 sessions.side_closed(stream(0), side);
             }
             let end = sessions
-                .declare(stream(0), RequestAbortHandle::for_test())
+                .declare(stream(0), RequestAbortHandle::for_test(), Reliable)
                 .unwrap();
             if before {
                 assert_eq!(end, Some(SessionEnd::ConnectClosed));
@@ -232,7 +232,7 @@ fn either_closed_side_prevents_establishment_and_releases_the_slot() {
             sessions.final_response(stream(0), status(200));
             assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
             assert_eq!(
-                sessions.declare(stream(4), RequestAbortHandle::for_test()),
+                sessions.declare(stream(4), RequestAbortHandle::for_test(), Reliable),
                 Ok(None)
             );
         }

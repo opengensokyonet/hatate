@@ -74,7 +74,16 @@ async fn run(environment: ServerEnvironment) -> Result<!, ServeError> {
     serve(listen, move |number, layer| {
         let environment = Rc::clone(&environment);
         async move {
-            let (http, driver) = ServerHttp3::start(layer);
+            let (http, driver) = match ServerHttp3::start(layer) {
+                Ok(started) => started,
+                Err(error) => {
+                    eprintln!(
+                        "server: cannot start HTTP/3 on connection {number}: {}",
+                        crate::report(&error)
+                    );
+                    return;
+                }
+            };
             let (end, ()) = join(driver, requests(number, &http, &environment)).await;
             eprintln!(
                 "server: HTTP/3 of connection {number} ended: {}",

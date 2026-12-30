@@ -23,9 +23,9 @@ fn endpoint<const N: usize>(
         role,
         hatate_connection::protocol::PartLocals(list![
             (),
-            Default::default(),
-            Default::default(),
-            Default::default()
+            hatate_connection_extended_connect::Settings::enabled(),
+            hatate_connection_datagram::Config::enabled(),
+            hatate_connection_web_transport::Config::enabled()
         ]),
     );
     end.poll_driver();

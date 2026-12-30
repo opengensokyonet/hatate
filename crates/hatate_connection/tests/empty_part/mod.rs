@@ -52,11 +52,14 @@ impl<C: StreamClass, L> StreamPart<C, L> for Wire {
         StreamVerdict::NotClaimed
     }
 
-    async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+    type Reading<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone> =
+        core::future::Ready<Result<Sum0, !>>;
+
+    fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Sum0,
         _: Value<VarIntField<VarInt>, M>,
         _: I,
-    ) -> Result<Sum0, !> {
+    ) -> Self::Reading<I, M> {
         match claimed {}
     }
 }

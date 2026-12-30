@@ -1,5 +1,6 @@
 //! The pair of layers of the in-memory connection, and what they share.
 mod admission;
+mod extensions;
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
@@ -204,7 +205,10 @@ impl World {
 
     /// A pipe of a new stream, which fails with the layer when it is closed.
     fn new_pipe(&mut self, sender: usize) -> SharedPipe {
-        let pipe = Arc::new(Mutex::new(Pipe::new(sender)));
+        let pipe = Arc::new(Mutex::new(Pipe::new(
+            sender,
+            self.peer_reset_stream_at[sender],
+        )));
         self.pipes.push(Arc::downgrade(&pipe));
         pipe
     }
@@ -719,78 +723,5 @@ impl PeerStreamLimit for MemoryLayer {
         };
         // The test controls accept any u64, but QUIC allows at most 2^60.
         Ok(VarInt::new(limit.unwrap_or(u64::MAX).min(1 << 60)).expect("2^60 fits"))
-    }
-}
-
-impl DatagramLayer for MemoryLayer {
-    type DatagramMetadata = ();
-
-    type ReceiveDatagram<'a> = MemoryLayerFuture<'a, Result<Value<Bytes, ()>, MemoryLayerError>>;
-
-    fn datagram_frame_limits(&self) -> Result<Option<DatagramFrameLimits>, MemoryLayerError> {
-        let world = lock(&self.world);
-        if Self::over(&world, self.end) {
-            return Err(MemoryLayerError);
-        }
-        Ok(world.datagram_limits[self.end])
-    }
-
-    fn send_datagram(&self, payload: Bytes) -> Result<(), SendDatagramError<MemoryLayerError>> {
-        let mut world = lock(&self.world);
-        let end = self.end;
-        if Self::over(&world, end) {
-            return Err(SendDatagramError::LayerEnded {
-                error: MemoryLayerError,
-            });
-        }
-        let Some(DatagramFrameLimits { peer: limit, .. }) = world.datagram_limits[end] else {
-            return Err(SendDatagramError::NotSupportedByPeer);
-        };
-        if payload.len() > limit {
-            return Err(SendDatagramError::TooLarge { limit });
-        }
-        if world.datagram_send_queue_full[end] {
-            return Err(SendDatagramError::QueueFull);
-        }
-        let peer = 1 - end;
-        if world.datagram_queue_bound[peer]
-            .is_some_and(|bound| world.received_datagrams[peer].len() >= bound)
-        {
-            world.dropped_datagrams[peer] += 1;
-        } else {
-            world.received_datagrams[peer].push_back(payload);
-            let mut waiting = core::mem::take(&mut world.receiving_datagrams[peer]);
-            drop(world);
-            wake(&mut waiting);
-        }
-        Ok(())
-    }
-
-    fn receive_datagram(&self) -> Self::ReceiveDatagram<'_> {
-        self.future(
-            |world, end| {
-                if let Some(value) = world.received_datagrams[end].pop_front() {
-                    return Poll::Ready(Ok(Value {
-                        value,
-                        metadata: (),
-                    }));
-                }
-                if Self::over(world, end) {
-                    return Poll::Ready(Err(MemoryLayerError));
-                }
-                Poll::Pending
-            },
-            |world, end| &mut world.receiving_datagrams[end],
-        )
-    }
-}
-
-impl ResetStreamAtLayer for MemoryLayer {
-    fn peer_advertises_reset_stream_at(&self) -> Result<bool, MemoryLayerError> {
-        let world = lock(&self.world);
-        if Self::over(&world, self.end) {
-            return Err(MemoryLayerError);
-        }
-        Ok(world.peer_reset_stream_at[self.end])
     }
 }

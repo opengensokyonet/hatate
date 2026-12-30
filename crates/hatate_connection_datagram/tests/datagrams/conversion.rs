@@ -17,9 +17,9 @@ fn a_body_only_reader_cannot_displace_other_requests_early_datagrams() {
         unclaimed: QueueBounds {
             bytes: hatate_connection_datagram::DATAGRAM_OVERHEAD + 1,
         },
-        ..Config::default()
+        ..Config::enabled()
     };
-    let (client, server) = configured_pair(Config::default(), one);
+    let (client, server) = configured_pair(Config::enabled(), one);
     let mut first = request_streams(&client, &server);
     let mut second = request_streams(&client, &server);
     super::read_frame(&client, &server, &mut second.server_receive).unwrap();

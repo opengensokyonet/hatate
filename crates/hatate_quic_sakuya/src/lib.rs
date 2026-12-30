@@ -4,7 +4,7 @@
 //! [`LayerAdapter`] takes the handle of an established layer and implements
 //! hatate's [`QuicLayer`](hatate_connection::quic::QuicLayer) through the
 //! capability traits of the handle, so it works for every composition whose
-//! handle has them. [`LayerAdapter::with_datagrams`] is the layer of a
+//! handle has them. [`LayerAdapter::try_with_datagrams`] is the layer of a
 //! composition with the DATAGRAM extension. HTTP Datagrams also require
 //! [the peer stream limit](hatate_connection::quic::PeerStreamLimit).
 //! [Stream credit](hatate_connection::quic::StreamCredit) is forwarded
@@ -15,11 +15,14 @@
 //!
 //! ```
 //! use hatate_quic_sakuya::{DatagramHandles, LayerAdapter};
-//! use sakuya_connection_datagram::application::Datagrams;
+//! use sakuya_connection_datagram::application::{Datagrams, LocalDatagrams};
 //!
 //! /// `layer` is what `TakeEstablishedLayers::established` gives.
-//! fn quic_layer<L: Datagrams>(layer: L) -> LayerAdapter<L, DatagramHandles<L>> {
-//!     LayerAdapter::with_datagrams(layer)
+//! fn quic_layer<L: Datagrams + LocalDatagrams>(layer: L) -> Result<
+//!     LayerAdapter<L, DatagramHandles<L>>,
+//!     hatate_connection::quic::LocalTransportError<sakuya_stream_v1::connection::LayerEndedError<L::CloseCause>>,
+//! > {
+//!     LayerAdapter::try_with_datagrams(layer)
 //! }
 //! ```
 //!

@@ -153,7 +153,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             })
         });
         if kept.is_none() && whole {
-            let _ = writer.reset_stream_at(WT_SESSION_GONE, size);
+            Ending::Reset(WT_SESSION_GONE, self.resets.prefix(size)).end(&mut writer);
         }
         kept.ok_or(StreamAccessError::Ended {
             source: StreamsEndedError,
@@ -210,15 +210,18 @@ impl<S: WebTransportConnection> Begun<S> {
         mut writer: RawSend<S>,
         header: Header,
         options: Options<S>,
+        resets: StreamResets,
     ) -> Result<Self, PrefixError<S>> {
         let size = header.size();
-        if let Err(source) = writer.require_prefix(size) {
+        if resets == StreamResets::Reliable
+            && let Err(source) = writer.require_prefix(size)
+        {
             writer.reset(ErrorCode::H3_INTERNAL_ERROR);
             return Err(source);
         }
         let writer = writer.into_shared();
         let mut unwritten = Unwritten(Some(writer.clone()));
-        let mut heading = Heading::new(writer.clone(), header, options);
+        let mut heading = Heading::new(writer.clone(), header, options, resets);
         // The driver polls it again, with a waker of its own.
         let waits = heading
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -306,7 +309,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
                 source: SharedUnidirectionalStreamError { stream },
             });
         }
-        let begun = Begun::<S>::new(writer, header, options)
+        let begun = Begun::<S>::new(writer, header, options, self.resets)
             .map_err(|source| OpenError::Prefix { source })?;
         Ok(self.keep(begun, |_, send| send)?)
     }
@@ -338,7 +341,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             hatate_connection::protocol::take_bidirectional(pair)
                 .map_err(|source| OpenError::Shared { source })?;
         let mut receive = Untaken(Some(receive), ErrorCode::H3_INTERNAL_ERROR);
-        let begun = Begun::<S>::new(send, header, options)
+        let begun = Begun::<S>::new(send, header, options, self.resets)
             .map_err(|source| OpenError::Prefix { source })?;
         receive.1 = WT_SESSION_GONE;
         let kept = self.keep(begun, |b, send| {

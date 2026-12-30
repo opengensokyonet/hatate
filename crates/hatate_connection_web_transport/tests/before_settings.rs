@@ -33,14 +33,14 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
         Role::Server,
         hatate_connection::protocol::PartLocals(list![
             (),
-            Default::default(),
-            Default::default(),
+            hatate_connection_extended_connect::Settings::enabled(),
+            hatate_connection_datagram::Config::enabled(),
             Config {
                 early: hatate_connection_web_transport::EarlyStreams {
                     limit: 2,
                     ..Default::default()
                 },
-                ..Default::default()
+                ..Config::enabled()
             }
         ]),
     );

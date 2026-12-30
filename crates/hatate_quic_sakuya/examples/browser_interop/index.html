@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>hatate · WebTransport 互操作测试</title>
+<style>
+:root {font:15px/1.6 system-ui,sans-serif;color:#132f34;background:#f2f6f6}
+body {margin:0 auto;padding:32px 5vw;max-width:1140px}
+header,.row {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1,h2,p {margin:0} h1 {font-size:clamp(23px,4vw,32px);letter-spacing:-.04em} h2 {font-size:17px}
+small {color:#547074} code,pre,.count {font:13px/1.7 ui-monospace,monospace}
+.brand {font-weight:750;letter-spacing:.12em;color:#08736a}
+button {font:inherit;font-weight:600;font-size:14px;cursor:pointer;color:#075e58;background:white;padding:6px 15px;border:1px solid #bad3d2;border-radius:8px}
+button:hover {background:#e0f6f3} button:disabled {opacity:.5;cursor:wait}
+#all {color:white;background:#006c62;border:0;padding:12px 21px} #all:hover {background:#00534b}
+section {background:white;border:1px solid #dbe5e6;border-radius:14px;overflow:hidden}
+.info {padding:16px 20px;margin:20px 0;overflow-wrap:anywhere}
+.info p {color:#496468;font-size:13px;margin-top:6px}
+main {display:grid;grid-template-columns:1.15fr 1fr;gap:18px}
+main>* {min-width:0}.row {padding:16px 20px}
+table {border-collapse:collapse;width:100%;text-align:left}
+td,th {padding:14px 0 14px 18px;border-top:1px solid #e3ebec}
+th {font-weight:600} td:last-child {text-align:right;padding-right:18px}
+th small {font-weight:400;display:block;font-size:12px}
+td {white-space:nowrap;font-size:13px;color:#577276}
+[data-state=ok] {color:#007543;font-weight:700}
+[data-state=err] {color:#bf2239;font-weight:700}
+[data-state=busy] {color:#945600}
+.logs {display:flex;flex-direction:column;background:#102d31;color:#edfffa}
+.logs button {background:none;color:#bbdfda;border-color:#416064}
+pre {white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;margin:0;padding:0 20px 18px;max-height:440px;color:#b6eade}
+footer {margin-top:14px;color:#536a6e;font-size:13px}
+@media(max-width:860px) {main {grid-template-columns:1fr}body {padding:22px 3vw}pre {min-height:160px}}
+@media(max-width:500px) {th,td {padding-left:9px}td:last-child {padding-right:8px}button {padding:5px 9px}}
+</style>
+<header>
+<div><span class="brand">hatate / HTTP 3</span><h1>WebTransport 互操作测试</h1></div>
+<button id="all">一键跑全套（6 项）</button>
+</header>
+<section class="info">
+<div class="row" style="padding:0"><code>@URL@</code><strong id="connection">未连接</strong></div>
+<p>证书 SHA-256　<code>@HASH@</code></p>
+<p>@PROTOCOL@</p><p>@COMPAT@</p>
+</section>
+<main>
+<section>
+<div class="row"><h2>测试项目</h2><span class="count" id="count" aria-live="polite">0 / 6 通过</span></div>
+<table aria-label="测试结果"><tbody id="checks"></tbody></table>
+</section>
+<section class="logs">
+<div class="row"><h2>实时日志</h2><button id="clear">清空</button></div>
+<pre role="log" id="log"></pre>
+</section>
+</main>
+<footer>单项测试会按需建连。重启服务端后请刷新本页以更新证书指纹。纯 HTTP/3 可用终端打印的 Chrome 命令验证 GET /health 和 POST /echo。</footer>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const url = "@URL@";
+const hash = Uint8Array.from(atob("@HASH@"), c => c.charCodeAt(0));
+const encode = text => new TextEncoder().encode(text);
+const labels = [
+  ["建立会话", "WebTransport.ready"],
+  ["客户端双向流", "二进制回显 + FIN"],
+  ["单向流往返", "客户端 → 服务端 → 客户端"],
+  ["服务端双向流", "open-bidi → hello → 回复"],
+  ["DATAGRAM 往返", "小载荷 + 1,024 字节"],
+  ["服务端优雅关闭", "close-me → 0x42 + reason"]
+];
+let wt;
+function log(text) {
+  const area = byId("log");
+  area.textContent = (area.textContent + new Date().toLocaleTimeString() + "  " + text + "\n").slice(-48000);
+  area.scrollTop = area.scrollHeight;
+}
+function status(i,state,text) {
+  const cell = byId("status"+i);
+  cell.dataset.state = state;
+  cell.textContent = text;
+  byId("count").textContent = document.querySelectorAll('td[data-state="ok"]').length + " / 6 通过";
+}
+function equal(actual,expected) {
+  if (actual.length !== expected.length || actual.some((x,i) => x !== expected[i]))
+    throw new Error("载荷不符，收到 " + actual.length + " B，预期 " + expected.length + " B");
+  log("← " + actual.length + " B 逐字节一致");
+}
+async function write(stream,value,fin=true) {
+  const writer = stream.getWriter();
+  try {
+    await writer.write(value);
+    if (fin) await writer.close();
+    log("→ " + value.length + " B" + (fin ? " + FIN" : " DATAGRAM"));
+  } finally { writer.releaseLock(); }
+}
+async function next(stream) {
+  const reader = stream.getReader();
+  try {
+    const {value,done} = await reader.read();
+    if (done) throw new Error("流提前结束");
+    return value;
+  } finally { reader.releaseLock(); }
+}
+async function verify(stream,expected) {
+  const reader = stream.getReader();
+  const data = new Uint8Array(expected.length);
+  let offset = 0;
+  try {
+    for (;;) {
+      const {value,done} = await reader.read();
+      if (done) break;
+      data.set(value,offset);
+      offset += value.length;
+    }
+    equal(data.subarray(0,offset),expected);
+  } finally { reader.releaseLock(); }
+}
+async function ping(t,data) {
+  await write(t.datagrams.writable,data,false);
+  equal(await next(t.datagrams.readable),new Uint8Array([...encode("echo:"),...data]));
+}
+function disconnect() {
+  const previous = wt;
+  wt = undefined;
+  byId("connection").textContent = "未连接";
+  if (previous) previous.close();
+}
+async function connect() {
+  disconnect();
+  if (!isSecureContext || !window.WebTransport) throw new Error("请在支持 WebTransport 的浏览器中通过 localhost 或 127.0.0.1 打开页面");
+  const t = new WebTransport(url,{serverCertificateHashes:[{algorithm:"sha-256",value:hash}]});
+  wt = t;
+  byId("connection").textContent = "连接中";
+  t.closed.then(info => log("closed " + JSON.stringify(info)),error => log("closed " + error)).then(() => {
+    if (wt === t) {
+      wt = undefined;
+      byId("connection").textContent = "已关闭";
+    }
+  });
+  await t.ready;
+  if (t !== wt) throw new Error("会话已失效");
+  byId("connection").textContent = "已连接";
+  log("ready · maxDatagramSize=" + t.datagrams.maxDatagramSize);
+}
+const sample = new Uint8Array([0,255,127,10,13,128,1,2,3]);
+const tests = [
+  connect,
+  async t => {
+    const stream = await t.createBidirectionalStream();
+    await write(stream.writable,sample);
+    await verify(stream.readable,sample);
+  },
+  async t => {
+    await write(await t.createUnidirectionalStream(),sample);
+    const reply = await next(t.incomingUnidirectionalStreams);
+    await verify(reply,new Uint8Array([...encode("uni-echo:"),...sample]));
+  },
+  async t => {
+    await ping(t,encode("open-bidi"));
+    const stream = await next(t.incomingBidirectionalStreams);
+    await Promise.all([
+      verify(stream.readable,encode("server-bidi-hello")),
+      write(stream.writable,encode("browser-bidi-reply"))
+    ]);
+  },
+  async t => {
+    await ping(t,encode("ping"));
+    await ping(t,crypto.getRandomValues(new Uint8Array(1024)));
+  },
+  async t => {
+    await write(t.datagrams.writable,encode("close-me"),false);
+    const {closeCode,reason} = await t.closed;
+    if (closeCode !== 0x42 || reason !== "server-requested-close")
+      throw new Error("关闭码或原因不匹配");
+  }
+];
+async function run(indices) {
+  const buttons = document.querySelectorAll("button:not(#clear)");
+  buttons.forEach(b => b.disabled = true);
+  try {
+    if (!indices[0]) tests.forEach((_,i) => status(i,"","待测"));
+    else if (!wt) indices.unshift(0);
+    for (const i of indices) {
+      let timer;
+      try {
+        status(i,"busy","测试中");
+        log("[" + (i+1) + "] " + labels[i][0]);
+        if (i && !wt) throw new Error("会话已关闭");
+        const deadline = new Promise((_,reject) => {
+          timer = setTimeout(() => reject(new Error("超时（10 秒）")),10000);
+        });
+        await Promise.race([tests[i](wt),deadline]);
+        status(i,"ok","通过");
+      } catch (err) {
+        log("失败 · " + err);
+        status(i,"err","失败");
+        disconnect();
+        for (const n of indices) if (n > i) status(n,"","跳过");
+        break;
+      } finally { clearTimeout(timer); }
+    }
+  } finally { buttons.forEach(b => b.disabled = false); }
+}
+labels.forEach(([name,hint],i) => {
+  const row = byId("checks").insertRow();
+  row.innerHTML = '<th scope="row">' + (i+1) + '　' + name + '<small>' + hint + '</small></th><td id="status' + i + '">待测</td><td><button>运行</button></td>';
+  const button = row.querySelector("button");
+  button.setAttribute("aria-label","运行" + name);
+  button.onclick = () => run([i]);
+});
+byId("all").onclick = () => run(tests.map((_,i) => i));
+byId("clear").onclick = () => byId("log").textContent = "";
+log(navigator.userAgent);
+log("secureContext=" + isSecureContext + " · WebTransport=" + !!window.WebTransport);
+</script>
+</html>

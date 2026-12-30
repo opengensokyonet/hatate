@@ -273,28 +273,34 @@ fn tracked_pair(
     MemoryLayer,
 ) {
     let (client_layer, server_layer) = memory_layers();
-    let client_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
-        client_layer.clone(),
-        Role::Client,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: client_drops
-            }
-        ]),
-    )));
-    let server_shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
-        server_layer.clone(),
-        Role::Server,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![
-            (),
-            tracker::TrackLocal {
-                drop_count: server_drops
-            }
-        ]),
-    )));
+    let client_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            client_layer.clone(),
+            Role::Client,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: client_drops
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
+    let server_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Tracked>::with_settings(
+            server_layer.clone(),
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                tracker::TrackLocal {
+                    drop_count: server_drops
+                }
+            ]),
+        )
+        .unwrap(),
+    ));
     (
         client_shared.clone(),
         ConnectionHandle::new(client_shared),

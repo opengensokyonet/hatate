@@ -73,15 +73,17 @@ macro_rules! parts {
                 }
             }
 
-            async fn read<
+            type Reading<
                 I: ReceiverAccess<Family: Read<Metadata = M>>,
                 M: Combine + Unpin + Clone,
-            >(
+            > = core::future::Ready<Result<Taken, Sum0>>;
+
+            fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
                 _claimed: (),
                 _field: Value<VarIntField<VarInt>, M>,
                 _io: I,
-            ) -> Result<Taken, Sum0> {
-                Ok(Taken)
+            ) -> Self::Reading<I, M> {
+                core::future::ready(Ok(Taken))
             }
         }
 
@@ -99,15 +101,17 @@ macro_rules! parts {
                 StreamVerdict::NotClaimed
             }
 
-            async fn read<
+            type Reading<
                 I: ReceiverAccess<Family: Read<Metadata = M>>,
                 M: Combine + Unpin + Clone,
-            >(
+            > = core::future::Ready<Result<Taken, Sum0>>;
+
+            fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
                 _claimed: (),
                 _field: Value<VarIntField<VarInt>, M>,
                 _io: I,
-            ) -> Result<Taken, Sum0> {
-                Ok(Taken)
+            ) -> Self::Reading<I, M> {
+                core::future::ready(Ok(Taken))
             }
         }
     };

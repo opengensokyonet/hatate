@@ -334,18 +334,24 @@ macro_rules! stream_part {
                 $judge(value, skipped)
             }
 
-            async fn read<
+            type Reading<
                 I: ReceiverAccess<Family: Read<Metadata = M>>,
                 M: Combine + Unpin + Clone,
-            >(
+            > = impl Future<Output = Result<
+                $stream<I, M>, ReadStreamHeaderError<<I::Family as Read>::Error>
+            >>;
+
+            fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
                 (): (),
                 signal: Value<VarIntField<VarInt>, M>,
                 mut io: I,
-            ) -> Result<$stream<I, M>, ReadStreamHeaderError<<I::Family as Read>::Error>> {
-                Ok($stream(StreamParts {
-                    header: finish_header(StreamStart::$start, signal, &mut io).await?,
-                    io,
-                }))
+            ) -> Self::Reading<I, M> {
+                async move {
+                    Ok($stream(StreamParts {
+                        header: finish_header(StreamStart::$start, signal, &mut io).await?,
+                        io,
+                    }))
+                }
             }
         })+
     };

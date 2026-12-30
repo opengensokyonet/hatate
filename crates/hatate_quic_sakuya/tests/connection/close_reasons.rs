@@ -34,9 +34,13 @@ fn application(code: ErrorCode) -> ConnectionClose {
 
 /// Asserts why the layers of the two sides ended.
 async fn check(connected: &Connected, client: CloseReason, server: CloseReason) {
-    let ended = quic_layer(&connected.client.layer).ended().await;
+    let ended = hatate_quic_sakuya::LayerAdapter::new(connected.client.layer.clone())
+        .ended()
+        .await;
     assert_eq!(ended, LayerEnd::ConnectionClosed { reason: client });
-    let ended = quic_layer(&connected.server.layer).ended().await;
+    let ended = hatate_quic_sakuya::LayerAdapter::new(connected.server.layer.clone())
+        .ended()
+        .await;
     assert_eq!(ended, LayerEnd::ConnectionClosed { reason: server });
 }
 
@@ -130,10 +134,15 @@ fn a_connection_that_is_idle_closes_on_both_sides() {
 fn a_stateless_reset_is_told_from_a_close() {
     run(true, async {
         let network = memory_network();
-        let connected = start_on(&network, &Sessions::new(), Service::default())
-            .await
-            .established()
-            .await;
+        let connected = start_on(
+            &network,
+            &Sessions::new(),
+            Service::default(),
+            Default::default(),
+        )
+        .await
+        .established()
+        .await;
         // by then the client has acknowledged HANDSHAKE_DONE
         tokio::time::sleep(Duration::from_millis(100)).await;
         // the connection ID the client sends to, after the first byte of a

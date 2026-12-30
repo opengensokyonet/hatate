@@ -6,7 +6,7 @@ use std::{
 
 use bytes::Bytes;
 use hatate_connection::{Data, HeadersFrame, error::FrameOrderError};
-use iku_semantics::{protocol::Protocol, status::StatusCode};
+use iku_semantics::{status::StatusCode, token::Token};
 use iku_uri::{PathAndQuery, Scheme};
 use nitori_codec::EncodeInto as _;
 
@@ -83,7 +83,7 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
         let client_obs = client.clone();
         let server_obs = server.clone();
         let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
-        let (mut server, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+        let (mut server, sh) = share(super::enabled_server(server));
         let drivers = &mut [&mut client, &mut server];
 
         drive(
@@ -215,7 +215,7 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
     {
         let (peer, server) = memory_layers();
         let server_obs = server.clone();
-        let (mut driver, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+        let (mut driver, sh) = share(super::enabled_server(server));
         drive(&mut [&mut driver], async {});
 
         let raw = peer.open_bidirectional();
@@ -386,7 +386,7 @@ fn a_rejected_extended_connect_carries_content_length_data_and_trailers() {
     let client_obs = client.clone();
     let server_obs = server.clone();
     let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
-    let (mut server, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut server, sh) = share(super::enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
 
     drive(
@@ -579,7 +579,7 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
 
     let (peer, server) = memory_layers();
     let observer = server.clone();
-    let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut driver, handle) = share(super::enabled_server(server));
     drive(&mut [&mut driver], async {});
 
     for &(lines, check) in receive_cases {
@@ -607,7 +607,7 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
     // Sending side: the same rules are checked before writing the request.
     let (client, server) = memory_layers();
     let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
-    let (mut server, _sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut server, _sh) = share(super::enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
     drive(
         drivers,
@@ -629,7 +629,7 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
         pseudo: PseudoHeaders::Request(Sum2::V1(
             iku_pseudo_headers_extended_connect::ExtendedConnect {
                 method_indexing: FieldIndexing::Allow,
-                protocol: allow(Protocol::from_static("websocket").unwrap()),
+                protocol: allow(Token::from_static("websocket").unwrap()),
                 scheme: allow(Scheme::HTTPS),
                 authority: None,
                 path: allow(PathAndQuery::from_static("/chat").unwrap()),
@@ -657,7 +657,7 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
             pseudo: PseudoHeaders::Request(Sum2::V1(
                 iku_pseudo_headers_extended_connect::ExtendedConnect {
                     method_indexing: FieldIndexing::Allow,
-                    protocol: allow(Protocol::from_static("websocket").unwrap()),
+                    protocol: allow(Token::from_static("websocket").unwrap()),
                     scheme: allow(Scheme::from_static("foo").unwrap()),
                     authority: None,
                     path: allow(PathAndQuery::from_static("/chat").unwrap()),
@@ -713,7 +713,7 @@ fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_au
         pseudo: PseudoHeaders::Request(Sum2::V1(
             iku_pseudo_headers_extended_connect::ExtendedConnect {
                 method_indexing: FieldIndexing::Allow,
-                protocol: allow(Protocol::from_static("websocket").unwrap()),
+                protocol: allow(Token::from_static("websocket").unwrap()),
                 scheme: allow(Scheme::from_static("foo").unwrap()),
                 authority: authority.map(|text| allow(iku_uri::Authority::new(text).unwrap())),
                 path: allow(PathAndQuery::from_static("//chat").unwrap()),
@@ -731,7 +731,7 @@ fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_au
     };
     let (client, server) = memory_layers();
     let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
-    let (mut server, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut server, sh) = share(super::enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
     drive(
         drivers,

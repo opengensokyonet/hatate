@@ -117,8 +117,11 @@ fn the_advertised_bidirectional_limit_rejects_an_impossible_request() {
         assert_eq!(limit.get(), u64::from(Limits::default().bidirectional));
         let quarter = u8::try_from(limit.get()).unwrap();
         assert!(quarter < 64);
-        let (_http, driving) =
-            Http3Server::start_configured(server, Default::default(), Default::default());
+        let (_http, driving) = Http3Server::start_configured(
+            server,
+            Default::default(),
+            hatate_connection_datagram::Config::enabled(),
+        );
         client.send_datagram(Bytes::from(vec![quarter])).unwrap();
         let ConnectionEnd::Failed { error } = driving.await.unwrap() else {
             panic!("the server must reject the stream ID");

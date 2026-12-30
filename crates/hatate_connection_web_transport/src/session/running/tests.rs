@@ -149,17 +149,20 @@ impl Case {
     /// test writes.
     fn new() -> Self {
         let (client, server) = memory_layers();
-        let shared = Rc::new(RefCell::new(ConnectionDriver::<Host>::with_settings(
-            server,
-            Role::Server,
-            ConnectionConfig::default(),
-            hatate_connection::protocol::PartLocals(list![
-                (),
-                hatate_connection_extended_connect::Settings::default(),
-                hatate_connection_datagram::Config::default(),
-                crate::Config::default(),
-            ]),
-        )));
+        let shared = Rc::new(RefCell::new(
+            ConnectionDriver::<Host>::with_settings(
+                server,
+                Role::Server,
+                ConnectionConfig::default(),
+                hatate_connection::protocol::PartLocals(list![
+                    (),
+                    hatate_connection_extended_connect::Settings::enabled(),
+                    hatate_connection_datagram::Config::enabled(),
+                    crate::Config::enabled(),
+                ]),
+            )
+            .unwrap(),
+        ));
         let mut connection = SharedConnectionDriver::new(shared.clone());
         // SETTINGS_H3_DATAGRAM and SETTINGS_WT_ENABLED with the value 1.
         let control = client.open_unidirectional();

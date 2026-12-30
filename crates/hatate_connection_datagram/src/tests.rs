@@ -27,8 +27,8 @@ use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
     method::Method,
-    protocol::Protocol,
     status::StatusCode,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_codec::EncodeInto as _;
@@ -107,12 +107,15 @@ impl End {
         *locals.part_mut::<hatate_connection_extended_connect::Part, _>() = extended;
         *locals.part_mut::<crate::Part, _>() = config;
         let shared = Counted {
-            driver: Rc::new(RefCell::new(ConnectionDriver::with_settings(
-                Numbering::new(layer.clone()),
-                role,
-                ConnectionConfig::default(),
-                locals,
-            ))),
+            driver: Rc::new(RefCell::new(
+                ConnectionDriver::with_settings(
+                    Numbering::new(layer.clone()),
+                    role,
+                    ConnectionConfig::default(),
+                    locals,
+                )
+                .unwrap(),
+            )),
             borrows: Rc::default(),
             meanwhile: Rc::default(),
         };
@@ -186,11 +189,11 @@ struct Pair {
 
 impl Pair {
     fn new() -> Self {
-        Self::with(Config::default(), Config::default())
+        Self::with(Config::enabled(), Config::enabled())
     }
 
     fn with(client: Config, server: Config) -> Self {
-        Self::with_settings(client, server, Settings::default())
+        Self::with_settings(client, server, Settings::enabled())
     }
 
     /// The server does not send SETTINGS_ENABLE_CONNECT_PROTOCOL.
@@ -198,7 +201,7 @@ impl Pair {
         let none = Settings {
             enable_connect_protocol: None,
         };
-        Self::with_settings(Config::default(), Config::default(), none)
+        Self::with_settings(Config::enabled(), Config::enabled(), none)
     }
 
     fn with_settings(client: Config, server: Config, extended: Settings) -> Self {
@@ -421,7 +424,7 @@ fn connect() -> Headers {
 fn extended() -> Headers {
     headers(Sum2::V1(ExtendedConnect {
         method_indexing: FieldIndexing::Allow,
-        protocol: allow(Protocol::from_static("example").unwrap()),
+        protocol: allow(Token::from_static("example").unwrap()),
         scheme: allow(Scheme::HTTPS),
         authority: Some(authority()),
         path: allow(PathAndQuery::ROOT),
@@ -441,10 +444,10 @@ fn configuring_one_part_keeps_other_parts_at_their_defaults() {
     let mut locals = ConnectionDriver::<Mine>::default_locals();
     let datagrams = locals.part_mut::<crate::Part, _>();
     assert_eq!(*datagrams, Config::default());
-    datagrams.h3_datagram = None;
+    *datagrams = Config::enabled();
     assert_eq!(*locals.part_mut::<Extended, _>(), Settings::default());
-    locals.part_mut::<Extended, _>().enable_connect_protocol = None;
-    assert_eq!(locals.part_mut::<crate::Part, _>().h3_datagram, None);
+    *locals.part_mut::<Extended, _>() = Settings::enabled();
+    assert_eq!(*locals.part_mut::<crate::Part, _>(), Config::enabled());
     assert_eq!(
         locals.part_mut::<crate::Part, _>().stream_queue,
         Config::default().stream_queue

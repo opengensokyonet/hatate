@@ -22,7 +22,7 @@ use hatate_wire::Role;
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
-    protocol::Protocol,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_codec::EncodeInto as _;
@@ -51,17 +51,20 @@ struct End {
 
 impl End {
     fn new(layer: MemoryLayer, role: Role) -> Self {
-        let shared = Rc::new(RefCell::new(ConnectionDriver::<Host>::with_settings(
-            layer,
-            role,
-            ConnectionConfig::default(),
-            hatate_connection::protocol::PartLocals(list![
-                (),
-                hatate_connection_extended_connect::Settings::default(),
-                hatate_connection_datagram::Config::default(),
-                crate::Config::default(),
-            ]),
-        )));
+        let shared = Rc::new(RefCell::new(
+            ConnectionDriver::<Host>::with_settings(
+                layer,
+                role,
+                ConnectionConfig::default(),
+                hatate_connection::protocol::PartLocals(list![
+                    (),
+                    hatate_connection_extended_connect::Settings::enabled(),
+                    hatate_connection_datagram::Config::enabled(),
+                    crate::Config::enabled(),
+                ]),
+            )
+            .unwrap(),
+        ));
         Self {
             driver: RefCell::new(SharedConnectionDriver::new(shared.clone())),
             handle: ConnectionHandle::new(shared),
@@ -101,7 +104,7 @@ fn connect() -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
-            protocol: allow(Protocol::from_static("webtransport-h3").unwrap()),
+            protocol: allow(Token::from_static("webtransport-h3").unwrap()),
             scheme: allow(Scheme::HTTPS),
             authority: Some(allow(Authority::new(b"example.com").unwrap())),
             path: allow(PathAndQuery::from_static("/").unwrap()),

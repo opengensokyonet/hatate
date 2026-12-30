@@ -14,8 +14,8 @@ use hatate_wire_web_transport::{WT_ALPN_ERROR, WtEnabled};
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, ReadField as _, SetField as _},
-    protocol::Protocol,
     status::StatusCode,
+    token::Token,
 };
 use iku_structured_fields::String as SfString;
 use iku_uri::{Authority, PathAndQuery, PathAndQueryError, Scheme};
@@ -35,13 +35,13 @@ use crate::{AnyError, http3::allow};
 /// The `:protocol` of a session (draft-ietf-webtrans-http3-17 §3.2).
 const PROTOCOL: &str = "webtransport-h3";
 
-fn protocol() -> Protocol {
+fn protocol() -> Token {
     // invariant: the name has only characters of a token
-    Protocol::from_static(PROTOCOL).expect("a protocol")
+    Token::from_static(PROTOCOL).expect("a protocol")
 }
 
 /// Whether an extended CONNECT request with `requested` asks for a session.
-fn asks_for_session(requested: &Protocol) -> bool {
+fn asks_for_session(requested: &Token) -> bool {
     *requested == protocol()
 }
 
@@ -342,14 +342,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_protocol_of_a_session_is_known_in_any_case() {
+    fn the_protocol_of_a_session_is_a_case_sensitive_token() {
+        assert!(Token::from_static("webtransport-h3/1").is_err());
         for (name, known) in [
             ("webtransport-h3", true),
-            ("WebTransport-H3", true),
+            ("WebTransport-H3", false),
             ("webtransport", false),
-            ("webtransport-h3/1", false),
         ] {
-            let requested = Protocol::from_static(name).unwrap();
+            let requested = Token::from_static(name).unwrap();
             assert_eq!(asks_for_session(&requested), known, "{name}");
         }
     }

@@ -236,7 +236,7 @@ fn closed_datagrams_stop_every_sender_and_leave_the_stream() {
 #[test]
 fn nothing_is_sent_until_both_settings_are_there_or_unless_both_allow_it() {
     let (layer, peer) = memory_layers();
-    let client = End::new(layer, Role::Client, Settings::default(), Config::default());
+    let client = End::new(layer, Role::Client, Settings::default(), Config::enabled());
     let Poll::Ready(Ok(stream)) = poll(pin!(client.handle.open_request())) else {
         panic!("the peer allows streams");
     };
@@ -265,7 +265,7 @@ fn nothing_is_sent_until_both_settings_are_there_or_unless_both_allow_it() {
 #[test]
 fn an_endpoint_that_did_not_send_the_setting_sends_no_datagram() {
     let pair = Pair::with(
-        Config::default(),
+        Config::enabled(),
         Config {
             h3_datagram: None,
             ..Config::default()

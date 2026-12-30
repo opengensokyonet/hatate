@@ -369,11 +369,12 @@ fuzz_target!(|data: &[u8]| {
         ConnectionConfig::default(),
         hatate_connection::protocol::PartLocals(list![
             (),
-            hatate_connection_extended_connect::Settings::default(),
-            hatate_connection_datagram::Config::default(),
-            Config::default(),
+            hatate_connection_extended_connect::Settings::enabled(),
+            hatate_connection_datagram::Config::enabled(),
+            Config::enabled(),
         ]),
-    );
+    )
+    .unwrap();
     let mut endpoint = Endpoint::new(own, driver);
     let count = usize::from(input.byte() % 32);
     let common = Rc::new(Common {

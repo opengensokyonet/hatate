@@ -461,6 +461,8 @@ where
     assert!(!unread.reading_ended());
     let limits = client.datagram_frame_limits().unwrap().unwrap();
     assert!(limits.peer >= limits.guaranteed && limits.guaranteed > 0);
+    assert!(client.local_advertises_datagrams().unwrap());
+    assert!(client.local_advertises_reset_stream_at().unwrap());
     assert!(client.peer_advertises_reset_stream_at().unwrap());
     client.close(ErrorCode::H3_NO_ERROR);
     let close = ConnectionClose::Application {
@@ -490,6 +492,8 @@ where
     assert!(unread.reading_ended());
     unread.skip_unpin(0_usize).await.unwrap_err();
     server.datagram_frame_limits().unwrap_err();
+    server.local_advertises_datagrams().unwrap_err();
+    server.local_advertises_reset_stream_at().unwrap_err();
     server.peer_advertises_reset_stream_at().unwrap_err();
     assert!(server.open_unidirectional().await.is_err());
     assert!(server.receive_datagram().await.is_err());

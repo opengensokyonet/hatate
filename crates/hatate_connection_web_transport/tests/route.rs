@@ -173,7 +173,11 @@ fn without_wt_a_client_stream_starting_with_0x41_skips_it_as_an_unknown_frame() 
     let s = End::<NoWt>::new(
         sl,
         Role::Server,
-        hatate_connection::protocol::PartLocals(list![(), Default::default(), Default::default()]),
+        hatate_connection::protocol::PartLocals(list![
+            (),
+            hatate_connection_extended_connect::Settings::enabled(),
+            hatate_connection_datagram::Config::enabled()
+        ]),
     );
     let raw = cl.open_bidirectional();
     raw.send.write(&[0x40, 0x41, 2, b'w', b't']);
@@ -222,7 +226,11 @@ fn without_wt_the_client_rejects_even_an_empty_server_stream() {
     let c = End::<NoWt>::new(
         cl,
         Role::Client,
-        hatate_connection::protocol::PartLocals(list![(), Default::default(), Default::default()]),
+        hatate_connection::protocol::PartLocals(list![
+            (),
+            hatate_connection_extended_connect::Settings::enabled(),
+            hatate_connection_datagram::Config::enabled()
+        ]),
     );
     let _empty = sl.open_bidirectional();
     c.poll_driver();
@@ -510,11 +518,14 @@ mod silent {
             StreamVerdict::NotClaimed
         }
 
-        async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+        type Reading<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone> =
+            core::future::Ready<Result<Sum0, !>>;
+
+        fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
             claimed: Sum0,
             _: Value<VarIntField<VarInt>, M>,
             _: I,
-        ) -> Result<Sum0, !> {
+        ) -> Self::Reading<I, M> {
             match claimed {}
         }
     }
@@ -577,9 +588,9 @@ fn wt_can_follow_another_stream_part_and_precede_datagrams() {
         hatate_connection::protocol::PartLocals(list![
             (),
             (),
-            Default::default(),
-            Default::default(),
-            Default::default()
+            hatate_connection_extended_connect::Settings::enabled(),
+            hatate_connection_web_transport::Config::enabled(),
+            hatate_connection_datagram::Config::enabled()
         ]),
     );
     let control = client.open_unidirectional();

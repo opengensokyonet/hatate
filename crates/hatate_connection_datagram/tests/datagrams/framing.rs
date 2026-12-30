@@ -35,7 +35,11 @@ fn settings_state(end: &End<Datagrams>) -> (bool, Option<Option<H3Datagram>>) {
 }
 
 fn lone_client(layer: MemoryLayer) -> End<Datagrams> {
-    let locals = list![(), Default::default(), Config::default()];
+    let locals = list![
+        (),
+        hatate_connection_extended_connect::Settings::enabled(),
+        Config::enabled()
+    ];
     End::new(
         layer,
         Role::Client,

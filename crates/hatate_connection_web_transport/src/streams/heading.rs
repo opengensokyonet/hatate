@@ -46,8 +46,8 @@ impl Header {
 #[derive(Clone, Copy)]
 pub(super) enum Ending {
     Finish,
-    /// A reset with this code, which keeps the header of this size.
-    Reset(ErrorCode, VarInt),
+    /// A reset with this code and an optional reliable prefix.
+    Reset(ErrorCode, Option<VarInt>),
     /// The transport took no more of the header.
     Abandon,
 }
@@ -59,7 +59,8 @@ impl Ending {
     pub(super) fn end<W: SendStream + ResetStreamAt>(self, writer: &mut W) {
         match self {
             Self::Finish => drop(writer.finish()),
-            Self::Reset(code, header) => drop(writer.reset_stream_at(code, header)),
+            Self::Reset(code, None) => writer.reset(code),
+            Self::Reset(code, Some(header)) => drop(writer.reset_stream_at(code, header)),
             // The rest never goes out, and nothing may go out in its place. The
             // reset does nothing if the direction is over, which is the usual
             // reason.
@@ -97,16 +98,18 @@ pub(super) struct Heading<W, O> {
     header: Header,
     /// How many bytes of the header the transport took.
     written: u8,
+    resets: StreamResets,
     next: Next,
 }
 
 impl<W, O> Heading<W, O> {
-    pub(super) fn new(writer: W, header: Header, options: O) -> Self {
+    pub(super) fn new(writer: W, header: Header, options: O, resets: StreamResets) -> Self {
         Self {
             writer,
             options,
             header,
             written: 0,
+            resets,
             next: Next::Data,
         }
     }
@@ -148,7 +151,7 @@ impl<W: SendStream + ResetStreamAt, O> Heading<W, O> {
         let ending = match self.next {
             Next::Data => return,
             Next::Fin { .. } => Ending::Finish,
-            Next::Reset(code) => Ending::Reset(code, self.header.size()),
+            Next::Reset(code) => Ending::Reset(code, self.resets.prefix(self.header.size())),
             Next::Abandon => Ending::Abandon,
         };
         ending.end(&mut self.writer);
@@ -159,8 +162,9 @@ impl<W: Committed + ResetStreamAt + Clone, O> Heading<W, O> {
     /// The observer of the FIN, for a finished heading whose writer the
     /// application let go of.
     pub(super) fn observer(&self) -> Option<confirmed::Observer<W>> {
-        matches!(self.next, Next::Fin { let_go: true })
-            .then(|| confirmed::Observer::new(self.writer.clone(), self.header.size()))
+        matches!(self.next, Next::Fin { let_go: true }).then(|| {
+            confirmed::Observer::new(self.writer.clone(), self.resets.prefix(self.header.size()))
+        })
     }
 }
 

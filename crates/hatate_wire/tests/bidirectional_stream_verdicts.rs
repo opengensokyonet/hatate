@@ -69,12 +69,15 @@ impl<const VALUE: u32, const VERDICT: u8, C: StreamClass, L> StreamPart<C, L>
         }
     }
 
-    async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+    type Reading<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone> =
+        core::future::Ready<Result<(), Sum0>>;
+
+    fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         (): (),
         _field: Value<VarIntField<VarInt>, M>,
         _io: I,
-    ) -> Result<(), Sum0> {
-        Ok(())
+    ) -> Self::Reading<I, M> {
+        core::future::ready(Ok(()))
     }
 }
 

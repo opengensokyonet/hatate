@@ -206,6 +206,7 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
         &mut self,
         stream: StreamId,
         abort: RequestAbortHandle,
+        resets: crate::streams::StreamResets,
     ) -> Result<Option<SessionEnd>, AnotherSession> {
         let open = self.streams.open_sides(stream);
         if !open.both() {
@@ -215,7 +216,7 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
         if self.session.is_some() {
             return Err(AnotherSession);
         }
-        self.streams.claim(stream);
+        self.streams.claim(stream, resets);
         self.session = Some(KeptSession {
             stream,
             phase: Phase::Declared,

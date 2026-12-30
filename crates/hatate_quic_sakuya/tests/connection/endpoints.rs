@@ -252,6 +252,8 @@ impl Sessions {
 /// keys.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
+    /// Whether this side accepts RESET_STREAM_AT.
+    pub reset_stream_at: bool,
     /// The bytes on all streams together before the first MAX_DATA.
     pub data: u32,
     /// The bytes on each stream before its first MAX_STREAM_DATA.
@@ -270,6 +272,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            reset_stream_at: true,
             data: 1 << 20,
             stream_data: 1 << 18,
             bidirectional: 8,
@@ -286,7 +289,7 @@ pub struct Service {
     /// What it lets the client send.
     pub limits: Limits,
     /// What it announces as `max_datagram_frame_size`.
-    pub max_datagram_frame_size: VarInt,
+    pub max_datagram_frame_size: Option<VarInt>,
     /// What its TLS handshake selects for `example.com`: a session resumes
     /// only with the target it began with.
     pub target: &'static str,
@@ -296,7 +299,9 @@ impl Default for Service {
     fn default() -> Self {
         Self {
             limits: Limits::default(),
-            max_datagram_frame_size: VarInt::from(datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE),
+            max_datagram_frame_size: Some(VarInt::from(
+                datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE,
+            )),
             target: "web",
         }
     }

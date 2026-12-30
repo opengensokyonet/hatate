@@ -274,13 +274,30 @@ pub trait QuicLayer: Clone + 'static {
     fn ended(&self) -> Self::Ended<'_>;
 }
 
+/// Why a local HTTP/3 extension cannot use this QUIC layer.
+#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum LocalTransportError<E> {
+    /// The local parameter was absent or zero.
+    #[snafu(display("this endpoint did not advertise a nonzero max_datagram_frame_size"))]
+    DatagramsDisabled,
+    /// This endpoint did not enable reliable resets.
+    #[snafu(display("this endpoint did not advertise reset_stream_at"))]
+    ResetStreamAtDisabled,
+    /// The layer ended before the transport parameters could be checked.
+    #[snafu(display("the QUIC layer ended before checking local transport parameters"))]
+    LayerEnded {
+        /// The layer's failure.
+        error: E,
+    },
+}
+
 /// A QUIC layer that sends and receives DATAGRAM frames ([RFC 9221]).
 ///
 /// Only the parts of a connection that use datagrams ask for it: a layer for
-/// a connection without them implements [`QuicLayer`] alone. A layer that
-/// implements it promises that this endpoint advertised a non-zero
-/// `max_datagram_frame_size` ([RFC 9221 §3]), so the peer may send
-/// datagrams.
+/// a connection without them implements [`QuicLayer`] alone. Use
+/// [`DatagramLayer::local_advertises_datagrams`] to check whether this
+/// endpoint permits receipt ([RFC 9221 §3]).
 ///
 /// Sending does not wait: DATAGRAM frames are not subject to flow control
 /// ([RFC 9221 §5.3]), and when the connection is congested the sender
@@ -324,6 +341,14 @@ pub trait DatagramLayer: QuicLayer + PeerStreamLimit {
     >
     where
         Self: 'a;
+
+    /// Whether this endpoint advertised a nonzero `max_datagram_frame_size`
+    /// in this handshake. An omitted parameter and zero both prohibit receipt.
+    ///
+    /// # Errors
+    ///
+    /// The layer has ended.
+    fn local_advertises_datagrams(&self) -> Result<bool, Self::Error>;
 
     /// How large the payload of a datagram may be, or `None` if the peer takes
     /// no datagrams: it did not advertise a `max_datagram_frame_size` other
@@ -369,9 +394,8 @@ pub trait DatagramLayer: QuicLayer + PeerStreamLimit {
 /// Only the parts of a connection that need the extension ask for it, such
 /// as WebTransport over HTTP/3, which requires both endpoints to enable it
 /// ([draft-ietf-webtrans-http3-17 §3.1]): a layer for a connection without
-/// them implements [`QuicLayer`] alone. A layer that implements it promises
-/// that this endpoint advertised an empty `reset_stream_at` transport
-/// parameter, so the peer may send the frame.
+/// them implements [`QuicLayer`] alone. Check this endpoint's advertisement
+/// with [`ResetStreamAtLayer::local_advertises_reset_stream_at`].
 ///
 /// Every sending direction of this layer implements [`ResetStreamAt`].
 /// Check the peer's transport parameter before using the operation.
@@ -379,6 +403,13 @@ pub trait DatagramLayer: QuicLayer + PeerStreamLimit {
 /// [draft-ietf-quic-reliable-stream-reset]: https://datatracker.ietf.org/doc/draft-ietf-quic-reliable-stream-reset/
 /// [draft-ietf-webtrans-http3-17 §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
 pub trait ResetStreamAtLayer: QuicLayer<SendStream: ResetStreamAt> {
+    /// Whether this endpoint advertised `reset_stream_at` in this handshake.
+    ///
+    /// # Errors
+    ///
+    /// The layer has ended.
+    fn local_advertises_reset_stream_at(&self) -> Result<bool, Self::Error>;
+
     /// Whether the peer advertised the `reset_stream_at` transport parameter,
     /// which has no value: it takes RESET_STREAM_AT frames.
     ///

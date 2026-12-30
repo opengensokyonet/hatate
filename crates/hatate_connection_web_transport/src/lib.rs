@@ -11,9 +11,11 @@
 //! of the sending direction. A session keeps a handle of each data stream to
 //! end it with the session;
 //! [`ConnectionChoices::StreamShare`]
-//! says whether these handles must be able to move between threads. Both endpoints need extended CONNECT, HTTP
-//! and QUIC datagrams, and the `reset_stream_at`
+//! says whether these handles must be able to move between threads.
+//! Draft-17 requires extended CONNECT, HTTP and QUIC datagrams, and the `reset_stream_at`
 //! transport parameter ([draft §3.1]).
+//! For the browser draft-02/07 handshake see [`Session::declare_draft02`]. That server-only
+//! entry point uses plain resets and does not preserve stream headers on reset.
 //!
 //! ```
 //! use hatate_connection::{
@@ -35,15 +37,23 @@
 //! );
 //!
 //! let (_, layer) = memory_layers();
+//! let mut locals = ConnectionDriver::<Mine>::default_locals();
+//! *locals.part_mut::<hatate_connection_extended_connect::Part, _>() =
+//!     hatate_connection_extended_connect::Settings::enabled();
+//! *locals.part_mut::<hatate_connection_datagram::Part, _>() =
+//!     hatate_connection_datagram::Config::enabled();
+//! *locals.part_mut::<hatate_connection_web_transport::Part, _>() =
+//!     hatate_connection_web_transport::Config::enabled();
 //! let driver = ConnectionDriver::<Mine>::with_settings(
 //!     layer,
 //!     Role::Server,
 //!     ConnectionConfig::default(),
-//!     ConnectionDriver::<Mine>::default_locals(),
-//! );
+//!     locals,
+//! ).unwrap();
 //! ```
 //!
-//! Both endpoints send SETTINGS_WT_ENABLED with value 1 by default.
+//! Both endpoints omit SETTINGS_WT_ENABLED by default. Use [`Config::enabled`]
+//! on each endpoint to send the value 1.
 //! The server advertises support ([draft §3.1]), which a client requires of
 //! it, and the client identifies its draft version ([draft §7.1]), which a
 //! server does not require of it ([draft §3.1]). WebTransport flow control
@@ -79,7 +89,7 @@
 //! Opening uses stream credit only. The stream header goes before the
 //! application data: if QUIC does not take it whole at once, the connection
 //! driver writes the rest, and what the application asks of the stream
-//! waits for it. Every reset keeps the header, for which the transport has
+//! waits for it. In draft-17 every reset keeps the header, for which the transport has
 //! [`RequirePrefix`](hatate_connection::quic::RequirePrefix). Use [`SharedSession::open_bidirectional_with`] or
 //! [`SharedSession::open_unidirectional_with`] to supply the options of the
 //! header.
@@ -184,7 +194,9 @@ mod session;
 mod sessions;
 
 use hatate_connection::{
-    ConnectionChoices, LayerOf, StreamShareOf, protocol::PartStart, quic::WtLayer,
+    ConnectionChoices, LayerOf, StreamShareOf,
+    protocol::PartStart,
+    quic::{DatagramLayer, LocalTransportError, ResetStreamAtLayer, WtLayer},
 };
 use hatate_wire::{
     Role,
@@ -384,8 +396,39 @@ where
     type Output = hatate_connection_extended_connect::Part;
 }
 
+impl<Y: DatagramLayer + ResetStreamAtLayer> hatate_connection::protocol::CheckTransport<Y, Config>
+    for Part
+{
+    fn check_transport(layer: &Y, local: &Config) -> Result<(), LocalTransportError<Y::Error>> {
+        if local
+            .settings
+            .wt_enabled
+            .is_some_and(|setting| setting.enabled())
+        {
+            check_local_transport(layer, streams::StreamResets::Reliable)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_local_transport<Y: DatagramLayer + ResetStreamAtLayer>(
+    layer: &Y,
+    resets: streams::StreamResets,
+) -> Result<(), LocalTransportError<Y::Error>> {
+    let ended = |error| LocalTransportError::LayerEnded { error };
+    if !layer.local_advertises_datagrams().map_err(ended)? {
+        return Err(LocalTransportError::DatagramsDisabled);
+    }
+    if resets == streams::StreamResets::Reliable
+        && !layer.local_advertises_reset_stream_at().map_err(ended)?
+    {
+        return Err(LocalTransportError::ResetStreamAtDisabled);
+    }
+    Ok(())
+}
+
 /// The setting this endpoint sends when WebTransport is selected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     /// SETTINGS_WT_ENABLED, which both endpoints send while WebTransport is
     /// a draft ([draft §7.1]): `None` leaves it out, and a value of 0 says
@@ -396,15 +439,6 @@ pub struct Settings {
     pub wt_enabled: Option<WtEnabled>,
 }
 
-impl Default for Settings {
-    /// SETTINGS_WT_ENABLED with the value 1.
-    fn default() -> Self {
-        Self {
-            wt_enabled: Some(WtEnabled::new(true)),
-        }
-    }
-}
-
 /// Parameters for WebTransport. Only the settings travel on the wire.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Config {
@@ -412,6 +446,18 @@ pub struct Config {
     pub settings: Settings,
     /// The connection-wide limit before establishment.
     pub early: EarlyStreams,
+}
+
+impl Config {
+    /// Advertise SETTINGS_WT_ENABLED = 1 with the default early stream limits.
+    pub fn enabled() -> Self {
+        Self {
+            settings: Settings {
+                wt_enabled: Some(WtEnabled::new(true)),
+            },
+            ..Self::default()
+        }
+    }
 }
 
 /// Limits on peer streams received before local establishment (draft §4.6).
@@ -457,6 +503,7 @@ impl hatate_connection::protocol::DivideLocal<Settings, EarlyStreams> for Config
 impl PartStart for Part {
     type Wire = hatate_wire_web_transport::Part;
     type Local = Config;
+    type TransportCheck = Self;
     type SettingsLocal = Settings;
     type DriverArgs = EarlyStreams;
     fn local_slots(
@@ -466,5 +513,20 @@ impl PartStart for Part {
         // Sessions do no flow control yet. An initial limit above zero would
         // promise it to the peer (draft-ietf-webtrans-http3-17 §5.1).
         nitori_driver::nitori_hetero::list![local.wt_enabled.map(Keyed::new), None, None, None]
+    }
+}
+
+#[test]
+fn both_roles_omit_wt_enabled_unless_enabled() {
+    use nitori_driver::nitori_hetero::list::list;
+    for role in [Role::Client, Role::Server] {
+        assert_eq!(
+            Part::local_slots(Config::default().settings, role),
+            list![None, None, None, None]
+        );
+        assert_eq!(
+            Part::local_slots(Config::enabled().settings, role),
+            list![Some(Keyed::new(WtEnabled::new(true))), None, None, None]
+        );
     }
 }

@@ -104,11 +104,12 @@ fn run(mut input: Input<'_>) {
             ConnectionConfig::default(),
             hatate_connection::protocol::PartLocals(list![
                 (),
-                hatate_connection_extended_connect::Settings::default(),
-                hatate_connection_datagram::Config::default(),
-                hatate_connection_web_transport::Config::default(),
+                hatate_connection_extended_connect::Settings::enabled(),
+                hatate_connection_datagram::Config::enabled(),
+                hatate_connection_web_transport::Config::enabled(),
             ]),
-        );
+        )
+        .unwrap();
         Endpoint::new(own.clone(), driver)
     });
     let common = Rc::new(Common {

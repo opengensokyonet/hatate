@@ -260,19 +260,21 @@ macro_rules! unidirectional_part {
                 Http3StreamType::of(value).map_or(StreamVerdict::NotClaimed, judge)
             }
 
-            async fn read<
+            type Reading<
                 I: ReceiverAccess<Family: Read<Metadata = M>>,
                 M: Combine + Unpin + Clone,
-            >(
+            > = core::future::Ready<Result<Self::Stream<I, M>, !>>;
+
+            fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
                 claimed: Http3StreamType,
                 _field: Value<VarIntField<VarInt>, M>,
                 io: I,
-            ) -> Result<Self::Stream<I, M>, !> {
-                Ok(unidirectional(
+            ) -> Self::Reading<I, M> {
+                core::future::ready(Ok(unidirectional(
                     claimed,
                     <$class as StreamClass>::RECEIVER,
                     io,
-                ))
+                )))
             }
         }
     };
@@ -333,16 +335,23 @@ impl<L: FrameSetOn<RequestStreamKind>> StreamPart<ClientInitiatedBidirectional, 
         }
     }
 
-    async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+    type Reading<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone> =
+        impl Future<
+            Output = Result<
+                FrameStream<L, RequestStreamKind, I, M>,
+                ReadFrameHeadError<<I::Family as Read>::Error>,
+            >,
+        >;
+
+    fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         (): (),
         field: Value<VarIntField<VarInt>, M>,
         io: I,
-    ) -> Result<
-        FrameStream<L, RequestStreamKind, I, M>,
-        ReadFrameHeadError<<I::Family as Read>::Error>,
-    > {
-        let receiver = <ClientInitiatedBidirectional as StreamClass>::RECEIVER;
-        FrameStream::with_type(io, receiver, field).await
+    ) -> Self::Reading<I, M> {
+        async move {
+            let receiver = <ClientInitiatedBidirectional as StreamClass>::RECEIVER;
+            FrameStream::with_type(io, receiver, field).await
+        }
     }
 }
 
@@ -368,11 +377,14 @@ impl<L> StreamPart<ServerInitiatedBidirectional, L> for Part {
         StreamVerdict::ErrorUnlessClaimed(ServerBidirectionalStreamError)
     }
 
-    async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+    type Reading<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone> =
+        core::future::Ready<Result<Sum0, !>>;
+
+    fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
         claimed: Sum0,
         _field: Value<VarIntField<VarInt>, M>,
         _io: I,
-    ) -> Result<Sum0, !> {
+    ) -> Self::Reading<I, M> {
         match claimed {}
     }
 }

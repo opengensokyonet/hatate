@@ -97,13 +97,18 @@ fn a_server_with_an_enabled_setting_rejects_until_it_advertises() {
     let (peer, server) = memory_layers();
     let observer = server.clone();
     let gate = Rc::new(ControlGate::default());
-    let (mut driver, handle) = share(ConnectionDriver::<GatedSelected>::new(
-        GatedLayer {
-            inner: server,
-            gate: gate.clone(),
-        },
-        Role::Server,
-    ));
+    let (mut driver, handle) = share(
+        ConnectionDriver::<GatedSelected>::with_settings(
+            GatedLayer {
+                inner: server,
+                gate: gate.clone(),
+            },
+            Role::Server,
+            super::ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(super::list![(), super::Settings::enabled()]),
+        )
+        .unwrap(),
+    );
 
     let wire = wire_headers(WEBSOCKET);
     let early = peer.open_bidirectional();

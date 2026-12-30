@@ -2,6 +2,8 @@
 mod advertisement;
 #[path = "extended_connect/hooks.rs"]
 mod hooks;
+#[path = "extended_connect/settings.rs"]
+mod settings;
 #[path = "extended_connect/tunnel.rs"]
 mod tunnel;
 #[path = "extended_connect/waiting.rs"]
@@ -43,7 +45,7 @@ use iku_semantics::{
     field::{FieldIndexing, FieldLine, FieldName, FieldSection, FieldValue, WithIndexing},
     head::RequestControl as _,
     method::Method,
-    protocol::Protocol,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_codec::{
@@ -58,6 +60,16 @@ use nitori_driver::nitori_hetero::{
 /// HTTP/3 with extended CONNECT on the in-memory layer.
 struct Selected;
 hatate_connection::composition!(impl for Selected: LayerChoices<MemoryLayer>, [Http, Part]);
+
+fn enabled_server(layer: MemoryLayer) -> ConnectionDriver<Selected> {
+    ConnectionDriver::<Selected>::with_settings(
+        layer,
+        Role::Server,
+        ConnectionConfig::default(),
+        hatate_connection::protocol::PartLocals(list![(), Settings::enabled()]),
+    )
+    .unwrap()
+}
 
 type Shared<T> = Rc<RefCell<ConnectionDriver<T>>>;
 
@@ -103,7 +115,7 @@ fn extended(authority: &[u8]) -> Headers {
         pseudo: PseudoHeaders::Request(Sum2::V1(
             iku_pseudo_headers_extended_connect::ExtendedConnect {
                 method_indexing: FieldIndexing::Allow,
-                protocol: allow(Protocol::from_static("websocket").unwrap()),
+                protocol: allow(Token::from_static("websocket").unwrap()),
                 scheme: allow(Scheme::HTTPS),
                 authority: Some(allow(Authority::new(authority).unwrap())),
                 path: allow(PathAndQuery::from_static("/chat").unwrap()),
@@ -230,7 +242,7 @@ fn incomplete_setting_defers_extended_connect_without_writing_and_the_same_strea
     assert_eq!(prefix.encoded_insert_count().value().get(), 0);
 
     let (source, server) = memory_layers();
-    let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut driver, handle) = share(enabled_server(server));
     let stream = source.open_bidirectional();
     stream.send.write(&wire);
     stream.send.end();
@@ -346,112 +358,9 @@ fn invalid_or_repeated_setting_is_a_connection_error() {
 }
 
 #[test]
-fn default_server_advertises_and_a_configured_client_does_not() {
-    let (server, peer) = memory_layers();
-    let (mut driver, _handle) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
-    drive(&mut [&mut driver], async {});
-    assert_eq!(extended_setting(&peer), Some(1));
-
-    let (client, peer) = memory_layers();
-    let (mut driver, _handle) = share(ConnectionDriver::<Selected>::with_settings(
-        client,
-        Role::Client,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![(), Settings::default()]),
-    ));
-    drive(&mut [&mut driver], async {});
-    assert_eq!(extended_setting(&peer), None);
-}
-
-#[test]
-fn the_slot_of_the_part_decides_what_each_role_sends() {
-    let sent = |role, setting: Option<bool>| {
-        let (local, peer) = memory_layers();
-        let (mut driver, _handle) = share(ConnectionDriver::<Selected>::with_settings(
-            local,
-            role,
-            ConnectionConfig::default(),
-            hatate_connection::protocol::PartLocals(list![
-                (),
-                Settings {
-                    enable_connect_protocol: setting.map(EnableConnectProtocol::new),
-                }
-            ]),
-        ));
-        drive(&mut [&mut driver], async {});
-        extended_setting(&peer)
-    };
-    // The server writes the slot as it was given, and leaves it out when
-    // it is empty.
-    assert_eq!(sent(Role::Server, Some(true)), Some(1));
-    assert_eq!(sent(Role::Server, Some(false)), Some(0));
-    assert_eq!(sent(Role::Server, None), None);
-    // The client fills no slot whatever it was given.
-    assert_eq!(sent(Role::Client, Some(true)), None);
-    assert_eq!(sent(Role::Client, Some(false)), None);
-    assert_eq!(sent(Role::Client, None), None);
-}
-
-#[test]
-fn a_client_setting_cannot_authorize_extended_connect_on_a_server() {
-    for advertised in [None, Some(false)] {
-        let (peer, server) = memory_layers();
-        let observer = server.clone();
-        let (mut driver, handle) = share(ConnectionDriver::<Selected>::with_settings(
-            server,
-            Role::Server,
-            ConnectionConfig::default(),
-            hatate_connection::protocol::PartLocals(list![
-                (),
-                Settings {
-                    enable_connect_protocol: advertised.map(EnableConnectProtocol::new),
-                }
-            ]),
-        ));
-        let control = peer.open_unidirectional();
-        control.write(&[0x00, 0x04, 0x02, 0x08, 0x01]);
-        drive(
-            &mut [&mut driver],
-            poll_fn(|_| {
-                if handle.peer_settings_received() {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }),
-        );
-        assert_eq!(extended_setting(&peer), advertised.map(u64::from));
-
-        let raw = peer.open_bidirectional();
-        raw.send.write(&wire_headers(WEBSOCKET));
-        let BidirectionalStream {
-            receive: mut reader,
-            send: _writer,
-        } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
-        drive(&mut [&mut driver], async {
-            let received = reader
-                .part_mut::<hatate_connection::Http>()
-                .next_frame::<Headers>()
-                .await;
-            assert!(
-                matches!(
-                    received,
-                    Err(ReadRequestStreamError::Malformed {
-                        source: MalformedMessageError::ProtocolNotEnabled,
-                    })
-                ),
-                "{received:?}"
-            );
-        });
-        assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
-        assert_eq!(observer.closed(), None);
-    }
-}
-
-#[test]
 fn raw_websocket_request_preserves_protocol_target_and_regular_field() {
     let (peer, server) = memory_layers();
-    let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut driver, handle) = share(enabled_server(server));
     drive(&mut [&mut driver], async {});
     let raw = peer.open_bidirectional();
     raw.send.write(&wire_headers(WEBSOCKET));
@@ -502,8 +411,7 @@ fn selected_peers_round_trip_extended_indexing_and_ordinary_requests_on_one_conn
     let (client, server) = memory_layers();
     let (mut client, client_handle) =
         share(ConnectionDriver::<Selected>::new(client, Role::Client));
-    let (mut server, server_handle) =
-        share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut server, server_handle) = share(enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
     drive(
         drivers,
@@ -620,6 +528,23 @@ fn malformed_extended_request_retains_the_exact_rule_or_qpack_line() {
         (
             &[
                 (b":method", b"CONNECT"),
+                (b":protocol", b"websocket/1"),
+                (b":scheme", b"https"),
+                (b":path", b"/"),
+                (b":authority", b"example.com"),
+            ],
+            |error| {
+                matches!(
+                    error,
+                    MalformedMessageError::InvalidProtocol {
+                        source: iku_semantics::token::TokenError::InvalidCharacter { .. }
+                    }
+                )
+            },
+        ),
+        (
+            &[
+                (b":method", b"CONNECT"),
                 (b":protocol", b"web socket"),
                 (b":scheme", b"https"),
                 (b":path", b"/"),
@@ -667,7 +592,7 @@ fn malformed_extended_request_retains_the_exact_rule_or_qpack_line() {
     ];
     let (peer, server) = memory_layers();
     let observer = server.clone();
-    let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut driver, handle) = share(enabled_server(server));
     drive(&mut [&mut driver], async {});
     for &(lines, check) in cases {
         let raw = peer.open_bidirectional();
@@ -705,7 +630,7 @@ fn an_empty_path_is_for_other_schemes_than_http() {
     };
     let (client, server) = memory_layers();
     let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
-    let (mut server, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut server, sh) = share(enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
     drive(
         drivers,
@@ -806,7 +731,7 @@ fn borrowed_extended_request_keeps_its_host_fallback_when_forwarded() {
     };
     let (client, server) = memory_layers();
     let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
-    let (mut server, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut server, sh) = share(enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
     drive(
         drivers,
@@ -827,7 +752,7 @@ fn borrowed_extended_request_keeps_its_host_fallback_when_forwarded() {
             iku_pseudo_headers_extended_connect::ExtendedConnect {
                 method_indexing: FieldIndexing::Allow,
                 protocol: WithIndexing {
-                    value: Protocol::new(token.as_slice()).unwrap(),
+                    value: Token::new(token.as_slice()).unwrap(),
                     indexing: FieldIndexing::Never,
                 },
                 scheme: allow(Scheme::new(b"HtTpS".as_slice()).unwrap()),

@@ -28,8 +28,8 @@ use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldLine, FieldName, FieldSection, FieldValue, WithIndexing},
     method::Method,
-    protocol::Protocol,
     status::StatusCode,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use iku_web_transport::{ApplicationErrorMessage, CloseSession};
@@ -232,9 +232,7 @@ async fn answer(request: Request<Server>, common: Rc<Common>) {
     };
     let request = BidirectionalStream { receive, send };
     match head {
-        Sum2::V1(head)
-            if head.protocol.value == Protocol::from_static("webtransport-h3").unwrap() =>
-        {
+        Sum2::V1(head) if head.protocol.value == Token::from_static("webtransport-h3").unwrap() => {
             serve_session(request, choice, common).await;
         }
         Sum2::V1(_) => tunnel(request, choice, &common).await,
@@ -397,7 +395,7 @@ pub async fn request(handle: ConnectionHandle<Connection>, kind: Kind, common: R
     let extended = |protocol| {
         Sum2::V1(ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
-            protocol: allow(Protocol::from_static(protocol).unwrap()),
+            protocol: allow(Token::from_static(protocol).unwrap()),
             scheme: allow(Scheme::HTTPS),
             authority: authority(),
             path: allow(PathAndQuery::ROOT),

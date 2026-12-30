@@ -32,8 +32,8 @@ use hatate_wire::{Role, error_code::ErrorCode};
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
-    protocol::Protocol,
     status::StatusCode,
+    token::Token,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_codec::EncodeInto as _;
@@ -88,7 +88,7 @@ fn connect_request() -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
-            protocol: marked(Protocol::from_static("unlisted").unwrap()),
+            protocol: marked(Token::from_static("unlisted").unwrap()),
             scheme: marked(Scheme::HTTPS),
             authority: Some(marked(Authority::new(b"example.com").unwrap())),
             path: marked(PathAndQuery::from_static("/").unwrap()),
@@ -158,18 +158,32 @@ fn setup_pair() -> (
     ConnectionHandle<Shared>,
 ) {
     let (client_layer, server_layer) = memory_layers();
-    let client_shared = Rc::new(RefCell::new(ConnectionDriver::<Datagrams>::with_settings(
-        client_layer,
-        Role::Client,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![(), Default::default(), Config::default()]),
-    )));
-    let server_shared = Rc::new(RefCell::new(ConnectionDriver::<Datagrams>::with_settings(
-        server_layer,
-        Role::Server,
-        ConnectionConfig::default(),
-        hatate_connection::protocol::PartLocals(list![(), Default::default(), Config::default()]),
-    )));
+    let client_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Datagrams>::with_settings(
+            client_layer,
+            Role::Client,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                hatate_connection_extended_connect::Settings::enabled(),
+                Config::enabled()
+            ]),
+        )
+        .unwrap(),
+    ));
+    let server_shared = Rc::new(RefCell::new(
+        ConnectionDriver::<Datagrams>::with_settings(
+            server_layer,
+            Role::Server,
+            ConnectionConfig::default(),
+            hatate_connection::protocol::PartLocals(list![
+                (),
+                hatate_connection_extended_connect::Settings::enabled(),
+                Config::enabled()
+            ]),
+        )
+        .unwrap(),
+    ));
     let client = ConnectionHandle::new(client_shared.clone());
     let server = ConnectionHandle::new(server_shared.clone());
     settle(&client_shared, &server_shared);

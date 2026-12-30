@@ -10,7 +10,7 @@ use iku_pseudo_headers::{
     AuthorityField, MethodField, Part, PathField, PseudoHeaderCollector, PseudoHeadersPart,
     ReadPseudoHeaderList, SchemeField, StatusField, StorageFor,
 };
-use iku_semantics::{field::WithIndexing, protocol::Protocol};
+use iku_semantics::{field::WithIndexing, token::Token};
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_bytes::AsBuf;
 use nitori_driver::nitori_hetero::sum::Sum5;
@@ -81,7 +81,7 @@ impl<S: Storage> RequestInfo<S> {
 
     /// Inspect an extended CONNECT target before moving it to the builder.
     pub fn extended_connect(
-        protocol: &Protocol<impl AsBuf>,
+        protocol: &Token<impl AsBuf>,
         scheme: &Scheme<<S as StorageFor<SchemeField>>::Data>,
         authority: Option<&Authority<AuthorityData<S>>>,
         path: &PathAndQuery<<S as StorageFor<PathField>>::Data>,
@@ -89,7 +89,7 @@ impl<S: Storage> RequestInfo<S> {
         Self {
             facts: RequestFacts::ExtendedConnect(ExtendedConnectFacts {
                 // The same octets, which were checked already.
-                protocol: Protocol::new(retain(protocol)).expect("reusing the same checked octets"),
+                protocol: Token::new(retain(protocol)).expect("reusing the same checked octets"),
                 marks: ExtendedConnectMarks {
                     https: scheme == &Scheme::HTTPS,
                     authority: authority.is_some(),
@@ -180,7 +180,7 @@ pub enum WireRequest {
     Http(RequestPseudoHeaders),
     ExtendedConnect {
         method_indexing: iku_semantics::field::FieldIndexing,
-        protocol: WithIndexing<Protocol>,
+        protocol: WithIndexing<Token>,
         scheme: WithIndexing<Scheme>,
         authority: Option<WithIndexing<Authority>>,
         path: WithIndexing<PathAndQuery>,
@@ -215,14 +215,14 @@ impl WireRequest {
     /// Prepare the five components contributed by an extended CONNECT request.
     pub fn extended_connect(
         method_indexing: iku_semantics::field::FieldIndexing,
-        protocol: &WithIndexing<Protocol<impl AsBuf>>,
+        protocol: &WithIndexing<Token<impl AsBuf>>,
         scheme: &WithIndexing<Scheme<impl AsBuf>>,
         authority: Option<&WithIndexing<Authority<impl AsBuf>>>,
         path: &WithIndexing<PathAndQuery<impl AsBuf>>,
     ) -> Self {
         Self::ExtendedConnect {
             method_indexing,
-            protocol: marked(protocol, Protocol::new),
+            protocol: marked(protocol, Token::new),
             scheme: marked(scheme, Scheme::new),
             authority: authority.map(|a| marked(a, Authority::from_data)),
             path: marked(path, PathAndQuery::new),

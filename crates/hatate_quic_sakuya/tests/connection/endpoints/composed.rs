@@ -22,8 +22,7 @@ type Server = AcceptingServer<ServerComposition, EndpointParts, ServerTokens>;
 type Client = ConnectingClient<ClientComposition, EndpointParts, ClientTokens, ContinueOnRetry>;
 
 /// The configurations of the three parts, for the connections of `$choices`,
-/// with the [`Limits`] `$limits`. Both extensions are announced, the first with
-/// `$datagram_frames`.
+/// with independently configured datagram and reliable reset advertisements.
 macro_rules! part_configs {
     ($choices:ty, $limits:expr, $datagram_frames:expr) => {{
         let limits: Limits = $limits;
@@ -48,14 +47,16 @@ macro_rules! part_configs {
                 ..Default::default()
             },
             DatagramConnectionArgs {
-                transport_parameters: list![Some(sakuya_wire_datagram::MaxDatagramFrameSize::new(
-                    $datagram_frames
-                ))],
+                transport_parameters: list![
+                    $datagram_frames.map(sakuya_wire_datagram::MaxDatagramFrameSize::new)
+                ],
                 queues: Default::default(),
                 resumed_parameters_policy: v1::parameters::UseConfiguredParameters,
             },
             ResetStreamAtConnectionArgs {
-                transport_parameters: list![Some(sakuya_wire_reset_stream_at::ResetStreamAt)],
+                transport_parameters: list![
+                    limits.reset_stream_at.then_some(sakuya_wire_reset_stream_at::ResetStreamAt)
+                ],
                 resumed_parameters_policy: v1::parameters::UseConfiguredParameters,
             }
         ]
@@ -83,7 +84,10 @@ pub struct Connected {
     pub server: Side<ServerComposition>,
     /// Makes the client give up its handshake, which goes on for the messages
     /// that follow it.
-    #[allow(dead_code, reason = "one of the two modules made from this has no use for it")]
+    #[allow(
+        dead_code,
+        reason = "one of the two modules made from this has no use for it"
+    )]
     pub give_up_handshake: oneshot::Sender<()>,
     /// The tasks that drive the client's connection and the server's.
     pub drivers: [JoinHandle<()>; 2],
@@ -103,10 +107,7 @@ pub struct Started {
 }
 
 /// A connection that the server started, and the task that drives it.
-type Serving = (
-    ConnectionHandle<Shared<ServerComposition>>,
-    JoinHandle<()>,
-);
+type Serving = (ConnectionHandle<Shared<ServerComposition>>, JoinHandle<()>);
 
 impl Started {
     /// Waits until both sides are established.
@@ -225,7 +226,11 @@ pub async fn start(
                         handshake: 4096,
                     },
                     thresholds(),
-                    part_configs!(ServerChoices, service.limits, service.max_datagram_frame_size),
+                    part_configs!(
+                        ServerChoices,
+                        service.limits,
+                        service.max_datagram_frame_size
+                    ),
                 )
                 .unwrap();
                 let mut configuration = tls::server_configuration_with_tickets(&clock, tickets);
@@ -260,7 +265,7 @@ pub async fn start(
         part_configs!(
             ClientChoices,
             client,
-            VarInt::from(datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE)
+            Some(VarInt::from(datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE))
         ),
         ClientTokens::new(),
         ContinueOnRetry,
@@ -309,7 +314,7 @@ pub async fn in_memory() -> Connected {
 
 /// Starts a connection on a network of its own like that of [`in_memory`].
 pub async fn start_in_memory(sessions: &Sessions, service: Service) -> Started {
-    start_on(&memory_network(), sessions, service).await
+    start_on(&memory_network(), sessions, service, Limits::default()).await
 }
 
 /// Starts a connection between [`CLIENT`] and [`SERVER`] on `network`.
@@ -317,11 +322,12 @@ pub async fn start_on(
     network: &MemoryNetwork<TokioClock>,
     sessions: &Sessions,
     service: Service,
+    client: Limits,
 ) -> Started {
     start(
         sessions,
         service,
-        Limits::default(),
+        client,
         |server| {
             let (_, driver) = server
                 .add_accepting_binding(network.bind(SERVER), BindingDeclarations::default())
