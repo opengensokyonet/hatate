@@ -1,0 +1,482 @@
+name: Interop runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      protocol:
+        description: Protocol track to run (quic for HTTP/3, webtransport, or both)
+        type: choice
+        default: both
+        options:
+          - both
+          - quic
+          - webtransport
+      quic_peers:
+        description: Comma-separated HTTP/3 (quic) peers (empty for default list)
+        type: string
+        default: ""
+      quic_tests:
+        description: Comma-separated HTTP/3 (quic) test cases (empty for run.sh default)
+        type: string
+        default: ""
+      wt_peers:
+        description: Comma-separated WebTransport peers (empty for default list)
+        type: string
+        default: ""
+      wt_tests:
+        description: Comma-separated WebTransport test cases (empty for run.sh defaults)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop-runner
+  cancel-in-progress: false
+
+env:
+  PROTOCOL_INPUT: ${{ inputs.protocol || 'both' }}
+  QUIC_PEERS_INPUT: ${{ inputs.quic_peers }}
+  WT_PEERS_INPUT: ${{ inputs.wt_peers }}
+  DEFAULT_QUIC_PEERS: quic-go,ngtcp2,quiche,neqo,aioquic,lsquic,mvfst,xquic,picoquic,kwik,nginx,haproxy,chrome,rama,msquic,quinn,s2n-quic,go-x-net
+  DEFAULT_WT_PEERS: webtransport-go,ngtcp2,flupke-webtransport,xquic,aiopquic,chrome,firefox
+  HATATE_H3_IMAGE: hatate-h3-interop:runner
+  HATATE_WT_IMAGE: hatate-wt-interop:runner
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      run_quic: ${{ steps.plan.outputs.run_quic }}
+      run_wt: ${{ steps.plan.outputs.run_wt }}
+      quic_peers: ${{ steps.plan.outputs.quic_peers }}
+      wt_peers: ${{ steps.plan.outputs.wt_peers }}
+      quic_shards: ${{ steps.plan.outputs.quic_shards }}
+      wt_shards: ${{ steps.plan.outputs.wt_shards }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Plan peer shards
+        id: plan
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re
+
+          protocol = os.environ["PROTOCOL_INPUT"]
+          run_quic = protocol in ("both", "quic")
+          run_wt = protocol in ("both", "webtransport")
+
+          def parse_peers(raw):
+              peers = ["hatate"]
+              for item in raw.split(","):
+                  peer = item.strip()
+                  if not peer or peer in peers:
+                      continue
+                  if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", peer):
+                      raise SystemExit(f"not a name of an implementation: {peer!r}")
+                  peers.append(peer)
+              return peers
+
+          def make_shards(peers, chunk_size):
+              shards = []
+              for i in range(0, len(peers), chunk_size):
+                  chunk = peers[i : i + chunk_size]
+                  name = chunk[0] if len(chunk) == 1 else f"shard-{i // chunk_size + 1}"
+                  shards.append({"name": name, "peers": ",".join(chunk)})
+              return shards
+
+          quic_raw = os.environ["QUIC_PEERS_INPUT"].strip() or os.environ["DEFAULT_QUIC_PEERS"]
+          wt_raw = os.environ["WT_PEERS_INPUT"].strip() or os.environ["DEFAULT_WT_PEERS"]
+
+          quic_list = parse_peers(quic_raw) if run_quic else []
+          wt_list = parse_peers(wt_raw) if run_wt else []
+
+          quic_shards = make_shards(quic_list, 4) if run_quic else [{"name": "skip", "peers": ""}]
+          wt_shards = make_shards(wt_list, 1) if run_wt else [{"name": "skip", "peers": ""}]
+
+          print(f"run_quic={'true' if run_quic else 'false'}")
+          print(f"run_wt={'true' if run_wt else 'false'}")
+          print("quic_peers=" + ",".join(p for p in quic_list if p != "hatate"))
+          print("wt_peers=" + ",".join(p for p in wt_list if p != "hatate"))
+          print("quic_shards=" + json.dumps(quic_shards))
+          print("wt_shards=" + json.dumps(wt_shards))
+          PY
+      - name: Build and save hatate's HTTP/3 endpoint image
+        if: ${{ steps.plan.outputs.run_quic == 'true' }}
+        run: |
+          docker build --target h3 -f verification/interop-runner/Dockerfile -t "$HATATE_H3_IMAGE" .
+          docker save "$HATATE_H3_IMAGE" | zstd -T0 -8 > "$RUNNER_TEMP/hatate-h3-image.tar.zst"
+          du -h "$RUNNER_TEMP/hatate-h3-image.tar.zst"
+      - uses: actions/upload-artifact@v7
+        if: ${{ steps.plan.outputs.run_quic == 'true' }}
+        with:
+          name: hatate-h3-image
+          path: ${{ runner.temp }}/hatate-h3-image.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+      - name: Build and save hatate's WebTransport endpoint image
+        if: ${{ steps.plan.outputs.run_wt == 'true' }}
+        run: |
+          docker build --target wt -f verification/interop-runner/Dockerfile -t "$HATATE_WT_IMAGE" .
+          docker save "$HATATE_WT_IMAGE" | zstd -T0 -8 > "$RUNNER_TEMP/hatate-wt-image.tar.zst"
+          du -h "$RUNNER_TEMP/hatate-wt-image.tar.zst"
+      - uses: actions/upload-artifact@v7
+        if: ${{ steps.plan.outputs.run_wt == 'true' }}
+        with:
+          name: hatate-wt-image
+          path: ${{ runner.temp }}/hatate-wt-image.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+      # The runner needs Wireshark 4.5.0 or newer; Ubuntu 24.04 has 4.2. The
+      # packages come from the Wireshark PPA once, here, and every runner job
+      # installs these files so Launchpad does not answer concurrent jobs with 503.
+      - name: Fetch tshark's packages
+        run: |
+          sudo apt-get clean
+          for attempt in 1 2 3 4; do
+            if sudo add-apt-repository -y ppa:wireshark-dev/stable \
+              && sudo apt-get update -o Acquire::Retries=5 \
+              && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                --download-only -o Acquire::Retries=5 tshark; then
+              break
+            fi
+            if [ "$attempt" = 4 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 60))
+          done
+          mkdir "$RUNNER_TEMP/tshark-debs"
+          cp /var/cache/apt/archives/*.deb "$RUNNER_TEMP/tshark-debs/"
+          ls "$RUNNER_TEMP/tshark-debs"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tshark-debs
+          path: ${{ runner.temp }}/tshark-debs
+          retention-days: 1
+          if-no-files-found: error
+
+  runner-quic:
+    needs: image
+    if: ${{ needs.image.outputs.run_quic == 'true' }}
+    name: runner-quic (${{ matrix.shard.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: ${{ fromJSON(needs.image.outputs.quic_shards) }}
+    env:
+      PROTOCOL: quic
+      TESTS: ${{ inputs.quic_tests }}
+      SHARD_NAME: ${{ matrix.shard.name }}
+      SHARD_PEERS: ${{ matrix.shard.peers }}
+      RUNNER_DIR: ${{ github.workspace }}/quic-interop-runner
+      OUT: ${{ github.workspace }}/runner-out
+      PYTHON: ${{ github.workspace }}/runner-venv/bin/python
+    steps:
+      - uses: actions/checkout@v7
+      # The runner's docker-compose.yml names the interfaces of its networks
+      # (interface_name), which needs Docker Engine 28.1 or newer; the hosted
+      # image has had 28.0.4.
+      - uses: docker/setup-docker-action@v5
+        with:
+          version: version=v28.3.0
+      - name: Load the kernel module for the IPv6 networks of the runner
+        run: sudo modprobe ip6table_filter
+      - uses: actions/download-artifact@v8
+        with:
+          name: tshark-debs
+          path: ${{ runner.temp }}/tshark-debs
+      - name: Install tshark
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=5 "$RUNNER_TEMP"/tshark-debs/*.deb
+          tshark --version | head -n 1
+          tshark --version | head -n 1 | python3 -c '
+          import re, sys
+          version = tuple(map(int, re.search(r"(\d+)\.(\d+)\.(\d+)", sys.stdin.read()).groups()))
+          if version < (4, 5, 0):
+              sys.exit(f"tshark {version} is older than 4.5.0")
+          '
+      - name: Install the runner's Python packages
+        run: |
+          python3 --version
+          python3 -m venv "$GITHUB_WORKSPACE/runner-venv"
+          "$PYTHON" -m pip install --quiet --no-cache-dir -r verification/interop-runner/requirements.txt
+      - name: Check out the runner
+        run: verification/interop-runner/run.sh checkout
+      - uses: actions/download-artifact@v8
+        with:
+          name: hatate-h3-image
+          path: ${{ runner.temp }}
+      - name: Load and pull the images
+        run: |
+          zstd -dc "$RUNNER_TEMP/hatate-h3-image.tar.zst" | docker load
+          images=(martenseemann/quic-network-simulator)
+          IFS=',' read -r -a peers <<< "$SHARD_PEERS"
+          for peer in "${peers[@]}"; do
+            if [ "$peer" != hatate ]; then
+              image=$(jq -r --arg peer "$peer" '.[$peer].image // empty' "$RUNNER_DIR/implementations_quic.json")
+              [ -n "$image" ] || { echo "the runner has no quic implementation $peer" >&2; exit 1; }
+              images+=("$image")
+            fi
+          done
+          mkdir -p "$OUT"
+          for image in "${images[@]}"; do
+            docker pull --quiet "$image"
+            docker image inspect --format '{{index .RepoDigests 0}}' "$image" >> "$OUT/images-$SHARD_NAME.txt"
+          done
+          cat "$OUT/images-$SHARD_NAME.txt"
+      - name: Run the HTTP/3 interop runner
+        env:
+          CRON: "true"
+        run: verification/interop-runner/run.sh "$SHARD_PEERS"
+      - name: Report disk usage
+        if: always()
+        run: |
+          df -h /
+          du -sh "$OUT" 2>/dev/null || true
+      - name: Copy the logs for the web pages
+        if: always()
+        run: |
+          if [ -d "$OUT/logs" ]; then
+            verification/interop-runner/pages.py logs "$OUT/logs" "$OUT/pages-logs"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runner-results-quic-${{ matrix.shard.name }}
+          path: |
+            runner-out/results
+            runner-out/pages-logs
+            runner-out/images-*.txt
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Compress the large log files
+        if: always()
+        run: |
+          if [ -d "$OUT/logs" ]; then
+            find "$OUT/logs" -type f -size +50M -print -exec zstd -q -T0 --rm {} \;
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runner-logs-quic-${{ matrix.shard.name }}
+          path: runner-out/logs
+          retention-days: 14
+          if-no-files-found: ignore
+
+  runner-wt:
+    needs: image
+    if: ${{ needs.image.outputs.run_wt == 'true' }}
+    name: runner-wt (${{ matrix.shard.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: ${{ fromJSON(needs.image.outputs.wt_shards) }}
+    env:
+      PROTOCOL: webtransport
+      TESTS: ${{ inputs.wt_tests }}
+      SHARD_NAME: ${{ matrix.shard.name }}
+      SHARD_PEERS: ${{ matrix.shard.peers }}
+      RUNNER_DIR: ${{ github.workspace }}/quic-interop-runner
+      OUT: ${{ github.workspace }}/runner-out
+      PYTHON: ${{ github.workspace }}/runner-venv/bin/python
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-docker-action@v5
+        with:
+          version: version=v28.3.0
+      - name: Load the kernel module for the IPv6 networks of the runner
+        run: sudo modprobe ip6table_filter
+      - uses: actions/download-artifact@v8
+        with:
+          name: tshark-debs
+          path: ${{ runner.temp }}/tshark-debs
+      - name: Install tshark
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=5 "$RUNNER_TEMP"/tshark-debs/*.deb
+          tshark --version | head -n 1
+          tshark --version | head -n 1 | python3 -c '
+          import re, sys
+          version = tuple(map(int, re.search(r"(\d+)\.(\d+)\.(\d+)", sys.stdin.read()).groups()))
+          if version < (4, 5, 0):
+              sys.exit(f"tshark {version} is older than 4.5.0")
+          '
+      - name: Install the runner's Python packages
+        run: |
+          python3 --version
+          python3 -m venv "$GITHUB_WORKSPACE/runner-venv"
+          "$PYTHON" -m pip install --quiet --no-cache-dir -r verification/interop-runner/requirements.txt
+      - name: Check out the runner
+        run: verification/interop-runner/run.sh checkout
+      - uses: actions/download-artifact@v8
+        with:
+          name: hatate-wt-image
+          path: ${{ runner.temp }}
+      - name: Load and pull the images
+        run: |
+          zstd -dc "$RUNNER_TEMP/hatate-wt-image.tar.zst" | docker load
+          images=(martenseemann/quic-network-simulator)
+          IFS=',' read -r -a peers <<< "$SHARD_PEERS"
+          for peer in "${peers[@]}"; do
+            if [ "$peer" != hatate ]; then
+              image=$(jq -r --arg peer "$peer" '.[$peer].image // empty' "$RUNNER_DIR/implementations_webtransport.json")
+              [ -n "$image" ] || { echo "the runner has no webtransport implementation $peer" >&2; exit 1; }
+              images+=("$image")
+            fi
+          done
+          mkdir -p "$OUT"
+          for image in "${images[@]}"; do
+            docker pull --quiet "$image"
+            docker image inspect --format '{{index .RepoDigests 0}}' "$image" >> "$OUT/images-$SHARD_NAME.txt"
+          done
+          cat "$OUT/images-$SHARD_NAME.txt"
+      - name: Run the WebTransport interop runner
+        env:
+          CRON: "true"
+        run: verification/interop-runner/run.sh "$SHARD_PEERS"
+      - name: Report disk usage
+        if: always()
+        run: |
+          df -h /
+          du -sh "$OUT" 2>/dev/null || true
+      - name: Copy the logs for the web pages
+        if: always()
+        run: |
+          if [ -d "$OUT/logs" ]; then
+            verification/interop-runner/pages.py logs "$OUT/logs" "$OUT/pages-logs"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runner-results-webtransport-${{ matrix.shard.name }}
+          path: |
+            runner-out/results
+            runner-out/pages-logs
+            runner-out/images-*.txt
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Compress the large log files
+        if: always()
+        run: |
+          if [ -d "$OUT/logs" ]; then
+            find "$OUT/logs" -type f -size +50M -print -exec zstd -q -T0 --rm {} \;
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runner-logs-webtransport-${{ matrix.shard.name }}
+          path: runner-out/logs
+          retention-days: 14
+          if-no-files-found: ignore
+
+  summary:
+    needs: [image, runner-quic, runner-wt]
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUNNER_DIR: ${{ github.workspace }}/quic-interop-runner
+      RUN_QUIC: ${{ needs.image.outputs.run_quic }}
+      RUN_WT: ${{ needs.image.outputs.run_wt }}
+      QUIC_PEERS: ${{ needs.image.outputs.quic_peers }}
+      WT_PEERS: ${{ needs.image.outputs.wt_peers }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check out the runner
+        run: verification/interop-runner/run.sh checkout
+      - uses: actions/download-artifact@v8
+        if: ${{ needs.image.outputs.run_quic == 'true' }}
+        with:
+          pattern: runner-results-quic-*
+          path: runner-out/quic
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        if: ${{ needs.image.outputs.run_wt == 'true' }}
+        with:
+          pattern: runner-results-webtransport-*
+          path: runner-out/webtransport
+          merge-multiple: true
+      - name: Write the matrices
+        run: |
+          run=$(date -u +%Y-%m-%dT%H%MZ)
+          runner_commit=$(git -C "$RUNNER_DIR" rev-parse HEAD)
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          wrote_any=0
+
+          if [ "$RUN_QUIC" = "true" ]; then
+            if compgen -G "runner-out/quic/results/*_results.json" > /dev/null \
+              && verification/interop-runner/summarize.py --self hatate --title "HTTP/3" \
+                --results runner-out/quic/results --run "$run" \
+                --peers "$QUIC_PEERS" --markdown summary-quic.md --result result-quic.json \
+                --run-url "$run_url" \
+                --implementations "$RUNNER_DIR/implementations_quic.json" \
+                --note "hatate \`${GITHUB_SHA:0:12}\`, the runner at \`${runner_commit:0:12}\`; [workflow run]($run_url), whose artifacts \`runner-logs-quic-<shard>\` hold the logs." \
+                --note "See \`verification/interop-runner/README.md\` for protocol scope and peer notes." \
+                --images runner-out/quic/images-*.txt; then
+              cat summary-quic.md >> "$GITHUB_STEP_SUMMARY"
+              wrote_any=1
+            else
+              rm -f result-quic.json
+              echo "## Interop runner (HTTP/3): $run" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "> **Warning (infrastructure error):** no valid HTTP/3 results were produced by the runner jobs." >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [ "$RUN_WT" = "true" ]; then
+            if compgen -G "runner-out/webtransport/results/*_results.json" > /dev/null \
+              && verification/interop-runner/summarize.py --self hatate --title "WebTransport" \
+                --results runner-out/webtransport/results --run "$run" \
+                --peers "$WT_PEERS" --markdown summary-wt.md --result result-wt.json \
+                --run-url "$run_url" \
+                --implementations "$RUNNER_DIR/implementations_webtransport.json" \
+                --note "hatate \`${GITHUB_SHA:0:12}\`, the runner at \`${runner_commit:0:12}\`; [workflow run]($run_url), whose artifacts \`runner-logs-webtransport-<peer>\` hold the logs." \
+                --note "hatate implements \`draft-ietf-webtrans-http3-17\`; see \`verification/interop-runner/README.md\`." \
+                --images runner-out/webtransport/images-*.txt; then
+              cat summary-wt.md >> "$GITHUB_STEP_SUMMARY"
+              wrote_any=1
+            else
+              rm -f result-wt.json
+              echo "## Interop runner (WebTransport): $run" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "> **Warning (infrastructure error):** no valid WebTransport results were produced by the runner jobs." >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [ "$wrote_any" -eq 0 ]; then
+            echo "no valid interop results were produced" >&2
+            exit 1
+          fi
+      - name: Make the preview web pages
+        run: |
+          args=(
+            site
+            --web "$RUNNER_DIR/web"
+            --out site
+            --repository "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            --runner-commit "$(git -C "$RUNNER_DIR" rev-parse HEAD)"
+          )
+          if [ -f result-quic.json ]; then
+            args+=(--quic-result result-quic.json --quic-logs runner-out/quic/pages-logs)
+          fi
+          if [ -f result-wt.json ]; then
+            args+=(--wt-result result-wt.json --wt-logs runner-out/webtransport/pages-logs)
+          fi
+          verification/interop-runner/pages.py "${args[@]}"
+          du -sh site
+      - uses: actions/upload-artifact@v7
+        with:
+          name: runner-pages
+          path: site
+          retention-days: 7
+          if-no-files-found: error

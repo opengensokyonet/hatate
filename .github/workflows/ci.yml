@@ -25,6 +25,27 @@ jobs:
       - name: Run all checks
         run: scripts/check.sh
 
+  # verification/h3-interop is a standalone Cargo workspace not checked by
+  # scripts/check.sh; keep its HTTP/3 and WebTransport binaries building and
+  # passing tests on pushes to main, pull requests, and manual runs.
+  h3-interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: |
+          rustup show
+          rustc --version --verbose
+      - name: Fetch h3-interop dependencies
+        run: cargo fetch --locked --manifest-path verification/h3-interop/Cargo.toml
+      - name: Clippy h3-interop
+        run: cargo clippy --locked --manifest-path verification/h3-interop/Cargo.toml --all-targets -- -D warnings
+      - name: Test h3-interop
+        run: cargo test --locked --manifest-path verification/h3-interop/Cargo.toml --all-targets
+
   # The checks above run on Linux. The tests of the sakuya adapter also use UDP
   # sockets, which each system has its own link driver for.
   udp:
