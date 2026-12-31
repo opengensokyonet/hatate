@@ -25,6 +25,24 @@ pub struct GivenUp<Y: WtLayer<R>, R>(Vec<Stream<Y, R>>);
 enum Stream<Y: WtLayer<R>, R> {
     /// The session of the receiving end ended.
     Read(SharedRead<Y, R>),
+    ReleaseRead {
+        _io: SharedRead<Y, R>,
+    },
+    ReleaseWrite {
+        _io: SharedWrite<Y, R>,
+    },
+    Waker {
+        _waker: core::task::Waker,
+    },
+    Refuse {
+        read: SharedRead<Y, R>,
+        send: Option<SharedWrite<Y, R>>,
+        code: ErrorCode,
+        resets: StreamResets,
+    },
+    Header {
+        _header: hatate_wire_web_transport::StreamHeader<hatate_connection::quic::Metadata<Y>>,
+    },
     /// The session of the sending end ended. Keep the prefix if negotiated.
     Write {
         end: SharedWrite<Y, R>,
@@ -63,6 +81,38 @@ impl<Y: WtLayer<R>, R> Drop for GivenUp<Y, R> {
 }
 
 impl<Y: WtLayer<R>, R> GivenUp<Y, R> {
+    pub(crate) fn release_read(&mut self, io: SharedRead<Y, R>) {
+        self.0.push(Stream::ReleaseRead { _io: io })
+    }
+    pub(crate) fn release_write(&mut self, io: SharedWrite<Y, R>) {
+        self.0.push(Stream::ReleaseWrite { _io: io })
+    }
+    pub(crate) fn release_waker(&mut self, waker: core::task::Waker) {
+        self.0.push(Stream::Waker { _waker: waker })
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub(crate) fn header(
+        &mut self,
+        h: hatate_wire_web_transport::StreamHeader<hatate_connection::quic::Metadata<Y>>,
+    ) {
+        self.0.push(Stream::Header { _header: h })
+    }
+    pub(crate) fn refuse(
+        &mut self,
+        read: SharedRead<Y, R>,
+        send: Option<SharedWrite<Y, R>>,
+        code: ErrorCode,
+        resets: StreamResets,
+    ) {
+        self.0.push(Stream::Refuse {
+            read,
+            send,
+            code,
+            resets,
+        })
+    }
     fn read(&mut self, end: SharedRead<Y, R>) {
         self.0.push(Stream::Read(end));
     }
@@ -100,7 +150,24 @@ impl<Y: WtLayer<R>, R> Drop for Stream<Y, R> {
                 Ending::Reset(WT_SESSION_GONE, *prefix).end(end);
             }
             Self::Headed(heading) => heading.end(),
-            Self::Confirmed(_) => {}
+            Self::Confirmed(_)
+            | Self::ReleaseRead { .. }
+            | Self::ReleaseWrite { .. }
+            | Self::Waker { .. }
+            | Self::Header { .. } => {}
+            Self::Refuse {
+                read,
+                send,
+                code,
+                resets,
+            } => {
+                let mut steps = Steps::new();
+                steps.run(|| read.abort_reading(*code));
+                if let Some(send) = send {
+                    steps.run(|| Ending::Reset(*code, resets.prefix(VarInt::ZERO)).end(send));
+                }
+                steps.finish();
+            }
             Self::Arrived {
                 stream,
                 code,
@@ -160,6 +227,7 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
                 mut end,
                 prefix: head,
                 refused,
+                ..
             }) = sending
             else {
                 continue;
@@ -169,6 +237,11 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
                 self.given_up.write(end.quic, head);
             }
         }
+        if let Some(mut flow) = self.flow.take() {
+            flow.notify(&mut self.wakes);
+            flow.accounts.release(&mut self.given_up);
+        }
+        self.credit.wake();
         self.until_end.wake();
         self.wakes.note_later();
     }

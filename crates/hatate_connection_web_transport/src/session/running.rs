@@ -20,6 +20,7 @@ use iku_capsule::{CapsuleHeader, CapsuleType};
 use nitori_sync::{MutState, SharedState, TurnQueue};
 use sakuya_var_int::VarInt;
 
+mod automatic;
 mod closing;
 mod given_up;
 #[cfg(test)]
@@ -75,7 +76,9 @@ pub struct SessionDriver<
     connection: ConnectionHandle<S>,
     role: core::marker::PhantomData<fn() -> R>,
     /// This endpoint closed the session, and the peer did not yet.
+    enabled: bool,
     closing: Option<Closing<S>>,
+    automatic: Option<automatic::Automatic<S, R>>,
 }
 impl<
     S: WebTransportConnection + 'static,
@@ -115,7 +118,11 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
         // nothing borrows the state ([`GivenUpConnect`]).
         reader.defer_stops();
         let connection = self.connection;
+        let enabled = self.signal.enabled();
         let work = Work {
+            enabled,
+            signal: self.signal,
+            automatic: false,
             reader: BodyReader::Ready(reader),
             writer: self.writer,
             delivery: self.datagram_receiver,
@@ -131,6 +138,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
         SessionCore {
             session,
             connection,
+            enabled,
             state: State::Running(Resident::new(work)),
             claimed: false,
             reader: ReaderSlot::Unclaimed,
@@ -153,6 +161,7 @@ pub struct SessionCore<S: WebTransportConnection + 'static, R: RequestStreamRole
     pub session: crate::SharedSession<S>,
     connection: ConnectionHandle<S>,
     state: State<S, R>,
+    enabled: bool,
     claimed: bool,
     reader: ReaderSlot,
     pub(super) writers: TurnQueue,
@@ -270,11 +279,13 @@ impl<
     /// Claim the driver once. Omitted application reads are skipped.
     pub fn new(mut state: Y) -> Result<Self, SessionClaimError> {
         let mut skip = false;
+        let mut enabled = false;
         let connection = state.with_mut(|core| {
             if core.claimed {
                 return Err(SessionClaimError::DriverClaimed);
             }
             core.claimed = true;
+            enabled = core.enabled;
             if core.reader == ReaderSlot::Unclaimed {
                 core.reader = ReaderSlot::Skipped;
                 skip = true;
@@ -290,7 +301,9 @@ impl<
             state,
             connection,
             role: core::marker::PhantomData,
+            enabled,
             closing: None,
+            automatic: None,
         })
     }
 
@@ -336,6 +349,9 @@ pub(super) struct Work<S: WebTransportConnection, R: RequestStreamRole> {
     driven: bool,
     pub(super) skip: bool,
     pub(super) writing: bool,
+    pub(super) automatic: bool,
+    enabled: bool,
+    signal: crate::flow::Signal,
 }
 
 // A poll of the capsule payload may call application code. While the
@@ -442,6 +458,9 @@ impl<S: WebTransportConnection> Outcome<S> {
     pub(super) fn end(&self) -> SessionEnd {
         match self {
             Self::PeerClose(_) => SessionEnd::PeerClosed,
+            Self::Failure(NextEventError::FlowControl { source }) => {
+                SessionEnd::FlowControl { source: *source }
+            }
             Self::Failure(_) => SessionEnd::ReadFailed,
             Self::End(end) => *end,
         }
@@ -454,7 +473,10 @@ impl<S: WebTransportConnection> Outcome<S> {
 impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
     pub(super) fn end(&self) -> Option<SessionEnd> {
         match &self.life {
-            Life::Live => None,
+            Life::Live => self
+                .signal
+                .error()
+                .map(|source| SessionEnd::FlowControl { source }),
             Life::PeerClose => Some(SessionEnd::PeerClosed),
             Life::LocalClose => Some(SessionEnd::LocallyClosed),
             Life::Done(out) => Some(out.end()),
@@ -661,6 +683,9 @@ impl<
             this.closing = None;
             return Poll::Ready(SessionEnd::LocallyClosed);
         }
+        if this.enabled {
+            this.check_flow(cx);
+        }
         let mut waker = Some(cx.waker().clone());
         let mut resident = Some(cx.waker().clone());
         let ended = this.with_connection(|state, later| {
@@ -681,6 +706,17 @@ impl<
                 State::Ended { outcome, reader } => Poll::Ready((outcome.end(), reader.take())),
             }
         });
+        if this.enabled && ended.is_pending() {
+            this.send_updates(cx);
+        }
+        let ended = if this.enabled && ended.is_pending() {
+            this.with_connection(|state, _| match state {
+                State::Running(_) => Poll::Pending,
+                State::Ended { outcome, reader } => Poll::Ready((outcome.end(), reader.take())),
+            })
+        } else {
+            ended
+        };
         let (end, reader) = ready!(ended);
         // Taking the stream from its reader uses the connection.
         this.closing = reader.and_then(|reader| reader.closing());
@@ -703,6 +739,12 @@ impl<
                 // The task that drives the session drops this.
                 work.waits.forget(Task::Resident);
                 work.driven = false;
+                if matches!(work.life, Life::Live)
+                    && let Some(error) = work.signal.error()
+                {
+                    work.violation(error);
+                    return;
+                }
                 // A completed operation may still be waiting for an application
                 // poll to return. Preserve its result and termination code.
                 let cause = match work.life {

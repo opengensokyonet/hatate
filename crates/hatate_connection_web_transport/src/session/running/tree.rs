@@ -86,7 +86,11 @@ async fn maintain<
 >(
     host: &mut impl LentAccess<Family = W>,
 ) {
-    let mut read = pin!(Progress::<S, R>::new());
+    let enabled = host.with(|mut view| {
+        let list_pat![work] = view.needs();
+        work.enabled
+    });
+    let mut read = pin!(Progress::<S, R>::new(enabled));
     poll_fn(|cx| {
         host.with(|mut view| {
             let list_pat![work] = view.needs();

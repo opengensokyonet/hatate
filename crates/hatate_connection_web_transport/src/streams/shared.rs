@@ -41,7 +41,7 @@ impl<S: WebTransportConnection> Clone for SharedSession<S> {
 // a stream alone must not retain a queue of datagrams.
 macro_rules! data_streams {
     () => {
-        /// Check the current peer stream limit without reserving a number.
+        /// Check both session and QUIC stream limits without reserving a number.
         /// This does not test the byte budget of any sending direction.
         ///
         /// # Errors
@@ -55,7 +55,7 @@ macro_rules! data_streams {
             self.address().can_open(direction)
         }
 
-        /// Wait for an opening opportunity. Another caller can take the
+        /// Wait for both session and QUIC stream credit. Another caller can take the
         /// available number before this caller opens its stream.
         ///
         /// # Errors
@@ -80,7 +80,8 @@ macro_rules! data_streams {
             self.open_unidirectional_with(Options::<S>::default()).await
         }
 
-        /// Open a sending direction. Only the stream limit delays the open.
+        /// Reserve a session slot before waiting for QUIC stream credit.
+        /// Cancelling the wait returns the slot. No body credit is needed.
         /// The first write uses these options for the complete stream header.
         /// Application writes, FIN and reset cannot overtake that write.
         ///

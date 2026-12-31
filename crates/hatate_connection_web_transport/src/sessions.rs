@@ -36,8 +36,8 @@ impl<Y: WtLayer<R>, R> Numbered for WebTransportSessions<Y, R> {
     type Number = <SessionsTag as Numbered>::Number;
 }
 /// The WebTransport session of a connection, as the driver part of
-/// WebTransport keeps it on the connection node: at most one, for flow
-/// control is off ([draft §5.1]). Not stable.
+/// WebTransport keeps it on the connection node. At most one is active
+/// even with flow control ([draft §5.1]). Not stable.
 ///
 /// A session is kept from when the application declares it until its
 /// final response rejects it, it is terminated ([draft §6]), or the
@@ -53,8 +53,14 @@ pub struct WebTransportSessions<Y: WtLayer<R>, R> {
     /// The sides of CONNECT streams to abort once nothing borrows the
     /// connection. Their ends find the reason already.
     flow_control_aborts: Vec<(StreamId, StreamSide)>,
+    /// Datagram cleanup requires a joint loan with the datagram part.
+    pub(crate) close_datagrams: Option<CloseDatagrams>,
 }
 
+pub(crate) struct CloseDatagrams {
+    pub(crate) stream: StreamId,
+    pub(crate) discard: bool,
+}
 impl<Y: WtLayer<R>, R> ExternalAuthority for WebTransportSessions<Y, R> {
     type Authority = WebTransportAuthority;
 }
@@ -173,6 +179,7 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
         Self {
             session: None,
             flow_control_aborts: Vec::new(),
+            close_datagrams: None,
             layer,
             streams: SessionStreams::new(early, wakes),
         }
@@ -186,8 +193,41 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
             .is_some_and(|session| matches!(session.phase, Phase::Declared));
         let eligible = may_arrive || self.streams.may_declare(stream.session());
         self.streams.incoming(stream, state, eligible, pending);
+        if state != SessionState::Rejected {
+            self.check_flow(false);
+        }
     }
 
+    pub(crate) fn check_flow(&mut self, scan: bool) {
+        if let Some(flow) = &mut self.streams.live.flow
+            && let Err(error) = flow.check(scan)
+        {
+            self.violation(error)
+        }
+    }
+    pub(crate) fn drive_flow(&mut self, outer: &alloc::sync::Arc<core::task::Waker>) {
+        self.streams.poll_rejected(outer);
+        if let Err(error) = self.streams.live.drive_flow(outer) {
+            self.violation(error)
+        }
+    }
+    fn violation(&mut self, error: crate::FlowControlError) {
+        let Some(session) = &self.session else { return };
+        let id = session.stream;
+        let established = session.phase == Phase::Established;
+        let live = &mut self.streams.live;
+        if let Some(flow) = &mut live.flow {
+            flow.fail(error, &mut live.wakes)
+        }
+        if !established {
+            self.abort_for_flow_control(id)
+        }
+        self.terminated(id);
+        self.close_datagrams = Some(CloseDatagrams {
+            stream: id,
+            discard: !established,
+        });
+    }
     pub(crate) fn unclaimed_response(&mut self, id: StreamId) {
         if self.of(id).is_none() {
             self.streams.inactive(id);
@@ -210,6 +250,9 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
     ) -> Result<Option<SessionEnd>, AnotherSession> {
         let open = self.streams.open_sides(stream);
         if !open.both() {
+            if self.session.is_none() {
+                self.streams.live.end();
+            }
             self.streams.inactive(stream);
             return Ok(Some(SessionEnd::ConnectClosed));
         }
@@ -243,13 +286,6 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
     /// borrows the connection
     /// ([`take_flow_control_aborts`](Self::take_flow_control_aborts)). The
     /// session stays until it is terminated or released.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "flow control of sessions is off: no peer breaks it"
-        )
-    )]
     pub(crate) fn abort_for_flow_control(&mut self, stream: StreamId) {
         let Some(session) = self
             .session
@@ -301,6 +337,9 @@ impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
     }
 
     /// Whether the session on `stream` is kept.
+    pub(crate) fn occupied(&self) -> bool {
+        self.session.is_some()
+    }
     pub(crate) fn keeps(&self, stream: StreamId) -> bool {
         self.session
             .as_ref()

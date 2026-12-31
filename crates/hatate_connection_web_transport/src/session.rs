@@ -127,8 +127,8 @@ pin_project_lite::pin_project! {
     /// leaves the session usable. The session checks the numeric type,
     /// regardless of its width or the application's type representation.
     ///
-    /// WebTransport flow control is disabled ([draft §5.1]). The driver
-    /// skips its flow-control capsules except WT_MAX_STREAM_DATA and
+    /// WebTransport flow control depends on both endpoints’ [`crate::Settings`] ([draft §5.1]). The driver
+    /// skips flow-control capsules when disabled. It always rejects WT_MAX_STREAM_DATA and
     /// WT_STREAM_DATA_BLOCKED, which are prohibited ([draft §5.4]).
     ///
     /// # Cancellation and termination
@@ -170,6 +170,7 @@ pin_project_lite::pin_project! {
         reader: ConnectReader<S, R>,
         writer: ConnectWriter<S, R>,
         end: Option<SessionEnd>,
+        signal: crate::flow::Signal,
         datagram_sender: WtDatagramSender<S>,
         datagram_receiver: WtDatagramReceiver<S>,
         phase: SessionState,
@@ -413,6 +414,11 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ClosingSession<S, R> {
 /// operation keeps its original error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionEnd {
+    /// A session flow control violation aborted CONNECT.
+    FlowControl {
+        /// The particular rule the peer violated.
+        source: crate::FlowControlError,
+    },
     /// A CONNECT direction was already closed before establishment.
     /// The connection tracks the closure independently of its cause.
     ConnectClosed,
@@ -555,13 +561,33 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         Ok(())
     }
 
+    /// Terminates CONNECT with `WT_FLOW_CONTROL_ERROR` when a flow control
+    /// violation occurs after the final response settled but before the
+    /// session was handed to a [`SessionDriver`].
+    fn abort_for_flow_control(mut self, source: crate::FlowControlError) -> TerminatedSessionError {
+        forget(&self.datagram_receiver, self.id);
+        let this = core::pin::Pin::new(&mut self).project();
+        let end = SessionEnd::FlowControl { source };
+        *this.end = Some(end);
+        this.reader
+            .stop(hatate_wire_web_transport::WT_FLOW_CONTROL_ERROR);
+        this.writer
+            .reset(hatate_wire_web_transport::WT_FLOW_CONTROL_ERROR);
+        TerminatedSessionError { end }
+    }
+
     /// Whether the session was not terminated.
     ///
     /// # Errors
     ///
     /// [`TerminatedSessionError`]: it was.
     fn check_not_terminated(&self) -> Result<(), TerminatedSessionError> {
-        match self.end {
+        match self
+            .signal
+            .error()
+            .map(|source| SessionEnd::FlowControl { source })
+            .or(self.end)
+        {
             Some(end) => Err(TerminatedSessionError { end }),
             None => Ok(()),
         }

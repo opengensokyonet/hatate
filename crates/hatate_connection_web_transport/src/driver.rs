@@ -50,7 +50,7 @@ impl<T> Numbered for WebTransportDriverPart<T> {
 
 part! {
     pub impl<T: ConnectionComposition, L> Part<L> for WebTransportDriverPart<T> where LayerOf<T::Choices>: WtLayer<StreamShareOf<T::Choices>> {
-        type Args = crate::EarlyStreams;
+        type Args = crate::Config;
         components [Connection<T>: [WebTransportSessions<LayerOf<T::Choices>, StreamShareOf<T::Choices>>]];
         calls [Connection<T>: [DriveStreams<T>]];
         reactions [Connection<T>: [StreamReady<T> => WhenReady<T>, NotRequest => RetireRequest<T>]];
@@ -65,11 +65,13 @@ where
 {
     fn build<P: Pos>(
         start: &mut ConnectionStart<T>,
-        early: &crate::EarlyStreams,
+        early: &crate::Config,
         _: &ArgsOf<L>,
         _: View<'_, Self::BuildNeeds, P>,
     ) -> Self {
-        Self::new(start.layer_clone(), *early, || start.wakes())
+        let mut s = Self::new(start.layer_clone(), early.early, || start.wakes());
+        s.streams.local = crate::flow::Limits::settings(&early.settings);
+        s
     }
 }
 
@@ -235,6 +237,18 @@ where
     }
 
     fn collect_later(driver: &mut hatate_connection::ConnectionOp<'_, T>, later: &mut Self::Later) {
+        driver.lend_checked::<ProtocolNeeds<T, SessionsOf<T>>, _>(
+            hatate_connection_datagram::protocol_proof::<T, SessionsOf<T>>(
+                crate::WebTransportAuthority::grant(),
+            ),
+            |list_pat![sessions, datagrams, _, _]| {
+                if let Some(close) = sessions.close_datagrams.take() {
+                    datagrams
+                        .request(close.stream)
+                        .close_datagrams_for_protocol(close.discard);
+                }
+            },
+        );
         let aborts = driver.lend_checked::<SessionNeeds<T>, _>(
             nitori_driver::driver::AuthorizedProof::new(crate::WebTransportAuthority::grant()),
             |sessions| {
@@ -330,7 +344,12 @@ pub async fn drive_streams<
 ) where
     LayerOf<T::Choices>: WtLayer<StreamShareOf<T::Choices>>,
 {
+    let mut outer: Option<alloc::sync::Arc<core::task::Waker>> = None;
     poll_fn(|cx| {
+        let flow_waker = match &mut outer {
+            Some(saved) if saved.will_wake(cx.waker()) => saved,
+            slot => slot.insert(alloc::sync::Arc::new(cx.waker().clone())),
+        };
         host.with(|mut view| {
             let list_pat![sessions, closing] = view.needs();
             if let Some(stream) = sessions.streams.live.poll_connection(cx) {
@@ -338,6 +357,8 @@ pub async fn drive_streams<
                     stream,
                     side: StreamSide::Send,
                 });
+            } else {
+                sessions.drive_flow(flow_waker);
             }
         });
         Poll::<()>::Pending

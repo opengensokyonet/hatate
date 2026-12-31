@@ -110,6 +110,11 @@ where
     /// reads the server's SETTINGS with [`ConnectionHandle::peer_settings`];
     /// the transport parameters are the layer's to tell.
     ///
+    /// The negotiated [`crate::Settings`] fix session flow control here.
+    /// A violation by early streams still returns the session successfully.
+    /// It immediately ends with [`SessionEnd::FlowControl`], and the
+    /// connection aborts CONNECT with WT_FLOW_CONTROL_ERROR.
+    ///
     /// If either CONNECT direction has already closed, the returned session
     /// has ended with [`SessionEnd::ConnectClosed`] (draft §6). It occupies no
     /// slot. Early streams are aborted and queued datagrams discarded.
@@ -169,7 +174,8 @@ where
         resets: StreamResets,
     ) -> Result<Self, DeclareSessionError<S, R>> {
         let mut ends = Ends::of(request);
-        let end = match ends.reserve(resets) {
+        let mut signal = crate::flow::Signal::default();
+        let end = match ends.reserve(resets, &mut signal) {
             Ok(end) => end,
             Err(refusal) => return Err(ends.refused(refusal)),
         };
@@ -189,6 +195,7 @@ where
             },
             writer: ConnectWriter::Open(send.take::<Http>().value),
             end,
+            signal,
             phase: SessionState::Declared,
             datagram_sender: WtDatagramSender::new(sender, stream),
             datagram_receiver: WtDatagramReceiver::new(receiver),
@@ -235,7 +242,11 @@ where
 
     /// Checks the request, and takes the session of the connection and the
     /// datagrams of the request, in one operation of the connection.
-    fn reserve(&self, resets: StreamResets) -> Result<Option<SessionEnd>, RefusalOf<S>> {
+    fn reserve(
+        &self,
+        resets: StreamResets,
+        signal: &mut crate::flow::Signal,
+    ) -> Result<Option<SessionEnd>, RefusalOf<S>> {
         let send = self.send_http();
         if !send.is_paired_with(self.receive_http()) {
             return Err(Refusal::MismatchedRequest);
@@ -315,9 +326,25 @@ where
                             .map_err(Refusal::LayerEnded)?,
                 }
                 .check(R::ROLE, resets)?;
+                if !sessions.occupied() {
+                    let limits = crate::Settings {
+                        wt_enabled: None,
+                        initial_max_streams_uni: peer.find(),
+                        initial_max_streams_bidi: peer.find(),
+                        initial_max_data: peer.find(),
+                    };
+                    sessions.streams.configure(
+                        stream,
+                        crate::flow::Limits::settings(&limits),
+                        signal,
+                    );
+                }
                 let end = sessions
                     .declare(stream, abort, resets)
                     .map_err(|AnotherSession| Refusal::AnotherSession(R::ROLE))?;
+                if end.is_none() {
+                    sessions.check_flow(true);
+                }
                 datagrams.take_over();
                 if end.is_some() {
                     datagrams.close_datagrams_for_protocol(true);
@@ -432,8 +459,7 @@ where
                 error::ClientRequirementNotMetSnafu { requirement }.build()
             }
             Refusal::AnotherSession(Role::Server) => {
-                // [draft §5.1]: a server without flow control resets the
-                // excessive CONNECT streams with H3_REQUEST_REJECTED.
+                // Keep the same admission policy when flow control is enabled.
                 //
                 // [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
                 self.abort(ErrorCode::H3_REQUEST_REJECTED);

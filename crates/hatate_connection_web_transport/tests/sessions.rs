@@ -252,7 +252,7 @@ fn a_client_checks_what_webtransport_requires_of_the_server() {
         client_finds_missing(
             Locals::default(),
             Locals {
-                web_transport: Settings { wt_enabled: None },
+                web_transport: Settings::default(),
                 ..Locals::default()
             },
             |_| {}
@@ -389,7 +389,10 @@ fn a_server_that_did_not_send_its_own_settings_declares_no_session() {
         ..Locals::default()
     };
     let without_wt_enabled = |wt_enabled| Locals {
-        web_transport: Settings { wt_enabled },
+        web_transport: Settings {
+            wt_enabled,
+            ..Settings::default()
+        },
         ..Locals::default()
     };
     for (server, missing) in [
@@ -401,7 +404,7 @@ fn a_server_that_did_not_send_its_own_settings_declares_no_session() {
         (without_h3_datagram(), ServerRequirement::H3Datagram),
         (
             Locals {
-                web_transport: Settings { wt_enabled: None },
+                web_transport: Settings::default(),
                 ..without_h3_datagram()
             },
             ServerRequirement::WtEnabled,
@@ -452,7 +455,10 @@ fn a_server_that_did_not_send_its_own_settings_declares_no_session() {
 fn a_server_does_not_require_wt_enabled_of_the_client() {
     for wt_enabled in [None, Some(WtEnabled::new(false))] {
         let client = Locals {
-            web_transport: Settings { wt_enabled },
+            web_transport: Settings {
+                wt_enabled,
+                ..Settings::default()
+            },
             ..Locals::default()
         };
         let (client, server) = pair(client, Locals::default());

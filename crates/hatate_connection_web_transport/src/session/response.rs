@@ -334,6 +334,11 @@ impl<S: WebTransportConnection + 'static> Session<S, Client> {
         ))
         .await
         .context(read_response_error::ReadSnafu);
+        if let Some(source) = self.signal.error() {
+            return Err(ResponseError::Terminated {
+                source: self.abort_for_flow_control(source).into(),
+            });
+        }
         let headers = match head {
             Ok(headers) => headers,
             Err(
@@ -399,7 +404,13 @@ impl<S: WebTransportConnection + 'static> Session<S, Server> {
     where
         Selected<S::Composition>: SendRequest<H::Request>,
     {
-        match self.write_head(headers).await {
+        let result = self.write_head(headers).await;
+        if let Some(source) = self.signal.error() {
+            return Err(ResponseError::Terminated {
+                source: self.abort_for_flow_control(source).into(),
+            });
+        }
+        match result {
             Ok(status) => Ok(self.outcome(status)),
             Err(
                 source @ (WriteResponseError::Inactive { .. }

@@ -128,6 +128,11 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorag
         let mut task = Some(cx.waker().clone());
         let mut loan = ready!(self.reader.0.read_only(
             |work| {
+                if work.automatic
+                    && let Some(end) = work.end()
+                {
+                    return Poll::Ready(Err(TerminatedSessionError { end }.into()));
+                }
                 if work.end().is_some() {
                     // A closing write or an outstanding poll can still
                     // affect the final result.

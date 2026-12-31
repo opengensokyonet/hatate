@@ -425,13 +425,22 @@ where
     where
         Self: 'v,
     {
-        let empty = !input.has_remaining();
-        host.get_pin_mut()
-            .get_mut()
-            .with_write(cx, empty, |io, cx| {
+        let wanted = input.remaining();
+        host.get_pin_mut().get_mut().with_write(
+            cx,
+            wanted,
+            wanted == 0,
+            |r: &Option<nitori_io::WriteSegment<_>>| r.as_ref().map_or(0, |seg| seg.count.get()),
+            |io, cx, grant| {
                 let view = Pin::new(io).view();
-                <WriteFamily<S> as Write<O>>::poll_write(core::pin::pin!(view), cx, input, options)
-            })
+                <WriteFamily<S> as Write<O>>::poll_write(
+                    core::pin::pin!(view),
+                    cx,
+                    &mut input.take(grant),
+                    options,
+                )
+            },
+        )
     }
 }
 

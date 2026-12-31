@@ -110,7 +110,7 @@ pub(crate) enum StreamResets {
 }
 
 impl StreamResets {
-    fn prefix(self, length: VarInt) -> Option<VarInt> {
+    pub(crate) fn prefix(self, length: VarInt) -> Option<VarInt> {
         (self == Self::Reliable).then_some(length)
     }
 }
@@ -172,6 +172,7 @@ struct Sending<W> {
     /// The transport took no more of the header. The stream is reset, or is
     /// about to be, and no reset can keep the header.
     refused: bool,
+    waiting_credit: bool,
 }
 
 /// How far the header of a sending direction is.
@@ -190,6 +191,8 @@ enum HeaderState {
 /// The connection driver writes what is left of the stream headers, and polls
 /// the confirmations of previously finished writers.
 pub(crate) struct ActiveStreams<Y: WtLayer<R>, R> {
+    pub(crate) flow: Option<crate::flow::Flow<Y, R>>,
+    credit: Waiters,
     reads: BTreeMap<StreamId, Option<End<SharedRead<Y, R>>>>,
     // A registered direction with a loan in progress leaves its slot empty
     // until the synchronous poll gives the session handle back.
@@ -199,19 +202,21 @@ pub(crate) struct ActiveStreams<Y: WtLayer<R>, R> {
     // Only the driver part can request closure of the entire connection.
     shared_send: Option<StreamId>,
     driver: Option<Waker>,
-    given_up: GivenUp<Y, R>,
+    pub(crate) given_up: GivenUp<Y, R>,
     detached: confirmed::Duties<confirmed::Observer<SharedWrite<Y, R>>>,
     /// The headers that are not written yet. They outlive the session. While
     /// the application holds the writer of such a stream, its entry in
     /// `writes` stays, and what waits for the header waits there.
     headings: confirmed::Duties<heading::Heading<SharedWrite<Y, R>, PrefixOptions<Y>>>,
-    wakes: Wakes,
+    pub(crate) wakes: Wakes,
 }
 
 impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
     pub(crate) fn new(wakes: impl Fn() -> Wakes) -> Self {
         Self {
             given_up: GivenUp::default(),
+            flow: None,
+            credit: Waiters::new(wakes()),
             wakes: wakes(),
             reads: BTreeMap::new(),
             writes: BTreeMap::new(),
@@ -227,7 +232,7 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
         self.wake_driver();
     }
 
-    fn wake_driver(&mut self) {
+    pub(crate) fn wake_driver(&mut self) {
         if let Some(driver) = self.driver.take() {
             self.wakes.wake(driver);
         }
@@ -240,14 +245,27 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
 
     pub(crate) fn give_wakes(&mut self, wakes: &mut Wakes) {
         wakes.collect(&mut self.wakes);
+        wakes.collect(self.credit.wakes_mut());
         wakes.collect(self.until_end.wakes_mut());
     }
 
-    /// Forgets the receiving end of `stream`. Whether it was live.
+    /// Account body bytes only. Reading never moves the offset threshold.
+    pub(crate) fn consumed(&mut self, id: StreamId, n: usize, ended: bool) {
+        if let Some(flow) = &mut self.flow {
+            let settled = flow.accounts.read(id, n, ended);
+            if flow.pending() {
+                flow.notify(&mut self.wakes)
+            }
+            if settled {
+                self.wake_driver()
+            }
+        }
+    }
     fn remove_read(&mut self, stream: StreamId) -> bool {
         let Some(slot) = self.reads.remove(&stream) else {
             return false;
         };
+        self.consumed(stream, 0, true);
         if let Some(mut end) = slot {
             end.waits_no_more(&mut self.wakes);
         }
@@ -296,6 +314,16 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
                 sending.refused = reset == Some(ResetKind::Refused);
                 sending.end.wake(&mut self.wakes);
             }
+            if reset == Some(ResetKind::Refused) {
+                if let Some(flow) = &mut self.flow
+                    && flow.accounts.refused(id, &mut self.given_up)
+                {
+                    flow.refund(if id.get().get() & 2 != 0 { 0 } else { 1 });
+                    self.credit.wake();
+                }
+            } else if let Some(flow) = &mut self.flow {
+                flow.accounts.header_settled(id);
+            }
             if reset == Some(ResetKind::Asked) {
                 // As for a reset that finds the header whole.
                 self.writes.remove(&id);
@@ -323,6 +351,34 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
         self.headings.keep(id, heading);
         self.wake_driver();
     }
+    pub(crate) fn credit_changed(&mut self) {
+        self.credit.wake();
+        for sending in self.writes.values_mut().flatten() {
+            // A QUIC-blocked writer releases its entire grant on Pending.
+            // Waking other QUIC waits here would make them wake one another forever.
+            if core::mem::take(&mut sending.waiting_credit) {
+                sending.end.wake(&mut self.wakes)
+            }
+        }
+    }
+    pub(crate) fn drive_flow(
+        &mut self,
+        outer: &alloc::sync::Arc<Waker>,
+    ) -> Result<(), crate::FlowControlError> {
+        let Some(flow) = &mut self.flow else {
+            return Ok(());
+        };
+        let mut settled = false;
+        let result = flow.drive(outer, &mut self.given_up, |_| settled = true);
+        if flow.pending() {
+            flow.notify(&mut self.wakes)
+        }
+        if settled {
+            self.credit_changed()
+        }
+        self.wakes.note_later();
+        result
+    }
     pub(crate) fn established(&mut self) {
         // Until establishment only locally opened bidirectional streams
         // can have a live read half. None has polled the transport yet.
@@ -336,6 +392,7 @@ enum Operation {
     Uni,
     Bi,
     UntilEnd,
+    Credit,
 }
 struct Waiting<'a, S: WebTransportConnection> {
     streams: &'a SessionAddress<S>,
@@ -360,6 +417,7 @@ impl<S: WebTransportConnection> Drop for Waiting<'_, S> {
                 match self.kind {
                     Operation::Uni => &mut b.uni.tasks,
                     Operation::Bi => &mut b.bi.tasks,
+                    Operation::Credit => &mut b.live.credit,
                     Operation::UntilEnd => &mut b.live.until_end,
                 }
                 .forget(Some(n));
@@ -431,7 +489,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
                         let header = stream.receive.header;
                         BidirectionalStream {
                             receive: self.receive(b, stream.receive.io, Some(header)),
-                            send: self.send(b, stream.send.into_shared(), VarInt::ZERO, false),
+                            send: self.send(b, stream.send, VarInt::ZERO, false, false),
                         }
                     })
             })?;
@@ -442,10 +500,16 @@ impl<S: WebTransportConnection> SessionAddress<S> {
     fn receive(
         &self,
         b: &mut SessionStreams<Layer<S>, Share<S>>,
-        io: <Layer<S> as QuicLayer>::ReceiveStream,
+        io: Reader<S>,
         header: Option<StreamHeader<Meta<S>>>,
     ) -> Receive<S> {
-        let io = io.into_shared();
+        if header.is_none()
+            && let Some(flow) = &mut b.live.flow
+        {
+            flow.accounts
+                .receiving(io.stream_id(), io.clone(), 0, None, false);
+            b.live.wake_driver();
+        }
         let id = io.stream_id();
         b.live.reads.insert(id, Some(End::new(io.clone())));
         Receive {
@@ -461,14 +525,24 @@ impl<S: WebTransportConnection> SessionAddress<S> {
         io: Writer<S>,
         head: VarInt,
         refused: bool,
+        heading_pending: bool,
     ) -> Send<S> {
         let id = io.stream_id();
+        if !refused
+            && head != VarInt::ZERO
+            && let Some(flow) = &mut b.live.flow
+        {
+            flow.accounts
+                .sending(id, io.clone(), head.get(), heading_pending);
+            b.live.wake_driver();
+        }
         b.live.writes.insert(
             id,
             Some(Sending {
                 end: End::new(io.clone()),
                 prefix: self.resets.prefix(head),
                 refused,
+                waiting_credit: false,
             }),
         );
         Send {
@@ -512,7 +586,8 @@ impl<S: WebTransportConnection> Receive<S> {
     pub fn header(&self) -> Option<&StreamHeader<Meta<S>>> {
         self.header.as_ref()
     }
-    /// Stop reading and request a stop with this application code.
+    /// Request a stop with this application code. With session flow control,
+    /// already received data remains readable. Drop the reader to abandon it.
     /// A direction that is already closed needs no further action.
     ///
     /// # Errors
@@ -523,8 +598,13 @@ impl<S: WebTransportConnection> Receive<S> {
             return Ok(());
         }
         let id = self.id();
-        let live = self.streams.on(|b| b.live.remove_read(id))?;
-        self.phase = ReadPhase::End;
+        let live = self.streams.on(|b| {
+            if b.live.flow.is_some() {
+                return true;
+            }
+            self.phase = ReadPhase::End;
+            b.live.remove_read(id)
+        })?;
         if live {
             // Outside the connection: the layer can wake a task at once.
             self.io.stop_sending(code.http_code());
@@ -544,12 +624,15 @@ impl<S: WebTransportConnection> Read for Receive<S> {
     where
         Self: 'v,
     {
-        host.get_pin_mut()
-            .get_mut()
-            .with_read(cx, !out.has_remaining_mut(), |io, cx| {
+        host.get_pin_mut().get_mut().with_read(
+            cx,
+            !out.has_remaining_mut(),
+            |seg: &nitori_io::ReadSegment<_>| seg.count.get(),
+            |io, cx| {
                 let view = Pin::new(io).view();
                 <<Reader<S> as Receiver>::Family as Read>::poll_read(core::pin::pin!(view), cx, out)
-            })
+            },
+        )
     }
 }
 
@@ -569,14 +652,19 @@ where
     {
         host.get_pin_mut()
             .get_mut()
-            .with_read(cx, false, |io, cx| {
-                let view = Pin::new(io).view();
-                <<Reader<S> as Receiver>::Family as nitori_io::AtEnd>::poll_at_end(
-                    core::pin::pin!(view),
-                    cx,
-                )
-                .map_ok(|eof| (!eof).then_some(()))
-            })
+            .with_read(
+                cx,
+                false,
+                |_| 0,
+                |io, cx| {
+                    let view = Pin::new(io).view();
+                    <<Reader<S> as Receiver>::Family as nitori_io::AtEnd>::poll_at_end(
+                        core::pin::pin!(view),
+                        cx,
+                    )
+                    .map_ok(|eof| (!eof).then_some(()))
+                },
+            )
             .map_ok(|ready| ready.is_none())
     }
 }
@@ -594,14 +682,19 @@ where
     where
         Self: 'v,
     {
-        host.get_pin_mut().get_mut().with_read(cx, false, |io, cx| {
-            let view = Pin::new(io).view();
-            <<Reader<S> as Receiver>::Family as ReadChunk>::poll_read_chunk(
-                core::pin::pin!(view),
-                cx,
-                max,
-            )
-        })
+        host.get_pin_mut().get_mut().with_read(
+            cx,
+            false,
+            |seg: &nitori_io::ChunkSegment<Self::Chunk, _>| seg.chunk.remaining(),
+            |io, cx| {
+                let view = Pin::new(io).view();
+                <<Reader<S> as Receiver>::Family as ReadChunk>::poll_read_chunk(
+                    core::pin::pin!(view),
+                    cx,
+                    max,
+                )
+            },
+        )
     }
 }
 
@@ -614,16 +707,34 @@ impl<S: WebTransportConnection> Skip for Receive<S> {
     where
         Self: 'v,
     {
-        host.get_pin_mut().get_mut().with_read(cx, false, |io, cx| {
-            let view = Pin::new(io).view();
-            <<Reader<S> as Receiver>::Family as Skip>::poll_skip(core::pin::pin!(view), cx, max)
-        })
+        host.get_pin_mut().get_mut().with_read(
+            cx,
+            max == 0,
+            |n| *n,
+            |io, cx| {
+                let view = Pin::new(io).view();
+                <<Reader<S> as Receiver>::Family as Skip>::poll_skip(core::pin::pin!(view), cx, max)
+            },
+        )
     }
 }
 
 impl<S: WebTransportConnection> Drop for Receive<S> {
     fn drop(&mut self) {
-        let _ = self.stop_sending(StreamErrorCode::new(0));
+        if self.phase == ReadPhase::Open {
+            let id = self.id();
+            if let Ok(Some(flow)) = self
+                .streams
+                .on(|b| b.live.remove_read(id).then_some(b.live.flow.is_some()))
+            {
+                let code = StreamErrorCode::new(0).http_code();
+                if flow {
+                    self.io.abort_reading(code)
+                } else {
+                    self.io.stop_sending(code)
+                }
+            }
+        }
     }
 }
 
@@ -683,3 +794,6 @@ macro_rules! share_direction {
 }
 share_direction!(Receive);
 share_direction!(Send);
+
+#[cfg(test)]
+mod tests;

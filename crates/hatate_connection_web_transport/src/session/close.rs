@@ -187,9 +187,8 @@ pub enum RequestDrainError<W> {
     },
 }
 
-// A single direction has one owner. While flow control is disabled,
-// no automatic writes compete for the boundary. Merely constructing
-// the future does not take the turn.
+// The application keeps the FIFO grant while waiting for automatic
+// capsules. Once it takes CONNECT, it owns the entire DATA frame.
 enum Turn<S: WebTransportConnection, R: RequestStreamRole> {
     Waiting,
     BetweenPolls,
@@ -204,6 +203,7 @@ struct Writing<
 > {
     writer: &'a mut SessionWriter<S, R, Y>,
     turn: Turn<S, R>,
+    waited: bool,
     committed: bool,
 }
 
@@ -211,25 +211,32 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorag
     for Writing<'_, S, R, Y>
 {
     fn drop(&mut self) {
-        if !matches!(self.turn, Turn::Waiting) {
-            let _ = self.writer.0.visit(|work| {
-                // On unwind the application may still have the sending end.
-                if let Turn::Polling(writer) = core::mem::replace(&mut self.turn, Turn::Waiting) {
-                    work.writer.returned(writer);
-                }
-                work.waits.forget(Task::Writing);
-                work.writing = false;
-                if !self.committed {
-                    return;
-                }
-                if matches!(work.life, Life::Live | Life::LocalClose) {
-                    work.interrupt(Outcome::End(SessionEnd::WriteCancelled), WT_SESSION_GONE);
-                } else {
-                    work.waits.wake(Task::Reading);
-                    work.waits.wake(Task::Resident);
-                }
-            });
+        if matches!(self.turn, Turn::Waiting) {
+            if self.waited {
+                let _ = self.writer.0.visit(|work| {
+                    work.waits.forget(Task::Writing);
+                });
+            }
+            return;
         }
+        let _ = self.writer.0.visit(|work| {
+            // On unwind the application may still have the sending end.
+            if let Turn::Polling(writer) = core::mem::replace(&mut self.turn, Turn::Waiting) {
+                work.writer.returned(writer);
+            }
+            work.waits.forget(Task::Writing);
+            work.writing = false;
+            work.resume_credit();
+            if !self.committed {
+                return;
+            }
+            if matches!(work.life, Life::Live | Life::LocalClose) {
+                work.interrupt(Outcome::End(SessionEnd::WriteCancelled), WT_SESSION_GONE);
+            } else {
+                work.waits.wake(Task::Reading);
+                work.waits.wake(Task::Resident);
+            }
+        });
     }
 }
 
@@ -250,7 +257,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
     }
 
     /// The stream was finished, or reset because it could not be.
-    fn finished(&mut self, finished: bool) {
+    pub(super) fn finished(&mut self, finished: bool) {
         let (writer, end) = if finished {
             (ConnectWriter::Finished, SessionEnd::LocallyClosed)
         } else {
@@ -323,6 +330,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorag
                 Error = WriteRequestStreamError<SendErrorOf<S>, !, W>,
             >,
     {
+        self.0
+            .visit_only(|work| work.active())
+            .and_then(core::convert::identity)
+            .map_err(&inactive)?;
         let mut turn = pin!(nitori_sync::Turn::new(self.0.state.clone(), |core| {
             &mut core.writers
         }));
@@ -334,6 +345,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorag
         let mut writing = Writing {
             writer: self,
             turn: Turn::Waiting,
+            waited: false,
             committed: false,
         };
         let result = poll_fn(|cx| {
@@ -342,11 +354,20 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorag
                     if !close || !writing.committed || !matches!(work.life, Life::LocalClose) {
                         work.active()?;
                     }
+                    if !work.writing && (work.automatic || work.pending_credit()) {
+                        writing.waited = true;
+                        work.waits.wait(Task::Writing, cx.waker());
+                        return Ok(None);
+                    }
                     work.writing = true;
+                    writing.waited = true;
                     work.waits.wait(Task::Writing, cx.waker());
-                    Ok::<_, TerminatedSessionError>(work.writer.take_for_poll())
+                    Ok::<_, TerminatedSessionError>(Some(work.writer.take_for_poll()))
                 });
-                let writer = start.and_then(core::convert::identity).map_err(&inactive)?;
+                let Some(writer) = start.and_then(core::convert::identity).map_err(&inactive)?
+                else {
+                    return Poll::Pending;
+                };
                 writing.turn = Turn::Polling(writer);
                 writing.committed = true;
                 let poll = {
@@ -374,6 +395,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorag
                     }
                     if poll.is_ready() {
                         work.writing = false;
+                        work.resume_credit();
                     }
                     if (!close || !matches!(work.life, Life::LocalClose))
                         && let Some(end) = work.end()
@@ -472,15 +494,29 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorag
     ///
     /// # Errors
     ///
-    /// Fails if the session has already ended or sending FIN failed.
+    /// Returns [`FinishSessionError::Writing`] for a concurrent application
+    /// write. An automatic flow control capsule already in flight instead
+    /// closes admission synchronously and returns success. Keep polling the
+    /// driver to complete that capsule and FIN. A deferred failure becomes
+    /// [`SessionEnd::WriteFailed`] for the driver and subsequent operations.
+    /// Otherwise a failed FIN or prior termination is reported here.
     pub fn finish(&mut self) -> Result<(), FinishSessionError<SendErrorOf<S>>> {
         let writer = self.0.visit(|work| {
             work.active()?;
             if work.writing {
                 return Err(FinishSessionError::Writing);
             }
-            Ok::<_, FinishSessionError<SendErrorOf<S>>>(work.start_finish())
+            if work.automatic {
+                work.close_directions();
+                work.life = Life::LocalClose;
+                work.waits.wake(Task::Writing);
+                work.waits.wake(Task::Reading);
+                work.waits.wake(Task::Resident);
+                return Ok(None);
+            }
+            Ok::<_, FinishSessionError<SendErrorOf<S>>>(Some(work.start_finish()))
         })??;
+        let Some(writer) = writer else { return Ok(()) };
         self.finish_with(writer)
             .context(finish_session_error::FinishSnafu)
     }

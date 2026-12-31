@@ -57,7 +57,8 @@
 //! The server advertises support ([draft §3.1]), which a client requires of
 //! it, and the client identifies its draft version ([draft §7.1]), which a
 //! server does not require of it ([draft §3.1]). WebTransport flow control
-//! is disabled and the connection admits one session at a time ([draft §5.1]).
+//! is optional ([draft §5.1]). See [`Settings`]. Even with flow control
+//! a server rejects a second simultaneous session with H3_REQUEST_REJECTED.
 //!
 //! # Handshake
 //!
@@ -187,6 +188,8 @@ pub use streams::{
     AwaitCommitError, Commitment, Receive, ResetError, Send, SharedSession, SharedStream,
     StoppedError, StreamError, StreamsEndedError,
 };
+mod flow;
+pub use flow::FlowControlError;
 mod connection;
 mod driver;
 mod session;
@@ -204,7 +207,9 @@ use hatate_wire::{
         set::{SettingList, SettingsPart},
     },
 };
-use hatate_wire_web_transport::WtEnabled;
+use hatate_wire_web_transport::{
+    WtEnabled, WtInitialMaxData, WtInitialMaxStreamsBidi, WtInitialMaxStreamsUni,
+};
 use nitori_driver::id::Numbered;
 
 #[doc(hidden)]
@@ -426,7 +431,26 @@ fn check_local_transport<Y: DatagramLayer + ResetStreamAtLayer>(
     Ok(())
 }
 
-/// The setting this endpoint sends when WebTransport is selected.
+/// Settings sent by this endpoint. At declaration, session flow control
+/// is enabled only if **each** peer advertised at least one nonzero limit.
+/// Otherwise QUIC alone limits the streams. Each local limit is also the
+/// replenishment window. A missing or zero window stays zero, so a peer
+/// may be able to open streams without ever sending a body byte. Stream
+/// counts above 2^60 fail local construction and are capped on receipt.
+///
+/// Keep the connection and session drivers, [`SessionReader::next_event`]
+/// loop and application capsule writes progressing concurrently. Only the
+/// initial limits are available during the handshake. A pending application
+/// capsule can delay outgoing credit, and an unclaimed event can hide
+/// incoming credit. Never wait for a write to complete before reading.
+/// Keep the byte window smaller than the QUIC connection receive limit
+/// to leave room on CONNECT. Normally credit returns after half a window.
+/// A peer omitting WT_DATA_BLOCKED can stall if you leave half a window
+/// or more unread. A peer reporting it after every small read may cause
+/// a scan of all unfinished receive directions per read.
+///
+/// Read peer streams through EOF or drop the reader. On bidirectional
+/// streams also finish or reset your sending direction to return the slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     /// SETTINGS_WT_ENABLED, which both endpoints send while WebTransport is
@@ -436,6 +460,12 @@ pub struct Settings {
     ///
     /// [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
     pub wt_enabled: Option<WtEnabled>,
+    /// Initial unidirectional stream count and window.
+    pub initial_max_streams_uni: Option<WtInitialMaxStreamsUni>,
+    /// Initial bidirectional stream count and window.
+    pub initial_max_streams_bidi: Option<WtInitialMaxStreamsBidi>,
+    /// Initial session body bytes and window, excluding stream headers.
+    pub initial_max_data: Option<WtInitialMaxData>,
 }
 
 /// Parameters for WebTransport. Only the settings travel on the wire.
@@ -453,6 +483,7 @@ impl Config {
         Self {
             settings: Settings {
                 wt_enabled: Some(WtEnabled::new(true)),
+                ..Settings::default()
             },
             ..Self::default()
         }
@@ -467,7 +498,10 @@ impl Config {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EarlyStreams {
     /// Count unidirectional and bidirectional streams together.
-    /// Zero rejects all streams received before establishment.
+    /// Zero rejects all streams received before establishment. Prefer at
+    /// least the sum of both initial stream counts. Refusals count too.
+    /// Before declaration, refusals are tracked for up to 16 CONNECT IDs,
+    /// evicting the oldest and losing the credit for those streams.
     pub limit: usize,
     /// At the limit, allow a declared session to displace the oldest stream
     /// that has no corresponding session yet. Otherwise refuse the new arrival.
@@ -483,11 +517,11 @@ impl Default for EarlyStreams {
     }
 }
 
-impl hatate_connection::protocol::DivideLocal<Settings, EarlyStreams> for Config {
-    fn divide_local(self) -> hatate_connection::protocol::DividedLocal<Settings, EarlyStreams> {
+impl hatate_connection::protocol::DivideLocal<Settings, Config> for Config {
+    fn divide_local(self) -> hatate_connection::protocol::DividedLocal<Settings, Config> {
         hatate_connection::protocol::DividedLocal {
             settings: self.settings,
-            driver_args: self.early,
+            driver_args: self,
         }
     }
 }
@@ -504,14 +538,17 @@ impl PartStart for Part {
     type Local = Config;
     type TransportCheck = Self;
     type SettingsLocal = Settings;
-    type DriverArgs = EarlyStreams;
+    type DriverArgs = Config;
     fn local_slots(
         local: Settings,
         _role: Role,
     ) -> <<hatate_wire_web_transport::Part as SettingsPart>::Settings as SettingList>::Slots {
-        // Sessions do no flow control yet. An initial limit above zero would
-        // promise it to the peer (draft-ietf-webtrans-http3-17 §5.1).
-        nitori_driver::nitori_hetero::list![local.wt_enabled.map(Keyed::new), None, None, None]
+        nitori_driver::nitori_hetero::list![
+            local.wt_enabled.map(Keyed::new),
+            local.initial_max_streams_uni.map(Keyed::new),
+            local.initial_max_streams_bidi.map(Keyed::new),
+            local.initial_max_data.map(Keyed::new)
+        ]
     }
 }
 

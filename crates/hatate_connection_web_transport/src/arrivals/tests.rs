@@ -46,3 +46,42 @@ fn a_session_that_ended_keeps_no_room_for_streams_that_nobody_took() {
     streams.end(SESSION, true);
     assert_eq!(streams.uni.queue.capacity(), 0);
 }
+
+#[test]
+fn the_seventeenth_refused_session_releases_the_oldest_handles() {
+    let (peer, own) = memory_layers();
+    let mut streams = SessionStreams::<MemoryLayer, SyncShare>::new(
+        EarlyStreams {
+            limit: 0,
+            prefer_declared: false,
+        },
+        Default::default,
+    );
+    streams.local = Limits([1, 0, 1]);
+    let mut senders = alloc::vec::Vec::new();
+    for i in 0..17 {
+        senders.push(peer.open_unidirectional());
+        let session = SessionId::try_from(VarInt::from_u32(i * 4)).unwrap();
+        streams.incoming(
+            Arrived::Uni(StreamParts {
+                header: StreamHeader::new(StreamStart::Unidirectional, session),
+                io: own.accept_unidirectional().unwrap(),
+            }),
+            SessionState::Rejected,
+            true,
+            false,
+        );
+        let mut later = Default::default();
+        streams.live.give_up_to(&mut later);
+        drop(later);
+    }
+    assert_eq!(streams.rejected.len(), 16);
+    assert_eq!(streams.rejected.front().unwrap().id.get().get(), 4);
+    assert_eq!(senders[0].receiving_handles(), 0);
+    assert_eq!(senders[1].receiving_handles(), 1);
+    streams.inactive(StreamId::new(VarInt::from_u32(4)));
+    let mut later = Default::default();
+    streams.live.give_up_to(&mut later);
+    drop(later);
+    assert_eq!(senders[1].receiving_handles(), 0);
+}

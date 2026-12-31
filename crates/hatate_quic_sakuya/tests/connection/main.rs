@@ -9,6 +9,7 @@ mod credit;
 mod endpoints;
 mod ends;
 mod local_transport;
+mod session_credit;
 mod views;
 mod zero_rtt;
 
@@ -142,6 +143,14 @@ macro_rules! http3 {
                 config: Http3Config<$sakuya>,
                 datagrams: hatate_connection_datagram::Config,
             ) -> (Http3Handle<Self>, JoinHandle<ConnectionEnd>) {
+                Self::start_web_transport(layer,config,datagrams,hatate_connection_web_transport::Config::enabled())
+            }
+            fn start_web_transport(
+                layer: Layer<$sakuya>,
+                config: Http3Config<$sakuya>,
+                datagrams: hatate_connection_datagram::Config,
+                web_transport:hatate_connection_web_transport::Config,
+            ) -> (Http3Handle<Self>, JoinHandle<ConnectionEnd>) {
                 fn assert_send(_: &impl Send) {}
 
                 let shared = Arc::new(Mutex::new(ConnectionCore::<Self>::with_settings(
@@ -152,7 +161,7 @@ macro_rules! http3 {
                         (),
                         hatate_connection_extended_connect::Settings::enabled(),
                         datagrams,
-                        hatate_connection_web_transport::Config::enabled(),
+                        web_transport,
                     ]),
                 ).unwrap()));
                 let driver = hatate_connection::ConnectionDriver::new(shared.clone()).unwrap();

@@ -94,7 +94,7 @@ fn complete<F: Future>(ends: &[End; 2], future: F) -> F::Output {
     panic!("the operation did not complete");
 }
 
-fn connect() -> Headers {
+pub(super) fn connect() -> Headers {
     fn allow<T>(value: T) -> WithIndexing<T> {
         WithIndexing {
             value,

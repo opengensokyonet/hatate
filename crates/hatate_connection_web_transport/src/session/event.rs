@@ -95,7 +95,7 @@ pub enum SessionEvent<
     ///
     /// The capsules of flow control ([draft §5.6]: WT_MAX_DATA,
     /// WT_MAX_STREAMS, WT_DATA_BLOCKED and WT_STREAMS_BLOCKED) are not given:
-    /// the session does not enable flow control, and an endpoint without it
+    /// the driver processes them internally when enabled and otherwise
     /// ignores them ([draft §5.1]). Nor are WT_MAX_STREAM_DATA and
     /// WT_STREAM_DATA_BLOCKED, which are prohibited
     /// ([`NextEventError::MaxStreamDataProhibited`],
@@ -142,6 +142,16 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorag
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum NextEventError<E> {
+    /// The peer violated draft §5. CONNECT was reset with WT_FLOW_CONTROL_ERROR.
+    #[snafu(display("session flow control violation"))]
+    FlowControl {
+        /// The rule that was violated.
+        source: crate::FlowControlError,
+    },
+    /// The payload did not contain exactly one variable-length integer: the
+    /// session reset the stream.
+    #[snafu(display("invalid flow control capsule length"))]
+    FlowControlLength,
     /// The session already ended.
     #[snafu(display("the session reads no capsules"))]
     Inactive {
@@ -223,18 +233,19 @@ pin_project_lite::pin_project! {
     }
 }
 impl<S: WebTransportConnection, R: RequestStreamRole> Progress<S, R> {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(enabled: bool) -> Self {
         Self {
             next: CallSlot::new(),
-            events: LentCall::new(ReadEvents),
+            events: LentCall::new(ReadEvents(enabled)),
         }
     }
 }
-struct ReadEvents;
+struct ReadEvents(bool);
 
 /// A close takes effect before the operation waits for FIN. The close
 /// itself stays in the operation until the stream ends or data follows.
 enum Notice<M> {
+    Update(crate::flow::Update),
     DrainRequested(CapsuleHeader<CapsuleType, M>),
     Uninterpreted(CapsuleHeader<CapsuleType, M>),
     CloseReceived,
@@ -270,8 +281,55 @@ impl<'s, S: WebTransportConnection, R: RequestStreamRole> Start<'s, Slots<'s, S,
                         .await?;
                 use SessionCapsuleType as Type;
                 match Type::of(header.capsule_type()) {
-                    // Flow control is disabled (draft §5.1). Its stream-level
-                    // capsules are prohibited over HTTP/3 (draft §5.4).
+                    Some(Type::FlowControl) if self.0 => {
+                        use iku_web_transport::{
+                            DataBlocked, DecodeMaximumStreamsError, MaxData, MaxStreams,
+                            StreamsBlocked, WebTransportCapsuleType as Kind,
+                        };
+                        let kind = Kind::from_capsule_type(header.capsule_type()).unwrap();
+                        let mut payload = CapsulePayload::new(io.get_mut(), header.length());
+                        let result = match kind {
+                            Kind::MaxData => MaxData::<MetadataOf<S>>::decode_from(&mut payload)
+                                .await
+                                .map(|v| v.maximum_data()),
+                            Kind::DataBlocked => {
+                                DataBlocked::<MetadataOf<S>>::decode_from(&mut payload)
+                                    .await
+                                    .map(|v| v.maximum_data())
+                            }
+                            _ => {
+                                let count = if matches!(
+                                    kind,
+                                    Kind::MaxStreamsUnidirectional | Kind::MaxStreamsBidirectional
+                                ) {
+                                    MaxStreams::<MetadataOf<S>>::decode_from(&mut payload)
+                                        .await
+                                        .map(|v| v.maximum_streams())
+                                } else {
+                                    StreamsBlocked::<MetadataOf<S>>::decode_from(&mut payload)
+                                        .await
+                                        .map(|v| v.maximum_streams())
+                                };
+                                match count {
+                                    Ok(n) => Ok(n.into()),
+                                    Err(DecodeMaximumStreamsError::TooMany { source }) => {
+                                        Ok(source.value())
+                                    }
+                                    Err(DecodeMaximumStreamsError::Read { source }) => Err(source),
+                                }
+                            }
+                        };
+                        let value = match result {
+                            Ok(v) if payload.remaining() == VarInt::ZERO => v,
+                            Err(sakuya_var_int::stream::ReadVarIntError::Receiver {
+                                source,
+                                ..
+                            }) => return Err(source.into()),
+                            _ => return Err(Failure::Malformed(NextEventError::FlowControlLength)),
+                        };
+                        out.emit(Notice::Update(crate::flow::Update { kind, value }))
+                            .await;
+                    }
                     Some(Type::FlowControl) => {
                         CapsulePayload::new(io.get_mut(), header.length())
                             .finish()
@@ -412,6 +470,12 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
                     }
                     return Poll::Pending;
                 }
+                Poll::Ready(ControlFlow::Continue(Notice::Update(update))) => {
+                    if let Err(source) = self.update_credit(update) {
+                        self.violation(source);
+                        return Poll::Ready(());
+                    }
+                }
                 Poll::Ready(ControlFlow::Continue(Notice::Uninterpreted(header))) => {
                     self.unread = header.length();
                     if self.skip {
@@ -502,10 +566,18 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorag
             let mut task = Some(cx.waker().clone());
             wait.0.0.read_only(
                 |work| {
-                    if !matches!(work.life, Life::Live) {
-                        // A closing write is already terminal for new handoffs.
-                        // Its final cause and a peer close's details may still
-                        // need the active poll or the peer FIN to complete.
+                    if work.automatic && matches!(work.life, Life::LocalClose) {
+                        return Poll::Ready(Err(NextEventError::Inactive {
+                            source: TerminatedSessionError {
+                                end: super::SessionEnd::LocallyClosed,
+                            },
+                        }));
+                    }
+                    if work.end().is_some() {
+                        // A closing write or flow control violation is already
+                        // terminal for new handoffs. Its final cause and a peer
+                        // close's details may still need the active poll, the
+                        // driver's flow check, or the peer FIN to complete.
                         work.waits
                             .wait_owned(Task::Reading, task.take().expect("one wait"));
                         return Poll::Pending;

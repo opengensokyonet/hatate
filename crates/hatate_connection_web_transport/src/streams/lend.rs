@@ -47,6 +47,7 @@ impl<S: WebTransportConnection> Receive<S> {
         &mut self,
         cx: &mut Context<'_>,
         empty: bool,
+        count: impl FnOnce(&T) -> usize,
         operation: impl FnOnce(
             &mut Reader<S>,
             &mut Context<'_>,
@@ -90,6 +91,12 @@ impl<S: WebTransportConnection> Receive<S> {
             Some(item) => item.observe(cx, result, &mut Wakes::default()),
             None => result,
         };
+        if let Poll::Ready(Ok(Some(value))) = &result {
+            let n = count(value);
+            if n > 0 {
+                let _ = self.streams.on(|b| b.live.consumed(stream, n, false));
+            }
+        }
         match &result {
             Poll::Ready(Ok(None)) if !empty => {
                 self.phase = ReadPhase::End;
@@ -135,6 +142,7 @@ impl<S: WebTransportConnection> Writing<'_, S> {
             mut end,
             prefix: head,
             refused,
+            ..
         }) = self.end.take()
         {
             // The session ended while this direction was lent. QUIC has
@@ -158,13 +166,16 @@ impl<S: WebTransportConnection> Send<S> {
     pub(super) fn with_write<R, E>(
         &mut self,
         cx: &mut Context<'_>,
+        wanted: usize,
         empty: bool,
-        operation: impl FnOnce(&mut Writer<S>, &mut Context<'_>) -> Poll<Result<R, E>>,
+        count: impl FnOnce(&R) -> usize,
+        operation: impl FnOnce(&mut Writer<S>, &mut Context<'_>, usize) -> Poll<Result<R, E>>,
     ) -> Poll<Result<R, StreamError<E>>>
     where
         Writer<S>: PeerStopCode<E>,
     {
         let stream = self.id();
+        let mut grant = wanted;
         let held = self.streams.on(|b| {
             let header = b.live.header_state(stream);
             let Some(slot) = b.live.writes.get_mut(&stream) else {
@@ -182,6 +193,20 @@ impl<S: WebTransportConnection> Send<S> {
                     return end.observe(cx, Poll::Pending, &mut b.live.wakes);
                 }
             }
+            if let Some(sending) = slot {
+                sending.waiting_credit = false;
+            }
+            if wanted != 0
+                && let Some(flow) = &mut b.live.flow
+            {
+                grant = flow.take_bytes(stream, wanted, &mut b.live.wakes);
+                if grant == 0
+                    && let Some(sending) = slot
+                {
+                    sending.waiting_credit = true;
+                    return sending.end.observe(cx, Poll::Pending, &mut b.live.wakes);
+                }
+            }
             Poll::Ready((header, slot.take()))
         });
         let (header, held) = match held {
@@ -196,7 +221,22 @@ impl<S: WebTransportConnection> Send<S> {
         };
         // Outside the connection: the layer can wake a task at once.
         catch_up(header, &mut self.asked, &mut self.io);
-        let result = operation(&mut self.io, cx);
+        // On unwind the transport may have accepted the whole grant.
+        // Its final size will settle the pessimistic charge.
+        let result = operation(&mut self.io, cx, grant);
+        let used = match &result {
+            Poll::Ready(Ok(r)) => count(r),
+            _ => 0,
+        };
+        if grant > used {
+            let _ = self.streams.on(|b| {
+                if let Some(flow) = &mut b.live.flow
+                    && flow.refund_bytes(stream, grant - used)
+                {
+                    b.live.credit_changed()
+                }
+            });
+        }
         let result = match &mut lent.end {
             Some(Sending { end, .. }) => end.observe(cx, result, &mut Wakes::default()),
             None => result,
@@ -230,9 +270,16 @@ where
         Self: 'v,
         F: for<'l> FnOnce(&mut LentBuffer<Self::Buffer<'l>>) -> Result<Filled<T, O>, A>,
     {
-        host.get_pin_mut()
-            .get_mut()
-            .with_write(cx, false, |io, cx| {
+        host.get_pin_mut().get_mut().with_write(
+            cx,
+            wanted.get(),
+            false,
+            |result| match result {
+                Some(nitori_io::LentOutcome::Kept(s)) => s.count.get(),
+                _ => 0,
+            },
+            |io, cx, grant| {
+                let wanted = NonZeroUsize::new(grant).unwrap();
                 let view = Pin::new(io).view();
                 <WriteFamily<S> as WriteLent<O>>::poll_write_lent(
                     core::pin::pin!(view),
@@ -240,6 +287,7 @@ where
                     wanted,
                     fill,
                 )
-            })
+            },
+        )
     }
 }

@@ -240,8 +240,8 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         /// The two ends of the stream.
         request: Request<S, R>,
     },
-    /// A client's connection keeps another session: a client establishes
-    /// at most one at a time without flow control ([draft §5.1]).
+    /// The connection already has a session. The one-session policy also
+    /// applies when session flow control was negotiated ([draft §5.1]).
     ///
     /// The request was sent already, which a client does not do while it
     /// has another session: it checks before it writes the head of the

@@ -83,27 +83,34 @@ impl<S: WebTransportConnection> Send<S> {
         poll_fn(|cx| {
             let StopWait { send, relay } = &mut wait;
             let polled = relay.poll(cx, |cx| {
-                send.with_write(cx, false, |io, cx| {
-                    let committed = io.poll_committed(cx);
-                    // A reliable reset can answer STOP_SENDING before its prefix
-                    // is acknowledged. Final size wakes us at that earlier point.
-                    let size = io.poll_final_size(cx);
-                    if matches!(size, Poll::Ready(Ok(_))) || matches!(committed, Poll::Ready(Ok(_)))
-                    {
-                        // The direction is already over. FinishSending preserves
-                        // that end and reports the original STOP code, which can
-                        // differ from the transport's reset code.
-                        io.finish()?;
-                    }
-                    let error = match (committed, size) {
-                        (Poll::Ready(Ok(observed)), _) => StoppedError::Committed { observed },
-                        (Poll::Ready(Err(source)), _) => StoppedError::Confirmation { source },
-                        (_, Poll::Ready(Err(source))) => StoppedError::FinalSize { source },
-                        (_, Poll::Ready(Ok(_))) => StoppedError::LocallyEnded,
-                        _ => return Poll::Pending,
-                    };
-                    Poll::Ready(Ok(error))
-                })
+                send.with_write(
+                    cx,
+                    0,
+                    false,
+                    |_| 0,
+                    |io, cx, _| {
+                        let committed = io.poll_committed(cx);
+                        // A reliable reset can answer STOP_SENDING before its prefix
+                        // is acknowledged. Final size wakes us at that earlier point.
+                        let size = io.poll_final_size(cx);
+                        if matches!(size, Poll::Ready(Ok(_)))
+                            || matches!(committed, Poll::Ready(Ok(_)))
+                        {
+                            // The direction is already over. FinishSending preserves
+                            // that end and reports the original STOP code, which can
+                            // differ from the transport's reset code.
+                            io.finish()?;
+                        }
+                        let error = match (committed, size) {
+                            (Poll::Ready(Ok(observed)), _) => StoppedError::Committed { observed },
+                            (Poll::Ready(Err(source)), _) => StoppedError::Confirmation { source },
+                            (_, Poll::Ready(Err(source))) => StoppedError::FinalSize { source },
+                            (_, Poll::Ready(Ok(_))) => StoppedError::LocallyEnded,
+                            _ => return Poll::Pending,
+                        };
+                        Poll::Ready(Ok(error))
+                    },
+                )
             });
             match polled {
                 Poll::Pending => Poll::Pending,

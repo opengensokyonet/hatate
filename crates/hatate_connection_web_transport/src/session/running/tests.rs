@@ -37,6 +37,7 @@ use super::*;
 use crate::{WebTransportAuthority, WebTransportSessionsRemains};
 
 mod flow_control;
+mod handoff;
 
 struct Host;
 hatate_connection::composition!(
@@ -135,6 +136,7 @@ fn headers_frame(lines: &[(&str, &str)]) -> Vec<u8> {
 /// An established session of a server, whose peer writes the bytes of the
 /// CONNECT stream itself.
 struct Case {
+    client: MemoryLayer,
     connection: ConnectionDriver<Connection>,
     peer: MemorySendStream,
     session: RunningSession<Connection, Server, Noted<crate::SessionCore<Connection, Server>>>,
@@ -149,6 +151,15 @@ impl Case {
     /// The peer has no room to write on the CONNECT stream, but for what the
     /// test writes.
     fn new() -> Self {
+        Self::configured(false)
+    }
+    fn configured(enabled: bool) -> Self {
+        let mut config = crate::Config::enabled();
+        if enabled {
+            config.settings.initial_max_data = Some(
+                hatate_wire_web_transport::WtInitialMaxData::new(VarInt::from_u32(10)),
+            )
+        }
         let (client, server) = memory_layers();
         let shared = Rc::new(RefCell::new(
             ConnectionCore::<Host>::with_settings(
@@ -159,7 +170,7 @@ impl Case {
                     (),
                     hatate_connection_extended_connect::Settings::enabled(),
                     hatate_connection_datagram::Config::enabled(),
-                    crate::Config::enabled(),
+                    config,
                 ]),
             )
             .unwrap(),
@@ -167,7 +178,12 @@ impl Case {
         let mut connection = ConnectionDriver::new(shared.clone()).unwrap();
         // SETTINGS_H3_DATAGRAM and SETTINGS_WT_ENABLED with the value 1.
         let control = client.open_unidirectional();
-        control.write(&[0x00, 0x04, 0x07, 0x33, 0x01, 0xa0, 0xb8, 0x93, 0x3b, 0x01]);
+        let mut settings = vec![0x00, 0x04, 0x07, 0x33, 0x01, 0xa0, 0xb8, 0x93, 0x3b, 0x01];
+        if enabled {
+            settings[2] += 3;
+            settings.extend([0x6b, 0x61, 10]);
+        }
+        control.write(&settings);
         let request = headers_frame(&[
             (":method", "CONNECT"),
             (":protocol", "webtransport-h3"),
@@ -209,6 +225,7 @@ impl Case {
         Self {
             connection,
             peer: send,
+            client,
             session: session.run_with(Noting::share).unwrap(),
             abort,
             handle,

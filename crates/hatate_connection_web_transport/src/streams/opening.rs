@@ -148,7 +148,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
                 book.live.keep_heading(writer.stream_id(), heading);
             }
             live.then(|| {
-                let send = self.send(book, writer.clone(), size, refused);
+                let send = self.send(book, writer.clone(), size, refused, !whole && !refused);
                 keep(book, send)
             })
         });
@@ -211,6 +211,7 @@ impl<S: WebTransportConnection> Begun<S> {
         header: Header,
         options: Options<S>,
         resets: StreamResets,
+        slot: &mut Reservation<'_, S>,
     ) -> Result<Self, PrefixError<S>> {
         let size = header.size();
         if resets == StreamResets::Reliable
@@ -222,6 +223,9 @@ impl<S: WebTransportConnection> Begun<S> {
         let writer = writer.into_shared();
         let mut unwritten = Unwritten(Some(writer.clone()));
         let mut heading = Heading::new(writer.clone(), header, options, resets);
+        // QUIC can publish the header and then unwind while waking the peer.
+        // Return the reservation only on a definite refusal.
+        slot.held = false;
         // The driver polls it again, with a waker of its own.
         let waits = heading
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -229,6 +233,7 @@ impl<S: WebTransportConnection> Begun<S> {
         let header = if waits {
             FirstWrite::Waits(heading)
         } else if heading.reset_kind().is_some() {
+            slot.held = true;
             FirstWrite::Refused
         } else {
             FirstWrite::Whole
@@ -244,22 +249,95 @@ impl<S: WebTransportConnection> Begun<S> {
     }
 }
 
+struct Reservation<'a, S: WebTransportConnection> {
+    session: &'a SessionAddress<S>,
+    index: usize,
+    held: bool,
+}
+impl<S: WebTransportConnection> Drop for Reservation<'_, S> {
+    fn drop(&mut self) {
+        if self.held {
+            let _ = self.session.on(|b| {
+                if let Some(flow) = &mut b.live.flow {
+                    flow.refund(self.index);
+                    b.live.credit_changed()
+                }
+            });
+        }
+    }
+}
+impl<S: WebTransportConnection> SessionAddress<S> {
+    async fn admission(
+        &self,
+        direction: StreamDirection,
+        reserve: bool,
+    ) -> Result<Reservation<'_, S>, Access<S>> {
+        let index = crate::flow::index(direction);
+        let mut ticket = Ticket::default();
+        let mut wait = Waiting::new(self, Operation::Credit, &mut ticket);
+        let mut slot = Reservation {
+            session: self,
+            index,
+            held: false,
+        };
+        poll_fn(|cx| {
+            let waiting = &mut wait;
+            self.on(|b| {
+                if let Some(flow) = &mut b.live.flow {
+                    if !flow.can_open(index) {
+                        flow.reserve(index, 1, &mut b.live.wakes);
+                        b.live.credit.wait(&mut waiting.key, cx.waker());
+                        return Poll::Pending;
+                    }
+                    if reserve {
+                        flow.reserve(index, 1, &mut b.live.wakes);
+                        slot.held = true;
+                    }
+                }
+                b.live.credit.forget(waiting.key.take());
+                Poll::Ready(())
+            })
+            .map_or_else(
+                |error| Poll::Ready(Err(Access::<S>::from(error))),
+                |ready| ready.map(Ok),
+            )
+        })
+        .await?;
+        Ok(slot)
+    }
+}
 impl<S: WebTransportConnection> SessionAddress<S>
 where
     Layer<S>: StreamCredit,
 {
-    /// Whether QUIC currently has stream credit in `direction`. This does
+    /// Whether the session and QUIC currently have stream credit in `direction`. This does
     /// not reserve credit, prepare a header, or consume a stream identifier.
     ///
     /// # Errors
     ///
     /// [`StreamAccessError`] if the session ended or QUIC failed.
     pub fn can_open(&self, direction: StreamDirection) -> Result<bool, Access<S>> {
-        self.with_layer(|layer| layer.can_open(direction))
-            .ok_or(StreamAccessError::Ended {
-                source: StreamsEndedError,
-            })?
-            .map_err(|source| StreamAccessError::Layer { source })
+        lend_sessions(&self.connection, |loan| {
+            let ConnectionLoan::Live(sessions) = loan else {
+                return Err(StreamsEndedError.into());
+            };
+            if sessions.state(self.session) == SessionState::Rejected {
+                return Err(StreamsEndedError.into());
+            }
+            if sessions
+                .streams
+                .live
+                .flow
+                .as_ref()
+                .is_some_and(|flow| !flow.can_open(crate::flow::index(direction)))
+            {
+                return Ok(false);
+            }
+            sessions
+                .layer
+                .can_open(direction)
+                .map_err(|source| StreamAccessError::Layer { source })
+        })
     }
     /// Wait for stream credit without reserving it. Other opens may use
     /// the credit before this task opens a stream. The amount that can be
@@ -270,11 +348,17 @@ where
     /// [`StreamAccessError`] if the session ended or QUIC failed.
     pub async fn wait_for_credit(&self, direction: StreamDirection) -> Result<(), Access<S>> {
         let layer = self.layer()?;
-        self.wait_layer(
-            &mut Ticket::default(),
-            core::pin::pin!(layer.wait_for_credit(direction)),
-        )
-        .await
+        loop {
+            self.admission(direction, false).await?;
+            self.wait_layer(
+                &mut Ticket::default(),
+                core::pin::pin!(layer.wait_for_credit(direction)),
+            )
+            .await?;
+            if self.can_open(direction)? {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -296,6 +380,9 @@ impl<S: WebTransportConnection> SessionAddress<S> {
         let layer = self.layer()?;
         let header = Header::new(StreamStart::Unidirectional, self.session)
             .map_err(|source| OpenError::Header { source })?;
+        let mut slot = self
+            .admission(StreamDirection::Unidirectional, true)
+            .await?;
         let writer = self
             .wait_layer(
                 &mut Ticket::default(),
@@ -309,7 +396,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
                 source: SharedUnidirectionalStreamError { stream },
             });
         }
-        let begun = Begun::<S>::new(writer, header, options, self.resets)
+        let begun = Begun::<S>::new(writer, header, options, self.resets, &mut slot)
             .map_err(|source| OpenError::Prefix { source })?;
         Ok(self.keep(begun, |_, send| send)?)
     }
@@ -331,6 +418,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
         let layer = self.layer()?;
         let header = Header::new(StreamStart::Bidirectional, self.session)
             .map_err(|source| OpenError::Header { source })?;
+        let mut slot = self.admission(StreamDirection::Bidirectional, true).await?;
         let pair = self
             .wait_layer(
                 &mut Ticket::default(),
@@ -341,13 +429,13 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             hatate_connection::protocol::take_bidirectional(pair)
                 .map_err(|source| OpenError::Shared { source })?;
         let mut receive = Untaken(Some(receive), ErrorCode::H3_INTERNAL_ERROR);
-        let begun = Begun::<S>::new(send, header, options, self.resets)
+        let begun = Begun::<S>::new(send, header, options, self.resets, &mut slot)
             .map_err(|source| OpenError::Prefix { source })?;
         receive.1 = WT_SESSION_GONE;
         let kept = self.keep(begun, |b, send| {
             let receive = receive.0.take()?;
             Some(BidirectionalStream {
-                receive: self.receive(b, receive, None),
+                receive: self.receive(b, receive.into_shared(), None),
                 send,
             })
         });
