@@ -179,11 +179,12 @@ async fn answer(
             // later
             http.peer_settings(|_| ()).await.unwrap();
             let session = Session::declare(BidirectionalStream { receive, send }).unwrap();
-            let hatate_connection_web_transport::Handshake::Established(mut running) =
+            let hatate_connection_web_transport::Handshake::Established(core) =
                 session.write_response(ok()).await.unwrap()
             else {
                 panic!("the session was established");
             };
+            let mut running = core.run_local();
             let driver = spawn_local(running.driver);
             let session = &running.session;
             step("reading the streams of the session");
@@ -440,7 +441,7 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
                         };
                         step("using the session");
                         let expected = content(index, length);
-                        use_session(running, unidirectional, bidirectional, expected).await;
+                        use_session(running.run_local(), unidirectional, bidirectional, expected).await;
                         (
                             written,
                             vec![Ending::Whole],

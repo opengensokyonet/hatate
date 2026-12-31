@@ -39,7 +39,7 @@ fn blocked() -> alloc::vec::Vec<u8> {
 /// Polls `operation` until it waits, has the part abort `side`, and checks
 /// that this wakes the operation, which then ends in one poll.
 fn abort_wakes<F: Future>(
-    driver: &mut crate::SharedConnectionDriver<Connection>,
+    driver: &mut crate::ConnectionDriver<Connection>,
     shared: &Connection,
     record: &RequestRecord,
     id: crate::quic::StreamId,
@@ -54,7 +54,7 @@ fn abort_wakes<F: Future>(
 /// The same for an operation of which only the stream has the waker, which is
 /// woken once.
 fn abort_wakes_once<F: Future>(
-    driver: &mut crate::SharedConnectionDriver<Connection>,
+    driver: &mut crate::ConnectionDriver<Connection>,
     shared: &Connection,
     record: &RequestRecord,
     id: crate::quic::StreamId,
@@ -69,7 +69,7 @@ fn abort_wakes_once<F: Future>(
 /// How often the abort of `side` wakes `operation`, which waits, and what the
 /// operation gives in the poll after it.
 fn wakes_of_abort<F: Future>(
-    driver: &mut crate::SharedConnectionDriver<Connection>,
+    driver: &mut crate::ConnectionDriver<Connection>,
     shared: &Connection,
     record: &RequestRecord,
     id: crate::quic::StreamId,
@@ -125,7 +125,13 @@ fn an_abort_while_a_section_waits_for_the_table_cancels_the_stream_once() {
     let error = {
         let mut read = Box::pin(next(&mut request.reader));
         assert!(attempt(&mut request.driver, &mut read).is_pending());
-        assert_eq!(request.shared.borrow_mut().blocked_streams(), 1);
+        assert_eq!(
+            request
+                .shared
+                .borrow_mut()
+                .direct(|op| op.blocked_streams()),
+            1
+        );
         request
             .record
             .abort_handle()
@@ -137,7 +143,13 @@ fn an_abort_while_a_section_waits_for_the_table_cancels_the_stream_once() {
     };
     assert_eq!(error.error_code(), Some(REASON.code()), "{error:?}");
     // The stream is not registered as blocked again after it was cancelled.
-    assert_eq!(request.shared.borrow_mut().blocked_streams(), 0);
+    assert_eq!(
+        request
+            .shared
+            .borrow_mut()
+            .direct(|op| op.blocked_streams()),
+        0
+    );
     drop(request.reader);
     assert!(attempt(&mut request.driver, &mut Box::pin(pending::<()>())).is_pending());
     let id = u8::try_from(request.id.get().get()).unwrap();
@@ -245,6 +257,7 @@ fn an_abort_or_the_end_is_told_before_the_tunnel_that_trailers_would_be_in() {
             abort_end(&request.shared, request.id, StreamSide::Send);
         } else {
             ConnectionHandle::new(request.shared.clone())
+                .unwrap()
                 .close(ErrorCode::H3_NO_ERROR)
                 .unwrap();
             assert!(pin!(&mut request.driver).poll(&mut cx).is_ready());

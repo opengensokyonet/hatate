@@ -150,7 +150,7 @@ fn a_request_and_the_end_wake_what_waits_for_a_request_outside_the_connection() 
     for end in [false, true] {
         for runs in [false, true] {
             let mut case = Case::new(Role::Server);
-            let handle = ConnectionHandle::<_>::new(case.shared.clone());
+            let handle = ConnectionHandle::<_>::new(case.shared.clone()).unwrap();
             leave(runs, async move {
                 assert_eq!(handle.accept_request().await.is_err(), end);
             });
@@ -211,7 +211,7 @@ fn wait<F: Future + ?Sized>(future: Pin<&mut F>) {
 fn a_write_that_is_given_up_lets_go_of_its_waker_outside_the_connection() {
     let (case, mut stream, _peer) = answering();
     let shared = case.shared.clone();
-    BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+    BORROW.set(Some(Rc::new(move || shared.with_connection(|_| ()))));
     let mut write =
         Box::pin(Data(silent(None)).encode_into(stream.send.part_mut::<hatate_connection::Http>()));
     wait(write.as_mut());

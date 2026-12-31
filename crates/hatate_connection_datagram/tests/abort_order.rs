@@ -10,10 +10,9 @@ use std::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http,
+    Client, ConnectionConfig, ConnectionCore, ConnectionHandle, Data, HeadersFrame, Http,
     LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd, RequestPseudoHeaders,
-    RequestStreamFrame, RequestStreamRole, SendEnd, SharedConnection, SharedConnectionDriver,
-    WriteRequestStreamError,
+    RequestStreamFrame, RequestStreamRole, SendEnd, SharedConnection, WriteRequestStreamError,
     error::ConnectionEnd,
     quic::{BidirectionalStream, DatagramLayer as _},
     test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
@@ -38,7 +37,20 @@ hatate_connection::composition!(
     impl for Datagrams: LayerChoices<MemoryLayer>,
     [Http, hatate_connection_extended_connect::Part, Part]
 );
-type Shared = Rc<RefCell<ConnectionDriver<Datagrams>>>;
+type Shared = Rc<hatate_connection::test_support::Driven<Datagrams>>;
+struct Driving(Shared);
+impl Future for Driving {
+    type Output = hatate_connection::error::ConnectionEnd;
+    fn poll(self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut *self.0.driver()).poll(cx)
+    }
+}
+impl Drop for Driving {
+    fn drop(&mut self) {
+        drop(self.0.take_driver())
+    }
+}
+
 type Stream<R, S = Shared> = BidirectionalStream<ReceiveEnd<S, R>, SendEnd<S, R>>;
 
 // HEADERS with a static QPACK section for :status 200.
@@ -55,7 +67,7 @@ fn poll<F: Future>(future: F) -> Poll<F::Output> {
     pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }
 
-fn complete<F: Future>(driver: &mut SharedConnectionDriver<Shared>, future: F) -> F::Output {
+fn complete<F: Future>(driver: &mut Driving, future: F) -> F::Output {
     let mut task = pin!(future);
     for _ in 0..50 {
         if let Poll::Ready(out) = poll(task.as_mut()) {
@@ -82,7 +94,7 @@ enum First {
 struct Case {
     shared: Shared,
     peer: MemoryLayer,
-    driver: SharedConnectionDriver<Shared>,
+    driver: Driving,
 }
 
 impl Case {
@@ -92,8 +104,8 @@ impl Case {
             Role::Client => (client, server),
             Role::Server => (server, client),
         };
-        let shared = Rc::new(RefCell::new(
-            ConnectionDriver::<Datagrams>::with_settings(
+        let shared = Rc::new(hatate_connection::test_support::Driven::new(
+            ConnectionCore::<Datagrams>::with_settings(
                 layer,
                 role,
                 ConnectionConfig::default(),
@@ -105,8 +117,8 @@ impl Case {
             )
             .unwrap(),
         ));
-        let handle = ConnectionHandle::new(shared.clone());
-        let mut driver = SharedConnectionDriver::new(shared.clone());
+        let mut driver = Driving(shared.clone());
+        let handle = ConnectionHandle::new(shared.clone()).unwrap();
         // Control stream, SETTINGS, ENABLE_CONNECT_PROTOCOL = 1, H3_DATAGRAM = 1.
         peer.open_unidirectional()
             .write(&[0, 4, 4, 0x08, 1, 0x33, 1]);
@@ -156,7 +168,7 @@ impl Case {
     where
         S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
     {
-        let handle = ConnectionHandle::new(shared);
+        let handle = ConnectionHandle::new(shared).unwrap();
         let mut stream = complete(&mut self.driver, handle.open_request()).unwrap();
         let head = Headers {
             pseudo: PseudoHeaders::Request(request),
@@ -222,7 +234,7 @@ impl Case {
             }
         }
 
-        let handle = ConnectionHandle::new(self.shared);
+        let handle = ConnectionHandle::new(self.shared).unwrap();
         let cause = match end {
             End::Close => {
                 let code = ErrorCode::H3_NO_ERROR;
@@ -285,7 +297,7 @@ fn an_end_that_did_not_report_its_abort_reports_the_end_of_the_connection() {
             // HEADERS with a static QPACK section for GET https://x/.
             peer.send
                 .write(&[1, 8, 0, 0, 0xd1, 0xd7, 0xc1, 0x50, 1, b'x']);
-            let handle = ConnectionHandle::new(server.shared.clone());
+            let handle = ConnectionHandle::new(server.shared.clone()).unwrap();
             let mut accepted = complete(&mut server.driver, handle.accept_request()).unwrap();
             read_head(&mut server, &mut accepted);
             let head = Headers {
@@ -380,15 +392,18 @@ mod closing {
     #[derive(Clone)]
     struct AfterDecode {
         shared: Shared,
-        running: Rc<RefCell<Option<SharedConnectionDriver<Shared>>>>,
+        running: Rc<RefCell<Option<Driving>>>,
     }
 
-    impl SharedConnection for AfterDecode {
-        type Choices = LayerChoices<MemoryLayer>;
-        type Composition = Datagrams;
-
-        fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Datagrams>) -> R) -> R {
-            let result = self.shared.with(op);
+    impl nitori_sync::MutState for AfterDecode {
+        type State = ConnectionCore<Datagrams>;
+        fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+            nitori_sync::SharedState::with(self, f)
+        }
+    }
+    impl nitori_sync::SharedState for AfterDecode {
+        fn with<R>(&self, op: impl FnOnce(&mut ConnectionCore<Datagrams>) -> R) -> R {
+            let result = nitori_sync::SharedState::with(&self.shared, op);
             if DECODED.take() {
                 drop(self.running.borrow_mut().take().unwrap());
             }
@@ -418,7 +433,7 @@ mod closing {
             );
             assert!(running.borrow().is_none());
             assert_eq!(
-                ConnectionHandle::new(case.shared).end(),
+                ConnectionHandle::new(case.shared).unwrap().end(),
                 Some(ConnectionEnd::DriverDropped)
             );
             // Completing the final response cannot decline datagrams.

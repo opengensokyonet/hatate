@@ -15,7 +15,7 @@ use crate::{
     reserved_values::{OneReservedSetting, ReservedValuePolicy},
 };
 
-/// Associated types that parameterize a [`ConnectionDriver`](crate::ConnectionDriver)
+/// Associated types that parameterize a [`ConnectionCore`](crate::ConnectionCore)
 /// and its [`SharedConnection`](crate::SharedConnection).
 ///
 /// Most callers can use [`LayerChoices<Y>`] for the default configuration,
@@ -159,7 +159,7 @@ impl<P: Default, D: Default> Default for QpackConfig<P, D> {
     }
 }
 
-/// Configuration for a [`ConnectionDriver`](crate::ConnectionDriver) whose
+/// Configuration for a [`ConnectionCore`](crate::ConnectionCore) whose
 /// type choices are `T`.
 pub struct ConnectionConfig<T: ConnectionChoices> {
     /// QPACK configuration.

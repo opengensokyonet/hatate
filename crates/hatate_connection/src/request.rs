@@ -218,7 +218,7 @@ mod tests {
     use sakuya_var_int::VarInt;
 
     use crate::{
-        ConnectionDriver, LayerChoices,
+        ConnectionCore, LayerChoices,
         error::{ConnectionEnd, ConnectionError, FrameOrderError, SendGoawayError},
         quic::{BidirectionalStream, StreamId, StreamIdentity},
         test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
@@ -226,7 +226,7 @@ mod tests {
 
     /// A server, whose peer the test plays through the client's layer.
     pub(super) struct Played {
-        pub(super) driver: ConnectionDriver<LayerChoices<MemoryLayer>>,
+        pub(super) driver: crate::test_support::Driven<LayerChoices<MemoryLayer>>,
         pub(super) end: Option<ConnectionEnd>,
         /// The layer of the server, to see how it closed.
         observer: MemoryLayer,
@@ -240,7 +240,7 @@ mod tests {
             Role::Server => (server, client),
         };
         Played {
-            driver: ConnectionDriver::new(own.clone(), role),
+            driver: crate::test_support::Driven::new(ConnectionCore::new(own.clone(), role)),
             end: None,
             observer: own,
             client: peer,
@@ -254,8 +254,8 @@ mod tests {
                 if self.end.is_some() {
                     break;
                 }
-                let polled =
-                    Pin::new(&mut self.driver).poll(&mut Context::from_waker(Waker::noop()));
+                let polled = Pin::new(&mut *self.driver.driver())
+                    .poll(&mut Context::from_waker(Waker::noop()));
                 if let Poll::Ready(end) = polled {
                     self.end = Some(end);
                 }

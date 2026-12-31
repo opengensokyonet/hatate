@@ -24,7 +24,7 @@ mod untouched;
 mod wake;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     fmt::Debug,
     future::Future,
     pin::{Pin, pin},
@@ -38,7 +38,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data,
+    Client, ConnectionComposition, ConnectionConfig, ConnectionCore, ConnectionHandle, Data,
     HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd, Removed,
     RequestPseudoHeaders, RequestStreamFrame, RequestStreamRole, SendEnd, Server,
     WriteRequestStreamError,
@@ -80,7 +80,7 @@ hatate_connection::composition!(
     [Http, hatate_connection_extended_connect::Part, Part]
 );
 
-type Shared<T> = Rc<RefCell<ConnectionDriver<T>>>;
+type Shared<T> = Rc<hatate_connection::test_support::Driven<T>>;
 
 /// One end of a connection: its driver, a handle on it, and its layer.
 struct End<T: ConnectionComposition> {
@@ -93,8 +93,8 @@ struct End<T: ConnectionComposition> {
 
 impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
     fn new(layer: MemoryLayer, role: Role, locals: PartLocals<T>) -> Self {
-        let shared = Rc::new(RefCell::new(
-            ConnectionDriver::<T>::with_settings(
+        let shared = Rc::new(hatate_connection::test_support::Driven::new(
+            ConnectionCore::<T>::with_settings(
                 layer.clone(),
                 role,
                 ConnectionConfig::default(),
@@ -103,7 +103,7 @@ impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
             .unwrap(),
         ));
         Self {
-            handle: ConnectionHandle::new(shared.clone()),
+            handle: ConnectionHandle::new(shared.clone()).unwrap(),
             shared,
             layer,
             ended: Cell::new(false),
@@ -115,7 +115,7 @@ impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
             return;
         }
         let polled =
-            Pin::new(&mut *self.shared.borrow_mut()).poll(&mut Context::from_waker(Waker::noop()));
+            Pin::new(&mut *self.shared.driver()).poll(&mut Context::from_waker(Waker::noop()));
         self.ended.set(polled.is_ready());
     }
 }

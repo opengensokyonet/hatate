@@ -4,7 +4,7 @@ use hatate_connection::{
     quic::{QuicLayer as _, ResetStream as _, StopSending as _},
     test_support::{MemoryBidirectionalStream, MemoryLayer, MemoryReadError, memory_layers},
 };
-use hatate_connection_web_transport::FinishCapsule as _;
+
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_io::prelude::*;
 
@@ -18,6 +18,13 @@ use crate::common::{
     self, CLIENT_CONTROL, Locals, Signal, capsule, close_capsule, data_after_head, data_frame,
     drain_capsule, wire_connect,
 };
+
+type ServerEvent<'a> = SessionEvent<
+    'a,
+    common::Shared<Wt>,
+    hatate_connection::Server,
+    hatate_connection_web_transport::LocalSession<common::Shared<Wt>, hatate_connection::Server>,
+>;
 
 /// A server of [`Wt`] and a bare client, which sent its SETTINGS and an
 /// extended CONNECT request: the server declared a session on it, and
@@ -84,12 +91,7 @@ impl BareClient {
     }
 
     /// The next event of the server's session.
-    fn next_event(
-        &mut self,
-    ) -> Result<
-        SessionEvent<'_, common::Shared<Wt>, hatate_connection::Server, common::Sync>,
-        NextEventError<MemoryReadError>,
-    > {
+    fn next_event(&mut self) -> Result<ServerEvent<'_>, NextEventError<MemoryReadError>> {
         complete(
             &[&self.server],
             drive(&mut self.session.driver, self.session.reader.next_event()),
@@ -340,7 +342,7 @@ fn capsules_the_session_does_not_interpret_are_given_with_their_value() {
             ),
         )
         .unwrap();
-        capsule.finish();
+        drop(capsule);
         (ty, declared, value)
     };
     assert_eq!(read_value(5), (0x1234, 5, b"hello".to_vec()));
@@ -453,7 +455,7 @@ fn a_capsule_value_reads_as_ended_at_its_end() {
         .unwrap()
         .is_none()
     );
-    capsule.finish();
+    drop(capsule);
     assert!(matches!(
         bare.next_event(),
         Ok(SessionEvent::DrainRequested(_))
@@ -461,41 +463,90 @@ fn a_capsule_value_reads_as_ended_at_its_end() {
 }
 
 #[test]
-fn abandoning_an_empty_or_fully_read_value_ends_the_session() {
-    for value in [b"".as_slice(), b"x"] {
+fn unread_bytes_are_skipped_before_the_next_capsule() {
+    for n in [0, 1, 3] {
         let mut bare = BareClient::new();
-        bare.send(&capsule(0x1234, value));
+        bare.send(&capsule(0x1234, b"abc"));
+        bare.send(&capsule(0x1235, b"next"));
         let session = &mut bare.session;
-        {
-            let Ok(SessionEvent::UninterpretedCapsuleReceived(mut capsule)) = complete(
-                &[&bare.server],
-                drive(&mut session.driver, session.reader.next_event()),
-            ) else {
-                panic!("expected a capsule")
-            };
-            let mut received = vec![0; value.len()];
-            complete(
-                &[&bare.server],
-                drive(
-                    &mut session.driver,
-                    capsule
-                        .payload
-                        .read_exact_unpin(&mut received.as_mut_slice(), value.len()),
-                ),
-            )
-            .unwrap();
-            assert_eq!(received, value);
-            // Even an exhausted value must be explicitly handed back.
-            drop(capsule);
-        }
-        assert_eq!(
-            complete(&[&bare.server], &mut session.driver),
-            SessionEnd::ReadCancelled
-        );
-        assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
-        assert_eq!(bare.stream.receive.reset_code(), Some(WT_SESSION_GONE));
-        terminated(&[&bare.server], session, SessionEnd::ReadCancelled);
+        let ends = [&bare.server];
+        let Ok(SessionEvent::UninterpretedCapsuleReceived(mut first)) = complete(
+            &ends,
+            drive(&mut session.driver, session.reader.next_event()),
+        ) else {
+            panic!("expected first capsule")
+        };
+        let mut prefix = Vec::new();
+        complete(
+            &ends,
+            drive(
+                &mut session.driver,
+                first.payload.read_exact_unpin(&mut prefix, n),
+            ),
+        )
+        .unwrap();
+        assert_eq!(prefix, &b"abc"[..n]);
+        drop(first);
+        let Ok(SessionEvent::UninterpretedCapsuleReceived(mut second)) = complete(
+            &ends,
+            drive(&mut session.driver, session.reader.next_event()),
+        ) else {
+            panic!("expected second capsule")
+        };
+        let mut next = Vec::new();
+        complete(
+            &ends,
+            drive(
+                &mut session.driver,
+                second.payload.read_exact_unpin(&mut next, 4),
+            ),
+        )
+        .unwrap();
+        assert_eq!(next, b"next");
     }
+}
+
+#[test]
+fn dropping_a_value_during_the_next_data_header_resumes_the_pending_skip() {
+    let mut bare = BareClient::new();
+    let first = capsule(5, b"abc");
+    let (prefix, rest) = first.split_at(first.len() - 2);
+    bare.send(prefix);
+    let mut tail = rest.to_vec();
+    tail.extend(capsule(6, b"next"));
+    let frame = data_frame(&tail);
+    // Only the DATA type is present when the driver starts the next header.
+    bare.stream.send.write(&frame[..1]);
+    let ends = [&bare.server];
+    let session = &mut bare.session;
+    let Ok(SessionEvent::UninterpretedCapsuleReceived(mut value)) = complete(
+        &ends,
+        drive(&mut session.driver, session.reader.next_event()),
+    ) else {
+        panic!("expected first capsule")
+    };
+    let chunk = complete(&ends, value.payload.read_chunk_unpin(NonZeroUsize::MIN))
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes(chunk.chunk), b"a");
+    let signal = Arc::new(Signal::default());
+    {
+        let pending = std::pin::pin!(value.payload.read_chunk_unpin(NonZeroUsize::MIN));
+        assert!(signal.poll(pending).is_pending());
+        assert!(poll(Pin::new(&mut session.driver)).is_pending());
+    }
+    drop(value);
+    bare.stream.send.write(&frame[1..]);
+    let Ok(SessionEvent::UninterpretedCapsuleReceived(mut next)) = complete(
+        &ends,
+        drive(&mut session.driver, session.reader.next_event()),
+    ) else {
+        panic!("expected the next capsule")
+    };
+    let mut payload = Vec::new();
+    complete(&ends, next.payload.read_exact_unpin(&mut payload, 4)).unwrap();
+    assert_eq!(payload, b"next");
+    assert!(!signal.take(), "the cancelled read was woken");
 }
 
 #[test]
@@ -659,131 +710,12 @@ fn malformed_capsules_reset_the_stream() {
             let Ok(SessionEvent::UninterpretedCapsuleReceived(capsule)) = bare.next_event() else {
                 panic!("expected a capsule")
             };
-            capsule.finish();
+            drop(capsule);
         }
         assert!(matches!(bare.next_event(), Err(NextEventError::Truncated)));
         // The stream was read to its end: there is nothing to stop.
         bare.assert_reset_after_end();
     }
-}
-
-#[derive(Clone)]
-struct Bound<F>(F);
-impl<F: Fn()> nitori_io::Min<usize> for Bound<F> {
-    type Output = usize;
-
-    fn min(self, n: usize) -> usize {
-        (self.0)();
-        core::cmp::min(n, 1)
-    }
-}
-
-#[test]
-fn a_capsule_skip_bound_can_abort_the_same_session() {
-    use std::{
-        cell::Cell,
-        pin::{Pin, pin},
-        sync::Arc,
-        task::Poll,
-    };
-
-    let mut bare = BareClient::new();
-    bare.send(&capsule(0x1234, b"ab"));
-    let ends = [&bare.server];
-    let live = &mut bare.session;
-    let Ok(SessionEvent::UninterpretedCapsuleReceived(mut value)) =
-        complete(&ends, drive(&mut live.driver, live.reader.next_event()))
-    else {
-        panic!("expected an application capsule")
-    };
-    let code = ErrorCode::H3_REQUEST_CANCELLED;
-    let expected = SessionEnd::Aborted { code };
-    let latest = Arc::new(common::Signal::default());
-    // The session must remain available to the other directions until
-    // the reader returns from its poll. The bound can be evaluated twice.
-    let other = Cell::new(Some((&mut live.writer, &mut live.driver)));
-    let abort = || {
-        if let Some((writer, driver)) = other.take() {
-            writer.abort(code).unwrap();
-            assert!(latest.poll(Pin::new(driver)).is_pending());
-            latest.take();
-        }
-    };
-    let result = common::poll(pin!(value.payload.skip_unpin(Bound(abort))));
-    assert!(other.take().is_none(), "the bound must run");
-    assert!(matches!(result, Poll::Ready(Ok(Some(1)))));
-    value.finish();
-    assert!(latest.take());
-    assert_eq!(
-        latest.poll(Pin::new(&mut live.driver)),
-        Poll::Ready(expected)
-    );
-    assert_eq!(bare.stream.receive.reset_code(), Some(code));
-    assert_eq!(bare.stream.send.stopped(), Some(code));
-    terminated(&ends, live, expected);
-}
-
-#[test]
-fn a_driver_dropped_while_a_capsule_is_read_after_a_close_stops_the_client() {
-    use std::{cell::Cell, pin::pin};
-
-    let bare = BareClient::new();
-    bare.send(&capsule(0x1234, b"ab"));
-    let ends = [&bare.server];
-    let Live {
-        mut driver,
-        mut reader,
-        mut writer,
-        ..
-    } = bare.session;
-    let Ok(SessionEvent::UninterpretedCapsuleReceived(mut value)) =
-        complete(&ends, drive(&mut driver, reader.next_event()))
-    else {
-        panic!("expected an application capsule")
-    };
-    // The poll of the value holds the reader of the stream meanwhile.
-    let other = Cell::new(Some((&mut writer, driver)));
-    let close = || {
-        if let Some((writer, driver)) = other.take() {
-            writer.finish().unwrap();
-            drop(driver);
-        }
-    };
-    let result = poll(pin!(value.payload.skip_unpin(Bound(close))));
-    assert!(other.take().is_none(), "the bound must run");
-    assert!(matches!(result, Poll::Ready(Ok(Some(1)))));
-    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
-    assert!(bare.stream.receive.finished());
-    value.finish();
-}
-
-#[test]
-fn unwinding_an_application_bound_does_not_strand_the_capsule_reader() {
-    use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
-        pin::pin,
-    };
-
-    let mut bare = BareClient::new();
-    bare.send(&capsule(0x1234, b"ab"));
-    let Ok(SessionEvent::UninterpretedCapsuleReceived(mut value)) = bare.next_event() else {
-        panic!("expected an application capsule")
-    };
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let bound = Bound(|| panic!("abandon a capsule read"));
-        common::poll(pin!(value.payload.skip_unpin(bound)))
-    }));
-    assert!(result.is_err());
-    // Returning the capsule afterwards cannot undo the cancellation.
-    value.finish();
-    let ends = [&bare.server];
-    assert_eq!(
-        complete(&ends, &mut bare.session.driver),
-        SessionEnd::ReadCancelled
-    );
-    assert_eq!(bare.stream.receive.reset_code(), Some(WT_SESSION_GONE));
-    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
-    terminated(&ends, &mut bare.session, SessionEnd::ReadCancelled);
 }
 
 #[test]
@@ -824,7 +756,7 @@ fn a_short_application_value_fails_as_soon_as_the_driver_observes_fin() {
         result,
         Err(ReadCapsuleValueError::Terminated { source }) if source == reason
     ));
-    capsule.finish();
+    drop(capsule);
     // No intervening driver poll may be needed to bar a successful finish.
     assert!(matches!(
         live.writer.finish(),
@@ -860,7 +792,7 @@ fn a_dropped_read_goes_on_where_it_stopped() {
     let Ok(SessionEvent::UninterpretedCapsuleReceived(capsule)) = bare.next_event() else {
         panic!("expected a capsule")
     };
-    capsule.finish();
+    drop(capsule);
     bare.session.cancel_wait();
     let mut rest = wire[6..].to_vec();
     rest.extend(drain_capsule());
@@ -886,7 +818,7 @@ fn a_read_dropped_inside_a_header_resumes_with_the_same_capsule() {
         };
         assert_eq!(capsule.header.capsule_type().get().get(), 1);
         assert_eq!(capsule.header.length().get(), 0);
-        capsule.finish();
+        drop(capsule);
     }
     assert!(matches!(
         bare.next_event(),

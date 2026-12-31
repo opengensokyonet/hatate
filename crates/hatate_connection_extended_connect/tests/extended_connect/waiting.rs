@@ -16,8 +16,8 @@ use nitori_codec::{EncodeInto as _, EncodeOn};
 use nitori_io::KnownLen;
 
 use super::{
-    BidirectionalStream, ConnectionDriver, Role, Selected, WriteRequestStreamError, drive,
-    extended, memory_layers, share,
+    BidirectionalStream, ConnectionCore, Role, Selected, WriteRequestStreamError, drive, extended,
+    memory_layers, share,
 };
 
 /// A payload of five octets that never come.
@@ -53,7 +53,7 @@ impl Wake for Wakes {
 #[test]
 fn tunnel_data_that_waits_for_the_application_fails_when_the_connection_ends() {
     let (client, peer) = memory_layers();
-    let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut driver, handle) = share(ConnectionCore::<Selected>::new(client, Role::Client));
     // SETTINGS_ENABLE_CONNECT_PROTOCOL = 1.
     let control = peer.open_unidirectional();
     control.write(&[0x00, 0x04, 0x02, 0x08, 0x01]);

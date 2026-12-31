@@ -14,9 +14,9 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, DynamicTablePolicy, Headers,
-    LayerChoices, NameListPolicy, PseudoHeaders, ReceiveEnd, RequestPseudoHeaders,
-    RequestStreamFrame, RequestStreamRole, SharedConnectionDriver,
+    ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, DynamicTablePolicy,
+    Headers, LayerChoices, NameListPolicy, PseudoHeaders, ReceiveEnd, RequestPseudoHeaders,
+    RequestStreamFrame, RequestStreamRole,
     error::ConnectionEnd,
     protocol::StreamSide,
     quic::{
@@ -44,8 +44,7 @@ use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_call::{OnReceiver, Receiver, family_receiver};
 use nitori_codec::host::DecodeHostExt as _;
 use nitori_io::{
-    ChunkResult, ChunkSegment, Min, Read, ReadChunk, ReadResult, ReadSegment, Skip, Write,
-    WriteSegment,
+    ChunkResult, ChunkSegment, Read, ReadChunk, ReadResult, ReadSegment, Skip, Write, WriteSegment,
 };
 use sakuya_var_int::{VarInt, VarIntField};
 
@@ -440,12 +439,10 @@ impl ReadChunk for SpyReceiveStream {
 }
 
 impl Skip for SpyReceiveStream {
-    type Count = usize;
-
-    fn poll_skip<'visit, M: Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
-        maximum: M,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, MemoryReadError>>
     where
         Self: 'visit,
@@ -662,11 +659,11 @@ impl QuicLayer for SpyLayer {
     }
 }
 
-pub type SpyShared<P> = Rc<RefCell<ConnectionDriver<LayerChoices<SpyLayer, P>>>>;
+pub type SpyShared<P> = Rc<RefCell<ConnectionCore<LayerChoices<SpyLayer, P>>>>;
 
 pub struct SpyConn<P: DynamicTablePolicy + 'static> {
     pub handle: ConnectionHandle<SpyShared<P>>,
-    driver: SharedConnectionDriver<SpyShared<P>>,
+    driver: ConnectionDriver<SpyShared<P>>,
     pub end: Option<ConnectionEnd>,
 }
 
@@ -676,12 +673,12 @@ impl<P: DynamicTablePolicy + 'static> SpyConn<P> {
         role: Role,
         config: ConnectionConfig<LayerChoices<SpyLayer, P>>,
     ) -> Self {
-        let shared = Rc::new(RefCell::new(ConnectionDriver::with_config(
+        let shared = Rc::new(RefCell::new(ConnectionCore::with_config(
             layer, role, config,
         )));
         Self {
-            handle: ConnectionHandle::new(shared.clone()),
-            driver: SharedConnectionDriver::new(shared),
+            driver: ConnectionDriver::new(shared.clone()).unwrap(),
+            handle: ConnectionHandle::new(shared.clone()).unwrap(),
             end: None,
         }
     }

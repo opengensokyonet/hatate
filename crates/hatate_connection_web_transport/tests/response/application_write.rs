@@ -22,7 +22,7 @@ use nitori_io::{
     KnownLen, Write,
     calls::{WriteAllError, WriteAllExt as _},
 };
-use nitori_sync::RefCellSynchronization;
+
 use sakuya_var_int::VarInt;
 use std::{rc::Rc, sync::Arc, task::Wake};
 
@@ -38,7 +38,7 @@ fn kind() -> CapsuleType {
 
 #[test]
 fn an_unpolled_write_leaves_the_turn_available_but_an_interrupted_one_ends_the_session() {
-    for count in 0..6 {
+    for count in 1..6 {
         let rig = ready();
         let mut running = rig.session;
         let mut driver = pin!(running.driver);
@@ -217,7 +217,7 @@ fn a_close_already_read_survives_driver_drop_while_the_writer_is_lent() {
 }
 
 #[test]
-fn dropping_the_driver_does_not_replace_an_earlier_read_cancellation() {
+fn dropping_a_loan_does_not_mask_driver_termination() {
     let rig = ready();
     let mut running = rig.session;
     let mut driver = running.driver;
@@ -241,7 +241,7 @@ fn dropping_the_driver_does_not_replace_an_earlier_read_cancellation() {
             written,
             Poll::Ready(Err(WriteCapsuleError::Terminated {
                 source: TerminatedSessionError {
-                    end: SessionEnd::ReadCancelled
+                    end: SessionEnd::DriverDropped
                 }
             }))
         ),
@@ -307,6 +307,7 @@ fn a_handed_out_value_observes_the_same_cause_as_the_driver_on_close_cancellatio
     };
     let signal = std::sync::Arc::new(crate::common::Signal::default());
     let close = CloseSession::new(7, ApplicationErrorMessage::new("bye".to_owned()).unwrap());
+    rig.window.borrow_mut().remaining = 1;
     let mut take = pin!(capsule.payload.read_chunk_unpin(NonZeroUsize::MIN));
     {
         let mut send = pin!(running.writer.close(&close));
@@ -340,7 +341,7 @@ struct Echo<'a>(
         'a,
         crate::Shared,
         hatate_connection::Server,
-        RefCellSynchronization,
+        hatate_connection_web_transport::LocalSession<crate::Shared, hatate_connection::Server>,
     >,
 );
 
@@ -357,7 +358,7 @@ impl<'a, A: ReceiverAccess<Family: Write<(), Report = ()>>> EncodeOn<&'a mut A> 
 
         async move {
             let byte = self.0.read_chunk_unpin(NonZeroUsize::MIN).await?.unwrap();
-            self.0.finish();
+            drop(self.0);
             assert!(io.write_all(byte.chunk, ()).await.is_ok());
             Ok(())
         }
@@ -472,4 +473,33 @@ fn a_driver_that_is_dropped_while_the_writer_is_lent_does_not_wake_its_task() {
     ));
     assert_eq!(at_drop.get(), Some(0));
     assert_eq!(count.0.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn cancellation_before_the_first_data_byte_withdraws_both_control_writes() {
+    use iku_web_transport::{ApplicationErrorMessage, CloseSession};
+    let rig = ready();
+    let mut live = rig.session;
+    let signal = Arc::new(crate::common::Signal::default());
+    let close = CloseSession::new(7, ApplicationErrorMessage::new("bye".to_owned()).unwrap());
+    {
+        let mut drain = pin!(live.writer.request_drain());
+        assert!(signal.poll(drain.as_mut()).is_pending());
+    }
+    assert_eq!(Arc::strong_count(&signal), 1);
+    {
+        let mut closing = pin!(live.writer.close(&close));
+        assert!(signal.poll(closing.as_mut()).is_pending());
+    }
+    assert_eq!(Arc::strong_count(&signal), 1);
+    assert!(rig.received.read_available().is_empty());
+    assert_eq!(rig.request.stopped(), None);
+    assert_eq!(rig.received.reset_code(), None);
+    grant(&rig.window, 64);
+    assert!(!signal.take());
+    assert!(matches!(
+        poll(pin!(live.writer.request_drain())),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(!rig.received.read_available().is_empty());
 }

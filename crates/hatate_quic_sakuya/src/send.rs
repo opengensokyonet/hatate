@@ -376,3 +376,19 @@ where
         result
     }
 }
+
+impl<E: StreamSendOptions, const SHARED: bool> nitori_io::Flush for SendAdapter<E, SHARED>
+where
+    StreamWriter<E>: nitori_io::Flush,
+{
+    type Error = <StreamWriter<E> as nitori_io::Flush>::Error;
+    fn poll_flush<'v>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>>
+    where
+        Self: 'v,
+    {
+        <StreamWriter<E> as nitori_io::Flush>::poll_flush(host, cx)
+    }
+}

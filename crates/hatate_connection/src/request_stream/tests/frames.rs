@@ -103,7 +103,7 @@ fn another_reader_of_the_end_goes_on_inside_a_frame() {
         else {
             panic!("the content");
         };
-        assert_eq!(rig.run(payload.skip(1_u64)).unwrap(), Some(1));
+        assert_eq!(rig.run(payload.skip(1usize)).unwrap(), Some(1));
     }
     let other = &mut reader;
     assert_eq!(rig.run(next(other)).unwrap(), Seen::Data(b"de".to_vec()));
@@ -126,7 +126,7 @@ fn another_reader_of_the_end_reads_the_rest_of_a_frame() {
     else {
         panic!("the content");
     };
-    assert_eq!(rig.run(payload.skip(1_u64)).unwrap(), Some(1));
+    assert_eq!(rig.run(payload.skip(1usize)).unwrap(), Some(1));
 
     let mut stream = pin!(http.data_stream().unwrap());
     let mut rest = Vec::new();
@@ -154,7 +154,7 @@ fn owned_codec_only_retains_the_reader_for_data() {
         panic!()
     };
     assert_eq!(payload.header().length().get().get(), 3);
-    assert_eq!(rig.run(payload.skip(2_u64)).unwrap(), Some(2));
+    assert_eq!(rig.run(payload.skip(2usize)).unwrap(), Some(2));
     assert!(
         rig.run(Option::<FrameOf<Headers, _>>::decode_from(
             payload.into_reader()

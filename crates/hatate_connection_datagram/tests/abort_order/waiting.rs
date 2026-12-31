@@ -131,7 +131,7 @@ where
 {
     let peer = case.peer.open_bidirectional();
     peer.send.write(head);
-    let handle = ConnectionHandle::new(shared);
+    let handle = ConnectionHandle::new(shared).unwrap();
     let mut stream = complete(&mut case.driver, handle.accept_request()).unwrap();
     read_head(case, &mut stream);
     (stream, peer)
@@ -244,7 +244,7 @@ fn a_read_or_a_skip_that_waits_in_a_payload_is_woken() {
                 let mut room = Vec::with_capacity(8);
                 aborted(&mut case, payload.read(&mut room)).map(drop)
             }
-            _ => aborted(&mut case, payload.skip(8_u64)).map(drop),
+            _ => aborted(&mut case, payload.skip(8usize)).map(drop),
         };
         assert!(matches!(
             failure,

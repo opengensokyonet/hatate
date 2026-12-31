@@ -31,14 +31,14 @@ use iku_uri::Authority;
 
 use alloc::vec::Vec;
 use bytes::Bytes;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 use bytes::BytesMut;
 use hatate_qpack::field_line::FieldLine;
 use hatate_qpack::section::{
     DynamicTable, FieldBytes, ReadError, SectionPrefix, SectionStatus,
     read_section as read_qpack_section,
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 use hatate_qpack::{
     field_line::TableIndex,
     integer::PrefixedField,
@@ -337,7 +337,7 @@ struct Compressed {
 
 /// Decode the field section of an in-memory fixture without fabricating
 /// a frame header, stream ID or metadata.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn read_section_after_prefix<
     B: BuildHeaders<
             Request = crate::RequestPseudoHeaders,
@@ -553,7 +553,7 @@ fn octets(bytes: FieldBytes<Bytes, Vec<u8>, Bytes>) -> Bytes {
 }
 
 /// Static encoding for test fixtures, using the production field order and policies.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn encode_headers(headers: &crate::Headers, output: &mut BytesMut) {
     use nitori_codec::host::EncodeHostExt as _;
     let fields = crate::headers::flatten_headers(headers.clone());
@@ -571,7 +571,7 @@ pub(crate) fn encode_headers(headers: &crate::Headers, output: &mut BytesMut) {
 /// table if the table has the name and the value (and `indexing` is not
 /// [`FieldIndexing::Never`]), else a literal value after the index of the name
 /// if the table has the name, else two literals.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 fn field_line<'a>(
     name: &'a [u8],
     value: &'a [u8],
@@ -604,7 +604,7 @@ fn field_line<'a>(
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 fn static_index(position: usize) -> TableIndex {
     let index = Index::try_from(position as u64).expect("the position is in the table");
     TableIndex::Static {
@@ -612,7 +612,7 @@ fn static_index(position: usize) -> TableIndex {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 fn literal(octets: &[u8]) -> StringLiteral<&[u8], &[u8]> {
     StringLiteral::raw(octets).expect("the length of a slice is in the prefixed integer range")
 }

@@ -8,7 +8,7 @@ use nitori_codec::DecodeOn;
 use nitori_io::{Read, ReadExt as _};
 
 use crate::{
-    ConnectionComposition, ConnectionDriver, DecoderOriginsOf, SharedConnection,
+    ConnectionComposition, ConnectionCore, DecoderOriginsOf, SharedConnection,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError},
     head::{DecodeHeadError, Decoded},
     origins::{EntryOf, Reads},
@@ -98,7 +98,7 @@ pub(crate) struct LeftToTell {
 }
 
 impl LeftToTell {
-    pub(crate) fn tell<T: ConnectionComposition>(self, driver: &mut ConnectionDriver<T>) {
+    pub(crate) fn tell<T: ConnectionComposition>(self, driver: &mut crate::ConnectionOp<'_, T>) {
         let Self { stream, side, .. } = self;
         if self.cancels {
             driver.cancel_stream(stream);
@@ -116,7 +116,7 @@ impl<S: SharedConnection> CloseSideOnDrop<S> {
     /// For the `side` of the request stream `stream`, which is open.
     pub(crate) fn new(shared: &S, stream: StreamId, side: StreamSide) -> Self {
         Self {
-            shared: ConnectionDriver::<S::Composition>::TRACKS.then(|| shared.clone()),
+            shared: ConnectionCore::<S::Composition>::TRACKS.then(|| shared.clone()),
             stream,
             side,
             told: Told::Nothing,
@@ -247,11 +247,12 @@ pub(crate) fn poll_decode_section<S: SharedConnection, T>(
         &mut DecoderOriginsOf<S::Choices>,
         bool,
     ) -> Result<Decoded<T>, DecodeHeadError>,
-    complete: impl FnOnce(&mut ConnectionDriver<S::Composition>, &T),
+    complete: impl FnOnce(&mut crate::ConnectionOp<'_, S::Composition>, &T),
 ) -> Poll<Result<Result<T, DecodeFailure>, ConnectionEnd>> {
+    let mut task = Some(cx.waker().clone());
     shared.operate(|driver| {
         let advertised = driver.connect_advertised();
-        let decoded = driver.poll_decode_section(cx, stream, |table, origins| {
+        let decoded = driver.poll_decode_section(&mut task, stream, |table, origins| {
             decode(table, origins, advertised)
         });
         // Release the decoder's component loan before borrowing other
@@ -326,7 +327,7 @@ impl<S: SharedConnection> CancelOnDrop<S> {
     pub(crate) fn ended(&mut self) {
         if self.armed {
             self.armed = false;
-            if ConnectionDriver::<S::Composition>::TRACKS {
+            if ConnectionCore::<S::Composition>::TRACKS {
                 let stream = self.stream;
                 self.shared
                     .operate(|driver| driver.request_side_closed(stream, StreamSide::Receive));
@@ -376,7 +377,7 @@ impl<S: SharedConnection> CancelOnDrop<S> {
 
     /// Whether dropping this tells the connection anything.
     pub(crate) const fn tells(&self) -> bool {
-        self.armed || (self.holds && ConnectionDriver::<S::Composition>::TRACKS)
+        self.armed || (self.holds && ConnectionCore::<S::Composition>::TRACKS)
     }
 
     /// The application lets go of the reader: what is to be told, for a

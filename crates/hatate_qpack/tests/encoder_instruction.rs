@@ -232,7 +232,7 @@ async fn reference<F: ReadChunk<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     else {
         panic!()
     };
-    assert_eq!(index.value.value().entry().0, b":authority");
+    assert_eq!(index.value.value().entry().name, b":authority");
     assert_eq!(octets(&value), b"www.example.com");
 }
 

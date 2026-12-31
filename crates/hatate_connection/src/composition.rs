@@ -1,11 +1,7 @@
 //! The parts of a connection: what it is made of, declared for the driver,
 //! and the driver they compose.
-use core::{
-    future::Future,
-    marker::PhantomData,
-    pin::Pin,
-    task::{Context, Poll, Waker},
-};
+use core::{marker::PhantomData, task::Poll};
+use nitori_driver::clock::NoClock;
 
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 
@@ -16,7 +12,7 @@ use nitori_driver::{
     driver::{Driver, Lend, Lent},
     export_needs,
     id::Numbered,
-    need::{Mut, Need, Pos, View},
+    need::{Mut, Pos, View},
     nitori_hetero::{List, list, list_pat},
     part,
     structure::{KeyAddress, NodeKind},
@@ -24,7 +20,6 @@ use nitori_driver::{
 
 use crate::{
     ConnectionComposition, LayerOf,
-    clock::StoppedClock,
     config::ReservedValuePolicyOf,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
@@ -48,7 +43,7 @@ use crate::{
         __nitori_HandleRequest_RequestHandler, Connection, ConnectionHandler, ConnectionStart,
         PeerHandler, PeerUnidirectional, RequestHandler, RequestStream, WakePriority,
     },
-    waiters::{WaiterKey, Waiters},
+    waiters::Queues,
     wakes::{ConnectionIdentity, Wakes},
 };
 
@@ -58,27 +53,18 @@ mod qpack;
 mod request_ends;
 mod start;
 mod teardown;
-mod waiting_writes;
+
 pub(crate) use teardown::Released;
 #[cfg(test)]
 pub(crate) mod tests;
+use crate::shared::Lifecycle;
+use nitori_driver::{
+    driver::{AuthorizedNeed, AuthorizedProof, ExternalAuthority, PublicNeed},
+    host::DriverHost,
+};
 pub(crate) use qpack::EncodeHeadersError;
 pub(crate) use teardown::EndedOutside;
-use teardown::{Kept, Tree};
-pub(crate) use waiting_writes::WaitingWriteKey;
-use waiting_writes::WaitingWrites;
-
-/// What a task of the application waits for on a handle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WaitsFor {
-    /// A request stream to accept.
-    Request,
-    /// The peer's SETTINGS frame.
-    Settings,
-    /// GOAWAY or the end of the connection while opening a request.
-    Opening,
-}
-
+use teardown::Kept;
 #[derive(Numbered)]
 pub struct CoreTag;
 
@@ -234,7 +220,7 @@ empty_component!(
 pub struct Http3<T>(PhantomData<fn() -> T>);
 
 composition! {
-    impl<T: ConnectionComposition> for Http3<T>: Connection<T>, StoppedClock, WakePriority;
+    impl<T: ConnectionComposition> for Http3<T>: Connection<T>, NoClock, WakePriority;
     parts [Core<T>, Qpack<T>];
     views {
         pub ConnectionView for Connection<T>;
@@ -281,7 +267,7 @@ pub type CoreNeeds<T> = List![
 pub trait DriverComposition<T: ConnectionComposition>:
     Composition<
         Root: NodeKind<Start = ConnectionStart<T>>,
-        Clock = StoppedClock,
+        Clock = NoClock,
         Priority = WakePriority,
     > + Lend<RootOf<Self>, CoreNeeds<T>>
 {
@@ -303,44 +289,19 @@ struct CoreView<'a, T: ConnectionComposition> {
     tables: &'a mut QpackTablesOf<T::Choices>,
 }
 
-/// A connection: the driver of an HTTP/3 connection with type choices `T`,
-/// which is a future that completes with how the connection ended.
-///
-/// The connection ends when its layer ends, which is
-/// [`ConnectionEnd::LayerEnded`], or with an error: the layer is closed with
-/// the code of the error ([RFC 9114 §8]), which is
-/// [`ConnectionEnd::Failed`], when the application closes it
-/// ([`ConnectionEnd::Closed`]), when the driving future is dropped
-/// ([`ConnectionEnd::DriverDropped`]), or after a panic
-/// ([`ConnectionEnd::Panicked`]). Once ended, the live connection tree is
-/// dropped and only the end summary and per-part kept records remain outside
-/// it. The future is not polled again once it completed.
-///
-/// The application reaches the connection through handles: the host puts
-/// the driver in a [`SharedState`](nitori_sync::SharedState) wrapper it
-/// chooses, spawns a [`SharedConnectionDriver`] on a clone of the wrapper, and
-/// gives the application a [`ConnectionHandle`] on another clone.
-///
-/// With the `std` feature the driver is `Send` when the layer, its streams,
-/// the encoder policy, and the futures the layer's methods return are: the
-/// driver holds those futures across its awaits.
-///
-/// [`ConnectionHandle`]: crate::ConnectionHandle
-/// [`SharedConnectionDriver`]: crate::SharedConnectionDriver
-/// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
-pub struct ConnectionDriver<T: ConnectionComposition> {
-    tree: Tree<T>,
+/// Passive HTTP/3 state. Wrap it in caller-selected storage, then claim
+/// it with [`ConnectionDriver::new`](crate::ConnectionDriver::new).
+#[must_use = "claim the core with ConnectionDriver::new to drive HTTP/3"]
+pub struct ConnectionCore<T: ConnectionComposition> {
+    pub(crate) host: DriverHost<T::Driver, Lifecycle>,
+    tree: Option<EndedOutside<T>>,
     /// Underlying QUIC layer handle retained until teardown so `teardown_panicked`
     /// can close it and wake any in-flight `open_request()` futures.
     layer: Option<LayerOf<T::Choices>>,
     /// The settings the protocol parts put in this endpoint's SETTINGS.
     local_settings: hatate_wire::settings::set::Settings<SettingList<T>>,
     role: Role,
-    /// Requests blocked on stream credit or waiting for the layer end to settle.
-    opening: Waiters,
-    /// The tasks of the application whose writes wait, maybe for their
-    /// payloads and not for their streams.
-    writes: WaitingWrites,
+    pub(crate) queues: Queues,
     /// What the operation that runs leaves for when it is over.
     released: Kept<T>,
     /// Whether a part may have something to do later ([`TrackRequestStreams::Later`]).
@@ -353,26 +314,10 @@ pub struct ConnectionDriver<T: ConnectionComposition> {
     /// Whether an operation unwound through the driver, whose tree is to be
     /// torn down and not entered again.
     unwound: bool,
-    /// Whether `Future::poll` has already returned `Poll::Ready(ConnectionEnd)`.
-    completed: bool,
 }
+impl<T: ConnectionComposition> Unpin for ConnectionCore<T> {}
 
-impl<T: ConnectionComposition> Unpin for ConnectionDriver<T> {}
-
-impl<T: ConnectionComposition> Drop for ConnectionDriver<T> {
-    fn drop(&mut self) {
-        // Keep the driving task through tree destruction. A waiting task
-        // may panic there, and dropping the driving task may also panic.
-        if let Tree::Running(driver) = &mut self.tree {
-            let _ = driver.with_deferred_wake(&mut self.released.outer);
-        }
-        // Woken and dropped as `released` is dropped, after the tree.
-        self.opening.wake_all(&mut self.released.wakes);
-        self.released.wakes.wake_all(self.writes.take());
-    }
-}
-
-impl<T: ConnectionComposition> ConnectionDriver<T> {
+impl<T: ConnectionComposition> ConnectionCore<T> {
     /// Which connection this drives, for a component of a request stream that
     /// may be one of another connection. Not stable.
     #[doc(hidden)]
@@ -402,12 +347,43 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     pub(crate) const fn role(&self) -> Role {
         self.role
     }
+}
 
+/// A single operation on a borrowed HTTP/3 connection. Deferred resources
+/// belong to the caller and are released outside the storage borrow.
+pub struct ConnectionOp<'a, T: ConnectionComposition> {
+    pub(crate) core: &'a mut ConnectionCore<T>,
+    pub(crate) deferred: &'a mut nitori_driver::host::Deferred<'static, T::Driver>,
+}
+impl<T: ConnectionComposition> core::ops::Deref for ConnectionOp<'_, T> {
+    type Target = ConnectionCore<T>;
+    fn deref(&self) -> &Self::Target {
+        self.core
+    }
+}
+impl<T: ConnectionComposition> core::ops::DerefMut for ConnectionOp<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.core
+    }
+}
+impl<T: ConnectionComposition> ConnectionOp<'_, T> {
+    const TRACKS: bool = ConnectionCore::<T>::TRACKS;
+    pub(crate) fn set_driving(&self, value: bool) {
+        self.released.wakes.set_driving(value)
+    }
     /// Runs `op` on the components of the connection node the driver's own
     /// operations borrow, or gives `None` when the tree has ended or an earlier
     /// entry panicked (tearing down the tree in the latter case).
     fn try_enter<O>(&mut self, op: impl for<'a> FnOnce(CoreView<'a, T>) -> O) -> Option<O> {
         self.lend_entered::<CoreNeeds<T>, _>(
+            AuthorizedProof::new(list![
+                CoreAuthority(()),
+                CoreAuthority(()),
+                CoreAuthority(()),
+                CoreAuthority(()),
+                CoreAuthority(()),
+                CoreAuthority(())
+            ]),
             |list_pat![quic, closing, peer, local, incoming, tables]| {
                 op(CoreView {
                     quic,
@@ -421,7 +397,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         )
     }
 
-    /// Low-level white-box entry for callers holding `&mut ConnectionDriver`
+    /// Low-level white-box entry for callers holding a connection operation
     /// directly, lending the needs `N` of the connection node to `f`.
     ///
     /// Application code and handles should use
@@ -433,29 +409,43 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// # Panics
     ///
     /// A panic in `f` unwinds through this call, wakes the driving future if it
-    /// has polled, and leaves the driver to tear down its tree on the next
-    /// entry.
-    pub fn lend<N: Need, R>(
+    /// has polled, and tears down the tree before the panic resumes.
+    pub fn lend<N: PublicNeed, R>(
         &mut self,
         f: impl for<'a> FnOnce(Lent<'a, T::Driver, RootOf<T::Driver>, N>) -> R,
     ) -> Option<R>
     where
         T::Driver: Lend<RootOf<T::Driver>, N>,
     {
-        self.direct(|this| this.lend_entered(f))
+        self.lend_checked(AuthorizedProof::<N>::public(), f)
+    }
+
+    /// Lend components using authority validated before entering shared state.
+    pub fn lend_checked<N: AuthorizedNeed, R>(
+        &mut self,
+        proof: AuthorizedProof<N>,
+        f: impl for<'a> FnOnce(Lent<'a, T::Driver, RootOf<T::Driver>, N>) -> R,
+    ) -> Option<R>
+    where
+        T::Driver: Lend<RootOf<T::Driver>, N>,
+    {
+        self.lend_entered(proof, f)
     }
 
     /// [`lend`](Self::lend) as part of an operation that does later what is
     /// left for later.
-    fn lend_entered<N: Need, R>(
+    fn lend_entered<N: AuthorizedNeed, R>(
         &mut self,
+        proof: AuthorizedProof<N>,
         f: impl for<'a> FnOnce(Lent<'a, T::Driver, RootOf<T::Driver>, N>) -> R,
     ) -> Option<R>
     where
         T::Driver: Lend<RootOf<T::Driver>, N>,
     {
-        self.enter_driver(|driver| driver.lend::<RootOf<T::Driver>, N, R>(&KeyAddress::here(), f))
-            .flatten()
+        self.enter_driver(|driver| {
+            driver.lend_checked::<RootOf<T::Driver>, N, R>(&KeyAddress::here(), proof, f)
+        })
+        .flatten()
     }
 
     /// Has the connection send a GOAWAY frame with `id` on its control
@@ -524,12 +514,15 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// # Errors
     ///
     /// How the connection ended, if it did.
-    pub(crate) fn poll_request(
-        &mut self,
-        key: &mut Option<WaiterKey>,
-        cx: &Context<'_>,
-    ) -> Poll<Result<AcceptedRequest<T>, ConnectionEnd>> {
-        if let Some(polled) = self.try_enter(|core| core.incoming.poll_next(key, cx)) {
+    pub(crate) fn poll_request(&mut self) -> Poll<Result<AcceptedRequest<T>, ConnectionEnd>> {
+        let mut more = false;
+        let polled = self.try_enter(|core| {
+            let polled = core.incoming.poll_next();
+            more = core.incoming.has_requests();
+            polled
+        });
+        self.queues.available = more;
+        if let Some(polled) = polled {
             return match polled {
                 Poll::Ready(request) => {
                     // The application takes it over now.
@@ -541,7 +534,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             };
         }
         // The end took the waker.
-        *key = None;
+
         let end = self.end().cloned().expect("ended after try_enter failed");
         Poll::Ready(Err(end))
     }
@@ -574,58 +567,43 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         Err(RequestLayerError::Ended { end })
     }
 
-    /// Check and subscribe under one borrow, so neither GOAWAY nor teardown
-    /// can fall between the check and registration.
-    pub(crate) fn poll_open_stopped(
-        &mut self,
-        key: &mut Option<WaiterKey>,
-        waker: Waker,
-    ) -> Poll<RequestLayerError> {
-        let error = match self.try_enter(|core| core.peer.view().goaway) {
-            None => RequestLayerError::Ended {
-                end: self.end().cloned().expect("ended after try_enter failed"),
-            },
+    pub(crate) fn open_stopped(&mut self) -> RequestLayerError {
+        match self.try_enter(|core| core.peer.view().goaway) {
             Some(Some(goaway)) => RequestLayerError::Goaway { goaway },
-            Some(None) => {
-                self.opening
-                    .register_owned(key, waker, &mut self.released.wakes);
-                return Poll::Pending;
-            }
-        };
-        self.released.wakes.discard(waker);
-        if let Some(key) = key.take() {
-            self.opening.withdraw(key, &mut self.released.wakes);
+            _ => RequestLayerError::Ended {
+                end: self.end().cloned().expect("shutdown published"),
+            },
         }
-        Poll::Ready(error)
     }
-
-    /// The wait for `what` that kept `key` was dropped: its waker is dropped,
-    /// if there still is one.
-    pub(crate) fn waits_no_more(&mut self, what: WaitsFor, key: WaiterKey) {
-        match what {
-            WaitsFor::Request => {
-                self.try_enter(|core| core.incoming.wait_over(key));
-            }
-            WaitsFor::Settings => {
-                self.try_enter(|core| core.peer.settings_wait_over(key));
-            }
-            WaitsFor::Opening => self.opening.withdraw(key, &mut self.released.wakes),
+    fn wake_waiting_writes(&mut self, stream: StreamId) {
+        if let Some(mut queue) = self.queues.writes.remove(&stream) {
+            queue.close(self.core.released.wakes.batch());
         }
     }
 
-    /// How the connection ended, once its closing call has settled it.
     fn take_end(&mut self) -> Option<ConnectionEnd> {
-        // The control stream publishes GOAWAY during this driver poll.
-        // Broadcast before yielding, even when QUIC has no credit to give.
         let mut goaway = false;
+        let mut settings = false;
+        let mut available = false;
         let end = self
             .try_enter(|core| {
                 goaway = core.peer.view().goaway.is_some();
+                settings = core.peer.settings().is_some();
+                available = core.incoming.has_requests();
                 core.closing.end.take()
             })
             .flatten();
+        let q = &mut self.core.queues;
+        let wakes = self.core.released.wakes.batch();
         if goaway {
-            self.opening.wake_all(&mut self.released.wakes);
+            q.opening.close(wakes)
+        }
+        if settings {
+            q.settings.close(wakes)
+        }
+        q.available = available;
+        if available {
+            q.request.wake_one(wakes);
         }
         end
     }
@@ -637,7 +615,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// nothing if the connection had ended; if an earlier entry panicked,
     /// tears down the tree with [`ConnectionEnd::Panicked`].
     pub(crate) fn abandon(&mut self) {
-        if !matches!(self.tree, Tree::Running(_)) {
+        if self.tree.is_some() {
             return;
         }
         if self.try_enter(|_| ()).is_some() {
@@ -662,62 +640,90 @@ pub(crate) enum RequestLayerError {
     },
 }
 
-impl<T: ConnectionComposition> Future for ConnectionDriver<T> {
-    type Output = ConnectionEnd;
+/// Proof held only by the HTTP/3 core.
+#[derive(Clone, Copy)]
+pub struct CoreAuthority(());
+impl<Y> ExternalAuthority for Quic<Y> {
+    type Authority = CoreAuthority;
+}
+impl ExternalAuthority for Closing {
+    type Authority = CoreAuthority;
+}
+impl ExternalAuthority for LocalSide {
+    type Authority = CoreAuthority;
+}
+impl<T: ConnectionComposition> ExternalAuthority for Incoming<T> {
+    type Authority = CoreAuthority;
+}
+impl<T: ConnectionComposition> ExternalAuthority for PeerSide<T> {
+    type Authority = CoreAuthority;
+}
+impl<P, S, D, E> ExternalAuthority for QpackTables<P, S, D, E> {
+    type Authority = CoreAuthority;
+}
 
-    /// Drives the connection, and completes once it ended.
-    ///
-    /// # Panics
-    ///
-    /// When polled again after it completed.
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
-        self.get_mut().direct(|this| this.drive(cx.waker().clone()))
+impl<T: ConnectionComposition> ConnectionCore<T> {
+    /// Whether the unique driver has been claimed, including after termination.
+    pub fn claimed(&self) -> bool {
+        self.host.claimed()
+    }
+}
+impl<T: ConnectionComposition> ConnectionOp<'_, T> {
+    pub(crate) fn after_poll(&mut self) {
+        if self.tree.is_some() {
+            return;
+        }
+        if self.host.completed() || self.unwound {
+            self.teardown_panicked();
+            return;
+        }
+        if let Some(end) = self.take_end() {
+            match &end {
+                ConnectionEnd::Failed { error } => self.close_layer(error.code()),
+                ConnectionEnd::Closed { code } => self.close_layer(*code),
+                _ => {}
+            }
+            self.teardown_clean(end);
+        }
     }
 }
 
-impl<T: ConnectionComposition> ConnectionDriver<T> {
-    pub(crate) fn drive(&mut self, waker: Waker) -> Poll<ConnectionEnd> {
-        let this = self;
-        assert!(!this.completed, "a connection is not polled after it ended");
-        if this.unwound {
-            this.teardown_panicked();
-        }
-        let driver = match &mut this.tree {
-            Tree::Ended(outside) => {
-                this.released.wakes.discard(waker);
-                this.completed = true;
-                return Poll::Ready(outside.end.clone());
-            }
-            Tree::Running(driver) => driver,
-        };
-        // Until the driver returns.
-        this.unwound = true;
-        this.released.wakes.set_driving(true);
-        let polled = driver
-            .with_deferred_wake(&mut this.released.outer)
-            .poll(waker);
-        this.released.wakes.set_driving(false);
-        this.unwound = false;
-        match polled {
-            Poll::Ready(()) => {
-                this.teardown_panicked();
-                this.completed = true;
-                Poll::Ready(ConnectionEnd::Panicked)
-            }
-            Poll::Pending => match this.take_end() {
-                Some(end) => {
-                    match &end {
-                        ConnectionEnd::Failed { error } => this.close_layer(error.code()),
-                        ConnectionEnd::Closed { code } => this.close_layer(*code),
-                        // A layer that ended is not closed.
-                        _ => {}
-                    }
-                    let actual = this.teardown_clean(end);
-                    this.completed = true;
-                    Poll::Ready(actual)
-                }
-                None => Poll::Pending,
-            },
-        }
+pub(crate) fn closing<T: ConnectionComposition>(
+    tx: &mut nitori_driver::host::ClaimTransaction<'_, '_, '_, T::Driver, Lifecycle>,
+) -> bool {
+    tx.lend_checked::<RootOf<T::Driver>, CoreNeeds<T>, _>(
+        &KeyAddress::here(),
+        AuthorizedProof::new(list![
+            CoreAuthority(()),
+            CoreAuthority(()),
+            CoreAuthority(()),
+            CoreAuthority(()),
+            CoreAuthority(()),
+            CoreAuthority(())
+        ]),
+        |list_pat![_, closing, _, _, _, _]| closing.end.is_some(),
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(true)
+}
+
+impl<T: ConnectionComposition> ConnectionCore<T> {
+    /// Inspect public components on an exclusively held core.
+    pub fn lend<N: PublicNeed, R>(
+        &mut self,
+        f: impl for<'a> FnOnce(Lent<'a, T::Driver, RootOf<T::Driver>, N>) -> R,
+    ) -> Option<R>
+    where
+        T::Driver: Lend<RootOf<T::Driver>, N>,
+    {
+        self.direct(|op| op.lend::<N, R>(f))
+    }
+}
+#[cfg(any(feature = "test-util", test))]
+impl<T: ConnectionComposition> ConnectionOp<'_, T> {
+    /// Inject a connection failure from a test.
+    pub fn test_closing<R>(&mut self, f: impl FnOnce(&mut Closing) -> R) -> Option<R> {
+        self.try_enter(|core| f(core.closing))
     }
 }

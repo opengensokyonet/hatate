@@ -12,7 +12,7 @@ use hatate_connection::{
 };
 
 use super::{
-    BidirectionalStream, ConnectionDriver, ErrorCode, Headers, Http, LayerChoices,
+    BidirectionalStream, ConnectionCore, ErrorCode, Headers, Http, LayerChoices,
     MalformedMessageError, MemoryLayer, Part, PseudoHeaders, ReadRequestStreamError,
     RequestStreamFrame, Role, Sum2, WEBSOCKET, drive, extended_setting, memory_layers, share,
     wire_headers,
@@ -98,7 +98,7 @@ fn a_server_with_an_enabled_setting_rejects_until_it_advertises() {
     let observer = server.clone();
     let gate = Rc::new(ControlGate::default());
     let (mut driver, handle) = share(
-        ConnectionDriver::<GatedSelected>::with_settings(
+        ConnectionCore::<GatedSelected>::with_settings(
             GatedLayer {
                 inner: server,
                 gate: gate.clone(),

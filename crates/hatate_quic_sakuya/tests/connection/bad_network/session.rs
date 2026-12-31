@@ -1,10 +1,7 @@
 /// Uses an established session as [`Action::Session`] says, and ends it.
 async fn use_session(
     mut running: RunningSession<
-        Shared<Http3Client>,
-        hatate_connection::Client,
-        RefCellSynchronization,
-    >,
+        Shared<Http3Client>,hatate_connection::Client,hatate_connection_web_transport::LocalSession<Shared<Http3Client>,hatate_connection::Client>>,
     unidirectional: u8,
     bidirectional: u8,
     expected: Bytes,

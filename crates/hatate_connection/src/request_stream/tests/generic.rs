@@ -16,8 +16,8 @@ use nitori_io::{ReadChunkExt as _, calls::WriteAllExt as _};
 
 use super::{super::*, most};
 use crate::{
-    BuildHeaders, ConnectionDriver, Headers, LayerChoices, ReceiveEnd, SendEnd, Server,
-    SharedConnection, SharedConnectionDriver,
+    BuildHeaders, ConnectionCore, ConnectionDriver, Headers, LayerChoices, ReceiveEnd, SendEnd,
+    Server, SharedConnection,
     frame::IntoHeaders,
     protocol::{Selected, SendRequest},
     quic::StreamIdentity as _,
@@ -27,7 +27,7 @@ use crate::{
     test_support::{MemoryLayer, memory_layers},
 };
 
-type Shared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+type Shared = Arc<Mutex<ConnectionCore<LayerChoices<MemoryLayer>>>>;
 
 #[derive(Debug)]
 struct Failed;
@@ -139,10 +139,7 @@ where
 }
 
 /// Polls `future` and the connection in turn until the future completes.
-fn run<T>(
-    driver: &mut SharedConnectionDriver<Shared>,
-    future: impl Future<Output = T> + Send,
-) -> T {
+fn run<T>(driver: &mut ConnectionDriver<Shared>, future: impl Future<Output = T> + Send) -> T {
     let mut future = core::pin::pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..20 {
@@ -157,8 +154,8 @@ fn run<T>(
 #[test]
 fn generic_code_exchanges_a_message_through_composed_ends() {
     let (peer, own) = memory_layers();
-    let shared: Shared = Arc::new(Mutex::new(ConnectionDriver::new(own.clone(), Role::Server)));
-    let mut driver = SharedConnectionDriver::new(shared.clone());
+    let shared: Shared = Arc::new(Mutex::new(ConnectionCore::new(own.clone(), Role::Server)));
+    let mut driver = ConnectionDriver::new(shared.clone()).unwrap();
     let stream = peer.open_bidirectional();
     stream.send.write(
         &[

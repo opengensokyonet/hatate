@@ -135,8 +135,8 @@ fn failed<
 }
 
 fn field_bytes(field: VarIntField<VarInt>) -> Vec<u8> {
-    let (bytes, length) = field.to_encoding();
-    bytes[..length].to_vec()
+    let bytes = field.to_encoding();
+    bytes.as_bytes().to_vec()
 }
 
 /// Reads at most `take` bytes from `io`, stopping at the end.
@@ -182,7 +182,7 @@ macro_rules! start {
     ($name:ident, $class:ty) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -448,13 +448,13 @@ fn reserved_types_are_unknown_like_any_other() {
     for n in [0, 1, 2, 7, 100, 1 << 20, 1 << 40] {
         let value = hatate_wire::registry::reserved(n).unwrap();
         let field = VarIntField::shortest(value);
-        let (bytes, length) = field.to_encoding();
+        let bytes = field.to_encoding();
         for read in [read_from_client, read_from_server] {
-            let (started, rest) = read(&bytes[..length], true);
+            let (started, rest) = read(bytes.as_bytes(), true);
             assert_eq!(
                 started.unwrap(),
                 Started::Unknown {
-                    type_field: bytes[..length].to_vec(),
+                    type_field: bytes.as_bytes().to_vec(),
                     value: value.get()
                 }
             );
@@ -576,10 +576,10 @@ fn a_cut_push_id_or_a_push_stream_without_frames_is_an_error_without_a_code() {
 fn the_width_of_the_type_and_of_the_push_id_is_kept_and_written_back() {
     for width in VarIntWidth::ALL {
         let encode = |value: u32| {
-            let (bytes, length) = VarIntField::new(VarInt::from_u32(value), width)
+            let bytes = VarIntField::new(VarInt::from_u32(value), width)
                 .unwrap()
                 .to_encoding();
-            bytes[..length].to_vec()
+            bytes.as_bytes().to_vec()
         };
         // Each of the four types, and an unknown one.
         let streams = [
@@ -677,7 +677,7 @@ fn ended(code: Option<ErrorCode>) -> End {
 /// and unknown ones after the first.
 #[call(sync)]
 async fn control_frames<
-    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -761,9 +761,7 @@ enum SeenInstruction {
 
 #[call(sync)]
 async fn qpack_instructions<
-    F: Read<Error = PacedSliceError, Metadata = ()>
-        + ReadChunk<Metadata = ()>
-        + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + ReadChunk<Metadata = ()> + Skip<Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,

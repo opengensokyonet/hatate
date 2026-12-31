@@ -50,8 +50,11 @@ fn asks_for_session(requested: &Token) -> bool {
 pub(super) const ENDING: Duration = Duration::from_millis(100);
 
 /// A session of the client.
-pub(super) type ClientSession =
-    RunningSession<ClientShared, Client, nitori_sync::RefCellSynchronization>;
+pub(super) type ClientSession = RunningSession<
+    ClientShared,
+    Client,
+    hatate_connection_web_transport::LocalSession<ClientShared, Client>,
+>;
 /// A session of the server.
 pub(super) type ServerSession = Session<ServerShared, Server>;
 /// A request on its stream, at the server.
@@ -144,7 +147,7 @@ pub(super) async fn open(
             Handshake::Established(running) => {
                 break (
                     head.headers.map_err(AnyError::from).context(ReadSnafu)?,
-                    running,
+                    running.run_local(),
                 );
             }
             Handshake::Rejected { status, session } => {
@@ -290,8 +293,14 @@ impl SessionRequest {
 pub(super) async fn accept(
     session: ServerSession,
     protocol: Option<SfString>,
-) -> Result<RunningSession<ServerShared, Server, nitori_sync::RefCellSynchronization>, AnswerError>
-{
+) -> Result<
+    RunningSession<
+        ServerShared,
+        Server,
+        hatate_connection_web_transport::LocalSession<ServerShared, Server>,
+    >,
+    AnswerError,
+> {
     let mut fields = FieldSection::new();
     if let Some(protocol) = protocol {
         let Ok(()) = fields.set_field(SelectedProtocolKey, SelectedProtocol::new(protocol));
@@ -304,7 +313,7 @@ pub(super) async fn accept(
     else {
         unreachable!("a valid 200 establishes the session")
     };
-    Ok(running)
+    Ok(running.run_local())
 }
 
 /// Answers the request on `stream` with `status` alone.

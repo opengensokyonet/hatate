@@ -15,9 +15,9 @@ use hatate_connection::{
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
-    FinishCapsule as _, Handshake, NextEventError, ReadCapsuleValueError, ReadResponseError,
-    ResponseError, ResponseHeaders, RunningSession, Session, SessionEvent, SessionReader,
-    SessionWriter, SharedSession, StreamError,
+    Handshake, NextEventError, ReadCapsuleValueError, ReadResponseError, ResponseError,
+    ResponseHeaders, RunningSession, Session, SessionEvent, SessionReader, SessionWriter,
+    SharedSession, StreamError,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
@@ -37,8 +37,6 @@ use crate::{
     hostile::{Spawner, dropped},
     model::{self, End, Event, Fault},
 };
-
-type Sync = nitori_sync::RefCellSynchronization;
 
 /// How the application is done with the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +78,20 @@ pub struct Responses {
 }
 
 pub enum Writer {
-    Server(SessionWriter<Connection, Server, Sync>),
-    Client(SessionWriter<Connection, Client, Sync>),
+    Server(
+        SessionWriter<
+            Connection,
+            Server,
+            hatate_connection_web_transport::LocalSession<Connection, Server>,
+        >,
+    ),
+    Client(
+        SessionWriter<
+            Connection,
+            Client,
+            hatate_connection_web_transport::LocalSession<Connection, Client>,
+        >,
+    ),
 }
 
 /// What the application and the target share.
@@ -234,7 +244,9 @@ pub async fn client(handle: ConnectionHandle<Connection>, common: Rc<Common>) {
 async fn settled<R: RequestStreamRole>(
     outcome: Handshake<Connection, R>,
     common: Rc<Common>,
-    writer: fn(SessionWriter<Connection, R, Sync>) -> Writer,
+    writer: fn(
+        SessionWriter<Connection, R, hatate_connection_web_transport::LocalSession<Connection, R>>,
+    ) -> Writer,
 ) {
     let Handshake::Established(session) = outcome else {
         let Handshake::Rejected { status, session } = outcome else {
@@ -251,7 +263,7 @@ async fn settled<R: RequestStreamRole>(
         driver,
         reader,
         writer: end,
-    } = session;
+    } = session.run_local();
     *common.writer.borrow_mut() = Some(writer(end));
     common.driving.set(true);
     let shared = common.clone();
@@ -264,7 +276,11 @@ async fn settled<R: RequestStreamRole>(
 }
 
 async fn read_capsules<R: RequestStreamRole>(
-    mut reader: SessionReader<Connection, R, Sync>,
+    mut reader: SessionReader<
+        Connection,
+        R,
+        hatate_connection_web_transport::LocalSession<Connection, R>,
+    >,
     common: &Common,
 ) -> Outcome {
     let mut capsules = 0;
@@ -361,7 +377,7 @@ async fn read_capsules<R: RequestStreamRole>(
             drop(capsule);
             return Outcome::Abandoned;
         }
-        capsule.finish();
+        drop(capsule);
     }
 }
 
@@ -428,10 +444,14 @@ async fn read_stream(
 
 /// Ends the session from this side, or asks the peer to end it.
 pub async fn command<R: RequestStreamRole>(
-    mut writer: SessionWriter<Connection, R, Sync>,
+    mut writer: SessionWriter<
+        Connection,
+        R,
+        hatate_connection_web_transport::LocalSession<Connection, R>,
+    >,
     kind: u8,
     common: &Common,
-) -> SessionWriter<Connection, R, Sync> {
+) -> SessionWriter<Connection, R, hatate_connection_web_transport::LocalSession<Connection, R>> {
     // It fails when the session is over.
     match kind {
         0 => {

@@ -42,7 +42,7 @@ fn published_field_lines_leave_the_next_line() {
     else {
         panic!("expected an uncompressed static-name literal")
     };
-    assert_eq!(index.value().entry().0, b":path");
+    assert_eq!(index.value().entry().name, b":path");
     let LiteralBytes::Raw(bytes) = value.bytes() else {
         panic!("expected a raw literal")
     };

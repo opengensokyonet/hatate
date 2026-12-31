@@ -49,7 +49,7 @@ use crate::{
 /// ```
 /// # use std::{cell::RefCell, rc::Rc};
 /// # use hatate_connection::{
-/// #     ConnectionDriver, Http, LayerChoices, PseudoHeaders, test_support::MemoryLayer,
+/// #     ConnectionCore, Http, LayerChoices, PseudoHeaders, test_support::MemoryLayer,
 /// # };
 /// # use hatate_connection_extended_connect::Headers;
 /// # use iku_semantics::{
@@ -64,7 +64,7 @@ use crate::{
 /// #     impl for Mine: LayerChoices<MemoryLayer>,
 /// #     [Http, hatate_connection_extended_connect::Part, Part]
 /// # );
-/// # type Shared = Rc<RefCell<ConnectionDriver<Mine>>>;
+/// # type Shared = Rc<RefCell<ConnectionCore<Mine>>>;
 /// # fn response(status: u16) -> Headers {
 /// #     Headers {
 /// #         pseudo: PseudoHeaders::Response(WithIndexing {

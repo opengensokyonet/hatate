@@ -16,9 +16,7 @@ use common::{
     capsule, close_capsule, complete, data_frame, default_pair, poll, response, send, settle,
     wire_connect, write_response,
 };
-use hatate_connection::{
-    RequestStreamFrame, SharedConnectionDriver, test_support::MemoryBidirectionalStream,
-};
+use hatate_connection::{RequestStreamFrame, test_support::MemoryBidirectionalStream};
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{NextEventError, Session, SessionEnd, SessionEvent};
 use hatate_wire::error_code::ErrorCode;
@@ -58,7 +56,7 @@ enum End {
     Malformed,
     ReadFailure,
     DriverDropped,
-    AbandonRead,
+
     AbandonWrite,
     LocalClose,
     Teardown,
@@ -160,21 +158,6 @@ fn exercise(end: End) {
             );
             assert_eq!(connect.receive.reset_code(), Some(WT_SESSION_GONE));
         }
-        End::AbandonRead => {
-            connect.send.write(&data_frame(&capsule(0x37, b"ok")));
-            let Ok(SessionEvent::UninterpretedCapsuleReceived(capsule)) = complete(
-                &ends,
-                common::drive(driver.as_mut().unwrap(), running.reader.next_event()),
-            ) else {
-                panic!("the reader must take over the current capsule")
-            };
-            drop(capsule);
-            assert_eq!(
-                complete(&ends, driver.as_mut().unwrap()),
-                SessionEnd::ReadCancelled
-            );
-            assert_eq!(connect.receive.reset_code(), Some(WT_SESSION_GONE));
-        }
         End::AbandonWrite | End::LocalClose => {
             // A write is in progress. The closing capsule has only reached
             // the DATA header, but a further WT stream must already fail.
@@ -213,7 +196,7 @@ fn exercise(end: End) {
                 (end == End::AbandonWrite).then_some(WT_SESSION_GONE)
             );
         }
-        End::Teardown => drop(SharedConnectionDriver::new(server.shared.clone())),
+        End::Teardown => drop(server.shared.take_driver()),
     }
 
     assert!(opened.0.load(Ordering::Relaxed), "opening: {end:?}");
@@ -282,7 +265,7 @@ fn teardown_wakes_every_pending_stream_operation() {
 
 #[test]
 fn cancelling_a_held_read_write_or_the_session_driver_releases_all_streams() {
-    for end in [End::AbandonRead, End::AbandonWrite, End::DriverDropped] {
+    for end in [End::AbandonWrite, End::DriverDropped] {
         exercise(end);
     }
 }

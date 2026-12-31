@@ -153,7 +153,7 @@ impl Context<'_> {
             FieldLine::Indexed {
                 index: TableIndex::Static { index },
             } => {
-                let (name, value) = index.value().entry();
+                let hatate_qpack::static_table::StaticEntry { name, value } = index.value().entry();
                 Some(Resolved {
                     name,
                     value,
@@ -172,7 +172,7 @@ impl Context<'_> {
             }
             FieldLine::LiteralWithNameReference { name, value, .. } => {
                 let (absolute_index, name) = match name {
-                    TableIndex::Static { index } => (None, index.value().entry().0),
+                    TableIndex::Static { index } => (None, index.value().entry().name),
                     name => {
                         let (absolute, entry) = dynamic(name)?;
                         (Some(absolute), entry.0.as_slice())

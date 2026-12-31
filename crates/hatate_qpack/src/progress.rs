@@ -1,9 +1,4 @@
 //! Temporary IO progress adapter, intended to move to nitori.
-//!
-//! Skipping is forwarded when the source's count implements
-//! `Clone + Min<usize, Output = usize>`, which lets the adapter distinguish
-//! a zero count from a skip that consumed bytes.
-
 use bytes::{Buf, BufMut};
 use core::{
     marker::PhantomData,
@@ -16,8 +11,8 @@ use nitori_call::{
     project_access,
 };
 use nitori_io::{
-    AtEnd, ChunkResult, ExactLen, Filled, LentBuffer, LentOutcome, Min, Read, ReadChunk,
-    ReadResult, Skip, Write, WriteLent, WriteLentResult, WriteResult,
+    AtEnd, ChunkResult, ExactLen, Filled, LentBuffer, LentOutcome, Read, ReadChunk, ReadResult,
+    Skip, Write, WriteLent, WriteLentResult, WriteResult,
 };
 
 /// Tracks actual transfers and possible transfers during unwinding.
@@ -159,24 +154,19 @@ impl<F: ReadChunk, P: TrackProgress + ?Sized> ReadChunk for Progressing<F, P> {
     }
 }
 
-impl<F: Skip, P: TrackProgress + ?Sized> Skip for Progressing<F, P>
-where
-    F::Count: Clone + Min<usize, Output = usize>,
-{
-    type Count = F::Count;
-
-    fn poll_skip<'v, M: Min<Self::Count, Output = Self::Count> + Clone>(
+impl<F: Skip, P: TrackProgress + ?Sized> Skip for Progressing<F, P> {
+    fn poll_skip<'v>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut Context<'_>,
-        maximum: M,
-    ) -> Poll<Result<Option<Self::Count>, Self::Error>>
+        maximum: usize,
+    ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'v,
     {
         let this = host.project();
         let mut transfer = Transfer::begin(*this.tracker);
         let result = F::poll_skip(this.io, cx, maximum);
-        transfer.moved = matches!(&result, Poll::Ready(Ok(Some(count))) if Min::<usize>::min(count.clone(), 1) != 0);
+        transfer.moved = matches!(&result, Poll::Ready(Ok(Some(count))) if *count != 0);
         result
     }
 }

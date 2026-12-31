@@ -19,10 +19,7 @@ use sakuya_var_int::VarInt;
 /// was truncated before each read of up to 8 bytes, and after the last, and
 /// what the reads gave.
 #[call(sync)]
-async fn truncated_around_reads<
-    F: Skip<Count = usize, Metadata = ()>,
-    A: ReceiverAccess<Family = F>,
->(
+async fn truncated_around_reads<F: Skip<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
     reads: usize,
 ) -> (

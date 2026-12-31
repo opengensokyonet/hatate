@@ -28,6 +28,7 @@ mod tests;
 #[derive(Debug, Default)]
 pub struct Wakes {
     connection: Option<Arc<Marks>>,
+    batch: nitori_sync::wakes::Wakes,
     woken: Vec<Waker>,
     dropped: Vec<Waker>,
 }
@@ -63,6 +64,7 @@ impl Wakes {
     const fn marking(connection: Option<Arc<Marks>>) -> Self {
         Self {
             connection,
+            batch: nitori_sync::wakes::Wakes::new(),
             woken: Vec::new(),
             dropped: Vec::new(),
         }
@@ -128,6 +130,7 @@ impl Wakes {
     /// Takes over the wakers of `other`, of another component of the same
     /// connection.
     pub fn collect(&mut self, other: &mut Self) {
+        self.batch.collect(&mut other.batch);
         move_all(&mut other.woken, &mut self.woken);
         move_all(&mut other.dropped, &mut self.dropped);
     }
@@ -187,6 +190,7 @@ fn move_all(from: &mut Vec<Waker>, to: &mut Vec<Waker>) {
 impl Drop for Wakes {
     fn drop(&mut self) {
         let mut steps = Steps::new();
+        steps.run(|| self.batch.flush());
         for waker in self.woken.drain(..) {
             steps.run(|| waker.wake());
         }
@@ -194,5 +198,11 @@ impl Drop for Wakes {
             steps.run(|| drop(waker));
         }
         steps.finish();
+    }
+}
+
+impl Wakes {
+    pub(crate) fn batch(&mut self) -> &mut nitori_sync::wakes::Wakes {
+        &mut self.batch
     }
 }

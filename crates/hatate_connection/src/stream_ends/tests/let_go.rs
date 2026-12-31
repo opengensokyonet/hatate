@@ -9,8 +9,7 @@ use nitori_sync::IsExclusive as _;
 
 use super::{Choices, Counted, Log, connection, handle};
 use crate::{
-    ConnectionDriver, ConnectionHandle, ReceiveEnd, Removed, SendEnd, Server,
-    SharedConnection as _,
+    ConnectionHandle, ReceiveEnd, Removed, SendEnd, Server, SharedConnection as _,
     protocol::stream_ends::{StreamEndPart, StreamEndParts, finish_part},
     quic::{ResetStream as _, StopSending as _, StreamId, StreamIdentity as _},
     test_support::{MemoryLayer, MemoryReceiveStream, MemorySendStream},
@@ -152,7 +151,7 @@ impl StreamEndPart<Counted> for Holds {
     fn prepare_in_driver(
         &mut self,
         _: crate::stream_ends::Dropping<Self>,
-        driver: Option<&mut ConnectionDriver<Choices>>,
+        driver: Option<&mut crate::ConnectionOp<'_, Choices>>,
         local: &mut Option<Held>,
     ) {
         let needed = self.needs_driver(crate::stream_ends::Dropping::new());
@@ -265,13 +264,18 @@ impl Case {
 
     /// Has a task wait for the end of the connection that panics as it is
     /// woken.
-    fn wait_with_a_waker_that_panics(&self) {
+    fn wait_with_a_waker_that_panics(&self) -> impl Sized + '_ {
         let waker = Waker::from(Arc::new(Panics));
-        let waits = self
-            .connection
-            .with(|driver| driver.poll_open_stopped(&mut None, waker).is_pending());
-        assert!(waits);
+        let mut wait = alloc::boxed::Box::pin(nitori_sync::Wait::new(&self.connection, |q| {
+            &mut q.queues.opening
+        }));
+        assert!(
+            wait.as_mut()
+                .poll_if(&mut core::task::Context::from_waker(&waker), |_| true)
+                .is_pending()
+        );
         self.borrows();
+        wait
     }
 
     fn done(&self) -> Vec<Event> {
@@ -447,7 +451,10 @@ fn a_component_that_panics_as_it_tells_does_not_keep_the_others() {
         assert_eq!(peer.stopped(), Some(ALIVE));
     }
     // The connection goes on.
-    assert!(case.connection.with(|driver| driver.end_mut().is_none()));
+    assert!(
+        case.connection
+            .with_connection(|driver| driver.end_mut().is_none())
+    );
 }
 
 #[test]
@@ -480,7 +487,7 @@ impl Wake for Panics {
 #[test]
 fn a_waker_that_panics_after_the_borrow_does_not_keep_the_streams() {
     let case = Case::new();
-    case.wait_with_a_waker_that_panics();
+    let _wait = case.wait_with_a_waker_that_panics();
     let (first, first_peer) = case.holds("first", Telling::Ends);
     let (second, second_peer) = case.holds("second", Telling::Nothing);
     let end = end(list![first, second]);
@@ -504,9 +511,7 @@ fn a_waker_that_panics_after_the_borrow_does_not_keep_the_streams() {
 fn a_sending_end_resets_its_streams_when_a_waker_or_a_component_panics() {
     for (telling, panic) in [(Telling::Ends, "waker"), (Telling::Panics, "second")] {
         let case = Case::new();
-        if telling == Telling::Ends {
-            case.wait_with_a_waker_that_panics();
-        }
+        let _wait = (telling == Telling::Ends).then(|| case.wait_with_a_waker_that_panics());
         let (first, first_peer) = case.sends("first", Telling::Plain);
         let (second, second_peer) = case.sends("second", telling);
         let end = SendEnd::<Counted, Server, _>::from_parts(list![first, second]);
@@ -589,7 +594,7 @@ fn a_connection_that_cannot_be_borrowed_does_not_keep_those_of_another_from_thei
 fn a_component_finds_that_the_connection_ended() {
     let case = Case::new();
     let (component, peer) = case.holds("late", Telling::Plain);
-    case.connection.with(ConnectionDriver::abandon);
+    case.connection.with_connection(|op| op.abandon());
     drop(end(list![component]));
     assert_eq!(
         case.done(),

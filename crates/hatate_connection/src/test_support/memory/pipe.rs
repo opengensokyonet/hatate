@@ -563,12 +563,10 @@ impl ReadChunk for MemoryReceiveStream {
 }
 
 impl Skip for MemoryReceiveStream {
-    type Count = usize;
-
-    fn poll_skip<'visit, M: nitori_io::Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
-        maximum: M,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, MemoryReadError>>
     where
         Self: 'visit,
@@ -580,7 +578,7 @@ impl Skip for MemoryReceiveStream {
         if let Some(error) = pipe.read_failure() {
             return Poll::Ready(Err(error));
         }
-        let allowed = nitori_io::Min::min(maximum, usize::MAX);
+        let allowed = maximum;
         if allowed != 0 && pipe.deliverable() == 0 {
             if pipe.reads_end() {
                 return Poll::Ready(Ok(None));

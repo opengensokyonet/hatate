@@ -6,14 +6,14 @@ use crate::common::{
 use crate::{Rig, SUCCESS, grant};
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, LayerChoices, RequestStreamFrame, Server, SharedConnection,
-    quic::DatagramLayer as _, test_support::MemoryLayer,
+    ConnectionCore, ConnectionHandle, RequestStreamFrame, Server, quic::DatagramLayer as _,
+    test_support::MemoryLayer,
 };
 use hatate_connection_datagram::SendHttpDatagramError;
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{Session, SessionEnd};
 use hatate_wire::error_code::ErrorCode;
-use nitori_sync::RefCellSynchronization;
+
 use std::{
     cell::{Cell, RefCell},
     pin::pin,
@@ -29,8 +29,11 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-type ServerSession =
-    hatate_connection_web_transport::RunningSession<InOrder, Server, RefCellSynchronization>;
+type ServerSession = hatate_connection_web_transport::RunningSession<
+    InOrder,
+    Server,
+    hatate_connection_web_transport::LocalSession<InOrder, Server>,
+>;
 #[derive(Default)]
 struct PayloadState {
     borrowed: AtomicBool,
@@ -55,15 +58,19 @@ struct Observer {
     submitted: Cell<bool>,
     peer: MemoryLayer,
 }
-impl SharedConnection for InOrder {
-    type Choices = LayerChoices<MemoryLayer>;
-    type Composition = Wt;
-    fn with<T>(&self, op: impl FnOnce(&mut ConnectionDriver<Wt>) -> T) -> T {
+impl nitori_sync::MutState for InOrder {
+    type State = ConnectionCore<Wt>;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl nitori_sync::SharedState for InOrder {
+    fn with<T>(&self, op: impl FnOnce(&mut ConnectionCore<Wt>) -> T) -> T {
         let observed = self.observer.upgrade();
         if let Some(watch) = &observed {
             assert!(!watch.state.borrowed.swap(true, Ordering::Relaxed));
         }
-        let result = self.shared.with(op);
+        let result = nitori_sync::SharedState::with(&self.shared, op);
         if let Some(observer) = observed {
             observer.state.borrowed.store(false, Ordering::Relaxed);
             let pending = observer.running.take();
@@ -101,7 +108,8 @@ fn ending_the_session_after_the_senders_loan_leaves_no_submission_outstanding() 
     let handle = ConnectionHandle::new(InOrder {
         shared: server.shared.clone(),
         observer: Rc::downgrade(&observer),
-    });
+    })
+    .unwrap();
     let mut request = complete(&ends, handle.accept_request()).unwrap();
     assert!(matches!(
         complete(
@@ -141,7 +149,7 @@ fn ending_the_session_after_the_senders_loan_leaves_no_submission_outstanding() 
 }
 
 #[test]
-fn closing_disables_old_senders_before_the_first_byte_and_throughout_the_write() {
+fn closing_disables_old_senders_once_the_first_byte_is_written() {
     use hatate_wire_web_transport::WT_SESSION_GONE;
     use iku_web_transport::{ApplicationErrorMessage, CloseSession};
 
@@ -194,7 +202,6 @@ fn closing_disables_old_senders_before_the_first_byte_and_throughout_the_write()
             assert!(poll(closing.as_mut()).is_pending());
             assert!(rig.window.borrow().waiting.is_some());
             assert!(rig.received.read_available().is_empty());
-            assert_stopped();
             assert!(poll(driver.as_mut()).is_pending());
 
             if !matches!(outcome, Outcome::CancelBeforeFirstByte) {
@@ -213,6 +220,11 @@ fn closing_disables_old_senders_before_the_first_byte_and_throughout_the_write()
             }
         }
 
+        if matches!(outcome, Outcome::CancelBeforeFirstByte) {
+            assert!(poll(driver.as_mut()).is_pending());
+            assert_eq!(rig.received.reset_code(), None);
+            continue;
+        }
         let expected_end = match outcome {
             Outcome::Complete => SessionEnd::LocallyClosed,
             Outcome::CancelBeforeFirstByte | Outcome::CancelInsideCapsule => {

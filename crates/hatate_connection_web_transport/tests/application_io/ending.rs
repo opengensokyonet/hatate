@@ -56,6 +56,6 @@ fn a_session_ending_in_a_read_gives_up_the_reading() {
         let next =
             Pin::new(&mut stream).poll_read(&mut Context::from_waker(Waker::noop()), &mut out);
         assert!(matches!(next, Poll::Ready(Err(StreamError::Ended { .. }))));
-        let _ = poll(Pin::new(&mut *rig.driver.borrow_mut()));
+        let _ = poll(Pin::new(&mut *rig.driver.driver()));
     }
 }

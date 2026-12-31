@@ -147,7 +147,7 @@ pub trait ReceiveStream:
     Receiver<
         Family: Read<Error: ErrorCodeOf<ErrorCode> + core::error::Error + 'static>
                     + ReadChunk
-                    + Skip<Count = usize>,
+                    + Skip,
     > + StreamIdentity
     + StopSending
     + AbortReading
@@ -161,7 +161,7 @@ impl<S> ReceiveStream for S where
     S: Receiver<
             Family: Read<Error: ErrorCodeOf<ErrorCode> + core::error::Error + 'static>
                         + ReadChunk
-                        + Skip<Count = usize>,
+                        + Skip,
         > + StreamIdentity
         + StopSending
         + AbortReading
@@ -224,12 +224,8 @@ pub trait PeerStopCode<E> {
 /// the implementation's. The connection drops one so only with its driver
 /// once the connection has ended, whether the layer ended, the connection
 /// failed or the application closed it: the layer is closed then. Every other
-/// end it holds, it finishes or resets, except that a driver dropped before
-/// the connection ended, which is a `ConnectionDriver` the host drops itself
-/// and not through a [`SharedConnectionDriver`](crate::SharedConnectionDriver),
-/// does not close the layer, and drops as they are the sending ends of the
-/// requests that wait to be taken, and of the WebTransport data streams whose
-/// header is not whole yet.
+/// end it holds, it finishes or resets. Dropping the
+/// [`ConnectionDriver`](crate::ConnectionDriver) abandons the connection.
 ///
 /// # Write failures
 ///

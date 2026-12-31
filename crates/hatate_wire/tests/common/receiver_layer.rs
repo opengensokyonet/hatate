@@ -88,17 +88,18 @@ impl<'a> ReadChunk for Fixed<'a> {
 }
 
 impl Skip for Fixed<'_> {
-    type Count = usize;
-    fn poll_skip<'visit, M: nitori_io::Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
-        maximum: M,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'visit,
     {
-        let allowed = nitori_io::Min::min(maximum, 3usize);
-        with_inner(host, |inner| PacedSlice::poll_skip(inner, cx, allowed))
+        let allowed = core::cmp::min(maximum, 3usize);
+        with_inner(host, |inner| {
+            <PacedSlice<'_, _> as Skip>::poll_skip(inner, cx, allowed)
+        })
     }
 }
 
@@ -111,7 +112,9 @@ impl AtEnd for Fixed<'_> {
     where
         Self: 'visit,
     {
-        with_inner(host, |inner| PacedSlice::poll_at_end(inner, cx))
+        with_inner(host, |inner| {
+            <PacedSlice<'_, _> as AtEnd>::poll_at_end(inner, cx)
+        })
     }
 }
 
@@ -124,7 +127,9 @@ impl ExactLen for Fixed<'_> {
     where
         Self: 'visit,
     {
-        with_inner(host, |inner| PacedSlice::poll_remaining_len(inner, cx))
+        with_inner(host, |inner| {
+            <PacedSlice<'_, _> as ExactLen>::poll_remaining_len(inner, cx)
+        })
     }
 }
 

@@ -108,6 +108,7 @@ impl End {
         let end = match self {
             Self::Closed => {
                 ConnectionHandle::new(rig.shared.clone())
+                    .unwrap()
                     .close(code)
                     .unwrap();
                 ConnectionEnd::Closed { code }

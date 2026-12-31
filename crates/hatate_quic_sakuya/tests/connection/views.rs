@@ -107,10 +107,7 @@ where
 // Require the actual inner view and native Skip, independently of ReadChunk.
 fn skip_prefix<E, W: Unpin>(reader: &mut ReceiveAdapter<E, W>)
 where
-    E: Receiver<Family = E>
-        + ReceiverFamily
-        + Skip<Count = usize, Error: std::error::Error + 'static>
-        + Unpin,
+    E: Receiver<Family = E> + ReceiverFamily + Skip<Error: std::error::Error + 'static> + Unpin,
 {
     let view: ReceiveView<'_, E::ReceiverView<'_>> = Pin::new(reader).view();
     let mut view = pin!(view);

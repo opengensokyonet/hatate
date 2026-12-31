@@ -22,7 +22,7 @@ use snafu::Snafu;
 use crate::{
     Client, ConnectionComposition, ConnectionEnded, ConnectionLoan, KeptOutside, ReceiveEnd,
     RequestStreamRole, SendEnd, Server, SharedConnection,
-    composition::{RequestLayerError, WaitsFor},
+    composition::RequestLayerError,
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, SharedBidirectionalStreamError},
     message::SendStreamOf,
     protocol::{
@@ -36,7 +36,6 @@ use crate::{
     request_record::RequestRecord,
     shared::Operate as _,
     state::{AcceptedRequest, KeptRequestEnds},
-    waiters::Wait,
     wakes::ConnectionIdentity,
 };
 
@@ -110,8 +109,8 @@ pub enum CloseError {
 }
 
 /// The application's handle on an HTTP/3 connection whose
-/// [`ConnectionDriver`](crate::ConnectionDriver) is in the wrapper `S`, which
-/// the host spawns a [`SharedConnectionDriver`](crate::SharedConnectionDriver)
+/// [`ConnectionCore`](crate::ConnectionCore) is in the wrapper `S`, which
+/// the host spawns a [`ConnectionDriver`](crate::ConnectionDriver)
 /// on. A clone is a handle on the same connection.
 ///
 /// A server takes the request streams of its clients with
@@ -125,15 +124,13 @@ pub enum CloseError {
 ///
 /// Each operation borrows the connection for as long as it runs, not while
 /// it waits. What waits is woken by the connection, so the handle needs the
-/// future that drives it to be polled. Each wake of a task that waits to
-/// accept a request wakes every such task, for each to look again: it costs
-/// as much as there are tasks that wait, which the application bounds. A
+/// future that drives it to be polled. Calls waiting to accept a request
+/// take turns in FIFO order. Only the head waits for incoming requests. A
 /// blocked open waits independently for QUIC stream credit and for
 /// GOAWAY or connection shutdown.
 ///
-/// Once an operation or driver poll panics, the live connection tree is torn
-/// down on the next entry (or driving poll, woken via the unwind notice) and
-/// the connection ends with
+/// A panic inside a driver entry tears down the tree, wakes the waiters
+/// and ends the connection with
 /// [`ConnectionEnd::Panicked`](crate::error::ConnectionEnd::Panicked); later
 /// handle operations report that end instead of panicking again.
 ///
@@ -151,9 +148,17 @@ impl<S: SharedConnection> Clone for ConnectionHandle<S> {
 }
 
 impl<S: SharedConnection> ConnectionHandle<S> {
-    /// A handle on the connection in `shared`.
-    pub const fn new(shared: S) -> Self {
+    pub(crate) const fn from_claimed(shared: S) -> Self {
         Self { shared }
+    }
+    /// A handle on the connection in `shared`.
+    ///
+    /// Returns [`DriverUnclaimedError`] until the driver is claimed.
+    pub fn new(shared: S) -> Result<Self, DriverUnclaimedError> {
+        if !nitori_sync::SharedState::with(&shared, |core| core.claimed()) {
+            return Err(DriverUnclaimedError);
+        }
+        Ok(Self { shared })
     }
 
     /// Borrows the underlying shared connection wrapper for crate-internal
@@ -207,15 +212,24 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         if role != Role::Server {
             return Err(AcceptRequestError::NotServer);
         }
-        let mut wait = Wait::new(&self.shared, WaitsFor::Request);
+        let mut turn = pin!(nitori_sync::Turn::new(&self.shared, |q| &mut q
+            .queues
+            .accept));
+        let _grant = turn.as_mut().acquire().await;
         let AcceptedRequest {
             id,
             frames,
             send,
             request,
-        } = poll_fn(|cx| wait.poll(|driver, key| driver.poll_request(key, cx)))
-            .await
-            .map_err(|end| ConnectionEndedError { end })?;
+        } = loop {
+            let mut wait = pin!(nitori_sync::Wait::new(&self.shared, |q| &mut q
+                .queues
+                .request));
+            poll_fn(|cx| wait.as_mut().poll_if(cx, |q| !q.queues.available)).await;
+            if let Poll::Ready(result) = self.shared.operate(|op| op.poll_request()) {
+                break result.map_err(|end| ConnectionEndedError { end })?;
+            }
+        };
         Ok(self.request_ends(connection, id, StartedStream::Frames(frames), send, request))
     }
 
@@ -284,15 +298,19 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             .operate(|driver| driver.request_layer())
             .map_err(to_error)?;
         let opened = {
-            let mut wait = Wait::new(&self.shared, WaitsFor::Opening);
+            let mut wait = pin!(nitori_sync::Wait::new(&self.shared, |q| &mut q
+                .queues
+                .opening));
+            let mut registered = false;
             let mut opening = pin!(Some(layer.open_bidirectional()));
             poll_fn(|cx| -> Poll<Result<_, OpenRequestError>> {
-                let subscribed = wait.has_key();
-                let mut check_shutdown = |cx: &Context<'_>| {
-                    let waker = cx.waker().clone();
-                    match wait.poll(|driver, key| driver.poll_open_stopped(key, waker)) {
-                        Poll::Ready(error) => Err(to_error(error)),
-                        Poll::Pending => Ok(()),
+                let subscribed = registered;
+                let mut check_shutdown = |cx: &mut Context<'_>| {
+                    registered = true;
+                    if wait.as_mut().poll_if(cx, |_| true).is_ready() {
+                        Err(to_error(self.shared.operate(|op| op.open_stopped())))
+                    } else {
+                        Ok(())
                     }
                 };
                 // After blocking, give shutdown priority over newly available credit.
@@ -518,11 +536,18 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             &hatate_wire::settings::set::Settings<crate::protocol::SettingList<S::Composition>>,
         ) -> R,
     ) -> Result<R, ConnectionEndedError> {
+        nitori_sync::Wait::new(&self.shared, |q| &mut q.queues.settings).await;
         let mut read = Some(read);
-        let mut wait = Wait::new(&self.shared, WaitsFor::Settings);
-        poll_fn(|cx| wait.poll(|driver, key| driver.poll_settings_received(key, cx, &mut read)))
-            .await
-            .map_err(|end| ConnectionEndedError { end })
+        self.shared.operate(|op| {
+            if let Some(value) = op.with_settings_received(|settings| {
+                settings.map(|settings| read.take().expect("one settings callback")(settings))
+            }) {
+                return Ok(value);
+            }
+            Err(ConnectionEndedError {
+                end: op.end().cloned().expect("SETTINGS wait ended"),
+            })
+        })
     }
 
     /// Whether the peer's SETTINGS frame arrived ([RFC 9114 §7.2.4]).
@@ -547,13 +572,13 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// ```compile_fail,E0277
     /// use std::{cell::RefCell, rc::Rc};
     /// use hatate_connection::{
-    ///     ConnectionDriver, ConnectionHandle, LayerChoices,
+    ///     ConnectionCore, ConnectionHandle, LayerChoices,
     ///     driver_declarations::LocalSide,
     ///     test_support::MemoryLayer,
     /// };
     /// use nitori_driver::need::Mut;
     ///
-    /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
     /// fn mutate(handle: &ConnectionHandle<Shared>) {
     ///     handle.lend_connection::<Mut<LocalSide>, (), _>(|_| ());
     /// }
@@ -564,9 +589,9 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// ```compile_fail,E0599
     /// use std::{cell::RefCell, rc::Rc};
-    /// use hatate_connection::{ConnectionDriver, ConnectionHandle, LayerChoices, test_support::MemoryLayer};
+    /// use hatate_connection::{ConnectionCore, ConnectionHandle, LayerChoices, test_support::MemoryLayer};
     ///
-    /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
     /// fn bypass(handle: &ConnectionHandle<Shared>) {
     ///     handle.with_driver(|_| ());
     /// }
@@ -575,11 +600,11 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// ```compile_fail,E0599
     /// use std::{cell::RefCell, rc::Rc};
     /// use hatate_connection::{
-    ///     ConnectionDriver, LayerChoices, ReceiveEnd, Server,
+    ///     ConnectionCore, LayerChoices, ReceiveEnd, Server,
     ///     test_support::MemoryLayer,
     /// };
     ///
-    /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
     /// fn bypass(reader: &ReceiveEnd<Shared, Server>) {
     ///     let _ = reader.shared_connection();
     /// }
@@ -594,12 +619,12 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             Lend<RootOf<<S::Composition as ConnectionComposition>::Driver>, N>,
         K: KeptOutside<S::Composition>,
     {
-        N::authorize(N::public_proof());
+        let proof = nitori_driver::driver::AuthorizedProof::<N>::public();
         self.shared.operate(|driver| {
             let mut op = Some(op);
-            if let Some(done) =
-                driver.lend::<N, _>(|needs| op.take().map(|op| op(ConnectionLoan::Live(needs))))
-            {
+            if let Some(done) = driver.lend_checked::<N, _>(proof, |needs| {
+                op.take().map(|op| op(ConnectionLoan::Live(needs)))
+            }) {
                 return done.expect("the connection loan runs once");
             }
             let op = op.take().expect("the connection node was not lent");
@@ -619,20 +644,20 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// shared connection, so a panicking proof never borrows or poisons the
     /// driver.
     ///
-    /// Components without an [`ExternalAuthority`](nitori_driver::driver::ExternalAuthority)
-    /// implementation cannot be borrowed mutably even via
+    /// The core keeps its authority private. A unit proof cannot grant
+    /// mutable access to its components via
     /// `lend_connection_with`:
     ///
-    /// ```compile_fail,E0277
+    /// ```compile_fail,E0308
     /// use std::{cell::RefCell, rc::Rc};
     /// use hatate_connection::{
-    ///     ConnectionDriver, ConnectionHandle, LayerChoices,
+    ///     ConnectionCore, ConnectionHandle, LayerChoices,
     ///     driver_declarations::LocalSide,
     ///     test_support::MemoryLayer,
     /// };
     /// use nitori_driver::need::Mut;
     ///
-    /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
     /// fn mutate(handle: &ConnectionHandle<Shared>) {
     ///     handle.lend_connection_with::<Mut<LocalSide>, (), _>((), (), |_| ());
     /// }
@@ -640,16 +665,16 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// Nor can `Quic` be borrowed mutably via `lend_connection_with`:
     ///
-    /// ```compile_fail,E0277
+    /// ```compile_fail,E0308
     /// use std::{cell::RefCell, rc::Rc};
     /// use hatate_connection::{
-    ///     ConnectionDriver, ConnectionHandle, LayerChoices,
+    ///     ConnectionCore, ConnectionHandle, LayerChoices,
     ///     driver_declarations::Quic,
     ///     test_support::MemoryLayer,
     /// };
     /// use nitori_driver::need::Mut;
     ///
-    /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
     /// fn mutate_quic(handle: &ConnectionHandle<Shared>) {
     ///     handle.lend_connection_with::<Mut<Quic<MemoryLayer>>, (), _>((), (), |_| ());
     /// }
@@ -667,12 +692,12 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         K: KeptOutside<S::Composition>,
     {
         let _ = kept_proof;
-        N::authorize(proof);
+        let proof = nitori_driver::driver::AuthorizedProof::<N>::new(proof);
         self.shared.operate(|driver| {
             let mut op = Some(op);
-            if let Some(done) =
-                driver.lend::<N, _>(|needs| op.take().map(|op| op(ConnectionLoan::Live(needs))))
-            {
+            if let Some(done) = driver.lend_checked::<N, _>(proof, |needs| {
+                op.take().map(|op| op(ConnectionLoan::Live(needs)))
+            }) {
                 return done.expect("the connection loan runs once");
             }
             let op = op.take().expect("the connection node was not lent");
@@ -734,3 +759,8 @@ impl<S: SharedConnection> ConnectionHandle<S> {
 
 #[cfg(test)]
 mod tests;
+
+/// A connection handle was requested before its driver was claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, snafu::Snafu)]
+#[snafu(display("claim the connection driver before creating handles"))]
+pub struct DriverUnclaimedError;

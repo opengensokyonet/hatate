@@ -22,7 +22,7 @@ use nitori_codec::{
     DecodeFrom, DecodeOn,
     staged::{KeepsIo, MapIo},
 };
-use nitori_io::{Combine, Infinite, Min, Read, Skip, Value};
+use nitori_io::{Combine, Read, Skip, Value};
 use sakuya_var_int::{VarInt, VarIntField, stream::ReadVarIntError};
 use snafu::{ResultExt, Snafu};
 
@@ -323,12 +323,8 @@ impl<'x, L, C, A, M> DecodeOn<&'x mut A> for ReceivedBidirectionalStream<L, C, A
 where
     C: BidirectionalClass,
     L: StreamSet<C, L>,
-    A: ReceiverAccess<
-        Family: Skip<Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>, Metadata = M>,
-    >,
+    A: ReceiverAccess<Family: Skip<Metadata = M>>,
     M: Combine + Unpin + Clone,
-    VarInt: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
-    Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
 {
     type Error = BidirectionalError<L, C, <A::Family as Read>::Error>;
     type Decoded = KeepsIo<Self>;

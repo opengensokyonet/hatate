@@ -35,7 +35,7 @@ fn absent_and_zero_local_datagram_sizes_reject_the_adapter() {
             let client = quic_layer(&pair.client.layer);
             assert!(client.local_advertises_datagrams().unwrap());
             assert_eq!(client.datagram_frame_limits().unwrap(), None);
-            let _plain = ConnectionDriver::<LayerChoices<_>>::new(
+            let _plain = ConnectionCore::<LayerChoices<_>>::new(
                 LayerAdapter::new(layer.clone()),
                 Role::Server,
             );
@@ -101,10 +101,10 @@ fn server_driver(
     layer: Layer<ServerComposition>,
     web_transport: Config,
 ) -> Result<
-    ConnectionDriver<Http3Server>,
+    ConnectionCore<Http3Server>,
     LocalTransportError<<Layer<ServerComposition> as QuicLayer>::Error>,
 > {
-    ConnectionDriver::<Http3Server>::with_settings(
+    ConnectionCore::<Http3Server>::with_settings(
         layer,
         Role::Server,
         ConnectionConfig::default(),
@@ -144,7 +144,7 @@ fn rejecting_an_early_stream_without_peer_support_sends_a_plain_reset() {
         let mut config = Config::enabled();
         config.early.limit = 0;
         let driver = server_driver(server, config).unwrap();
-        let driving = spawn_local(SharedConnectionDriver::new(Arc::new(Mutex::new(driver))));
+        let driving = spawn_local(ConnectionDriver::new(Arc::new(Mutex::new(driver))).unwrap());
 
         // Reserve stream 0 for CONNECT and send a WebTransport stream ahead of it.
         let _connect = client.open_bidirectional().await.unwrap();

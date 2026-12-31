@@ -15,7 +15,7 @@
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 use crate::registry::{ClaimedValue, ClaimedValues, UnclaimedValueError};
 use hatate_wire_qpack::QpackStreamType;
-use nitori_hetero::list::{FullList, List0, NonEmpty, for_list_shapes};
+use nitori_hetero::list::{FullList, List0, for_list_shapes};
 use sakuya_var_int::VarInt;
 
 /// One part of the unidirectional stream types of a connection.
@@ -40,17 +40,23 @@ impl StreamTypeSet for List0 {
 
 macro_rules! stream_type_set {
     (empty $empty:path) => {};
+    (@join $rest:ident;) => { $rest::STREAM_TYPES };
+    (@join $rest:ident; $head:ident $($item:ident)*) => {
+        const { &ClaimedValues::join($head::STREAM_TYPES, stream_type_set!(@join $rest; $($item)*)) }
+    };
+    (@check $rest:ident;) => { $rest::CLAIMS_VALID };
+    (@check $rest:ident; $head:ident $($item:ident)*) => {
+        $head::STREAM_TYPES.avoids_reserved()
+            && $head::STREAM_TYPES.is_disjoint(stream_type_set!(@join $rest; $($item)*))
+            && stream_type_set!(@check $rest; $($item)*)
+    };
     (segment $root:ident::list::$shape:ident; $rest:ident $tail:ident;
-        ($head:ident $first:ident) $(($item:ident $value:ident))*) => {
-        impl<$head: StreamTypePart, $($item,)* $rest: FullList, Tail: StreamTypeSet>
-            StreamTypeSet for $root::list::$shape<$head, $($item,)* $rest>
-        where Self: NonEmpty<Tail = Tail>
+        $(($item:ident $value:ident))+) => {
+        impl<$($item: StreamTypePart,)+ $rest: FullList + StreamTypeSet>
+            StreamTypeSet for $root::list::$shape<$($item,)+ $rest>
         {
-            const STREAM_TYPES: &'static ClaimedValues =
-                &ClaimedValues::join($head::STREAM_TYPES, Tail::STREAM_TYPES);
-            const CLAIMS_VALID: bool = Tail::CLAIMS_VALID
-                && $head::STREAM_TYPES.is_disjoint(Tail::STREAM_TYPES)
-                && $head::STREAM_TYPES.avoids_reserved();
+            const STREAM_TYPES: &'static ClaimedValues = stream_type_set!(@join $rest; $($item)+);
+            const CLAIMS_VALID: bool = stream_type_set!(@check $rest; $($item)+);
         }
     };
 }
@@ -125,5 +131,39 @@ impl TryFrom<VarInt> for Http3StreamType {
 
     fn try_from(value: VarInt) -> Result<Self, UnclaimedValueError> {
         Self::of(value).ok_or(UnclaimedValueError::new(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nitori_hetero::List;
+
+    struct Claim<const N: u32>;
+    impl<const N: u32> StreamTypePart for Claim<N> {
+        const STREAM_TYPES: &'static ClaimedValues =
+            &ClaimedValues::new(&[VarInt::from_u32(N)..=VarInt::from_u32(N)]);
+    }
+
+    #[test]
+    fn checks_claims_across_segment_boundaries() {
+        type Parts<Last> = List![
+            Claim<0>,
+            Claim<1>,
+            Claim<2>,
+            Claim<3>,
+            Claim<4>,
+            Claim<5>,
+            Claim<6>,
+            Last
+        ];
+        const {
+            assert!(Parts::<Claim<7>>::CLAIMS_VALID);
+            assert!(!Parts::<Claim<0>>::CLAIMS_VALID);
+            assert!(!Parts::<Claim<0x21>>::CLAIMS_VALID);
+        }
+        for value in 0..8 {
+            assert!(Parts::<Claim<7>>::STREAM_TYPES.contains(VarInt::from_u32(value)));
+        }
     }
 }

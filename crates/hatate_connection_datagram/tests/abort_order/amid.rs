@@ -25,7 +25,7 @@ fn at_each_operation(
             Interruption::after(before, move || {
                 seen.set(true);
                 peer.send_datagram(Bytes::from_static(&[0, b'x'])).unwrap();
-                shared.with(|driver| assert!(poll(Pin::new(driver)).is_pending()));
+                assert!(poll(Pin::new(&mut *shared.driver())).is_pending());
             })
         };
         let (polled, peer) = run(&arm);
@@ -101,7 +101,7 @@ fn a_read_of_a_payload_reports_an_abort_amid_it() {
             let polled = match operation {
                 0 => poll(payload.read_chunk(MOST)).map(told),
                 1 => poll(payload.read(&mut Vec::with_capacity(8))).map(told),
-                _ => poll(payload.skip(2_u64)).map(told),
+                _ => poll(payload.skip(2usize)).map(told),
             };
             (polled, peer)
         });

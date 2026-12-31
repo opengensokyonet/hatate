@@ -155,6 +155,7 @@ impl<S, H> StringLiteral<S, H> {
     /// # Errors
     ///
     /// [`PaddingError`] if the length has no such encoding at `N`.
+    #[must_use = "use the returned value to retain this change"]
     pub fn with_length_padding<const N: u8>(mut self, padding: u8) -> Result<Self, PaddingError> {
         let length = match &mut self.0 {
             Repr::Raw { length, .. } | Repr::Huffman { length, .. } => length,
@@ -323,7 +324,7 @@ impl<S: AsRef<[u8]>, H: AsRef<[u8]>> AsRef<[u8]> for StringLiteral<S, H> {
 /// An uncompressed literal whose wire length exceeds the decoded limit.
 /// Its measurements can only be obtained from an actual failed check.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use hatate_qpack::string_literal::RawLengthError;
 /// let error = RawLengthError { length: 8, limit: 8 };
 /// ```

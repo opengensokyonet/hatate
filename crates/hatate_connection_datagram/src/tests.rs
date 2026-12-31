@@ -11,10 +11,10 @@ use core::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, HttpReceive,
-    HttpSend, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd, Removed,
-    RequestPseudoHeaders, RequestStreamFrame, RequestStreamRole, SendEnd, Server, SharedConnection,
-    SharedConnectionDriver, WriteRequestStreamError,
+    Client, ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, HeadersFrame,
+    Http, HttpReceive, HttpSend, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
+    Removed, RequestPseudoHeaders, RequestStreamFrame, RequestStreamRole, SendEnd, Server,
+    WriteRequestStreamError,
     error::StreamReadError,
     protocol::PartLocals,
     quic::{BidirectionalStream, DatagramLayer as _, QuicLayer as _, StreamId},
@@ -65,7 +65,7 @@ hatate_connection::composition!(
 /// A connection that counts how often it is borrowed.
 #[derive(Clone)]
 struct Counted {
-    driver: Rc<RefCell<ConnectionDriver<Mine>>>,
+    driver: Rc<RefCell<ConnectionCore<Mine>>>,
     borrows: Rc<Cell<usize>>,
     /// What happens before a later borrow, as on another thread, and how many
     /// borrows come before that one.
@@ -74,11 +74,14 @@ struct Counted {
 
 type Meanwhile = (usize, Box<dyn FnOnce()>);
 
-impl SharedConnection for Counted {
-    type Choices = LayerChoices<Numbering>;
-    type Composition = Mine;
-
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Mine>) -> R) -> R {
+impl nitori_sync::MutState for Counted {
+    type State = ConnectionCore<Mine>;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl nitori_sync::SharedState for Counted {
+    fn with<R>(&self, op: impl FnOnce(&mut ConnectionCore<Mine>) -> R) -> R {
         self.borrows.set(self.borrows.get() + 1);
         let due = self.meanwhile.borrow_mut().take_if(|(left, _)| {
             let due = *left == 0;
@@ -98,17 +101,17 @@ struct End {
     handle: ConnectionHandle<Counted>,
     layer: MemoryLayer,
     /// `None` once it completed or was dropped.
-    driver: RefCell<Option<SharedConnectionDriver<Counted>>>,
+    driver: RefCell<Option<ConnectionDriver<Counted>>>,
 }
 
 impl End {
     fn new(layer: MemoryLayer, role: Role, extended: Settings, config: Config) -> Self {
-        let mut locals: PartLocals<Mine> = ConnectionDriver::<Mine>::default_locals();
+        let mut locals: PartLocals<Mine> = ConnectionCore::<Mine>::default_locals();
         *locals.part_mut::<hatate_connection_extended_connect::Part, _>() = extended;
         *locals.part_mut::<crate::Part, _>() = config;
         let shared = Counted {
             driver: Rc::new(RefCell::new(
-                ConnectionDriver::with_settings(
+                ConnectionCore::with_settings(
                     Numbering::new(layer.clone()),
                     role,
                     ConnectionConfig::default(),
@@ -120,8 +123,8 @@ impl End {
             meanwhile: Rc::default(),
         };
         Self {
-            handle: ConnectionHandle::new(shared.clone()),
-            driver: RefCell::new(Some(SharedConnectionDriver::new(shared.clone()))),
+            driver: RefCell::new(Some(ConnectionDriver::new(shared.clone()).unwrap())),
+            handle: ConnectionHandle::new(shared.clone()).unwrap(),
             shared,
             layer,
         }
@@ -441,7 +444,7 @@ fn response(status: u16) -> Headers {
 #[test]
 fn configuring_one_part_keeps_other_parts_at_their_defaults() {
     use hatate_connection_extended_connect::Part as Extended;
-    let mut locals = ConnectionDriver::<Mine>::default_locals();
+    let mut locals = ConnectionCore::<Mine>::default_locals();
     let datagrams = locals.part_mut::<crate::Part, _>();
     assert_eq!(*datagrams, Config::default());
     *datagrams = Config::enabled();

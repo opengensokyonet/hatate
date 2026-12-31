@@ -288,7 +288,7 @@ impl<E> DecoderTable<E> {
             InsertWithLiteralName(_) => Source::Literals,
             InsertWithNameReference(insert) => match &insert.name {
                 NameReference::Static { index } => {
-                    Source::StaticName(index.value.value().entry().0)
+                    Source::StaticName(index.value.value().entry().name)
                 }
                 NameReference::Relative { index } => {
                     let (index, entry) = self

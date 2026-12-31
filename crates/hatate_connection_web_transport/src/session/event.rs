@@ -37,7 +37,7 @@ use super::{
     MetadataOf, ReceiveErrorOf, SessionCapsuleType, SessionReader, TerminatedSessionError,
     running::{Life, Outcome, ReadTurn, Task, Work},
 };
-use nitori_sync::Synchronization;
+use crate::SessionStorage;
 mod value;
 use crate::connection::WebTransportConnection;
 pub use value::{CapsuleValue, ReadCapsuleValueError};
@@ -54,7 +54,7 @@ pub enum SessionEvent<
     'a,
     S: WebTransportConnection + 'static,
     R: RequestStreamRole,
-    Y: Synchronization,
+    Y: SessionStorage<S, R>,
 > {
     /// The peer closed the session ([draft §6]). [`ReceivedClose`] distinguishes
     /// WT_CLOSE_SESSION from a FIN without a close capsule.
@@ -91,8 +91,7 @@ pub enum SessionEvent<
     DrainRequested(CapsuleHeader<CapsuleType, MetadataOf<S>>),
     /// A capsule outside this session's vocabulary. Its type can still be
     /// known to the application or another version of HTTP. Interpret its
-    /// original header and read its bounded payload as needed, then call
-    /// [`FinishCapsule::finish`], even if it was empty.
+    /// original header and read its bounded payload as needed, then drop it.
     ///
     /// The capsules of flow control ([draft §5.6]: WT_MAX_DATA,
     /// WT_MAX_STREAMS, WT_DATA_BLOCKED and WT_STREAMS_BLOCKED) are not given:
@@ -113,23 +112,7 @@ pub enum SessionEvent<
 pub type UninterpretedCapsule<'a, S, R, Y> =
     Capsule<CapsuleType, CapsuleValue<'a, S, R, Y>, MetadataOf<S>>;
 
-/// Returns the current payload to the resident session driver.
-pub trait FinishCapsule {
-    /// Return this capsule and have the driver skip any unread bytes.
-    /// Explicit return is required even for a fully consumed or empty value.
-    /// Dropping an outstanding payload cancels the read and ends the session.
-    fn finish(self);
-}
-
-impl<T, M, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
-    FinishCapsule for Capsule<T, CapsuleValue<'_, S, R, Y>, M>
-{
-    fn finish(self) {
-        self.payload.finish();
-    }
-}
-
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> fmt::Debug
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> fmt::Debug
     for SessionEvent<'_, S, R, Y>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -431,11 +414,17 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
                 }
                 Poll::Ready(ControlFlow::Continue(Notice::Uninterpreted(header))) => {
                     self.unread = header.length();
+                    if self.skip {
+                        continue;
+                    }
                     self.read = ReadTurn::Offered(header);
                     self.waits.wake(Task::Reading);
                     return Poll::Pending;
                 }
                 Poll::Ready(ControlFlow::Continue(Notice::DrainRequested(header))) => {
+                    if self.skip {
+                        continue;
+                    }
                     self.read = ReadTurn::Drain(header);
                     self.waits.wake(Task::Reading);
                     return Poll::Pending;
@@ -478,10 +467,13 @@ enum Handoff<M> {
     Closed(ReceivedClose<M>),
 }
 
-struct Waiting<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>(
-    &'a SessionReader<S, R, Y>,
-);
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
+struct Waiting<
+    'a,
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: SessionStorage<S, R>,
+>(&'a SessionReader<S, R, Y>);
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> Drop
     for Waiting<'_, S, R, Y>
 {
     fn drop(&mut self) {
@@ -490,13 +482,12 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         });
     }
 }
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>>
     SessionReader<S, R, Y>
 {
     /// Waits for the next handoff from the resident session driver.
     /// Until it returns, dropping this future cancels just the wait. Once
-    /// a value has been handed over, call [`FinishCapsule::finish`]
-    /// even when its length is zero. A drain is complete upon delivery.
+    /// a value has been handed over, drop it to skip the remainder. A drain is complete upon delivery.
     ///
     /// # Errors
     ///
@@ -508,13 +499,15 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     ) -> Result<SessionEvent<'_, S, R, Y>, NextEventError<ReceiveErrorOf<S>>> {
         let wait = Waiting(&*self);
         let handoff = poll_fn(|cx| {
+            let mut task = Some(cx.waker().clone());
             wait.0.0.read_only(
                 |work| {
                     if !matches!(work.life, Life::Live) {
                         // A closing write is already terminal for new handoffs.
                         // Its final cause and a peer close's details may still
                         // need the active poll or the peer FIN to complete.
-                        work.waits.wait(Task::Reading, cx.waker());
+                        work.waits
+                            .wait_owned(Task::Reading, task.take().expect("one wait"));
                         return Poll::Pending;
                     }
                     match core::mem::replace(&mut work.read, ReadTurn::Driver) {
@@ -528,7 +521,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                         }
                         other => {
                             work.read = other;
-                            work.waits.wait(Task::Reading, cx.waker());
+                            work.waits
+                                .wait_owned(Task::Reading, task.take().expect("one wait"));
                             Poll::Pending
                         }
                     }

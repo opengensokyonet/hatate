@@ -7,12 +7,10 @@ license.workspace = true
 description = "An HTTP/3 connection as a nitori driver over an interface to QUIC: its streams, and handles for requests and responses"
 
 [features]
-default = []
-# Driver futures that are `Send` when what they hold is, and operations that
-# let go of the connection before a panic goes on.
-std = ["nitori_driver/std", "nitori_sync/std"]
-# In-memory pair of QUIC layers for testing a connection.
-test-support = ["std"]
+default = ["std"]
+std = ["bytes/std", "hatate_qpack/std", "hatate_wire/std", "hatate_wire_datagram/std", "hatate_wire_qpack/std", "hatate_wire_web_transport/std", "nitori_call/std", "nitori_codec/std", "nitori_driver/std", "nitori_io/std", "nitori_sync/std", "snafu/std"]
+# Unstable test fixtures.
+test-util = ["std"]
 
 [dependencies]
 bytes.workspace = true
@@ -27,7 +25,6 @@ iku_uri.workspace = true
 nitori_buffer.workspace = true
 nitori_bytes.workspace = true
 nitori_call.workspace = true
-nitori_clock.workspace = true
 nitori_codec.workspace = true
 nitori_driver.workspace = true
 nitori_io.workspace = true
@@ -37,6 +34,6 @@ sakuya_var_int.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]
-hatate_connection = { path = ".", features = ["test-support"] }
+hatate_connection = { path = ".", features = ["test-util"] }
 nitori_call = { workspace = true, features = ["std"] }
 nitori_io = { workspace = true, features = ["std"] }

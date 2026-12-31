@@ -18,8 +18,8 @@ use hatate_wire::error_code::ErrorCode;
 use kasen_handshake::client::{ServerTarget, handshake::ServerIdentity};
 use nitori_clock_tokio::TokioClock;
 use sakuya_connection::{
+    connection_driver::ConnectionDriver,
     prelude::*,
-    shared::SharedConnectionDriver,
     v1::application_handles::{
         connection::ConnectionHandle, established_layer::EstablishedLayerHandle,
     },
@@ -196,13 +196,14 @@ impl Dialer {
             .start()
             .map_err(AnyError::from)
             .context(StartSnafu)?;
-        let shared = Arc::new(Mutex::new(started.driver));
-        let handle = ConnectionHandle::new(shared.clone());
+        let shared = Arc::new(Mutex::new(started.connection));
+        let driving = ConnectionDriver::new(shared.clone()).unwrap();
+        let handle = ConnectionHandle::new(shared).unwrap();
         let io = SharedHandshakeIo::new(HandshakeIo::new(started.handshake), handle.clone());
         let ended = handle.clone();
         self.tasks.spawn_local(async move {
             let handshake = kasen_handshake::client::handshake(io, configuration);
-            let (_, outcome) = join(SharedConnectionDriver::new(shared), async {
+            let (_, outcome) = join(driving, async {
                 // letting go of the handshake closes the connection
                 handshake
                     .await

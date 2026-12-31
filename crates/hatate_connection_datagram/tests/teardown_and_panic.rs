@@ -2,7 +2,6 @@
 //! `DriverDropped` draining, and panic teardown without cascading panics.
 
 use std::{
-    cell::RefCell,
     future::Future,
     pin::{Pin, pin},
     rc::Rc,
@@ -15,8 +14,8 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, LayerChoices,
-    PseudoHeaders, ReceiveEnd, Removed, SendEnd, Server, SharedConnectionDriver,
+    Client, ConnectionConfig, ConnectionCore, ConnectionHandle, HeadersFrame, Http, LayerChoices,
+    PseudoHeaders, ReceiveEnd, Removed, SendEnd, Server,
     driver_declarations::LocalSide,
     error::{ConnectionEnd, ConnectionEndedError},
     quic::BidirectionalStream,
@@ -49,7 +48,7 @@ hatate_connection::composition!(
     [Http, hatate_connection_extended_connect::Part, Part]
 );
 
-type Shared = Rc<RefCell<ConnectionDriver<Datagrams>>>;
+type Shared = Rc<hatate_connection::test_support::Driven<Datagrams>>;
 
 struct CountingWaker(AtomicUsize);
 
@@ -158,8 +157,8 @@ fn setup_pair() -> (
     ConnectionHandle<Shared>,
 ) {
     let (client_layer, server_layer) = memory_layers();
-    let client_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Datagrams>::with_settings(
+    let client_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Datagrams>::with_settings(
             client_layer,
             Role::Client,
             ConnectionConfig::default(),
@@ -171,8 +170,8 @@ fn setup_pair() -> (
         )
         .unwrap(),
     ));
-    let server_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Datagrams>::with_settings(
+    let server_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Datagrams>::with_settings(
             server_layer,
             Role::Server,
             ConnectionConfig::default(),
@@ -184,8 +183,8 @@ fn setup_pair() -> (
         )
         .unwrap(),
     ));
-    let client = ConnectionHandle::new(client_shared.clone());
-    let server = ConnectionHandle::new(server_shared.clone());
+    let client = ConnectionHandle::new(client_shared.clone()).unwrap();
+    let server = ConnectionHandle::new(server_shared.clone()).unwrap();
     settle(&client_shared, &server_shared);
     (client_shared, client, server_shared, server)
 }
@@ -194,14 +193,14 @@ fn settle(client: &Shared, server: &Shared) {
     let (mut c_done, mut s_done) = (false, false);
     for _ in 0..20 {
         if !c_done
-            && Pin::new(&mut *client.borrow_mut())
+            && Pin::new(&mut *client.driver())
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_ready()
         {
             c_done = true;
         }
         if !s_done
-            && Pin::new(&mut *server.borrow_mut())
+            && Pin::new(&mut *server.driver())
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_ready()
         {
@@ -233,7 +232,7 @@ fn queued_datagrams_drain_after_clean_close_and_driver_dropped() {
         settle(&client_shared, &server_shared);
 
         if driver_dropped {
-            let drv = SharedConnectionDriver::new(client_shared.clone());
+            let drv = client_shared.take_driver();
             drop(drv);
             assert_eq!(client.end(), Some(ConnectionEnd::DriverDropped));
         } else {
@@ -365,7 +364,7 @@ fn receiving_end_held_without_a_receiver_retains_queued_datagrams_after_clean_te
         settle(&client_shared, &server_shared);
 
         if driver_dropped {
-            let drv = SharedConnectionDriver::new(client_shared.clone());
+            let drv = client_shared.take_driver();
             drop(drv);
             assert_eq!(client.end(), Some(ConnectionEnd::DriverDropped));
         } else {

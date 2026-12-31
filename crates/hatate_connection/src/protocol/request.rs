@@ -144,7 +144,7 @@ impl<S: Storage> ReadRequest<S> for Http {
         kind: iku_pseudo_headers::PseudoHeaderKind,
     ) -> PseudoHeaderCollector<Self::Fields, S> {
         // The fixed HTTP declarations in this selection have distinct names.
-        PseudoHeaderCollector::new(kind).expect("distinct pseudo-header names")
+        PseudoHeaderCollector::new(kind)
     }
 
     fn request(

@@ -15,8 +15,7 @@ use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 
 use super::*;
 use crate::{
-    ConnectionComposition, ConnectionDriver, Http, LayerChoices, RemainsOfPart,
-    SharedConnectionDriver,
+    ConnectionComposition, ConnectionCore, ConnectionDriver, Http, LayerChoices, RemainsOfPart,
     composition::tests::bare_part::{bare_part, bare_part_entry as Tracking},
     protocol::{
         ContentField, RequestAbort, RequestAbortHandle, SettledRequestHead, StreamSide,
@@ -107,7 +106,7 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Tracking {
     const TRACKS: bool = true;
 
     fn request_head_settled(
-        driver: &mut ConnectionDriver<T>,
+        driver: &mut crate::ConnectionOp<'_, T>,
         stream: StreamId,
         head: SettledRequestHead<'_>,
     ) {
@@ -121,11 +120,11 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Tracking {
             driver.abort_request_end(stream, StreamSide::Send, REASON);
         }
     }
-    fn request_head_given_up(_: &mut ConnectionDriver<T>, _: StreamId) {
+    fn request_head_given_up(_: &mut crate::ConnectionOp<'_, T>, _: StreamId) {
         note(Event::HeadGivenUp);
     }
     fn final_response(
-        _: &mut ConnectionDriver<T>,
+        _: &mut crate::ConnectionOp<'_, T>,
         _: StreamId,
         side: StreamSide,
         status: StatusCode,
@@ -136,10 +135,10 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Tracking {
             abort.abort(side, REASON);
         }
     }
-    fn side_closed(_: &mut ConnectionDriver<T>, _: StreamId, side: StreamSide) {
+    fn side_closed(_: &mut crate::ConnectionOp<'_, T>, _: StreamId, side: StreamSide) {
         note(Event::SideClosed(side));
     }
-    fn released(_: &mut ConnectionDriver<T>, _: StreamId, side: StreamSide) {
+    fn released(_: &mut crate::ConnectionOp<'_, T>, _: StreamId, side: StreamSide) {
         note(Event::Released(side));
     }
 }
@@ -156,7 +155,7 @@ mod composed {
 }
 pub(super) use composed::Tracked;
 
-pub(super) type Connection = Rc<RefCell<ConnectionDriver<Tracked>>>;
+pub(super) type Connection = Rc<RefCell<ConnectionCore<Tracked>>>;
 pub(super) type Reader<R> = HttpReceive<Connection, R>;
 pub(super) type Writer<R> = HttpSend<Connection, R>;
 
@@ -165,7 +164,7 @@ pub(super) const REASON: RequestAbort = RequestAbort::DatagramWithoutSemantics;
 /// A connection with one request stream, of which nothing was read or
 /// written. The connection keeps its share of both ends.
 pub(super) struct Request<R: RequestStreamRole> {
-    pub(super) driver: SharedConnectionDriver<Connection>,
+    pub(super) driver: ConnectionDriver<Connection>,
     pub(super) shared: Connection,
     pub(super) record: RequestRecord,
     pub(super) id: StreamId,
@@ -197,7 +196,7 @@ pub(super) fn request_with<R: RequestStreamRole>(
 ) -> Request<R> {
     events();
     let (peer_layer, own) = memory_layers();
-    let shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::new(
+    let shared = Rc::new(RefCell::new(ConnectionCore::<Tracked>::new(
         own.clone(),
         Role::Server,
     )));
@@ -211,7 +210,7 @@ pub(super) fn request_with<R: RequestStreamRole>(
     let (reader, writer, record, peer) = deliver(&shared, &own, &peer_layer, role);
     peer.send.write(bytes);
     Request {
-        driver: SharedConnectionDriver::new(shared.clone()),
+        driver: ConnectionDriver::new(shared.clone()).unwrap(),
         shared,
         record,
         id: peer.receive.stream_id(),
@@ -271,7 +270,7 @@ pub(super) fn abort_end(shared: &Connection, id: StreamId, side: StreamSide) {
 
 /// Polls the connection and `future` a few times.
 pub(super) fn attempt<F: Future>(
-    driver: &mut SharedConnectionDriver<Connection>,
+    driver: &mut ConnectionDriver<Connection>,
     future: &mut Pin<Box<F>>,
 ) -> Poll<F::Output> {
     let mut cx = Context::from_waker(Waker::noop());
@@ -284,10 +283,7 @@ pub(super) fn attempt<F: Future>(
     Poll::Pending
 }
 
-pub(super) fn run<F: Future>(
-    driver: &mut SharedConnectionDriver<Connection>,
-    future: F,
-) -> F::Output {
+pub(super) fn run<F: Future>(driver: &mut ConnectionDriver<Connection>, future: F) -> F::Output {
     match attempt(driver, &mut Box::pin(future)) {
         Poll::Ready(output) => output,
         Poll::Pending => panic!("the future is stuck"),

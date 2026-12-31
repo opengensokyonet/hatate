@@ -6,7 +6,7 @@ use core::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, ConnectionLoan,
+    ConnectionHandle, ConnectionLoan,
     driver_declarations::{ConnectionIdentity, Steps},
     error::ConnectionEndedError,
     protocol::{
@@ -84,6 +84,7 @@ use crate::{
 ///     finish_part::<S, _>(part, ());
 /// }
 /// ```
+#[must_use = "dropping this handle releases its datagram endpoint"]
 pub struct DatagramSend<S: DatagramConnection> {
     pub(crate) connection: ConnectionHandle<S>,
     identity: ConnectionIdentity,
@@ -93,6 +94,7 @@ pub struct DatagramSend<S: DatagramConnection> {
 
 /// A copy of [`DatagramSend`], to send from another task. It sends while the
 /// sending side of the stream is open, whoever holds that.
+#[must_use = "dropping this handle releases its datagram endpoint"]
 pub struct DatagramSender<S: DatagramConnection> {
     pub(crate) connection: ConnectionHandle<S>,
     quarter_stream_id: VarIntField<QuarterStreamId>,
@@ -192,7 +194,7 @@ impl<S: DatagramConnection> StreamEndPart<S> for DatagramSend<S> {
     fn prepare_in_driver(
         &mut self,
         _: hatate_connection::protocol::stream_ends::Dropping<Self>,
-        driver: Option<&mut ConnectionDriver<S::Composition>>,
+        driver: Option<&mut hatate_connection::ConnectionOp<'_, S::Composition>>,
         (): &mut (),
     ) {
         if self.share.release()

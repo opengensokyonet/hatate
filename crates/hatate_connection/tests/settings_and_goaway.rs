@@ -442,7 +442,7 @@ fn custom_connection_choices_and_non_clone_policy_config_work() {
         task::{Context, Poll, Waker},
     };
     use hatate_connection::{
-        ConnectionChoices, ConnectionConfig, ConnectionDriver, DynamicTablePolicy, InsertCandidate,
+        ConnectionChoices, ConnectionConfig, ConnectionCore, DynamicTablePolicy, InsertCandidate,
         QpackConfig,
         test_support::{MemoryLayer, memory_layers},
     };
@@ -487,7 +487,14 @@ fn custom_connection_choices_and_non_clone_policy_config_work() {
         reserved_values: Default::default(),
     };
     let mut driver =
-        ConnectionDriver::<CustomChoices>::with_config(client_layer, Role::Client, config);
+        hatate_connection::ConnectionDriver::new(nitori_sync::Exclusive::new(ConnectionCore::<
+            CustomChoices,
+        >::with_config(
+            client_layer,
+            Role::Client,
+            config,
+        )))
+        .unwrap();
     let control = server_layer.open_unidirectional();
     control.write(&[0x00, 0x04, 0x03, 0x01, 0x40, 0xdc]);
     for _ in 0..30 {
@@ -505,7 +512,7 @@ fn each_connection_owns_its_decoder_origins_until_its_tables_are_dropped() {
     use std::{cell::Cell, rc::Rc};
 
     use hatate_connection::{
-        ConnectionChoices, ConnectionConfig, ConnectionDriver, DecoderOriginsOf, EncoderEntryMeta,
+        ConnectionChoices, ConnectionConfig, ConnectionCore, DecoderOriginsOf, EncoderEntryMeta,
         LayerChoices, NameListPolicy, QpackConfig, test_support::MemoryLayer,
     };
     use nitori_buffer::record_queue::ring::RingRecordQueue;
@@ -559,9 +566,9 @@ fn each_connection_owns_its_decoder_origins_until_its_tables_are_dropped() {
     let client_dropped = Rc::new(Cell::new(false));
     let server_dropped = Rc::new(Cell::new(false));
     let client =
-        ConnectionDriver::<Choices>::with_config(client, Role::Client, config(&client_dropped));
+        ConnectionCore::<Choices>::with_config(client, Role::Client, config(&client_dropped));
     let server =
-        ConnectionDriver::<Explicit>::with_config(server, Role::Server, config(&server_dropped));
+        ConnectionCore::<Explicit>::with_config(server, Role::Server, config(&server_dropped));
     assert!(!client_dropped.get() && !server_dropped.get());
     drop(client);
     assert!(client_dropped.get());
@@ -578,7 +585,7 @@ fn encoder_table_storage_chosen_by_the_choices_is_built_for_the_negotiated_capac
         task::{Context, Poll, Waker},
     };
     use hatate_connection::{
-        ConnectionChoices, ConnectionConfig, ConnectionDriver, EncoderEntryMeta, LayerChoices,
+        ConnectionChoices, ConnectionConfig, ConnectionCore, EncoderEntryMeta, LayerChoices,
         NameListPolicy, QpackConfig,
         test_support::{MemoryLayer, memory_layers},
     };
@@ -598,7 +605,10 @@ fn encoder_table_storage_chosen_by_the_choices_is_built_for_the_negotiated_capac
         config: ConnectionConfig<T>,
     ) -> Vec<u8> {
         let (client_layer, server_layer) = memory_layers();
-        let mut driver = ConnectionDriver::<T>::with_config(client_layer, Role::Client, config);
+        let mut driver = hatate_connection::ConnectionDriver::new(nitori_sync::Exclusive::new(
+            ConnectionCore::<T>::with_config(client_layer, Role::Client, config),
+        ))
+        .unwrap();
         let control = server_layer.open_unidirectional();
         control.write(&[0x00, 0x04, 0x03, 0x01, 0x40, 0xdc]);
         for _ in 0..30 {
@@ -647,8 +657,8 @@ fn encoder_table_storage_chosen_by_the_choices_holds_the_inserted_entries() {
         yield_now,
     };
     use hatate_connection::{
-        ConnectionConfig, ConnectionDriver, ConnectionHandle, EncoderEntryMeta, LayerChoices,
-        NameListPolicy, QpackConfig, SharedConnectionDriver, quic::BidirectionalStream,
+        ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, EncoderEntryMeta,
+        LayerChoices, NameListPolicy, QpackConfig, quic::BidirectionalStream,
     };
     use hatate_qpack::{
         encoder_instruction::EncoderInstruction,
@@ -727,7 +737,7 @@ fn encoder_table_storage_chosen_by_the_choices_holds_the_inserted_entries() {
     }
 
     type WatchedChoices = LayerChoices<SpyLayer, NameListPolicy, Watched>;
-    type ClientShared = Rc<RefCell<ConnectionDriver<WatchedChoices>>>;
+    type ClientShared = Rc<RefCell<ConnectionCore<WatchedChoices>>>;
 
     let (client_layer, server_layer) = memory_layers();
     let client_spy = SpyLayer::new(client_layer);
@@ -739,13 +749,13 @@ fn encoder_table_storage_chosen_by_the_choices_holds_the_inserted_entries() {
         },
         reserved_values: Default::default(),
     };
-    let shared: ClientShared = Rc::new(RefCell::new(ConnectionDriver::with_config(
+    let shared: ClientShared = Rc::new(RefCell::new(ConnectionCore::with_config(
         client_spy.clone(),
         Role::Client,
         config,
     )));
-    let client = ConnectionHandle::new(shared.clone());
-    let mut client_driver = SharedConnectionDriver::new(shared);
+    let mut client_driver = ConnectionDriver::new(shared.clone()).unwrap();
+    let client = ConnectionHandle::new(shared.clone()).unwrap();
     let mut server_connection = Connection::new(server_layer, Role::Server);
     let server = server_connection.handle();
 

@@ -16,8 +16,8 @@ use nitori_driver::id::Numbered;
 
 use super::bare_part::{bare_part, bare_part_entry as Noting};
 use crate::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, Headers, HeadersFrame, Http,
-    LayerChoices, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame, SharedConnectionDriver,
+    ConnectionComposition, ConnectionCore, ConnectionDriver, ConnectionHandle, Headers,
+    HeadersFrame, Http, LayerChoices, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
     protocol::{
         ContentField, RequestAbortHandle, SettledRequestHead, StreamSide, TrackRequestStreams,
         stream_ends::PartStreamEnds,
@@ -83,16 +83,20 @@ fn note(told: Told) {
 impl<T: ConnectionComposition> TrackRequestStreams<T> for Noting {
     const TRACKS: bool = true;
 
-    fn delivered(_: &mut ConnectionDriver<T>, _: StreamId, abort: RequestAbortHandle) {
+    fn delivered(_: &mut crate::ConnectionOp<'_, T>, _: StreamId, abort: RequestAbortHandle) {
         RECORD.set(Some(abort.record()));
     }
 
-    fn request_head_settled(_: &mut ConnectionDriver<T>, _: StreamId, _: SettledRequestHead<'_>) {
+    fn request_head_settled(
+        _: &mut crate::ConnectionOp<'_, T>,
+        _: StreamId,
+        _: SettledRequestHead<'_>,
+    ) {
         note(Told::Head);
     }
 
     fn final_response(
-        _: &mut ConnectionDriver<T>,
+        _: &mut crate::ConnectionOp<'_, T>,
         _: StreamId,
         side: StreamSide,
         _: StatusCode,
@@ -102,20 +106,20 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Noting {
     }
 }
 
-type Shared = Rc<RefCell<ConnectionDriver<Noted>>>;
+type Shared = Rc<RefCell<ConnectionCore<Noted>>>;
 
 fn endpoint(
     layer: MemoryLayer,
     role: Role,
-) -> (SharedConnectionDriver<Shared>, ConnectionHandle<Shared>) {
-    let shared = Rc::new(RefCell::new(ConnectionDriver::<Noted>::new(layer, role)));
+) -> (ConnectionDriver<Shared>, ConnectionHandle<Shared>) {
+    let shared = Rc::new(RefCell::new(ConnectionCore::<Noted>::new(layer, role)));
     (
-        SharedConnectionDriver::new(shared.clone()),
-        ConnectionHandle::new(shared),
+        ConnectionDriver::new(shared.clone()).unwrap(),
+        ConnectionHandle::new(shared).unwrap(),
     )
 }
 
-fn run<F: Future>(driver: &mut SharedConnectionDriver<Shared>, operation: F) -> F::Output {
+fn run<F: Future>(driver: &mut ConnectionDriver<Shared>, operation: F) -> F::Output {
     let mut operation = pin!(operation);
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..30 {

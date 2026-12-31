@@ -5,7 +5,7 @@ use super::{
 use hatate_connection::{
     ReadRequestStreamError, WriteRequestStreamError, test_support::MemoryReadError,
 };
-use hatate_connection_web_transport::{FinishCapsule as _, WriteCapsuleError};
+use hatate_connection_web_transport::WriteCapsuleError;
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use iku_capsule::{Capsule, CapsuleHeader, EncodePayloadError, EncodeTlvError, TlvOutput};
 use iku_web_transport::WebTransportCapsuleType as WtType;
@@ -97,7 +97,7 @@ fn a_typed_capsule_keeps_its_widths_and_returns_the_payload_output() {
     )
     .unwrap();
     assert_eq!(bytes, b"abc");
-    received.finish();
+    drop(received);
 }
 
 /// Rejected inputs are consumed without starting the copy.
@@ -188,7 +188,7 @@ fn preflight_rejects_session_codes_and_oversized_data_but_allows_padding() {
         panic!("padding must be the first capsule on the stream")
     };
     assert_eq!(received.header, padding.header);
-    received.finish();
+    drop(received);
 }
 
 #[test]

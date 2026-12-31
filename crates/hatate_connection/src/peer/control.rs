@@ -127,7 +127,6 @@ where
             goaway: None,
             max_push_id: None,
         }));
-        peer.wake_settings_waiters();
     });
     loop {
         let mut frame = stream

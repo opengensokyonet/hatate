@@ -18,9 +18,9 @@ use std::{
 };
 
 use hatate_connection::{
-    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame,
-    Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, RequestStreamFrame,
-    SharedConnectionDriver, WriteRequestStreamError,
+    ConnectionComposition, ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle,
+    HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, RequestStreamFrame,
+    WriteRequestStreamError,
     error::MalformedMessageError,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
@@ -61,8 +61,8 @@ use nitori_driver::nitori_hetero::{
 struct Selected;
 hatate_connection::composition!(impl for Selected: LayerChoices<MemoryLayer>, [Http, Part]);
 
-fn enabled_server(layer: MemoryLayer) -> ConnectionDriver<Selected> {
-    ConnectionDriver::<Selected>::with_settings(
+fn enabled_server(layer: MemoryLayer) -> ConnectionCore<Selected> {
+    ConnectionCore::<Selected>::with_settings(
         layer,
         Role::Server,
         ConnectionConfig::default(),
@@ -71,23 +71,20 @@ fn enabled_server(layer: MemoryLayer) -> ConnectionDriver<Selected> {
     .unwrap()
 }
 
-type Shared<T> = Rc<RefCell<ConnectionDriver<T>>>;
+type Shared<T> = Rc<RefCell<ConnectionCore<T>>>;
 
 fn share<T: ConnectionComposition>(
-    driver: ConnectionDriver<T>,
-) -> (
-    SharedConnectionDriver<Shared<T>>,
-    ConnectionHandle<Shared<T>>,
-) {
+    driver: ConnectionCore<T>,
+) -> (ConnectionDriver<Shared<T>>, ConnectionHandle<Shared<T>>) {
     let shared = Rc::new(RefCell::new(driver));
     (
-        SharedConnectionDriver::new(shared.clone()),
-        ConnectionHandle::new(shared),
+        ConnectionDriver::new(shared.clone()).unwrap(),
+        ConnectionHandle::new(shared).unwrap(),
     )
 }
 
 fn drive<T: ConnectionComposition, F: Future>(
-    drivers: &mut [&mut SharedConnectionDriver<Shared<T>>],
+    drivers: &mut [&mut ConnectionDriver<Shared<T>>],
     task: F,
 ) -> F::Output {
     let mut task = pin!(task);
@@ -185,7 +182,7 @@ const WEBSOCKET: &[(&[u8], &[u8])] = &[
 #[test]
 fn incomplete_setting_defers_extended_connect_without_writing_and_the_same_stream_retries() {
     let (client, peer) = memory_layers();
-    let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut driver, handle) = share(ConnectionCore::<Selected>::new(client, Role::Client));
     let control = peer.open_unidirectional();
     control.write(&[0x00, 0x04, 0x02, 0x08]);
     let BidirectionalStream {
@@ -279,7 +276,7 @@ fn absent_or_disabled_setting_rejects_without_writing_and_allows_get_on_the_same
         (&[0x00, 0x04, 0x02, 0x08, 0x00][..], Some(false)),
     ] {
         let (client, peer) = memory_layers();
-        let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+        let (mut driver, handle) = share(ConnectionCore::<Selected>::new(client, Role::Client));
         let control = peer.open_unidirectional();
         control.write(wire);
         drive(
@@ -341,7 +338,7 @@ fn invalid_or_repeated_setting_is_a_connection_error() {
     ] {
         let (client, peer) = memory_layers();
         let observer = client.clone();
-        let (mut driver, _handle) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+        let (mut driver, _handle) = share(ConnectionCore::<Selected>::new(client, Role::Client));
         let control = peer.open_unidirectional();
         control.write(wire);
         let mut cx = Context::from_waker(Waker::noop());
@@ -409,8 +406,7 @@ fn raw_websocket_request_preserves_protocol_target_and_regular_field() {
 #[test]
 fn selected_peers_round_trip_extended_indexing_and_ordinary_requests_on_one_connection() {
     let (client, server) = memory_layers();
-    let (mut client, client_handle) =
-        share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut client, client_handle) = share(ConnectionCore::<Selected>::new(client, Role::Client));
     let (mut server, server_handle) = share(enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
     drive(
@@ -629,7 +625,7 @@ fn an_empty_path_is_for_other_schemes_than_http() {
         headers
     };
     let (client, server) = memory_layers();
-    let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut client, ch) = share(ConnectionCore::<Selected>::new(client, Role::Client));
     let (mut server, sh) = share(enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
     drive(
@@ -685,7 +681,7 @@ fn an_empty_path_is_for_other_schemes_than_http() {
 fn protocol_pseudo_header_in_a_response_keeps_its_line_number() {
     let (client, peer) = memory_layers();
     let observer = client.clone();
-    let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut driver, handle) = share(ConnectionCore::<Selected>::new(client, Role::Client));
     let BidirectionalStream {
         receive: mut reader,
         send: mut writer,
@@ -730,7 +726,7 @@ fn borrowed_extended_request_keeps_its_host_fallback_when_forwarded() {
         host::{HostField, HostKey},
     };
     let (client, server) = memory_layers();
-    let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut client, ch) = share(ConnectionCore::<Selected>::new(client, Role::Client));
     let (mut server, sh) = share(enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
     drive(

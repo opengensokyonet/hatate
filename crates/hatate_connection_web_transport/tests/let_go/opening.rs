@@ -11,7 +11,7 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use hatate_connection::{SharedConnection as _, SharedConnectionDriver, quic::QuicLayer};
+use hatate_connection::{SharedConnection as _, quic::QuicLayer};
 use hatate_connection_web_transport::{OpenError, StreamAccessError};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::{StreamErrorCode, WT_SESSION_GONE};
@@ -19,7 +19,7 @@ use nitori_io::ReadChunkHostExt as _;
 use sakuya_var_int::VarInt;
 
 use super::{
-    BORROW, GONE, WOKEN,
+    GONE, WOKEN,
     common::{EstablishedPair, poll},
     quic::{Panicking, start},
     reset, wait,
@@ -52,8 +52,7 @@ fn when_it_opens<F: Future>(accepting: Pin<&mut F>, what: impl FnOnce() + 'stati
 fn the_header_of_a_stream_wakes_its_reader_outside_the_connection() {
     for taken in [1, 3] {
         let pair = EstablishedPair::new();
-        let shared = pair.client.shared.clone();
-        BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+        super::probe_connection(&pair.client.shared);
         reset();
         let layer = pair.server.layer.clone();
         let mut accepting = pin!(QuicLayer::accept_unidirectional(&layer));
@@ -145,7 +144,7 @@ fn what_follows_a_header_wakes_a_task_outside_the_connection() {
         start(
             Box::pin(async move {
                 while let Ok(Some(_)) = reading.read_chunk_unpin(NonZeroUsize::MIN).await {}
-                shared.with(|_| ());
+                shared.with_connection(|_| ());
             }),
             true,
         );
@@ -157,7 +156,7 @@ fn what_follows_a_header_wakes_a_task_outside_the_connection() {
             Ends::Drop => drop(send),
             Ends::Session => drop(pair.client_session),
         }
-        let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
+        let mut driver = pair.client.shared.take_driver();
         // With nothing left to do but the header.
         assert!(poll(pin!(&mut driver)).is_pending());
         peer.grant_write(2);

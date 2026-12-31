@@ -66,7 +66,7 @@ async fn walk_in_call<K: StreamKind, F, A: ReceiverAccess<Family = F>>(
     stop: usize,
 ) -> Outcome
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     Parts: FrameSetOn<K>,
 {
     let (log, back) = walk_log!(&mut *io, aw, K, role, take, known, stop);
@@ -85,7 +85,7 @@ fn walk_on_receiver<K: StreamKind, F, I: Receiver<Family = F> + Unpin>(
     stop: usize,
 ) -> (Vec<String>, Option<I>)
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     Parts: FrameSetOn<K>,
 {
     walk_log!(io, ru, K, role, take, known, stop)
@@ -265,7 +265,7 @@ macro_rules! dropped_log {
 #[call(sync)]
 async fn dropped_in_call<F, A: ReceiverAccess<Family = F>>(io: &mut A, drops: Vec<usize>) -> Outcome
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 {
     let (log, back) = dropped_log!(&mut *io, aw, drops);
     let mut back = back.unwrap();
@@ -277,7 +277,7 @@ fn dropped_on_receiver<F, I: Receiver<Family = F> + Unpin>(
     drops: Vec<usize>,
 ) -> (Vec<String>, Option<I>)
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 {
     dropped_log!(io, ru, drops)
 }

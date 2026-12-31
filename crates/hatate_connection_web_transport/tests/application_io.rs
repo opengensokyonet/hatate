@@ -16,7 +16,7 @@ use bytes::{BufMut, Bytes};
 use common::{CLIENT_CONTROL, poll, response, wire_connect};
 use hatate_connection::Server;
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, RequestStreamFrame,
+    ConnectionConfig, ConnectionCore, ConnectionHandle, Http, RequestStreamFrame,
     quic::{
         BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ResetStreamAtLayer,
         SendDatagramError, StopSending, StreamId, StreamIdentity,
@@ -31,8 +31,8 @@ use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_call::{Receiver, family_receiver};
 use nitori_driver::nitori_hetero::list::list;
 use nitori_io::{
-    ChunkResult, ChunkSegment, Combine, Min, PollReadExt as _, Read, ReadChunk, ReadResult,
-    ReadSegment, Skip, calls::ReadExactHostExt as _,
+    ChunkResult, ChunkSegment, Combine, PollReadExt as _, Read, ReadChunk, ReadResult, ReadSegment,
+    Skip, calls::ReadExactHostExt as _,
 };
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -164,17 +164,16 @@ impl IsExclusive for Tracked {
 }
 
 impl<K> Skip for Marked<K> {
-    type Count = usize;
-    fn poll_skip<'v, M: Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'v>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut Context<'_>,
-        maximum: M,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, MemoryReadError>>
     where
         Self: 'v,
     {
         let mut view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
-        MemoryReceiveStream::poll_skip(Pin::new(&mut view), cx, maximum)
+        <MemoryReceiveStream as Skip>::poll_skip(Pin::new(&mut view), cx, maximum)
     }
 }
 
@@ -511,14 +510,18 @@ hatate_connection::composition!(
     ]
 );
 
-type Shared = Rc<RefCell<ConnectionDriver<MarkedWt>>>;
+type Shared = Rc<hatate_connection::test_support::Driven<MarkedWt>>;
 
 /// A bare client and the established session of the marked server.
 struct Rig {
     local: MemoryLayer,
     peer: MemoryLayer,
     streams: SharedSession<Shared>,
-    running: RunningSession<Shared, Server, common::Sync>,
+    running: RunningSession<
+        Shared,
+        Server,
+        hatate_connection_web_transport::LocalSession<Shared, Server>,
+    >,
     driver: Shared,
 }
 
@@ -528,7 +531,7 @@ fn complete<F: Future>(driver: &Shared, future: F) -> F::Output {
         if let Poll::Ready(result) = poll(f.as_mut()) {
             return result;
         }
-        assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+        assert!(poll(Pin::new(&mut *driver.driver())).is_pending());
     }
     panic!("the operation did not complete")
 }
@@ -536,8 +539,8 @@ fn complete<F: Future>(driver: &Shared, future: F) -> F::Output {
 impl Rig {
     fn new() -> Self {
         let (peer, layer) = memory_layers();
-        let driver = Rc::new(RefCell::new(
-            ConnectionDriver::<MarkedWt>::with_settings(
+        let driver = Rc::new(hatate_connection::test_support::Driven::new(
+            ConnectionCore::<MarkedWt>::with_settings(
                 MarkedLayer(layer.clone()),
                 Role::Server,
                 ConnectionConfig::default(),
@@ -550,8 +553,8 @@ impl Rig {
             )
             .unwrap(),
         ));
-        let handle = ConnectionHandle::new(driver.clone());
-        assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+        let handle = ConnectionHandle::new(driver.clone()).unwrap();
+        assert!(poll(Pin::new(&mut *driver.driver())).is_pending());
         let control = peer.open_unidirectional();
         control.write(&CLIENT_CONTROL);
         let stream = peer.open_bidirectional();
@@ -599,9 +602,9 @@ fn opening_takes_one_option_per_header_and_uses_defaults_otherwise() {
     let bi = rig.peer.accept_bidirectional().unwrap();
     assert_eq!(bi.receive.read_available(), [0x40, 0x41, 0]);
     uni.grant_write(2);
-    assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
+    assert!(poll(Pin::new(&mut *rig.driver.driver())).is_pending());
     uni.grant_write(1);
-    assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
+    assert!(poll(Pin::new(&mut *rig.driver.driver())).is_pending());
     assert_eq!(uni.read_available(), [0x40, 0x54, 0]);
     let _default_send = complete(&rig.driver, h.open_unidirectional()).unwrap();
     let _default_pair = complete(&rig.driver, h.open_bidirectional()).unwrap();

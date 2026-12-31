@@ -77,6 +77,7 @@ pub(super) type First<S> =
 ///     component.into_stream();
 /// }
 /// ```
+#[must_use = "dropping this end abandons the unfinished stream direction"]
 pub struct HttpReceive<S: SharedConnection, R: RequestStreamRole>(
     pub(super) DirectAccess<ReceiveState<S, R>>,
 );
@@ -228,7 +229,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpReceive<S, R> {
     fn with_input(shared: S, id: StreamId, input: Input<S>, request: RequestRecord) -> Self {
         Self(DirectAccess(ReceiveState {
             cancellation: CancelOnDrop::new(shared.clone(), id),
-            connection: ConnectionHandle::new(shared),
+            connection: ConnectionHandle::from_claimed(shared),
             id,
             request,
             input,

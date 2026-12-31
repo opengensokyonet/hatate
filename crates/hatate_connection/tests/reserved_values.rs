@@ -3,7 +3,7 @@
 mod common;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     future::Future as _,
     pin::{Pin, pin},
     rc::Rc,
@@ -12,7 +12,7 @@ use std::{
 
 use common::poll_once;
 use hatate_connection::{
-    ConnectionChoices, ConnectionConfig, ConnectionDriver, ConnectionHandle, QpackConfig,
+    ConnectionChoices, ConnectionConfig, ConnectionCore, ConnectionHandle, QpackConfig,
     ReservedValuePolicy,
     test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
 };
@@ -27,7 +27,7 @@ impl<V: ReservedValuePolicy + 'static> ConnectionChoices for With<V> {
     type ReservedValuePolicy = V;
 }
 
-type Shared<V> = Rc<RefCell<ConnectionDriver<With<V>>>>;
+type Shared<V> = Rc<hatate_connection::test_support::Driven<With<V>>>;
 
 fn server<V: ReservedValuePolicy + 'static>(policy: V) -> (Shared<V>, MemoryLayer) {
     let (peer, own) = memory_layers();
@@ -35,14 +35,16 @@ fn server<V: ReservedValuePolicy + 'static>(policy: V) -> (Shared<V>, MemoryLaye
         qpack: QpackConfig::default(),
         reserved_values: policy,
     };
-    let driver = ConnectionDriver::with_config(own, Role::Server, config);
-    (Rc::new(RefCell::new(driver)), peer)
+    let driver = ConnectionCore::with_config(own, Role::Server, config);
+    (
+        Rc::new(hatate_connection::test_support::Driven::new(driver)),
+        peer,
+    )
 }
 
 fn settle<V: ReservedValuePolicy + 'static>(shared: &Shared<V>) {
     for _ in 0..30 {
-        let polled =
-            Pin::new(&mut *shared.borrow_mut()).poll(&mut Context::from_waker(Waker::noop()));
+        let polled = Pin::new(&mut *shared.driver()).poll(&mut Context::from_waker(Waker::noop()));
         assert_eq!(polled, Poll::Pending);
     }
 }
@@ -121,7 +123,7 @@ fn request(peer: &MemoryLayer) -> MemoryBidirectionalStream {
 fn a_server_that_lets_go_of_a_request_sends_the_reserved_code_of_its_policy() {
     let asked = Rc::new(Cell::new(0));
     let (shared, peer) = server(Codes(asked.clone()));
-    let handle = ConnectionHandle::new(shared.clone());
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     settle(&shared);
     assert_eq!(asked.get(), 0);
     let mut accepted = Vec::new();

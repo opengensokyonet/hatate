@@ -17,24 +17,26 @@ struct Interrupted {
     left: Rc<Cell<Option<usize>>>,
 }
 
-impl SharedConnection for Interrupted {
-    type Choices = LayerChoices<MemoryLayer>;
-    type Composition = Datagrams;
-
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Datagrams>) -> R) -> R {
+impl nitori_sync::MutState for Interrupted {
+    type State = ConnectionCore<Datagrams>;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl nitori_sync::SharedState for Interrupted {
+    fn with<R>(&self, op: impl FnOnce(&mut ConnectionCore<Datagrams>) -> R) -> R {
         match self.left.get() {
             Some(0) => {
                 self.left.set(None);
                 self.peer
                     .send_datagram(Bytes::from_static(&[0, b'x']))
                     .unwrap();
-                self.shared
-                    .with(|driver| assert!(poll(Pin::new(driver)).is_pending()));
+                assert!(poll(Pin::new(&mut *self.shared.driver())).is_pending());
             }
             Some(left) => self.left.set(Some(left - 1)),
             None => {}
         }
-        self.shared.with(op)
+        nitori_sync::SharedState::with(&self.shared, op)
     }
 }
 

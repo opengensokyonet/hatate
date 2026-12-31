@@ -23,7 +23,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use common::{CLIENT_CONTROL, poll, receive, response, wire_connect};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices, RequestStreamFrame,
+    ConnectionConfig, ConnectionCore, ConnectionHandle, Http, LayerChoices, RequestStreamFrame,
     quic::{
         BidirectionalStream, DatagramFrameLimits, DatagramLayer, FinishSending, QuicLayer,
         ResetStream, ResetStreamAtLayer, SendDatagramError, StopSending as _, StreamId,
@@ -39,7 +39,6 @@ use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_call::{Receiver, family_receiver};
 use nitori_driver::nitori_hetero::list::list;
 use nitori_io::{Write, WriteSegment};
-use nitori_sync::RefCellSynchronization;
 
 #[derive(Default)]
 struct Credit {
@@ -279,7 +278,7 @@ hatate_connection::composition!(
     ]
 );
 
-type Shared = Rc<RefCell<ConnectionDriver<LimitedWt>>>;
+type Shared = Rc<hatate_connection::test_support::Driven<LimitedWt>>;
 
 fn complete<F: Future>(driver: &Shared, future: F) -> F::Output {
     let mut f = pin!(future);
@@ -287,7 +286,7 @@ fn complete<F: Future>(driver: &Shared, future: F) -> F::Output {
         if let Poll::Ready(result) = poll(f.as_mut()) {
             return result;
         }
-        assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+        assert!(poll(Pin::new(&mut *driver.driver())).is_pending());
     }
     panic!("the operation did not complete")
 }
@@ -296,7 +295,7 @@ type Active = Rig<
     hatate_connection_web_transport::RunningSession<
         Shared,
         hatate_connection::Server,
-        RefCellSynchronization,
+        hatate_connection_web_transport::LocalSession<Shared, hatate_connection::Server>,
     >,
 >;
 struct Rig<T = Session<Shared, hatate_connection::Server>> {
@@ -325,7 +324,7 @@ impl Rig {
             panic!("expected establishment")
         };
         Rig {
-            session,
+            session: session.run_local(),
             driver,
             peer,
             request,
@@ -343,8 +342,8 @@ impl Rig {
             target: stream.send.stream_id(),
             window: window.clone(),
         };
-        let driver = Rc::new(RefCell::new(
-            ConnectionDriver::<LimitedWt>::with_settings(
+        let driver = Rc::new(hatate_connection::test_support::Driven::new(
+            ConnectionCore::<LimitedWt>::with_settings(
                 layer,
                 Role::Server,
                 ConnectionConfig::default(),
@@ -357,8 +356,8 @@ impl Rig {
             )
             .unwrap(),
         ));
-        let handle = ConnectionHandle::new(driver.clone());
-        assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+        let handle = ConnectionHandle::new(driver.clone()).unwrap();
+        assert!(poll(Pin::new(&mut *driver.driver())).is_pending());
         let control = peer.open_unidirectional();
         control.write(&CLIENT_CONTROL);
         let request_head = wire_connect();
@@ -430,7 +429,7 @@ fn the_last_byte_of_successful_headers_establishes_the_session() {
     rig.peer
         .send_datagram(Bytes::from_static(b"\x00early"))
         .unwrap();
-    assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
+    assert!(poll(Pin::new(&mut *rig.driver.driver())).is_pending());
     let mut receiver = rig.session.datagram_receiver().clone();
     let mut incoming = pin!(receive(&mut receiver));
     assert!(poll(incoming.as_mut()).is_pending());

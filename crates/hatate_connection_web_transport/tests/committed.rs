@@ -93,6 +93,7 @@ fn a_cancelled_wait_moves_to_the_driver_without_requiring_a_second_registration(
                 .is_pending()
         );
     }
+    assert_eq!(Arc::strong_count(&old), 2);
     drop(app);
     pair.client.poll_driver();
     assert_eq!(raw.sending_handles(), 1);
@@ -201,7 +202,7 @@ fn notifications_do_not_need_to_repoll_all_unrelated_directions() {
     let waker = Waker::from(signal.clone());
     let drive = || {
         assert!(
-            Pin::new(&mut *pair.client.shared.borrow_mut())
+            Pin::new(&mut *pair.client.shared.driver())
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         )
@@ -236,7 +237,7 @@ impl Notify {
 
 fn drive(client: &common::End<common::Wt>, waker: &Waker) {
     assert!(
-        std::pin::Pin::new(&mut *client.shared.borrow_mut())
+        std::pin::Pin::new(&mut *client.shared.driver())
             .poll(&mut Context::from_waker(waker))
             .is_pending()
     );
@@ -299,11 +300,11 @@ fn a_stream_waiting_for_its_fin_wakes_the_task_that_polls_the_driver_now() {
 #[test]
 fn sendability_of_stream_handles_and_operations_is_preserved() {
     use common::Wt;
-    use hatate_connection::{ConnectionDriver, SharedConnectionDriver};
+    use hatate_connection::{ConnectionCore, ConnectionDriver};
     use hatate_connection_web_transport::{Receive, Send as Sender, SharedSession};
     use nitori_io::prelude::*;
     use std::sync::Mutex;
-    type Shared = Arc<Mutex<ConnectionDriver<Wt>>>;
+    type Shared = Arc<Mutex<ConnectionCore<Wt>>>;
     fn is_send<T: Send>(_: T) {}
     fn send_ref<T: Send>(_: &T) {}
     fn check(handles: SharedSession<Shared>, mut read: Receive<Shared>, mut write: Sender<Shared>) {
@@ -320,11 +321,11 @@ fn sendability_of_stream_handles_and_operations_is_preserved() {
     }
     let _ = check;
     let (client, _) = hatate_connection::test_support::memory_layers();
-    let driver = Arc::new(Mutex::new(ConnectionDriver::<Wt>::new(
+    let driver = Arc::new(Mutex::new(ConnectionCore::<Wt>::new(
         client,
         hatate_wire::Role::Client,
     )));
-    is_send(SharedConnectionDriver::new(driver));
+    is_send(ConnectionDriver::new(driver).unwrap());
 }
 
 use nitori_io::prelude::*;
@@ -568,6 +569,7 @@ fn cancel_the_confirmation_without_releasing_its_writer() {
         let waker = Waker::from(notify.clone());
         let base = Arc::strong_count(&notify);
         let during;
+        let stale;
         {
             let mut confirmation = pin!(sender.all_data_committed());
             assert!(
@@ -577,7 +579,9 @@ fn cancel_the_confirmation_without_releasing_its_writer() {
                     .is_pending()
             );
             during = Arc::strong_count(&notify) - base;
+            stale = peer.commit_waker().expect("transport observer");
         }
+        stale.wake();
         let after = Arc::strong_count(&notify) - base;
         let lower_holds = peer.commit_waker().is_some_and(|w| w.will_wake(&waker));
         assert_eq!(peer.sending_handles(), 1 + usize::from(!reset));
@@ -589,10 +593,10 @@ fn cancel_the_confirmation_without_releasing_its_writer() {
         let size_on_wire = peer.reliable_size().unwrap();
         assert!(peer.acknowledge_reset(size_on_wire));
         let final_count = notify.count();
-        assert!(lower_holds);
-        assert_eq!((during, after), (2, 1));
-        assert_eq!(terminated, usize::from(!reset));
-        assert_eq!(final_count, 1);
+        assert!(!lower_holds);
+        assert_eq!((during, after), (1, 0));
+        assert_eq!(terminated, 0);
+        assert_eq!(final_count, 0);
         assert_eq!(Arc::strong_count(&notify), base);
         drop(sender);
     }

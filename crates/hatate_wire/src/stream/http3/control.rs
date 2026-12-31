@@ -19,7 +19,7 @@ use hatate_wire_qpack::stream::{CriticalStream, CriticalStreamError};
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
 use nitori_codec::poisonable::{Poisonable, PoisonableSource};
 use nitori_codec::staged::MapIo;
-use nitori_io::{Combine, Infinite, Min, Read, Skip};
+use nitori_io::{Combine, Read, Skip};
 use sakuya_var_int::VarInt;
 use snafu::{ResultExt, Snafu};
 
@@ -246,14 +246,8 @@ impl<L, A, G, M, E> AccessOperation<A> for NextControlFrame<'_, L, M>
 where
     L: FrameSetOn<ControlStreamKind>,
     A: ReceiverAccess<Family = PoisonableSource<G>>,
-    G: Skip<
-            Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>,
-            Metadata = M,
-            Error = CriticalStreamError<E>,
-        >,
+    G: Skip<Metadata = M, Error = CriticalStreamError<E>>,
     M: Combine,
-    VarInt: Min<G::Count, Output = G::Count>,
-    Infinite: Min<G::Count, Output = G::Count>,
 {
     type Output = Result<(), ControlStreamError<CriticalStreamError<E>>>;
 
@@ -280,14 +274,8 @@ impl<L, A, G, M, E> AccessOperation<A> for NextKnownControlFrame<'_, L, M>
 where
     L: FrameSetOn<ControlStreamKind>,
     A: ReceiverAccess<Family = PoisonableSource<G>>,
-    G: Skip<
-            Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>,
-            Metadata = M,
-            Error = CriticalStreamError<E>,
-        >,
+    G: Skip<Metadata = M, Error = CriticalStreamError<E>>,
     M: Combine,
-    VarInt: Min<G::Count, Output = G::Count>,
-    Infinite: Min<G::Count, Output = G::Count>,
 {
     type Output = Result<(), ControlStreamError<CriticalStreamError<E>>>;
 

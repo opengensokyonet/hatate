@@ -8,8 +8,8 @@ use nitori_sync::IsExclusive as _;
 
 use super::{Counted, connection, starts};
 use crate::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, Http, HttpReceive, LayerChoices,
-    ReceiveEnd, Removed, RequestStreamRole, SendEnd, Server, SharedConnection,
+    ConnectionComposition, ConnectionHandle, Http, HttpReceive, LayerChoices, ReceiveEnd, Removed,
+    RequestStreamRole, SendEnd, Server, SharedConnection,
     composition::tests::bare_part::{
         bare_part, bare_part_entry as Linking, bare_part_entry as Silent,
     },
@@ -117,7 +117,7 @@ impl<S: SharedConnection, M> StreamEndPart<S> for Link<S, M> {
     fn prepare_in_driver(
         &mut self,
         _: crate::stream_ends::Dropping<Self>,
-        _: Option<&mut ConnectionDriver<S::Composition>>,
+        _: Option<&mut crate::ConnectionOp<'_, S::Composition>>,
         (): &mut (),
     ) {
     }

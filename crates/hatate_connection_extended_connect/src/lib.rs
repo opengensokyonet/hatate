@@ -5,7 +5,7 @@
 //!
 //! ```
 //! use hatate_connection::{
-//!     ConnectionConfig, ConnectionDriver, Http, LayerChoices,
+//!     ConnectionConfig, ConnectionCore, Http, LayerChoices,
 //!     test_support::{MemoryLayer, memory_layers},
 //! };
 //! use hatate_connection_extended_connect::{Part, Settings};
@@ -16,9 +16,9 @@
 //! hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
 //!
 //! let (_, layer) = memory_layers();
-//! let mut locals = ConnectionDriver::<Mine>::default_locals();
+//! let mut locals = ConnectionCore::<Mine>::default_locals();
 //! *locals.part_mut::<Part, _>() = Settings::enabled();
-//! let driver = ConnectionDriver::<Mine>::with_settings(
+//! let driver = ConnectionCore::<Mine>::with_settings(
 //!     layer,
 //!     Role::Server,
 //!     ConnectionConfig::default(),

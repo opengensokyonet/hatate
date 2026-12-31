@@ -1,8 +1,8 @@
 //! Origins survive both instructions that evict their own source.
 use super::{
-    CONTROL_WITH_SETTINGS, ConnectionDriver, ConnectionHandle, Full, History, Instruction, LIMIT,
-    MarkedLayer, QpackLine, Role, SharedConnectionDriver, Source, StreamId, StreamIdentity,
-    Tracked, built, drive, memory_layers,
+    CONTROL_WITH_SETTINGS, ConnectionCore, ConnectionDriver, ConnectionHandle, Full, History,
+    Instruction, LIMIT, MarkedLayer, QpackLine, Role, Source, StreamId, StreamIdentity, Tracked,
+    built, drive, memory_layers,
 };
 use hatate_qpack::field_line::TableIndex;
 use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
@@ -30,11 +30,12 @@ fn post_base_field_and_name_retain_evicted_instruction_sources() {
     for width in [1, 4] {
         let previous = LIMIT.replace(NonZeroUsize::new(width).unwrap());
         let (peer, server) = memory_layers();
-        let shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked<History>>::new(
+        let shared = Rc::new(RefCell::new(ConnectionCore::<Tracked<History>>::new(
             MarkedLayer(server),
             Role::Server,
         )));
-        let handle = ConnectionHandle::new(shared.clone());
+        let driver = ConnectionDriver::new(shared.clone()).unwrap();
+        let handle = ConnectionHandle::new(shared).unwrap();
         let control = peer.open_unidirectional();
         control.write(&CONTROL_WITH_SETTINGS);
         let encoder = peer.open_unidirectional();
@@ -42,7 +43,7 @@ fn post_base_field_and_name_retain_evicted_instruction_sources() {
         let raw = peer.open_bidirectional();
         raw.send.write(&request);
 
-        drive(SharedConnectionDriver::new(shared), async {
+        drive(driver, async {
             let mut incoming = handle.accept_request().await.unwrap();
             let full = built(
                 incoming

@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "Extended CONNECT negotiation and request forms for an HTTP/3 connection"
 
+[features]
+default = ["std"]
+std = ["bytes/std", "hatate_connection/std", "hatate_wire/std", "hatate_wire_extended_connect/std", "nitori_driver/std"]
+
 [dependencies]
 hatate_connection.workspace = true
 hatate_wire_extended_connect.workspace = true
@@ -18,7 +22,7 @@ hatate_wire.workspace = true
 nitori_driver.workspace = true
 
 [dev-dependencies]
-hatate_connection = { workspace = true, features = ["test-support"] }
+hatate_connection = { workspace = true, features = ["test-util"] }
 hatate_qpack.workspace = true
 hatate_wire_datagram.workspace = true
 iku_uri.workspace = true

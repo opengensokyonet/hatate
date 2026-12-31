@@ -5,7 +5,6 @@ use std::{
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -13,9 +12,7 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use hatate_connection::{
-    Client, RequestStreamFrame, SharedConnection as _, SharedConnectionDriver, quic::QuicLayer,
-};
+use hatate_connection::{Client, RequestStreamFrame, quic::QuicLayer};
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{OpenError, Session, StreamAccessError};
 use hatate_wire::error_code::ErrorCode;
@@ -127,12 +124,13 @@ fn an_error_of_the_connection_wakes_what_waits_in_the_layer_outside_the_connecti
     for waits in WAITS {
         for runs in [false, true] {
             let pair = EstablishedPair::new();
-            let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
+            let mut driver = pair.client.shared.take_driver();
             start(task(&pair, waits), runs);
             // A second QPACK encoder stream (RFC 9204 §4.2).
             pair.server.layer.open_unidirectional().write(&[2]);
             assert!(poll(pin!(&mut driver)).is_ready());
             assert!(GONE.get(), "{waits:?}, runs: {runs}");
+            assert!(TASK.with_borrow(Option::is_none));
             assert_eq!(
                 pair.client.layer.closed(),
                 Some((true, ErrorCode::H3_STREAM_CREATION_ERROR))
@@ -152,8 +150,7 @@ enum Then {
 
 /// Has the wakers of the test borrow the connection of the client.
 fn borrow_client(pair: &EstablishedPair) {
-    let shared = pair.client.shared.clone();
-    BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+    super::probe_connection(&pair.client.shared);
 }
 
 #[test]
@@ -235,7 +232,7 @@ fn a_new_wait_for_a_stream_to_open_lets_go_of_the_old_waker_outside_the_connecti
 fn the_driver_takes_over_a_finished_stream_without_the_waker_of_the_application() {
     let pair = EstablishedPair::new();
     borrow_client(&pair);
-    let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
+    let mut driver = pair.client.shared.take_driver();
     let streams = pair.client_session.session.clone();
     let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.open_unidirectional())) else {
         panic!("the peer allows the stream");
@@ -243,10 +240,12 @@ fn the_driver_takes_over_a_finished_stream_without_the_waker_of_the_application(
     stream.finish().unwrap();
     let mut committed = Box::pin(stream.all_data_committed());
     wait(0, committed.as_mut());
+    reset();
     drop(committed);
+    assert_eq!((WOKEN.get(), DROPPED.get()), ([0; 3], 1));
     reset();
     drop(stream);
-    assert_eq!((WOKEN.get(), DROPPED.get()), ([0; 3], 1));
+    assert_eq!((WOKEN.get(), DROPPED.get()), ([0; 3], 0));
     assert!(poll(pin!(&mut driver)).is_pending());
 }
 
@@ -256,7 +255,7 @@ fn the_driver_takes_over_a_finished_stream_without_the_waker_of_the_application(
 fn a_stream_that_comes_after_its_session_wakes_a_write_outside_the_connection() {
     let pair = EstablishedPair::new();
     let shared = pair.server.shared.clone();
-    let mut driver = SharedConnectionDriver::new(shared.clone());
+    let mut driver = shared.take_driver();
     let session = pair.server_session.session.id();
     pin!(pair.server_session)
         .writer
@@ -273,7 +272,7 @@ fn a_stream_that_comes_after_its_session_wakes_a_write_outside_the_connection() 
     stream.write(&[0x40, 0x54]);
     stream.write(&var_int(session.get().get()));
     let mut write = pin!(stream.write_all_unpin(b"data".as_slice(), ()));
-    BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+    super::probe_connection(&shared);
     wait(0, write.as_mut());
     reset();
     assert!(Pin::new(&mut driver).poll(cx).is_pending());
@@ -443,7 +442,13 @@ fn a_task_that_panics_at_the_end_of_a_stream_leaves_it_ended() {
         let cx = &mut Context::from_waker(&waker);
         if resets {
             stream.finish().unwrap();
+            // A cancelled confirmation no longer wakes on reset. The peer
+            // still has an active wait for RESET_STREAM after observing FIN.
             assert!(pin!(stream.all_data_committed()).poll(cx).is_pending());
+            assert!(
+                hatate_connection::quic::ResetReceived::poll_reset_received(&mut peer, cx)
+                    .is_pending()
+            );
         } else {
             let read = pin!(peer.read_chunk_unpin(NonZeroUsize::MIN));
             assert!(read.poll(cx).is_pending());
@@ -485,8 +490,7 @@ fn a_blocked_response_lets_go_of_a_waker_outside_the_connection() {
     assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
     peer.receive.limit_new_response(1);
     let session = Session::declare(request).unwrap();
-    let shared = server.shared.clone();
-    BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+    super::probe_connection(&server.shared);
     let mut responding = pin!(session.write_response(response(200)));
     // The layer keeps the last waker, and has nothing else of the first.
     wait(0, responding.as_mut());

@@ -1,17 +1,13 @@
-use core::task::{Context, Poll};
-
 use hatate_wire::frame::GoawayId;
 
-use super::{ConnectionDriver, Tree};
+use super::ConnectionOp;
 use crate::{
     ConnectionComposition,
-    error::ConnectionEnd,
     protocol::{Selected, Selection, SettingList},
     state::PeerView,
-    waiters::WaiterKey,
 };
 
-impl<T: ConnectionComposition> ConnectionDriver<T> {
+impl<T: ConnectionComposition> ConnectionOp<'_, T> {
     /// Reads the peer summary, whether from the live `PeerSide` component or
     /// from the `PeerSummary` retained outside the tree after ending.
     pub(crate) fn read_peer<R>(&mut self, read: impl FnOnce(PeerView<'_, T>) -> R) -> R {
@@ -20,7 +16,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             return res.expect("read runs once");
         }
         let read = read.take().expect("read runs once");
-        let Tree::Ended(outside) = &self.tree else {
+        let Some(outside) = &self.tree else {
             unreachable!("try_enter failed only by ending the tree");
         };
         read(outside.peer.view())
@@ -42,60 +38,6 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.read_peer(|peer| read(peer.settings))
     }
 
-    /// Runs `read` on the peer's settings, for a task of the application, once
-    /// its SETTINGS frame has arrived; until then the waker of `cx` is woken
-    /// when it arrives or the connection ends, for the wait that keeps `key`.
-    /// `read` is taken from its option when it runs, which is once.
-    ///
-    /// The settings are given after the connection ended too, if they had
-    /// arrived.
-    ///
-    /// # Errors
-    ///
-    /// How the connection ended, if it did before the frame arrived.
-    pub(crate) fn poll_settings_received<R>(
-        &mut self,
-        key: &mut Option<WaiterKey>,
-        cx: &Context<'_>,
-        read: &mut Option<impl FnOnce(&hatate_wire::settings::set::Settings<SettingList<T>>) -> R>,
-    ) -> Poll<Result<R, ConnectionEnd>> {
-        if let Some(res) = self.try_enter(|core| {
-            if core.peer.settings().is_some()
-                && let Some(key) = key.take()
-            {
-                core.peer.settings_wait_over(key);
-            }
-            if let Some(settings) = core.peer.settings() {
-                // invariant: a task that got `Ready` is not polled again.
-                let read = read
-                    .take()
-                    .expect("the wait is not polled after it completed");
-                return Poll::Ready(Ok(read(settings)));
-            }
-            core.peer.wait_for_settings(key, cx.waker());
-            Poll::Pending
-        }) {
-            return res;
-        }
-        // The end took the waker.
-        *key = None;
-        let Tree::Ended(outside) = &self.tree else {
-            unreachable!("try_enter failed only by ending the tree");
-        };
-        if let Some(settings) = outside.peer.view().settings {
-            let read = read
-                .take()
-                .expect("the wait is not polled after it completed");
-            Poll::Ready(Ok(read(settings)))
-        } else {
-            Poll::Ready(Err(outside.end.clone()))
-        }
-    }
-
-    /// The identifier of the last GOAWAY frame the peer sent ([RFC 9114
-    /// §5.2]), or `None` if it sent none.
-    ///
-    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     pub(crate) fn peer_goaway(&mut self) -> Option<GoawayId> {
         self.read_peer(|peer| peer.goaway)
     }

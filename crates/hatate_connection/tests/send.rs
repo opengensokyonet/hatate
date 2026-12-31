@@ -16,9 +16,9 @@ use std::{
 use bytes::{Buf as _, Bytes};
 use common::{request_headers, response_headers};
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, DynamicTablePolicy,
-    Headers, HeadersFrame, InsertCandidate, LayerChoices, QpackConfig, ReceiveEnd,
-    RequestStreamFrame, RequestStreamRole, SendEnd, Server, SharedConnectionDriver,
+    Client, ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, Data,
+    DynamicTablePolicy, Headers, HeadersFrame, InsertCandidate, LayerChoices, QpackConfig,
+    ReceiveEnd, RequestStreamFrame, RequestStreamRole, SendEnd, Server,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
 };
@@ -30,7 +30,7 @@ use sakuya_var_int::VarInt;
 
 fn assert_send<T: Send>(_: &T) {}
 
-type Shared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+type Shared = Arc<Mutex<ConnectionCore<LayerChoices<MemoryLayer>>>>;
 type Reader<R> = ReceiveEnd<Shared, R>;
 type Writer<R> = SendEnd<Shared, R>;
 
@@ -49,14 +49,21 @@ impl DynamicTablePolicy for CustomSendPolicy {
     }
 }
 
-type CustomShared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer, CustomSendPolicy>>>>;
+type CustomShared = Arc<Mutex<ConnectionCore<LayerChoices<MemoryLayer, CustomSendPolicy>>>>;
 type CustomReader<R> = ReceiveEnd<CustomShared, R>;
 type CustomWriter<R> = SendEnd<CustomShared, R>;
 
 #[test]
 fn the_driver_of_a_connection_is_send() {
     let (_, server) = memory_layers();
-    let mut driver = ConnectionDriver::<LayerChoices<MemoryLayer>>::new(server, Role::Server);
+    let mut driver =
+        hatate_connection::ConnectionDriver::new(nitori_sync::Exclusive::new(ConnectionCore::<
+            LayerChoices<MemoryLayer>,
+        >::new(
+            server,
+            Role::Server,
+        )))
+        .unwrap();
     assert_send(&driver);
     // Also once its calls have started, which hold the streams.
     let _ = Pin::new(&mut driver).poll(&mut Context::from_waker(Waker::noop()));
@@ -66,10 +73,10 @@ fn the_driver_of_a_connection_is_send() {
 #[test]
 fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
     let (_, server) = memory_layers();
-    let shared: Shared = Arc::new(Mutex::new(ConnectionDriver::new(server, Role::Server)));
-    let driver = SharedConnectionDriver::new(shared.clone());
+    let shared: Shared = Arc::new(Mutex::new(ConnectionCore::new(server, Role::Server)));
+    let driver = ConnectionDriver::new(shared.clone()).unwrap();
     assert_send(&driver);
-    let handle = ConnectionHandle::new(shared);
+    let handle = ConnectionHandle::new(shared).unwrap();
     assert_send(&handle);
     assert_send(&handle.accept_request());
     assert_send(&handle.open_request());
@@ -153,7 +160,7 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
 
 /// Polls `task` and the driver of the connection on this thread until the
 /// task is done, parking between polls: the other thread wakes this one.
-fn block_on<T>(driver: &mut SharedConnectionDriver<Shared>, task: impl Future<Output = T>) -> T {
+fn block_on<T>(driver: &mut ConnectionDriver<Shared>, task: impl Future<Output = T>) -> T {
     use std::{
         pin::pin,
         sync::Arc,
@@ -213,12 +220,9 @@ fn a_client_and_a_server_on_two_threads_exchange_a_request_and_a_response() {
     let (client_layer, server_layer) = memory_layers();
     let (done, client_done) = std::sync::mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
-        let shared: Shared = Arc::new(Mutex::new(ConnectionDriver::new(
-            server_layer,
-            Role::Server,
-        )));
-        let mut driver = SharedConnectionDriver::new(shared.clone());
-        let handle = ConnectionHandle::new(shared);
+        let shared: Shared = Arc::new(Mutex::new(ConnectionCore::new(server_layer, Role::Server)));
+        let mut driver = ConnectionDriver::new(shared.clone()).unwrap();
+        let handle = ConnectionHandle::new(shared).unwrap();
         let answered = block_on(&mut driver, async {
             let BidirectionalStream {
                 receive: mut reader,
@@ -245,12 +249,9 @@ fn a_client_and_a_server_on_two_threads_exchange_a_request_and_a_response() {
         client_done.recv().unwrap();
         answered
     });
-    let shared: Shared = Arc::new(Mutex::new(ConnectionDriver::new(
-        client_layer,
-        Role::Client,
-    )));
-    let mut driver = SharedConnectionDriver::new(shared.clone());
-    let handle = ConnectionHandle::new(shared);
+    let shared: Shared = Arc::new(Mutex::new(ConnectionCore::new(client_layer, Role::Client)));
+    let mut driver = ConnectionDriver::new(shared.clone()).unwrap();
+    let handle = ConnectionHandle::new(shared).unwrap();
     let answer = block_on(&mut driver, async {
         let BidirectionalStream {
             receive: mut reader,
@@ -297,24 +298,28 @@ fn connection_with_config_and_custom_send_policy_is_send() {
         },
         reserved_values: Default::default(),
     };
-    let mut driver = ConnectionDriver::<LayerChoices<MemoryLayer, CustomSendPolicy>>::with_config(
-        server,
-        Role::Server,
-        config.clone(),
-    );
+    let mut driver =
+        hatate_connection::ConnectionDriver::new(nitori_sync::Exclusive::new(ConnectionCore::<
+            LayerChoices<MemoryLayer, CustomSendPolicy>,
+        >::with_config(
+            server,
+            Role::Server,
+            config.clone(),
+        )))
+        .unwrap();
     assert_send(&driver);
     let _ = Pin::new(&mut driver).poll(&mut Context::from_waker(Waker::noop()));
     assert_send(&driver);
 
     let (_, server2) = memory_layers();
-    let shared: CustomShared = Arc::new(Mutex::new(ConnectionDriver::with_config(
+    let shared: CustomShared = Arc::new(Mutex::new(ConnectionCore::with_config(
         server2,
         Role::Server,
         config,
     )));
-    let shared_driver = SharedConnectionDriver::new(shared.clone());
+    let shared_driver = ConnectionDriver::new(shared.clone()).unwrap();
     assert_send(&shared_driver);
-    let handle = ConnectionHandle::new(shared);
+    let handle = ConnectionHandle::new(shared).unwrap();
     assert_send(&handle);
     assert_send(&handle.accept_request());
     assert_send(&handle.open_request());

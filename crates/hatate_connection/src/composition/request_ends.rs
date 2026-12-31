@@ -4,14 +4,14 @@
 use iku_semantics::status::StatusCode;
 
 use crate::{
-    ConnectionComposition, ConnectionDriver,
+    ConnectionComposition, ConnectionOp,
     protocol::{ContentField, RequestAbort, StreamSide, TrackRequestStreams},
     quic::StreamId,
     request_record::{RequestFacts, RequestRecord},
     state::{KeptRequestEnd, KeptRequestEnds},
 };
 
-impl<T: ConnectionComposition> ConnectionDriver<T> {
+impl<T: ConnectionComposition> ConnectionOp<'_, T> {
     /// Keeps `ends` of the request stream `stream`, which the application
     /// took over, and tells the protocol parts, which can leave an abort in
     /// `request` ([`TrackRequestStreams::delivered`]).

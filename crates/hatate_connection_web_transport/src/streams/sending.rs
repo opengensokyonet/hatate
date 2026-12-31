@@ -87,10 +87,25 @@ struct Confirmation<'a, S: WebTransportConnection> {
     streams: &'a SessionAddress<S>,
     id: StreamId,
     key: Registration<'a>,
+    io: &'a mut Writer<S>,
+    awaited: &'a mut bool,
+}
+
+impl<S: WebTransportConnection> Confirmation<'_, S> {
+    fn poll_committed(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<quic::CommittedEnd, <Writer<S> as Committed>::Error>> {
+        *self.awaited = true;
+        self.io.poll_committed(cx)
+    }
 }
 
 impl<S: WebTransportConnection> Drop for Confirmation<'_, S> {
     fn drop(&mut self) {
+        if mem::take(self.awaited) {
+            let _ = without_waker(self.io);
+        }
         let Some(key) = self.key.take() else { return };
         let _ = self.streams.on(|b| {
             if let Some(Sending { end, .. }) =
@@ -108,6 +123,7 @@ impl<S: WebTransportConnection> Drop for Confirmation<'_, S> {
 /// The application writer of a WebTransport data stream. Dropping it
 /// before [`finish`](Self::finish) or [`reset_at`](Self::reset_at) requests
 /// a reset with application code zero. Only draft-17 retains the header.
+#[must_use = "dropping this end abandons the unfinished stream direction"]
 pub struct Send<S: WebTransportConnection> {
     pub(super) streams: SessionAddress<S>,
     pub(super) io: Writer<S>,
@@ -179,75 +195,79 @@ impl<S: WebTransportConnection> Send<S> {
             streams: &self.streams,
             id,
             key: Registration::new(&mut ticket),
+            io: &mut self.io,
+            awaited: &mut self.awaited,
         };
         let observed = poll_fn(|cx| {
-            // The driver ends a direction whose header is not whole after it,
-            // and wakes this task then. The transport has nothing to confirm
-            // before.
-            let header = self.streams.on(|b| {
-                let header = b.live.header_state(id);
-                if header != HeaderState::Waits {
-                    return header;
-                }
-                if let Some(Sending { end, .. }) =
-                    b.live.writes.get_mut(&id).and_then(Option::as_mut)
-                {
-                    let _ = end.observe(cx, Poll::<()>::Pending, &mut b.live.wakes);
-                    waiting.key.arm();
-                }
-                header
-            });
-            // Outside the connection: a waker can be dropped at once.
-            let status = match header {
-                Ok(HeaderState::Waits) => return Poll::Pending,
-                Ok(header) => {
-                    catch_up(header, &mut self.asked, &mut self.io);
-                    self.io.poll_committed(cx)
-                }
-                // The result of a session that ended may be there already. If
-                // not, this ends all the same, and the transport must not wake
-                // the task later.
-                Err(_) => without_waker(&mut self.io),
-            };
-            self.awaited = header.is_ok() && status.is_pending();
-            let ready = if status.is_ready() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            };
-            let live = self.streams.on(|b| {
-                if let Some(Sending { end, .. }) =
-                    b.live.writes.get_mut(&id).and_then(Option::as_mut)
-                {
-                    if end.observe(cx, ready, &mut b.live.wakes).is_ready() {
-                        waiting.key.take();
-                        b.live.remove_write(id);
-                    } else {
+            crate::relay::poll_registered(cx, |cx, owner| {
+                // The driver ends a direction whose header is not whole after it,
+                // and wakes this task then. The transport has nothing to confirm
+                // before.
+                let header = self.streams.on(|b| {
+                    let header = b.live.header_state(id);
+                    if header != HeaderState::Waits {
+                        return header;
+                    }
+                    if let Some(Sending { end, .. }) =
+                        b.live.writes.get_mut(&id).and_then(Option::as_mut)
+                    {
+                        let _ = end.observe(owner, Poll::<()>::Pending, &mut b.live.wakes);
                         waiting.key.arm();
                     }
-                } else if ready.is_ready() {
-                    // An explicit reset needs no session-owned QUIC endpoint.
-                    b.live.until_end.forget(waiting.key.take());
-                } else {
-                    b.live.until_end.wait(&mut waiting.key, cx.waker());
-                }
-            });
-            match (status, live) {
-                // Retain a completed result if the session ended before the
-                // task got scheduled. A different end cannot confirm a FIN.
-                (Poll::Ready(Ok(observed)), _) => Poll::Ready(Ok(observed)),
-                (_, Err(source)) => {
-                    if mem::take(&mut self.awaited) {
-                        // The session ended just now.
-                        let _ = without_waker(&mut self.io);
+                    header
+                });
+                // Outside the connection: a waker can be dropped at once.
+                let status = match header {
+                    Ok(HeaderState::Waits) => return Poll::Pending,
+                    Ok(header) => {
+                        catch_up(header, &mut self.asked, waiting.io);
+                        waiting.poll_committed(cx)
                     }
-                    Poll::Ready(Err(AwaitCommitError::Ended { source }))
+                    // The result of a session that ended may be there already. If
+                    // not, this ends all the same, and the transport must not wake
+                    // the task later.
+                    Err(_) => without_waker(waiting.io),
+                };
+                *waiting.awaited = header.is_ok() && status.is_pending();
+                let ready = if status.is_ready() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                };
+                let live = self.streams.on(|b| {
+                    if let Some(Sending { end, .. }) =
+                        b.live.writes.get_mut(&id).and_then(Option::as_mut)
+                    {
+                        if end.observe(owner, ready, &mut b.live.wakes).is_ready() {
+                            waiting.key.take();
+                            b.live.remove_write(id);
+                        } else {
+                            waiting.key.arm();
+                        }
+                    } else if ready.is_ready() {
+                        // An explicit reset needs no session-owned QUIC endpoint.
+                        b.live.until_end.forget(waiting.key.take());
+                    } else {
+                        b.live.until_end.wait(&mut waiting.key, owner.waker());
+                    }
+                });
+                match (status, live) {
+                    // Retain a completed result if the session ended before the
+                    // task got scheduled. A different end cannot confirm a FIN.
+                    (Poll::Ready(Ok(observed)), _) => Poll::Ready(Ok(observed)),
+                    (_, Err(source)) => {
+                        if mem::take(waiting.awaited) {
+                            // The session ended just now.
+                            let _ = without_waker(waiting.io);
+                        }
+                        Poll::Ready(Err(AwaitCommitError::Ended { source }))
+                    }
+                    (Poll::Ready(Err(source)), Ok(())) => {
+                        Poll::Ready(Err(AwaitCommitError::Stream { source }))
+                    }
+                    (Poll::Pending, Ok(())) => Poll::Pending,
                 }
-                (Poll::Ready(Err(source)), Ok(())) => {
-                    Poll::Ready(Err(AwaitCommitError::Stream { source }))
-                }
-                (Poll::Pending, Ok(())) => Poll::Pending,
-            }
+            })
         })
         .await?;
         match (self.phase, observed) {

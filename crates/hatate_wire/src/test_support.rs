@@ -22,7 +22,7 @@ use core::{
 };
 use nitori_call::{AccessMode, AccessOperation};
 use nitori_codec::Poisonable;
-use nitori_io::{AtEnd, ChunkSegment, ExactLen, Min, Read, ReadChunk, ReadSegment, Skip};
+use nitori_io::{AtEnd, ChunkSegment, ExactLen, Read, ReadChunk, ReadSegment, Skip};
 use snafu::Snafu;
 
 /// Why a read of a [`PacedSlice`] failed.
@@ -116,7 +116,7 @@ impl<'a, M> PacedSlice<'a, M> {
     /// first call after `position` bytes were given or skipped. A read or
     /// skip that would pass `position` stops there. The call after the
     /// failure goes on.
-    #[must_use]
+    #[must_use = "use the returned source to inject the failure"]
     pub const fn failing_at(mut self, position: usize) -> Self {
         self.failure = Some(position);
         self
@@ -124,7 +124,7 @@ impl<'a, M> PacedSlice<'a, M> {
 
     /// The source, giving the byte at position `p` the metadata `marks(p)`.
     /// A segment has one metadata, so it gives one byte at a time.
-    #[must_use]
+    #[must_use = "use the returned value to retain this change"]
     pub fn with_metadata<N>(self, marks: fn(usize) -> N) -> PacedSlice<'a, N> {
         PacedSlice {
             input: self.input,
@@ -232,12 +232,10 @@ impl<'a, M> ReadChunk for PacedSlice<'a, M> {
 }
 
 impl<M> Skip for PacedSlice<'_, M> {
-    type Count = usize;
-
-    fn poll_skip<'visit, N: Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
-        maximum: N,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'visit,
@@ -246,7 +244,7 @@ impl<M> Skip for PacedSlice<'_, M> {
         let allowed = match this.begin(cx) {
             Err(error) => return Poll::Ready(Err(error)),
             Ok(None) => return Poll::Pending,
-            Ok(Some(allowed)) => Min::min(maximum, allowed),
+            Ok(Some(allowed)) => core::cmp::min(maximum, allowed),
         };
         if allowed != 0 && this.input.is_empty() {
             return Poll::Ready(Ok(None));

@@ -69,6 +69,7 @@ use crate::{
 ///     end.into_only();
 /// }
 /// ```
+#[must_use = "dropping this end abandons the unfinished stream direction"]
 pub struct ReceiveEnd<
     S: SharedConnection,
     R: RequestStreamRole,
@@ -83,6 +84,7 @@ pub struct ReceiveEnd<
 /// The sending end of a request stream of the connection `S`, held by an
 /// endpoint in the role `R`. As [`ReceiveEnd`], it is made of the components
 /// `P`.
+#[must_use = "dropping this end abandons the unfinished stream direction"]
 pub struct SendEnd<
     S: SharedConnection,
     R: RequestStreamRole,

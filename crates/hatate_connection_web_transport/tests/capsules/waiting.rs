@@ -2,8 +2,7 @@
 use std::{pin::pin, sync::Arc, task::Poll};
 
 use hatate_connection::{
-    SharedConnectionDriver, WriteRequestStreamError, error::ConnectionEnd, quic::QuicLayer as _,
-    test_support::closed_here,
+    WriteRequestStreamError, error::ConnectionEnd, quic::QuicLayer as _, test_support::closed_here,
 };
 use hatate_connection_web_transport::WriteCapsuleError;
 use hatate_wire::error_code::ErrorCode;
@@ -62,7 +61,7 @@ fn a_capsule_that_waits_for_its_payload_fails_when_the_connection_ends() {
                 }
             }
             End::DriverDropped => {
-                drop(SharedConnectionDriver::new(pair.client.shared.clone()));
+                drop(pair.client.shared.take_driver());
                 ConnectionEnd::DriverDropped
             }
         };

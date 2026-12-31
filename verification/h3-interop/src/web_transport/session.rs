@@ -10,12 +10,12 @@ use hatate_connection::{
     quic::QuicLayer,
 };
 use hatate_connection_web_transport::{
-    FinishCapsule as _, NextEventError, ReceivedClose, RunningSession, SessionDriver, SessionEvent,
-    SessionReader, SessionWriter, WebTransportConnection,
+    NextEventError, ReceivedClose, RunningSession, SessionDriver, SessionEvent, SessionReader,
+    SessionWriter, WebTransportConnection,
 };
 use iku_structured_fields::String as SfString;
 use iku_web_transport::{ApplicationErrorMessage, CloseSession};
-use nitori_sync::RefCellSynchronization;
+
 use snafu::{IntoError as _, OptionExt as _, ResultExt as _, Snafu, ensure};
 
 use super::{
@@ -96,7 +96,7 @@ pub(super) enum SessionError {
 
 /// Does `job` on `session`, up to the end of the session.
 pub(super) async fn run<S: Connection, R: RequestStreamRole + 'static>(
-    session: RunningSession<S, R, RefCellSynchronization>,
+    session: RunningSession<S, R, hatate_connection_web_transport::LocalSession<S, R>>,
     job: Job,
 ) -> Result<(), SessionError> {
     let RunningSession {
@@ -163,8 +163,8 @@ pub(super) async fn run<S: Connection, R: RequestStreamRole + 'static>(
 /// closed its side too: a connection that is closed before drops what the peer has
 /// not read yet, such as the close of the session.
 async fn until_closed<S: Connection, R: RequestStreamRole + 'static>(
-    driver: SessionDriver<S, R, RefCellSynchronization>,
-    reader: &mut SessionReader<S, R, RefCellSynchronization>,
+    driver: SessionDriver<S, R, hatate_connection_web_transport::LocalSession<S, R>>,
+    reader: &mut SessionReader<S, R, hatate_connection_web_transport::LocalSession<S, R>>,
     work: impl Future<Output = Result<(), SessionError>>,
     limit: Duration,
 ) -> Result<(), SessionError> {
@@ -189,7 +189,7 @@ async fn until_closed<S: Connection, R: RequestStreamRole + 'static>(
 
 /// Closes the session of `writer`, with an error if its work `failed`.
 async fn close<S: Connection, R: RequestStreamRole + 'static>(
-    writer: &mut SessionWriter<S, R, RefCellSynchronization>,
+    writer: &mut SessionWriter<S, R, hatate_connection_web_transport::LocalSession<S, R>>,
     failed: bool,
 ) -> Result<(), SessionError> {
     let (code, message) = if failed { (1, "failed") } else { (0, "") };
@@ -206,14 +206,14 @@ async fn close<S: Connection, R: RequestStreamRole + 'static>(
 
 /// Reads the capsules of the session until the peer closes it.
 async fn peer_close<S: Connection, R: RequestStreamRole + 'static>(
-    reader: &mut SessionReader<S, R, RefCellSynchronization>,
+    reader: &mut SessionReader<S, R, hatate_connection_web_transport::LocalSession<S, R>>,
 ) -> Result<ReceivedClose<Metadata<S>>, SessionError> {
     loop {
         match reader.next_event().await.map_err(not_closed)? {
             SessionEvent::Closed(close) => return Ok(close),
             // whoever asks for files closes the session once it has them
             SessionEvent::DrainRequested(_) => eprintln!("the peer asks to drain the session"),
-            SessionEvent::UninterpretedCapsuleReceived(capsule) => capsule.finish(),
+            SessionEvent::UninterpretedCapsuleReceived(capsule) => drop(capsule),
         }
     }
 }

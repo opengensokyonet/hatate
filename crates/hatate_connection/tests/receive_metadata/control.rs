@@ -1,7 +1,7 @@
 //! The control stream keeps the encodings of accepted fields across teardown.
 use super::{MarkedLayer, Marks, Shared, poll_once};
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, SharedConnectionDriver, error::ConnectionEnd,
+    ConnectionCore, ConnectionDriver, ConnectionHandle, error::ConnectionEnd,
     test_support::memory_layers,
 };
 use hatate_wire::{Role, error_code::ErrorCode, settings::MaxFieldSectionSize};
@@ -95,12 +95,9 @@ fn control_fields_keep_their_own_bytes_and_only_the_latest_ids() {
             Role::Server => (server, client),
             Role::Client => (client, server),
         };
-        let shared: Shared = Rc::new(RefCell::new(ConnectionDriver::new(
-            MarkedLayer(layer),
-            role,
-        )));
-        let handle = ConnectionHandle::new(shared.clone());
-        let mut driver = SharedConnectionDriver::new(shared);
+        let shared: Shared = Rc::new(RefCell::new(ConnectionCore::new(MarkedLayer(layer), role)));
+        let mut driver = ConnectionDriver::new(shared.clone()).unwrap();
+        let handle = ConnectionHandle::new(shared.clone()).unwrap();
         let stream = peer.open_unidirectional();
         let mut send = |wire: &[u8]| {
             for &byte in wire {

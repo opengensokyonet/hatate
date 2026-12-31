@@ -9,11 +9,8 @@ use std::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, LayerChoices, RequestStreamFrame, SharedConnection,
-    SharedConnectionDriver,
-    error::ConnectionEnd,
-    quic::DatagramLayer as _,
-    test_support::{MemoryLayer, MemoryReceiveStream},
+    ConnectionCore, ConnectionHandle, RequestStreamFrame, error::ConnectionEnd,
+    quic::DatagramLayer as _, test_support::MemoryReceiveStream,
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::Session;
@@ -47,18 +44,21 @@ impl EndAfterResponse {
         self.response.seen.set(end);
         if end == SUCCESS.len() {
             // Borrow the underlying connection only while no operation holds it.
-            drop(SharedConnectionDriver::new(self.shared.clone()));
+            drop(self.shared.take_driver());
         }
     }
 }
 
-impl SharedConnection for EndAfterResponse {
-    type Choices = LayerChoices<MemoryLayer>;
-    type Composition = Wt;
-
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Wt>) -> R) -> R {
+impl nitori_sync::MutState for EndAfterResponse {
+    type State = ConnectionCore<Wt>;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl nitori_sync::SharedState for EndAfterResponse {
+    fn with<R>(&self, op: impl FnOnce(&mut ConnectionCore<Wt>) -> R) -> R {
         self.observe();
-        let result = self.shared.with(op);
+        let result = nitori_sync::SharedState::with(&self.shared, op);
         self.observe();
         result
     }
@@ -78,7 +78,8 @@ fn an_early_datagram_survives_driver_drop_as_soon_as_the_response_is_visible() {
     let handle = ConnectionHandle::new(EndAfterResponse {
         shared: server.shared.clone(),
         response: observed.clone(),
-    });
+    })
+    .unwrap();
     let mut request = complete(&ends, handle.accept_request()).unwrap();
     assert!(matches!(
         complete(
@@ -128,7 +129,7 @@ fn an_incomplete_success_is_not_establishment_when_the_driver_loses_its_state() 
         assert!(poll(write.as_mut()).is_pending());
         assert_eq!(rig.received.read_available(), &SUCCESS[..SUCCESS.len() - 1]);
     }
-    let handle = ConnectionHandle::new(rig.driver.clone());
+    let handle = ConnectionHandle::new(rig.driver.clone()).unwrap();
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         handle.lend_connection::<Ref<LocalSide>, (), _>(|_| panic!("lost the live driver"));
     }));
@@ -146,7 +147,7 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
 
     for complete_response in [false, true] {
         let rig = Rig::declared();
-        let handle = ConnectionHandle::new(rig.driver.clone());
+        let handle = ConnectionHandle::new(rig.driver.clone()).unwrap();
         let mut sender = rig.session.datagram_sender().clone();
         let mut receiver = rig.session.datagram_receiver().clone();
         let mut early = receiver.clone();
@@ -154,7 +155,7 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
         rig.peer
             .send_datagram(Bytes::from_static(b"\x00early"))
             .unwrap();
-        assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
+        assert!(poll(Pin::new(&mut *rig.driver.driver())).is_pending());
 
         {
             let mut write = pin!(rig.session.write_response(response(200)));
@@ -167,7 +168,7 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
             rig.peer
                 .send_datagram(Bytes::from_static(b"\x00prefix"))
                 .unwrap();
-            assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
+            assert!(poll(Pin::new(&mut *rig.driver.driver())).is_pending());
             assert!(poll(incoming.as_mut()).is_pending());
             send(&mut sender, Bytes::from_static(b"still open")).unwrap();
 
@@ -185,7 +186,7 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
             // the receiver again, so only the retained queue can supply it.
             handle.close(ErrorCode::H3_NO_ERROR).unwrap();
             assert_eq!(
-                poll(Pin::new(&mut *rig.driver.borrow_mut())),
+                poll(Pin::new(&mut *rig.driver.driver())),
                 Poll::Ready(ConnectionEnd::Closed {
                     code: ErrorCode::H3_NO_ERROR
                 })

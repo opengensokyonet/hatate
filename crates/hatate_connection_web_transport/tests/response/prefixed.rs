@@ -130,7 +130,7 @@ fn a_shared_sending_direction_cannot_begin_a_unidirectional_header() {
 
 fn complete_poll_end(driver: &Shared) -> hatate_connection::error::ConnectionEnd {
     for _ in 0..16 {
-        if let Poll::Ready(end) = poll(Pin::new(&mut *driver.borrow_mut())) {
+        if let Poll::Ready(end) = poll(Pin::new(&mut *driver.driver())) {
             return end;
         }
     }

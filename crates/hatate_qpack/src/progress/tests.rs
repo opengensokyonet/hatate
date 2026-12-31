@@ -8,7 +8,7 @@ use core::{
 };
 use nitori_call::{Direct, Receiver, family_receiver};
 use nitori_io::{
-    ChunkResult, ChunkSegment, Filled, LentBuffer, LentOutcome, LentSegment, Min, ReadResult,
+    ChunkResult, ChunkSegment, Filled, LentBuffer, LentOutcome, LentSegment, ReadResult,
     ReadSegment, WriteLentResult, WriteResult, WriteSegment, prelude::*,
 };
 
@@ -89,9 +89,9 @@ fn skip_tracks_one_event_for_a_nonzero_count() {
     let mut tracker = Tracker(&events);
     let mut source = Progress::borrowing(&b"ab"[..], &mut tracker);
 
-    assert_eq!(source.sync_skip_unpin(0u8), Ok(Some(0)));
+    assert_eq!(source.sync_skip_unpin(0usize), Ok(Some(0)));
     assert_eq!(events.get(), 0);
-    assert_eq!(source.sync_skip_unpin(2u64), Ok(Some(2)));
+    assert_eq!(source.sync_skip_unpin(2usize), Ok(Some(2)));
     assert_eq!(events.get(), 1);
     assert_eq!(source.sync_skip_unpin(2usize), Ok(None));
     assert_eq!(events.get(), 1);
@@ -336,12 +336,10 @@ impl ReadChunk for FailingSource {
 }
 
 impl Skip for FailingSource {
-    type Count = usize;
-
-    fn poll_skip<'v, M: Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'v>(
         _: Pin<&mut Self::ReceiverView<'v>>,
         _: &mut Context<'_>,
-        _: M,
+        _: usize,
     ) -> Poll<Result<Option<usize>, Reset>>
     where
         Self: 'v,

@@ -306,3 +306,14 @@ impl<S: DatagramConnection> DatagramReceiver<S> {
         )
     }
 }
+
+/// Validate the protocol part's authority for a combined datagram loan.
+#[doc(hidden)]
+pub fn protocol_proof<T: ConnectionComposition, C: ExternalAuthority + 'static>(
+    proof: C::Authority,
+) -> nitori_driver::driver::AuthorizedProof<ProtocolNeeds<T, C>>
+where
+    LayerOf<T::Choices>: DatagramLayer,
+{
+    nitori_driver::driver::AuthorizedProof::new(list![proof, DatagramAuthority::grant(), (), ()])
+}

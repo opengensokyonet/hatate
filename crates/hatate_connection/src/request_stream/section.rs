@@ -29,8 +29,7 @@ use super::{
     },
 };
 use crate::{
-    BuildHeaders, ConnectionDriver, HeadersKind, ReadRequestStreamError, RequestStreamRole,
-    SharedConnection,
+    BuildHeaders, HeadersKind, ReadRequestStreamError, RequestStreamRole, SharedConnection,
     codeless::Codeless,
     error::FieldSectionDecompressionError,
     head::{self, DecodeHeadError, Decoded, ReceivedSection},
@@ -55,11 +54,11 @@ pub(super) type BuiltBy<B> = Result<<B as BuildHeaders>::Output, <B as BuildHead
 /// What is done about the final response in the borrow of the connection in
 /// which it is decoded.
 pub(super) trait Settled<S: SharedConnection>:
-    FnMut(&mut ConnectionDriver<S::Composition>, StatusCode, Option<ContentField>)
+    FnMut(&mut crate::ConnectionOp<'_, S::Composition>, StatusCode, Option<ContentField>)
 {
 }
 impl<S: SharedConnection, F> Settled<S> for F where
-    F: FnMut(&mut ConnectionDriver<S::Composition>, StatusCode, Option<ContentField>)
+    F: FnMut(&mut crate::ConnectionOp<'_, S::Composition>, StatusCode, Option<ContentField>)
 {
 }
 
@@ -131,10 +130,11 @@ impl<S: SharedConnection, R: RequestStreamRole> ReceiveState<S, R> {
             return Poll::Ready(Err(self.read_failed(Fault::Failed)));
         };
         let id = self.id;
+        let mut task = Some(cx.waker().clone());
         let table = self
             .connection()
             .shared()
-            .operate(|driver| driver.poll_section_ready(cx, id, prefix));
+            .operate(|driver| driver.poll_section_ready(&mut task, id, prefix));
         let Input::Frames { frames, .. } = &mut self.input else {
             return Poll::Ready(Err(self.read_failed(Fault::Failed)));
         };

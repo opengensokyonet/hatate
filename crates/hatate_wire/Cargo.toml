@@ -7,9 +7,10 @@ license.workspace = true
 description = "HTTP/3 frames, settings and unidirectional stream types, composed of parts"
 
 [features]
-default = []
-# An in-memory source for tests of the code that reads frames.
-test-support = []
+default = ["std"]
+std = ["bytes/std", "hatate_qpack/std", "hatate_wire_qpack/std", "nitori_call/std", "nitori_codec/std", "nitori_io/std", "snafu/std"]
+# Unstable test fixtures.
+test-util = []
 
 [dependencies]
 bytes.workspace = true
@@ -24,5 +25,5 @@ sakuya_var_int.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]
-hatate_wire = { path = ".", features = ["test-support"] }
+hatate_wire = { path = ".", features = ["test-util"] }
 nitori_io = { workspace = true, features = ["std"] }

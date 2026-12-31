@@ -34,7 +34,7 @@
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
 use nitori_codec::staged::MapIo;
 use nitori_hetero::sum::{FullSum, Sum0, for_sum_shapes};
-use nitori_io::{Infinite, Min, Skip, prelude::*};
+use nitori_io::{Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, VarIntWidthError};
 
 mod frames;
@@ -160,10 +160,7 @@ impl<I> UnknownStream<I> {
     }
 }
 
-impl<A: ReceiverAccess<Family: Skip>> AccessOperation<A> for Discard
-where
-    Infinite: Min<<A::Family as Skip>::Count, Output = <A::Family as Skip>::Count>,
-{
+impl<A: ReceiverAccess<Family: Skip>> AccessOperation<A> for Discard {
     type Output = Result<(), <A::Family as nitori_io::Read>::Error>;
 
     type RunningOn = impl Future<Output = Self::Output>;

@@ -18,19 +18,18 @@ use common::{
     read_frame,
 };
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, LayerChoices, SharedConnection, SharedConnectionDriver,
-    driver_declarations::Closing,
+    ConnectionCore, ConnectionDriver, ConnectionHandle, LayerChoices, SharedConnection,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError},
     protocol::StreamSide,
     quic::StreamId,
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
-use nitori_driver::need::Mut;
+
 use sakuya_var_int::VarInt;
 
 type Choices = LayerChoices<MemoryLayer>;
-type Driver = ConnectionDriver<Choices>;
+type Driver = ConnectionCore<Choices>;
 
 /// A wrapper of a host that keeps a borrow of its own around the one of the
 /// connection.
@@ -40,12 +39,16 @@ struct Wrapped {
     outer: Rc<RefCell<()>>,
 }
 
-impl SharedConnection for Wrapped {
-    type Choices = Choices;
-
+impl nitori_sync::MutState for Wrapped {
+    type State = Driver;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl nitori_sync::SharedState for Wrapped {
     fn with<R>(&self, op: impl FnOnce(&mut Driver) -> R) -> R {
         let _outer = self.outer.borrow_mut();
-        self.shared.with(op)
+        nitori_sync::SharedState::with(&self.shared, op)
     }
 }
 
@@ -113,7 +116,7 @@ fn probe<F: Future + ?Sized>(task: usize, future: Pin<&mut F>) -> Poll<F::Output
 struct Case {
     connection: Wrapped,
     handle: ConnectionHandle<Wrapped>,
-    driver: SharedConnectionDriver<Wrapped>,
+    driver: ConnectionDriver<Wrapped>,
     peer: MemoryLayer,
 }
 
@@ -146,10 +149,10 @@ impl Case {
             outer: Rc::default(),
         };
         let borrowed = connection.clone();
-        BORROW.set(Some(Rc::new(move || borrowed.with(|_| ()))));
+        BORROW.set(Some(Rc::new(move || borrowed.with_connection(|_| ()))));
         Self {
-            handle: ConnectionHandle::new(connection.clone()),
-            driver: SharedConnectionDriver::new(connection.clone()),
+            driver: ConnectionDriver::new(connection.clone()).unwrap(),
+            handle: ConnectionHandle::new(connection.clone()).unwrap(),
             connection,
             peer,
         }
@@ -264,8 +267,8 @@ fn what_follows_a_panic_wakes_the_tasks_that_wait_outside_the_connection() {
 fn a_panic_after_the_connection_failed_wakes_the_driving_future() {
     let mut case = Case::new();
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        case.connection.shared.with(|driver| {
-            driver.lend::<Mut<Closing>, _>(|closing| {
+        case.connection.shared.with_connection(|driver| {
+            driver.test_closing(|closing| {
                 closing.fail(ConnectionError::SharedStream {
                     stream: StreamId::new(VarInt::from_u32(3)),
                     side: StreamSide::Send,
@@ -285,9 +288,13 @@ fn a_panic_after_the_connection_failed_wakes_the_driving_future() {
 #[derive(Clone)]
 struct Poisoned(Arc<Mutex<Driver>>);
 
-impl SharedConnection for Poisoned {
-    type Choices = Choices;
-
+impl nitori_sync::MutState for Poisoned {
+    type State = Driver;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl nitori_sync::SharedState for Poisoned {
     fn with<R>(&self, op: impl FnOnce(&mut Driver) -> R) -> R {
         op(&mut self.0.lock().unwrap())
     }
@@ -298,8 +305,8 @@ fn a_panic_in_an_operation_ends_the_connection_but_does_not_poison_its_lock() {
     BORROW.set(None);
     let (_peer, layer) = memory_layers();
     let connection = Poisoned(Arc::new(Mutex::new(Driver::new(layer, Role::Server))));
-    let handle = ConnectionHandle::new(connection.clone());
-    let mut driver = SharedConnectionDriver::new(connection.clone());
+    let mut driver = ConnectionDriver::new(connection.clone()).unwrap();
+    let handle = ConnectionHandle::new(connection.clone()).unwrap();
     assert!(probe(DRIVING, pin!(&mut driver)).is_pending());
     let mut settings = pin!(handle.peer_settings(|_| ()));
     assert!(probe(FIRST, settings.as_mut()).is_pending());
@@ -325,16 +332,16 @@ fn a_panic_in_an_operation_ends_the_connection_but_does_not_poison_its_lock() {
 }
 
 #[test]
-fn a_panic_unwinds_through_a_wrapper_that_cannot_be_borrowed_again() {
+fn an_operation_panic_does_not_poison_custom_storage() {
     let (_peer, layer) = memory_layers();
     let connection = Poisoned(Arc::new(Mutex::new(Driver::new(layer, Role::Server))));
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        connection.with(|driver| {
-            driver.lend::<Mut<Closing>, ()>(|_| panic!("in the application"));
+        connection.with_connection(|driver| {
+            driver.test_closing(|_| panic!("in the application"));
         });
     }));
     assert!(unwound.is_err());
-    assert!(connection.0.is_poisoned());
+    assert!(!connection.0.is_poisoned());
 }
 
 /// What becomes of a read that waits for the dynamic table.
@@ -500,8 +507,8 @@ fn a_panic_of_an_operation_goes_on_before_that_of_a_task_it_wakes() {
             .is_pending()
     );
     let panic = panic_of(|| {
-        case.connection.shared.with(|driver| {
-            driver.lend::<Mut<Closing>, _>(|closing| {
+        case.connection.shared.with_connection(|driver| {
+            driver.test_closing(|closing| {
                 closing.fail(ConnectionError::SharedStream {
                     stream: StreamId::new(VarInt::from_u32(3)),
                     side: StreamSide::Send,
@@ -511,13 +518,15 @@ fn a_panic_of_an_operation_goes_on_before_that_of_a_task_it_wakes() {
         });
     });
     assert_eq!(panic, Some("in the operation"));
+    // DriverHost ends the tree on drop. That must not wake this task again.
+    drop(case.driver);
 }
 
 #[test]
 fn an_operation_of_the_application_wakes_the_driving_future_outside_the_connection() {
     let mut case = Case::new();
-    case.connection.shared.with(|driver| {
-        driver.lend::<Mut<Closing>, _>(|closing| {
+    case.connection.shared.with_connection(|driver| {
+        driver.test_closing(|closing| {
             closing.fail(ConnectionError::SharedStream {
                 stream: StreamId::new(VarInt::from_u32(3)),
                 side: StreamSide::Send,
@@ -536,7 +545,8 @@ fn a_driver_that_is_dropped_lets_go_of_its_task_although_another_one_panics() {
     BORROW.set(None);
     let (peer, layer) = memory_layers();
     let shared = Rc::new(RefCell::new(Driver::new(layer, Role::Server)));
-    let handle = ConnectionHandle::new(shared.clone());
+    let mut driver = ConnectionDriver::new(shared.clone()).unwrap();
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let waiting = Waker::from(Arc::new(PanicsWoken));
     let mut settings = Box::pin(handle.peer_settings(|_| ()));
     assert!(
@@ -549,7 +559,7 @@ fn a_driver_that_is_dropped_lets_go_of_its_task_although_another_one_panics() {
     std::mem::forget(settings);
     drop(waiting);
     drop(handle);
-    let mut driver = Rc::into_inner(shared).unwrap().into_inner();
+    drop(shared);
     let driving = Waker::from(Arc::new(PanicsDropped));
     assert!(
         Pin::new(&mut driver)

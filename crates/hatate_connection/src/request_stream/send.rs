@@ -20,7 +20,7 @@ use super::{
     noting::{Noting, NotingView},
 };
 use crate::{
-    ConnectionDriver, ConnectionHandle, FinishRequestStreamError, LayerOf, RequestStreamRole,
+    ConnectionCore, ConnectionHandle, FinishRequestStreamError, LayerOf, RequestStreamRole,
     SharedConnection, WriteRequestStreamError,
     error::{ConnectionEndedError, StreamWriteError},
     message::{
@@ -66,6 +66,7 @@ pub(super) type FrameSink<S> = Noting<SendFamily<S>>;
 ///     component.into_stream();
 /// }
 /// ```
+#[must_use = "dropping this end abandons the unfinished stream direction"]
 pub struct HttpSend<S: SharedConnection, R: RequestStreamRole>(
     pub(super) DirectAccess<SendState<S, R>>,
 );
@@ -115,6 +116,11 @@ pub(super) enum Step {
 impl<S: SharedConnection, R: RequestStreamRole> Unpin for SendState<S, R> {}
 
 impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
+    /// Whether cancellation of a pending framed write would leave a partial frame.
+    pub fn frame_started(&self) -> bool {
+        matches!(self.0.0.step, Step::InFrame | Step::InPayload { .. })
+    }
+
     /// The component that takes the stream of `start`.
     pub(super) fn start(start: &mut SendStart<S>) -> Self {
         // invariant: HTTP/3 is one part of a connection, and makes one
@@ -132,7 +138,7 @@ impl<S: SharedConnection, R: RequestStreamRole> HttpSend<S, R> {
         let id = stream.stream_id();
         Self(DirectAccess(SendState {
             side: CloseSideOnDrop::new(&shared, id, StreamSide::Send),
-            connection: ConnectionHandle::new(shared),
+            connection: ConnectionHandle::from_claimed(shared),
             id,
             request,
             stream: Some(stream),
@@ -260,7 +266,7 @@ impl<S: SharedConnection, R: RequestStreamRole> SendState<S, R> {
     pub(super) fn waits<T, E>(
         &mut self,
         waiting: &mut WaitingWrite<S>,
-        cx: &Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Result<T, E>>
     where
         E: From<ConnectionEndedError> + Interrupted,
@@ -409,7 +415,7 @@ impl<S: SharedConnection, R: RequestStreamRole> SendState<S, R> {
             // The connection will not learn what the request is, and the
             // response is not read as one to that head.
             self.request.forget_request();
-            if ConnectionDriver::<S::Composition>::TRACKS {
+            if ConnectionCore::<S::Composition>::TRACKS {
                 let id = self.id;
                 self.connection
                     .shared()

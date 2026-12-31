@@ -19,7 +19,7 @@ use super::{
     },
 };
 use crate::{
-    ConnectionDriver, Headers, PseudoHeaders, RequestStreamRole, SharedConnection,
+    ConnectionCore, Headers, PseudoHeaders, RequestStreamRole, SharedConnection,
     WriteRequestStreamError,
     composition::EncodeHeadersError,
     error::ConnectionEndedError,
@@ -223,7 +223,7 @@ impl<S: SharedConnection, R: RequestStreamRole> SendState<S, R> {
             return Ok(());
         };
         self.request.note_final_response();
-        if !ConnectionDriver::<S::Composition>::TRACKS {
+        if !ConnectionCore::<S::Composition>::TRACKS {
             return Ok(());
         }
         let content = ContentField::in_section(&checked.headers.fields);

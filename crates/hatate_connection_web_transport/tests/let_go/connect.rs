@@ -11,9 +11,7 @@ use std::{
     task::Poll,
 };
 
-use hatate_connection::{
-    Client, ConnectionHandle, Data, HeadersFrame, RequestStreamFrame, Server, SharedConnection,
-};
+use hatate_connection::{Client, ConnectionHandle, Data, HeadersFrame, RequestStreamFrame, Server};
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
     ResponseHeaders, RunningSession, Session, SessionEnd, SessionEvent,
@@ -30,7 +28,7 @@ use super::{
         self, End, Request, Wt, capsule, complete, connect, default_pair, poll, response, settle,
     },
     reset, run,
-    session::{BORROWED, Connection, DRIVING, Noting, READING},
+    session::{Connection, DRIVING, Noting, READING},
     wait,
 };
 
@@ -42,7 +40,11 @@ struct Case {
     client: End<Wt>,
     server: End<Wt>,
     request: Request<Wt, Server>,
-    session: RunningSession<Connection, Client, Noting>,
+    session: RunningSession<
+        Connection,
+        Client,
+        super::session::Noted<hatate_connection_web_transport::SessionCore<Connection, Client>>,
+    >,
 }
 
 impl Case {
@@ -53,7 +55,7 @@ impl Case {
         server.layer.enable_reliable_replies();
         settle(&client, &server);
         client.layer.limit_next_write(200);
-        let handle = ConnectionHandle::new(Connection(client.shared.clone()));
+        let handle = ConnectionHandle::new(Connection(client.shared.clone())).unwrap();
         let mut request = complete(&ends, handle.open_request()).unwrap();
         complete(
             &ends,
@@ -77,16 +79,13 @@ impl Case {
         )
         .unwrap();
         let session = Session::declare(request).unwrap();
-        let session = crate::common::running(
-            complete(&ends, session.read_response_with::<ResponseHeaders, _>())
+        let session = crate::common::running_with(
+            complete(&ends, session.read_response::<ResponseHeaders>())
                 .unwrap()
                 .handshake,
+            Noting::share,
         );
-        let shared = client.shared.clone();
-        BORROW.set(Some(Rc::new(move || {
-            assert!(!BORROWED.get(), "the state of the session is borrowed");
-            SharedConnection::with(&shared, |_| ());
-        })));
+        super::probe_connection(&client.shared);
         Self {
             session,
             client,

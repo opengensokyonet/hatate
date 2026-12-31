@@ -2,7 +2,7 @@
 //! stream, independent of the lifetime of the HTTP/3 connection tree.
 use super::{Progress, WebTransportConnection, Work};
 use core::{future::poll_fn, marker::PhantomData, pin::pin, task::Waker};
-use hatate_connection::{RequestStreamRole, driver_declarations::StoppedClock};
+use hatate_connection::{RequestStreamRole, driver_declarations::NoClock};
 use nitori_call::{LentAccess, call};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds as _},
@@ -98,7 +98,7 @@ async fn maintain<
 
 struct Tree<S, R>(PhantomData<fn() -> (S, R)>);
 composition! {
-    impl<Connection:WebTransportConnection+'static,Role:RequestStreamRole> for Tree<Connection,Role>: Root<Connection,Role>, StoppedClock, u8;
+    impl<Connection:WebTransportConnection+'static,Role:RequestStreamRole> for Tree<Connection,Role>: Root<Connection,Role>, NoClock, u8;
     parts [Control<Connection,Role>];
     views { RootView for Root<Connection,Role>; }
 }
@@ -114,10 +114,14 @@ pub(super) struct Resident<S: WebTransportConnection + 'static, R: RequestStream
 impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Resident<S, R> {
     pub(super) fn new(work: Work<S, R>) -> Self {
         Self {
-            driver: Driver::new(StoppedClock, Some(work), list![()], 0),
+            driver: Driver::new(NoClock, Some(work), list![()], 0),
             unwound: false,
         }
     }
+    pub(super) fn unwound(&self) -> bool {
+        self.unwound
+    }
+
     pub(super) fn advance(&mut self, waker: &mut Option<Waker>, outer: &mut OuterWake) {
         if self.unwound {
             return;

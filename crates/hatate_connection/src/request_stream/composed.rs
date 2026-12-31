@@ -53,8 +53,8 @@ where
     /// ```compile_fail,E0308
     /// # use std::{cell::RefCell, rc::Rc};
     /// use hatate_connection::{Client, ReceiveEnd, SendEnd, Server};
-    /// # use hatate_connection::{ConnectionDriver, LayerChoices, test_support::MemoryLayer};
-    /// # type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// # use hatate_connection::{ConnectionCore, LayerChoices, test_support::MemoryLayer};
+    /// # type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
     /// fn pair(send: &SendEnd<Shared, Client>, receive: &ReceiveEnd<Shared, Server>) -> bool {
     ///     send.is_paired_with(receive)
     /// }

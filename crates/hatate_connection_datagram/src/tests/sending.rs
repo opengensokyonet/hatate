@@ -339,7 +339,7 @@ impl Drop for Borrowing {
     fn drop(&mut self) {
         BORROWED.with_borrow(|connection| {
             let connection = connection.as_ref().expect("the test sets it");
-            connection.with(|_| self.0.fetch_add(1, Ordering::Relaxed));
+            nitori_sync::SharedState::with(connection, |_| self.0.fetch_add(1, Ordering::Relaxed));
         });
     }
 }

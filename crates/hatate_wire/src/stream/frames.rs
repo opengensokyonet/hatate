@@ -14,7 +14,7 @@ use core::marker::PhantomData;
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
 use nitori_codec::poisonable::{Poisonable, PoisonableSource};
 use nitori_codec::{PoisonError, staged::MapIo};
-use nitori_io::{Combine, Infinite, Min, Read, Skip, Value};
+use nitori_io::{Combine, Read, Skip, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 use snafu::Snafu;
 
@@ -403,10 +403,8 @@ where
     L: FrameSetOn<K>,
     K: StreamKind,
     A: ReceiverAccess<Family = PoisonableSource<G>>,
-    G: Skip<Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>, Metadata = M>,
+    G: Skip<Metadata = M>,
     M: Combine,
-    VarInt: Min<G::Count, Output = G::Count>,
-    Infinite: Min<G::Count, Output = G::Count>,
 {
     type Output = Result<bool, NextFrameError<G::Error>>;
 
@@ -444,10 +442,8 @@ where
     L: FrameSetOn<K>,
     K: StreamKind,
     A: ReceiverAccess<Family = PoisonableSource<G>>,
-    G: Skip<Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>, Metadata = M>,
+    G: Skip<Metadata = M>,
     M: Combine,
-    VarInt: Min<G::Count, Output = G::Count>,
-    Infinite: Min<G::Count, Output = G::Count>,
 {
     type Output = Result<bool, NextFrameError<G::Error>>;
 
@@ -591,9 +587,7 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine> FrameStreamState<L, K, M> {
     ) -> Result<bool, NextFrameError<G::Error>>
     where
         A: ReceiverAccess<Family = PoisonableSource<G>>,
-        G: Skip<Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>, Metadata = M>,
-        VarInt: Min<G::Count, Output = G::Count>,
-        Infinite: Min<G::Count, Output = G::Count>,
+        G: Skip<Metadata = M>,
     {
         if let Some(answer) = self.before_head() {
             return answer;

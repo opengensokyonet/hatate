@@ -80,7 +80,7 @@ pub mod registry;
 pub mod settings;
 pub mod stream;
 pub mod stream_type;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 
 pub use part::Part;

@@ -171,6 +171,7 @@ fn end(request: &mut Request<Server>, ends: Ends) {
     match ends {
         Ends::Connection => {
             ConnectionHandle::new(request.shared.clone())
+                .unwrap()
                 .close(ErrorCode::H3_NO_ERROR)
                 .unwrap();
             let mut cx = Context::from_waker(Waker::noop());

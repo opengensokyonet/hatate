@@ -57,7 +57,7 @@ fn every_stream_header_field_retains_its_own_bytes_and_offsets_after_dispatch() 
     let mut pair = pin!(rig.streams.accept_bidirectional());
     assert!(poll(incoming.as_mut()).is_pending());
     assert!(poll(pair.as_mut()).is_pending());
-    assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
+    assert!(poll(Pin::new(&mut *rig.driver.driver())).is_pending());
     assert!(poll(incoming.as_mut()).is_pending());
     assert!(poll(pair.as_mut()).is_pending());
     uni.write(&[0, b'a', b'b', b'c']);

@@ -12,8 +12,8 @@ use std::{
 use futures_util::future::join;
 use nitori_crypto_aws_lc::AwsLcBackend;
 use sakuya_connection::{
+    connection_driver::ConnectionDriver,
     prelude::*,
-    shared::SharedConnectionDriver,
     v1::application_handles::{
         connection::ConnectionHandle, established_layer::EstablishedLayerHandle,
     },
@@ -259,8 +259,9 @@ async fn connection<F: Future<Output = ()>>(
         }
     };
     eprintln!("server: connection {number} from {peer}");
-    let shared = Arc::new(Mutex::new(started.driver));
-    let handle = ConnectionHandle::new(shared.clone());
+    let shared = Arc::new(Mutex::new(started.connection));
+    let driving = ConnectionDriver::new(shared.clone()).unwrap();
+    let handle = ConnectionHandle::new(shared).unwrap();
     let io = SharedHandshakeIo::new(HandshakeIo::new(started.handshake), handle.clone());
     let handshake = async {
         let run = kasen_handshake::server::handshake(io, site.starts.start());
@@ -278,7 +279,7 @@ async fn connection<F: Future<Output = ()>>(
         }
     };
     let transport = async {
-        join(SharedConnectionDriver::new(shared), handshake).await;
+        join(driving, handshake).await;
         eprintln!(
             "server: connection {number} ended: {}",
             crate::closed(&handle).await

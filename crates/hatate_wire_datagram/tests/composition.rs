@@ -111,7 +111,7 @@ type Http3List = <Http3Only as SettingsOf>::Settings;
 #[call(sync)]
 async fn read_settings<
     L: SettingList,
-    F: Read + Skip<Count = usize, Metadata = ()>,
+    F: Read + Skip<Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,

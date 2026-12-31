@@ -14,7 +14,7 @@ use common::{
 use hatate_connection::{BuildHeaders, Data, PseudoHeaders};
 use hatate_connection_extended_connect::RequestPseudoHeaders;
 use hatate_connection_web_transport::{
-    FinishCapsule as _, NextEventError, Session, SessionEnd, SessionEvent, TerminatedSessionError,
+    NextEventError, Session, SessionEnd, SessionEvent, TerminatedSessionError,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_semantics::{
@@ -58,7 +58,7 @@ fn an_informational_response_returns_both_sessions_to_continue() {
 }
 
 #[test]
-fn an_unclaimed_capsule_survives_a_cancelled_wait_but_abandoning_it_ends_the_session() {
+fn cancelled_wait_preserves_the_capsule_and_drop_releases_it() {
     for value in [&b""[..], &b"abc"[..]] {
         let (client, server) = default_pair();
         let ends = [&client, &server];
@@ -95,18 +95,9 @@ fn an_unclaimed_capsule_survives_a_cancelled_wait_but_abandoning_it_ends_the_ses
         )
         .unwrap();
         assert_eq!(received, value);
-        // Even a fully read or empty capsule has not been returned.
         drop(loan);
-        assert_eq!(
-            poll(driver.as_mut()),
-            Poll::Ready(SessionEnd::ReadCancelled)
-        );
-        assert_eq!(
-            running.writer.abort(ErrorCode::H3_MESSAGE_ERROR),
-            Err(TerminatedSessionError {
-                end: SessionEnd::ReadCancelled
-            })
-        );
+        assert!(poll(driver.as_mut()).is_pending());
+        running.writer.abort(ErrorCode::H3_MESSAGE_ERROR).unwrap();
     }
 }
 
@@ -173,7 +164,7 @@ fn a_reader_keeps_one_value_while_the_writer_sends_a_drain_and_the_driver_handle
         .value
         .finish()
         .unwrap();
-    loan.finish();
+    drop(loan);
     assert!(resident.take());
     assert!(resident.poll(driver.as_mut()).is_pending());
     assert!(matches!(
@@ -270,4 +261,76 @@ fn only_a_completed_response_is_delivered_and_the_wire_status_is_not_rolled_back
         .writer
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
+}
+
+#[test]
+fn reader_claim_order_and_skipping_preserve_driver_progress() {
+    use hatate_connection_web_transport::{
+        Handshake, SessionClaimError, SessionDriver, SessionReader, SessionWriter,
+    };
+    use std::{cell::RefCell, rc::Rc};
+    for attach in [false, true] {
+        let (client, server) = default_pair();
+        let ends = [&client, &server];
+        let mut streams = request_streams(&client, &server, connect("/skip"));
+        let session = Session::declare(streams.server).unwrap();
+        let Handshake::Established(core) =
+            complete(&ends, session.write_response(response(200))).unwrap()
+        else {
+            panic!("expected establishment")
+        };
+        let state = Rc::new(RefCell::new(core));
+        assert!(matches!(
+            SessionWriter::new(state.clone()),
+            Err(SessionClaimError::DriverUnclaimed)
+        ));
+        let reader = attach.then(|| SessionReader::new(state.clone()).unwrap());
+        let mut driver = SessionDriver::new(state.clone()).unwrap();
+        assert!(matches!(
+            SessionReader::new(state.clone()),
+            Err(SessionClaimError::ReaderUnavailable)
+        ));
+        assert!(matches!(
+            SessionDriver::new(state.clone()),
+            Err(SessionClaimError::DriverClaimed)
+        ));
+        let _writer = SessionWriter::new(state).unwrap();
+        let data = [capsule(5, b"first"), drain_capsule(), capsule(5, b"second")].concat();
+        complete(
+            &ends,
+            Data(DirectAccess(&data[..]))
+                .encode_into(streams.client.send.part_mut::<hatate_connection::Http>()),
+        )
+        .unwrap();
+        assert!(poll(pin!(&mut driver)).is_pending());
+        drop(reader);
+        streams
+            .client
+            .send
+            .take::<hatate_connection::Http>()
+            .value
+            .finish()
+            .unwrap();
+        assert_eq!(complete(&ends, driver), SessionEnd::PeerClosed);
+    }
+}
+
+#[test]
+fn shared_streams_recover_exclusivity_after_the_last_clone() {
+    use nitori_sync::{IntoShared, IsExclusive, LocalShare};
+    let pair = EstablishedPair::new();
+    let stream = complete(
+        &[&pair.client],
+        pair.client_session.session.open_bidirectional(),
+    )
+    .unwrap();
+    assert!(stream.receive.is_exclusive() && stream.send.is_exclusive());
+    let mut reader = IntoShared::<LocalShare>::into_shared(stream.receive);
+    let mut writer = IntoShared::<LocalShare>::into_shared(stream.send);
+    let others = (reader.clone(), writer.clone());
+    assert!(!reader.is_exclusive() && !writer.is_exclusive());
+    assert!(reader.get_mut().is_none() && writer.get_mut().is_none());
+    drop(others);
+    assert!(reader.is_exclusive() && writer.is_exclusive());
+    assert!(reader.get_mut().is_some() && writer.get_mut().is_some());
 }

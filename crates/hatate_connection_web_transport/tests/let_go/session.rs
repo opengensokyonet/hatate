@@ -12,18 +12,16 @@ use std::{
 };
 
 use hatate_connection::{
-    Client, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, LayerChoices,
-    RequestStreamFrame, Server, SharedConnection, test_support::MemoryLayer,
+    Client, ConnectionCore, ConnectionHandle, Data, HeadersFrame, RequestStreamFrame, Server,
+    SharedConnection,
 };
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{
-    FinishCapsule as _, RunningSession, Session, SessionEnd, SessionEvent,
-};
+use hatate_connection_web_transport::{RunningSession, Session, SessionEnd, SessionEvent};
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::DirectAccess;
 use nitori_codec::EncodeInto as _;
 use nitori_io::ReadChunkHostExt as _;
-use nitori_sync::{LocalShare, SharedState, Synchronization};
+use nitori_sync::SharedState;
 
 use super::{
     BORROW, DROPPED, Probe, WOKEN,
@@ -63,11 +61,8 @@ enum Panics {
 /// Notes while the state of a session is borrowed.
 pub(super) enum Noting {}
 
-impl Synchronization for Noting {
-    type SharedState<T> = Noted<T>;
-    type DefaultShare = LocalShare;
-
-    fn share<T>(state: T) -> Noted<T> {
+impl Noting {
+    pub(super) fn share<T>(state: T) -> Noted<T> {
         Noted(Rc::new(RefCell::new(state)))
     }
 }
@@ -80,9 +75,13 @@ impl<T> Clone for Noted<T> {
     }
 }
 
-impl<T> SharedState for Noted<T> {
+impl<T> nitori_sync::MutState for Noted<T> {
     type State = T;
-
+    fn with_mut<U>(&mut self, op: impl FnOnce(&mut T) -> U) -> U {
+        self.with(op)
+    }
+}
+impl<T> SharedState for Noted<T> {
     fn with<R>(&self, op: impl FnOnce(&mut T) -> R) -> R {
         struct Borrowed;
         impl Drop for Borrowed {
@@ -100,11 +99,14 @@ impl<T> SharedState for Noted<T> {
 #[derive(Clone)]
 pub(super) struct Connection(pub(super) common::Shared<Wt>);
 
-impl SharedConnection for Connection {
-    type Choices = LayerChoices<MemoryLayer>;
-    type Composition = Wt;
-
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Wt>) -> R) -> R {
+impl nitori_sync::MutState for Connection {
+    type State = ConnectionCore<Wt>;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl nitori_sync::SharedState for Connection {
+    fn with<R>(&self, op: impl FnOnce(&mut ConnectionCore<Wt>) -> R) -> R {
         assert!(!POISONED.get(), "the connection is poisoned");
         let panics = match PASSES.get() {
             _ if !BORROWED.get() => None,
@@ -117,7 +119,7 @@ impl SharedConnection for Connection {
         if let Some(Panics::Before) = panics {
             panic!("in an operation of the session");
         }
-        SharedConnection::with(&self.0, |driver| {
+        nitori_sync::SharedState::with(&self.0, |driver| {
             let output = op(driver);
             if let Some(Panics::Inside | Panics::Poisons) = panics {
                 POISONED.set(matches!(panics, Some(Panics::Poisons)));
@@ -138,8 +140,16 @@ fn panic_with(panics: Panics) {
 struct Case {
     client: End<Wt>,
     server: End<Wt>,
-    peer: RunningSession<common::Shared<Wt>, Client, common::Sync>,
-    session: RunningSession<Connection, Server, Noting>,
+    peer: RunningSession<
+        common::Shared<Wt>,
+        Client,
+        hatate_connection_web_transport::LocalSession<common::Shared<Wt>, Client>,
+    >,
+    session: RunningSession<
+        Connection,
+        Server,
+        Noted<hatate_connection_web_transport::SessionCore<Connection, Server>>,
+    >,
 }
 
 /// The same with a peer that writes the bytes of the CONNECT stream itself.
@@ -147,7 +157,11 @@ struct RawCase {
     client: End<Wt>,
     server: End<Wt>,
     request: Request<Wt, Client>,
-    session: RunningSession<Connection, Server, Noting>,
+    session: RunningSession<
+        Connection,
+        Server,
+        Noted<hatate_connection_web_transport::SessionCore<Connection, Server>>,
+    >,
 }
 
 impl RawCase {
@@ -170,7 +184,7 @@ impl RawCase {
                 .encode_into(request.send.part_mut::<hatate_connection::Http>()),
         )
         .unwrap();
-        let handle = ConnectionHandle::new(Connection(server.shared.clone()));
+        let handle = ConnectionHandle::new(Connection(server.shared.clone())).unwrap();
         let mut accepted = complete(&ends, handle.accept_request()).unwrap();
         let head = complete(
             &ends,
@@ -181,8 +195,9 @@ impl RawCase {
         );
         assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
         let session = Session::declare(accepted).unwrap();
-        let session = crate::common::running(
-            complete(&ends, session.write_response_with::<_, _>(response(200))).unwrap(),
+        let session = crate::common::running_with(
+            complete(&ends, session.write_response(response(200))).unwrap(),
+            Noting::share,
         );
         Self {
             session,
@@ -203,11 +218,7 @@ impl Case {
         } = RawCase::new();
         let peer = Session::declare(request).unwrap();
         let peer = crate::common::running(common::read_response(&client, &server, peer, 200));
-        let shared = server.shared.clone();
-        BORROW.set(Some(Rc::new(move || {
-            assert!(!BORROWED.get(), "the state of the session is borrowed");
-            SharedConnection::with(&shared, |_| ());
-        })));
+        super::probe_connection(&server.shared);
         let case = Self {
             peer,
             session,
@@ -331,7 +342,7 @@ fn a_read_that_is_given_up_lets_go_of_its_waker_outside_the_state_of_the_session
             pin!(value.payload.read_chunk_unpin(NonZeroUsize::MIN)),
         );
     }
-    value.finish();
+    drop(value);
     assert_eq!(DROPPED.get(), 1, "the layer still has the second");
     assert!(poll(pin!(&mut session.driver)).is_pending());
     assert_eq!((WOKEN.get(), DROPPED.get()), ([0; 3], 2));
@@ -541,7 +552,10 @@ fn a_read_that_waits_for_a_frame_does_not_use_a_poisoned_connection() {
         );
         if dropped_in_the_task {
             let unwound = catch_unwind(AssertUnwindSafe(|| drop(value)));
-            assert!(unwound.is_err(), "it interrupts the session");
+            assert!(
+                unwound.is_ok(),
+                "returning the cursor needs no connection borrow"
+            );
         }
         POISONED.set(false);
     }
@@ -586,12 +600,14 @@ fn after_an_unwind_the_connection_keeps_its_wakers_for_a_session_again() {
                 panic_with(Panics::Inside);
                 let _ = poll(pin!(&mut session.driver));
             } else {
-                SharedConnection::with(&server.shared, |_| panic!("in the application"));
+                SharedConnection::with_connection(&server.shared, |_| panic!("in the application"));
             }
         }));
         assert!(unwound.is_err());
         POISONED.set(false);
-        assert_eq!(WOKEN.get(), [0; 3]);
+        // An unwind through the resident now releases the stream waits
+        // immediately. A panic outside it leaves the session usable.
+        assert_eq!(WOKEN.get(), [0, 0, usize::from(while_kept)]);
         let _ = session.writer.abort(ErrorCode::H3_REQUEST_CANCELLED);
         assert_eq!(WOKEN.get()[ACCEPTING], 1);
     }

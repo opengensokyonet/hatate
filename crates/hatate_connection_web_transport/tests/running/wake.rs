@@ -3,7 +3,7 @@ use super::{
     default_pair, poll, request_streams, response,
 };
 use hatate_connection::Data;
-use hatate_connection_web_transport::FinishCapsule as _;
+
 use nitori_call::DirectAccess;
 use nitori_codec::EncodeInto as _;
 use nitori_io::prelude::*;
@@ -57,7 +57,7 @@ fn a_wait_for_the_next_frame_ends_with_its_capsule() {
     complete(&ends, value.payload.read_chunk_unpin(NonZeroUsize::MIN)).unwrap();
     // It asks the driver for the next frame.
     assert!(poll(pin!(value.payload.read_chunk_unpin(NonZeroUsize::MIN))).is_pending());
-    value.finish();
+    drop(value);
     let rest = [rest, &capsule(6, b"")].concat();
     complete(
         &ends,
@@ -73,6 +73,6 @@ fn a_wait_for_the_next_frame_ends_with_its_capsule() {
     };
     // Nothing asks for a frame of the second.
     assert!(poll(driver.as_mut()).is_pending());
-    value.finish();
+    drop(value);
     assert!(poll(driver.as_mut()).is_pending());
 }

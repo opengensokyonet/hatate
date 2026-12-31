@@ -212,7 +212,7 @@ fn a_larger_limit_set_later_admits_what_the_smaller_refused() {
             value,
         }))) = read
         {
-            assert_eq!(index.value.value().entry().0, b":path");
+            assert_eq!(index.value.value().entry().name, b":path");
             assert_eq!(octets(&value), b"ab");
         }
     }

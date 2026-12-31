@@ -3,6 +3,15 @@
 
 use crate::integer::PrefixedInt;
 
+/// A field in the QPACK static table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticEntry {
+    /// Field name in lowercase.
+    pub name: &'static [u8],
+    /// Field value, possibly empty.
+    pub value: &'static [u8],
+}
+
 /// The 99 name/value pairs in RFC 9204 Appendix A, in index order.
 pub static ENTRIES: [(&[u8], &[u8]); 99] = [
     (b":authority", b""),                                    // 0
@@ -126,8 +135,9 @@ impl Index {
     }
 
     /// The exact name and value, including an empty value where specified.
-    pub fn entry(self) -> (&'static [u8], &'static [u8]) {
-        ENTRIES[usize::from(self.0)]
+    pub fn entry(self) -> StaticEntry {
+        let (name, value) = ENTRIES[usize::from(self.0)];
+        StaticEntry { name, value }
     }
 }
 

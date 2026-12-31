@@ -97,10 +97,10 @@ fn on_request(input: &[u8]) -> ReceivedResult<PacedSliceError> {
 }
 
 fn var_int(value: u64, width: VarIntWidth) -> Vec<u8> {
-    let (bytes, len) = VarIntField::new(VarInt::new(value).unwrap(), width)
+    let bytes = VarIntField::new(VarInt::new(value).unwrap(), width)
         .unwrap()
         .to_encoding();
-    bytes[..len].to_vec()
+    bytes.as_bytes().to_vec()
 }
 
 #[test]
@@ -442,9 +442,9 @@ fn a_stream_that_ends_inside_the_head_is_a_frame_error() {
 
 /// The bytes of a frame head with this Type and Length.
 fn head_bytes(type_field: VarIntField<VarInt>, length: VarIntField<VarInt>) -> Vec<u8> {
-    let (r#type, type_len) = type_field.to_encoding();
-    let (length, length_len) = length.to_encoding();
-    [&r#type[..type_len], &length[..length_len]].concat()
+    let r#type = type_field.to_encoding();
+    let length = length.to_encoding();
+    [r#type.as_bytes(), length.as_bytes()].concat()
 }
 
 #[test]

@@ -20,7 +20,7 @@ fn finish(case: Case, end: End) -> ConnectionEnd {
     match end {
         End::Close => {
             let code = ErrorCode::H3_NO_ERROR;
-            ConnectionHandle::new(shared).close(code).unwrap();
+            ConnectionHandle::new(shared).unwrap().close(code).unwrap();
             assert!((0..50).any(|_| poll(&mut driver).is_ready()));
             ConnectionEnd::Closed { code }
         }
@@ -150,16 +150,19 @@ fn a_write_that_waits_for_room_is_woken_by_the_end_and_fails_with_it() {
 #[derive(Clone)]
 struct DroppedAt {
     shared: Shared,
-    driver: Rc<RefCell<Option<SharedConnectionDriver<Shared>>>>,
+    driver: Rc<RefCell<Option<Driving>>>,
     /// The borrows left before that, if it is to come.
     left: Rc<Cell<Option<usize>>>,
 }
 
-impl SharedConnection for DroppedAt {
-    type Choices = LayerChoices<MemoryLayer>;
-    type Composition = Datagrams;
-
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Datagrams>) -> R) -> R {
+impl nitori_sync::MutState for DroppedAt {
+    type State = ConnectionCore<Datagrams>;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl nitori_sync::SharedState for DroppedAt {
+    fn with<R>(&self, op: impl FnOnce(&mut ConnectionCore<Datagrams>) -> R) -> R {
         match self.left.get() {
             Some(0) => {
                 self.left.set(None);
@@ -168,7 +171,7 @@ impl SharedConnection for DroppedAt {
             Some(left) => self.left.set(Some(left - 1)),
             None => {}
         }
-        self.shared.with(op)
+        nitori_sync::SharedState::with(&self.shared, op)
     }
 }
 

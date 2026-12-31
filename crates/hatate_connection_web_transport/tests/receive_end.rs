@@ -5,8 +5,7 @@ mod common;
 use bytes::Bytes;
 use common::{Shared, Wt, complete, connect, default_pair, poll, receive, response, send, settle};
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, HeadersFrame, LayerChoices, RequestStreamFrame,
-    SharedConnection, SharedConnectionDriver, error::ConnectionEnd, test_support::MemoryLayer,
+    ConnectionCore, ConnectionHandle, HeadersFrame, RequestStreamFrame, error::ConnectionEnd,
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{ReadResponseError, ResponseHeaders, Session};
@@ -19,15 +18,19 @@ struct StopAfter {
     stop: Rc<Cell<usize>>,
 }
 
-impl SharedConnection for StopAfter {
-    type Choices = LayerChoices<MemoryLayer>;
-    type Composition = Wt;
-    fn with<T>(&self, op: impl FnOnce(&mut ConnectionDriver<Wt>) -> T) -> T {
-        let result = self.inner.with(op);
+impl nitori_sync::MutState for StopAfter {
+    type State = ConnectionCore<Wt>;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl nitori_sync::SharedState for StopAfter {
+    fn with<T>(&self, op: impl FnOnce(&mut ConnectionCore<Wt>) -> T) -> T {
+        let result = nitori_sync::SharedState::with(&self.inner, op);
         if let Some(left) = self.stop.get().checked_sub(1) {
             self.stop.set(left);
             if left == 0 {
-                drop(SharedConnectionDriver::new(self.inner.clone()));
+                drop(self.inner.take_driver());
             }
         }
         result
@@ -42,7 +45,8 @@ fn exercise(status: u16, boundary: usize) -> usize {
     let handle = ConnectionHandle::new(StopAfter {
         inner: c.shared.clone(),
         stop: stop.clone(),
-    });
+    })
+    .unwrap();
     let mut request = complete(&ends, handle.open_request()).unwrap();
     complete(
         &ends,
@@ -193,7 +197,8 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
     let handle = ConnectionHandle::new(StopAfter {
         inner: c.shared.clone(),
         stop: stop.clone(),
-    });
+    })
+    .unwrap();
     let control = peer.open_unidirectional();
     control.write(&SERVER_CONTROL);
     complete(&[&c], handle.peer_settings(|_| ())).unwrap();
@@ -227,7 +232,7 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
         assert!(poll(incoming.as_mut()).is_pending());
         assert!(poll(accept.as_mut()).is_pending());
         if stop_before {
-            drop(SharedConnectionDriver::new(c.shared.clone()));
+            drop(c.shared.take_driver());
             assert_eq!(poll(incoming.as_mut()), Poll::Ready(Ok(None)));
             assert!(matches!(poll(accept.as_mut()), Poll::Ready(Err(_))));
             assert!(matches!(

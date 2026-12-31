@@ -88,8 +88,8 @@ fn integer_at(bytes: &[u8]) -> Option<(usize, u64)> {
 }
 
 fn bytes_of(field: VarIntField<VarInt>) -> Vec<u8> {
-    let (bytes, length) = field.to_encoding();
-    bytes[..length].to_vec()
+    let bytes = field.to_encoding();
+    bytes.as_bytes().to_vec()
 }
 
 /// The first frame of a stream that was read up to it: its Type and Length
@@ -198,7 +198,7 @@ macro_rules! unidirectional {
     ($name:ident, $class:ty) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -261,7 +261,7 @@ macro_rules! bidirectional {
     ($name:ident, $class:ty, |$known:ident| $request:expr) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,

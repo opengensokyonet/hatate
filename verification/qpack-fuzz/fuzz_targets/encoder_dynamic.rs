@@ -1,5 +1,5 @@
 //! Fuzz the dynamic QPACK encoder and decoder end-to-end over public APIs
-//! (`ConnectionDriver`, `MemoryLayer`, `ConnectionConfig`, `DynamicTablePolicy`,
+//! (`ConnectionCore`, `MemoryLayer`, `ConnectionConfig`, `DynamicTablePolicy`,
 //! `ConnectionHandle`, `HttpSend`, and `HttpReceive`):
 //! drives arbitrary three-state `FieldIndexing` (`Allow`, `NoInsert`, `Never`),
 //! multi-stream requests, 1xx/final responses, trailers, acknowledgments, and
@@ -19,10 +19,9 @@ use std::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, DynamicTablePolicy, Headers,
-    HeadersFrame, HttpReceive, HttpSend, InsertCandidate, LayerChoices, NameListPolicy,
+    ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, DynamicTablePolicy,
+    Headers, HeadersFrame, HttpReceive, HttpSend, InsertCandidate, LayerChoices, NameListPolicy,
     PseudoHeaders, QpackConfig, ReferenceCandidate, RequestPseudoHeaders, RequestStreamFrame,
-    SharedConnectionDriver,
     error::ConnectionEnd,
     quic::{BidirectionalStream, StreamId},
     test_support::{MemoryLayer, memory_layers},
@@ -39,7 +38,7 @@ use nitori_bytes::AsBuf;
 use nitori_codec::EncodeInto as _;
 use sakuya_var_int::VarInt;
 
-type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer, FuzzPolicy>>>>;
+type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer, FuzzPolicy>>>>;
 
 #[derive(Clone, Debug)]
 struct FuzzPolicy {
@@ -89,7 +88,7 @@ impl DynamicTablePolicy for FuzzPolicy {
 
 struct Conn {
     handle: ConnectionHandle<Shared>,
-    driver: SharedConnectionDriver<Shared>,
+    driver: ConnectionDriver<Shared>,
     end: Option<ConnectionEnd>,
 }
 
@@ -99,12 +98,12 @@ impl Conn {
         role: Role,
         config: ConnectionConfig<LayerChoices<MemoryLayer, FuzzPolicy>>,
     ) -> Self {
-        let shared = Rc::new(RefCell::new(ConnectionDriver::with_config(
+        let shared = Rc::new(RefCell::new(ConnectionCore::with_config(
             layer, role, config,
         )));
         Self {
-            handle: ConnectionHandle::new(shared.clone()),
-            driver: SharedConnectionDriver::new(shared),
+            driver: ConnectionDriver::new(shared.clone()).unwrap(),
+            handle: ConnectionHandle::new(shared.clone()).unwrap(),
             end: None,
         }
     }

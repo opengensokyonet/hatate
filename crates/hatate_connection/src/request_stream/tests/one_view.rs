@@ -13,7 +13,7 @@ use nitori_codec::EncodeInto as _;
 
 use super::*;
 use crate::{
-    ConnectionDriver, LayerChoices, Server,
+    ConnectionCore, LayerChoices, Server,
     quic::{
         BidirectionalStream, FinishSending, LayerEnd, QuicLayer, ResetStream, StreamId,
         StreamIdentity,
@@ -110,10 +110,7 @@ impl QuicLayer for CountedLayer {
 fn a_poll_of_a_whole_frame_makes_one_view_of_the_stream() {
     let (own, peer) = memory_layers();
     let shared = Rc::new(RefCell::new(
-        ConnectionDriver::<LayerChoices<CountedLayer>>::new(
-            CountedLayer(own.clone()),
-            Role::Server,
-        ),
+        ConnectionCore::<LayerChoices<CountedLayer>>::new(CountedLayer(own.clone()), Role::Server),
     ));
     let stream = own.open_bidirectional();
     let raw = peer.accept_bidirectional().expect("the stream is opened");

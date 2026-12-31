@@ -20,9 +20,9 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    Client, ConnectionDriver, ConnectionHandle, Data, Headers, LayerChoices,
+    Client, ConnectionCore, ConnectionDriver, ConnectionHandle, Data, Headers, LayerChoices,
     ReadRequestStreamError, RequestHead, RequestStreamFrame, RequestStreamRole, ResponseHead,
-    Server, SharedConnectionDriver,
+    Server,
     error::ConnectionEnd,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, MemoryReadError, MemorySendStream, memory_layers},
@@ -45,22 +45,22 @@ pub fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
 
 /// The driver of a connection, shared by the future that drives it and the
 /// handle on it.
-pub type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+pub type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
 
 /// A connection on one thread: the future that drives it, and a handle on
 /// it, which the connection derefs to.
 pub struct Connection {
     handle: ConnectionHandle<Shared>,
-    driver: SharedConnectionDriver<Shared>,
+    driver: ConnectionDriver<Shared>,
     end: Option<ConnectionEnd>,
 }
 
 impl Connection {
     pub fn new(layer: MemoryLayer, role: Role) -> Self {
-        let shared = Rc::new(RefCell::new(ConnectionDriver::new(layer, role)));
+        let shared = Rc::new(RefCell::new(ConnectionCore::new(layer, role)));
         Self {
-            handle: ConnectionHandle::new(shared.clone()),
-            driver: SharedConnectionDriver::new(shared),
+            driver: ConnectionDriver::new(shared.clone()).unwrap(),
+            handle: ConnectionHandle::new(shared.clone()).unwrap(),
             end: None,
         }
     }

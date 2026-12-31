@@ -69,7 +69,7 @@ impl BlockedStreams {
         &mut self,
         stream: StreamId,
         required_insert_count: u64,
-        waker: &Waker,
+        task: &mut Option<Waker>,
     ) -> Result<(), TooManyBlockedStreamsError> {
         if let Some(blocked) = self
             .streams
@@ -77,7 +77,10 @@ impl BlockedStreams {
             .find(|blocked| blocked.stream == stream)
         {
             blocked.required_insert_count = required_insert_count;
-            self.wakes.replace(&mut blocked.waker, waker);
+            self.wakes.discard(core::mem::replace(
+                &mut blocked.waker,
+                task.take().expect("one registration"),
+            ));
             return Ok(());
         }
         if self.streams.len() >= self.maximum {
@@ -88,7 +91,7 @@ impl BlockedStreams {
         self.streams.push(Blocked {
             stream,
             required_insert_count,
-            waker: waker.clone(),
+            waker: task.take().expect("one registration"),
         });
         Ok(())
     }
@@ -166,8 +169,12 @@ mod tests {
         let mut blocked = BlockedStreams::new(4, Wakes::default());
         let (two, two_waker) = counting();
         let (five, five_waker) = counting();
-        blocked.block(stream(0), 2, &two_waker).unwrap();
-        blocked.block(stream(1), 5, &five_waker).unwrap();
+        blocked
+            .block(stream(0), 2, &mut Some(two_waker.clone()))
+            .unwrap();
+        blocked
+            .block(stream(1), 5, &mut Some(five_waker.clone()))
+            .unwrap();
         blocked.wake_ready(1);
         assert_eq!((woken(&two), woken(&five)), (0, 0));
         blocked.wake_ready(2);
@@ -183,8 +190,12 @@ mod tests {
         let mut blocked = BlockedStreams::new(1, Wakes::default());
         let (first, first_waker) = counting();
         let (second, second_waker) = counting();
-        blocked.block(stream(0), 2, &first_waker).unwrap();
-        blocked.block(stream(0), 3, &second_waker).unwrap();
+        blocked
+            .block(stream(0), 2, &mut Some(first_waker.clone()))
+            .unwrap();
+        blocked
+            .block(stream(0), 3, &mut Some(second_waker.clone()))
+            .unwrap();
         assert_eq!(blocked.len(), 1);
         blocked.wake_ready(2);
         assert_eq!((woken(&first), woken(&second)), (0, 0), "needs 3 now");
@@ -196,21 +207,29 @@ mod tests {
     fn more_streams_than_the_maximum_are_refused_until_one_is_unblocked() {
         let mut blocked = BlockedStreams::new(2, Wakes::default());
         let waker = Waker::noop();
-        blocked.block(stream(0), 1, waker).unwrap();
-        blocked.block(stream(1), 1, waker).unwrap();
+        blocked
+            .block(stream(0), 1, &mut Some(waker.clone()))
+            .unwrap();
+        blocked
+            .block(stream(1), 1, &mut Some(waker.clone()))
+            .unwrap();
         assert_eq!(
-            blocked.block(stream(2), 1, waker),
+            blocked.block(stream(2), 1, &mut Some(waker.clone())),
             Err(TooManyBlockedStreamsError { maximum: 2 })
         );
         blocked.unblock(stream(0));
-        blocked.block(stream(2), 1, waker).unwrap();
+        blocked
+            .block(stream(2), 1, &mut Some(waker.clone()))
+            .unwrap();
     }
 
     #[test]
     fn waking_all_wakes_whatever_is_required() {
         let mut blocked = BlockedStreams::new(4, Wakes::default());
         let (counter, waker) = counting();
-        blocked.block(stream(0), u64::MAX, &waker).unwrap();
+        blocked
+            .block(stream(0), u64::MAX, &mut Some(waker.clone()))
+            .unwrap();
         blocked.wake_all();
         assert_eq!(woken(&counter), 1);
         assert_eq!(blocked.len(), 0);

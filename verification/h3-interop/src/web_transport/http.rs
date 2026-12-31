@@ -3,8 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
-    SharedConnectionDriver,
+    ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
 };
 use hatate_connection_datagram::QueueBounds;
 use hatate_connection_web_transport::EarlyStreams;
@@ -42,18 +41,18 @@ macro_rules! http3 {
         );
 
         /// Its connection, in the wrapper that its handles and its driver share.
-        pub(super) type $shared = Arc<Mutex<ConnectionDriver<$http3>>>;
+        pub(super) type $shared = Arc<Mutex<ConnectionCore<$http3>>>;
 
         impl $http3 {
             /// Starts HTTP/3 on `layer`. The driver has to run for the handle to
             /// be of use.
             pub(super) fn start(
                 layer: $layer,
-            ) -> Result<(ConnectionHandle<$shared>, SharedConnectionDriver<$shared>), StartError<$layer>> {
+            ) -> Result<(ConnectionHandle<$shared>, ConnectionDriver<$shared>), StartError<$layer>> {
                 let queue = QueueBounds {
                     bytes: DATAGRAM_BYTES,
                 };
-                let shared = Arc::new(Mutex::new(ConnectionDriver::<Self>::with_settings(
+                let shared = Arc::new(Mutex::new(ConnectionCore::<Self>::with_settings(
                     LayerAdapter::try_with_datagrams(layer)?,
                     $role,
                     ConnectionConfig::default(),
@@ -74,8 +73,8 @@ macro_rules! http3 {
                         },
                     ]),
                 )?));
-                let driver = SharedConnectionDriver::new(shared.clone());
-                Ok((ConnectionHandle::new(shared), driver))
+                let driver = ConnectionDriver::new(shared.clone()).unwrap();
+                Ok((ConnectionHandle::new(shared).unwrap(), driver))
             }
         }
     };

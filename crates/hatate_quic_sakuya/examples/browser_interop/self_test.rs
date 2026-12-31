@@ -6,8 +6,8 @@ use super::{
 };
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    ConnectionHandle, Data, HeadersFrame, Http, PseudoHeaders, RequestPseudoHeaders,
-    RequestStreamFrame, SharedConnectionDriver,
+    ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http, PseudoHeaders,
+    RequestPseudoHeaders, RequestStreamFrame,
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
@@ -50,7 +50,8 @@ pub async fn check(
         _ => hatate_connection_web_transport::Config::enabled(),
     };
     let shared = HttpClient::start(layer, config)?;
-    let http = ConnectionHandle::new(shared.clone());
+    let driver = ConnectionDriver::new(shared.clone())?;
+    let http = ConnectionHandle::new(shared)?;
     let test = async {
         let authority = Authority::new(format!("localhost:{}", address.port()).as_bytes())?;
         for path in ["/", "/health", "/echo"] {
@@ -61,7 +62,7 @@ pub async fn check(
         Ok(())
     };
     tokio::select! {
-        end=SharedConnectionDriver::new(shared)=>Err(format!("HTTP/3 ended early: {end:?}").into()),
+        end=driver=>Err(format!("HTTP/3 ended early: {end:?}").into()),
         result=test=>result
     }
 }
@@ -172,9 +173,10 @@ async fn session(http: &Handle<HttpClient>, authority: Authority, dialect: Diale
     let response = declared.read_response::<ResponseHeaders>().await?;
     let headers = response.headers?;
     check_response(headers.status().get(), &headers.fields, dialect)?;
-    let Handshake::Established(mut running) = response.handshake else {
+    let Handshake::Established(core) = response.handshake else {
         return Err("session not established".into());
     };
+    let mut running = core.run_local();
     let work = async {
         streams(&running.session).await?;
         let SessionEvent::Closed(close) = running.reader.next_event().await? else {

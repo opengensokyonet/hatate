@@ -19,9 +19,9 @@ use nitori_clock_tokio::TokioClock;
 use nitori_crypto::Random as _;
 use nitori_crypto_aws_lc::AwsLcBackend;
 use sakuya_connection::{
-    connection_driver::ConnectionDriver,
+    connection_driver::Connection,
     prelude::*,
-    shared::SharedConnection,
+    shared::{ConnectionState, SharedState},
     v1::{
         self,
         aead_usage::KeyUpdateThreshold,
@@ -178,7 +178,7 @@ impl<C: HandshakeConnection, H: TestHandshake<C>> TestHandshake<C> for GivenUp<H
         unimplemented!("the tests share their connections")
     }
 
-    fn run_shared<S: SharedConnection<Composition = C> + 'static>(
+    fn run_shared<S: SharedState + Clone + ConnectionState<Composition = C> + 'static>(
         self,
         io: SharedHandshakeIo<S>,
     ) -> SharedFunction {

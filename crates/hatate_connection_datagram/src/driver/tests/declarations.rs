@@ -34,7 +34,7 @@ fn extended_response() -> ExtendedHeaders {
 /// As [`server`], with extended CONNECT.
 fn extended_server(config: Config) -> (MemoryLayer, Shared<Both>) {
     let (client, server) = memory_layers();
-    let driver = ConnectionDriver::<Both>::with_settings(
+    let driver = ConnectionCore::<Both>::with_settings(
         server,
         Role::Server,
         ConnectionConfig::default(),
@@ -45,14 +45,21 @@ fn extended_server(config: Config) -> (MemoryLayer, Shared<Both>) {
         ]),
     )
     .unwrap();
-    (client, Rc::new(RefCell::new(driver)))
+    (
+        client,
+        Rc::new(hatate_connection::test_support::Driven::new(driver)),
+    )
 }
 
 /// Accepts the next request.
 fn accept<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
     shared: &Shared<T>,
 ) -> BidirectionalStream<Reader<T>, Writer<T>> {
-    match poll(pin!(ConnectionHandle::new(shared.clone()).accept_request())) {
+    match poll(pin!(
+        ConnectionHandle::new(shared.clone())
+            .unwrap()
+            .accept_request()
+    )) {
         Poll::Ready(Ok(request)) => request,
         _ => panic!("the server accepts the request"),
     }
@@ -62,11 +69,11 @@ fn accept<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
 fn undecided_datagrams_survive_copies_and_a_server_response() {
     let (client, shared) = extended_server(Config::enabled());
     client.send_datagram(datagram(0, b"A")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert_eq!(kept(&shared, stream(0)), (None, vec![stream(0)]));
     let opened = client.open_bidirectional();
     opened.send.write(EXTENDED_CONNECT);
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     let BidirectionalStream {
         receive: mut reader,
         send: writer,
@@ -87,7 +94,7 @@ fn undecided_datagrams_survive_copies_and_a_server_response() {
     assert!(!receive.is_exclusive());
     assert!(!send.is_exclusive());
     client.send_datagram(datagram(0, b"B")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert!(matches!(
         poll(pin!(HeadersFrame(extended_response()).encode_into(
             &mut send.part_mut::<hatate_connection::Http>()
@@ -95,7 +102,7 @@ fn undecided_datagrams_survive_copies_and_a_server_response() {
         Poll::Ready(Ok(()))
     ));
     client.send_datagram(datagram(0, b"C")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0); 3]));
     drop((rx, tx));
     assert!(receive.is_exclusive());
@@ -116,8 +123,8 @@ fn allow<T>(value: T) -> WithIndexing<T> {
 #[test]
 fn undecided_datagrams_do_not_change_a_client_response() {
     let (client, server) = memory_layers();
-    let shared: Shared<Both> = Rc::new(RefCell::new(
-        ConnectionDriver::<Both>::with_settings(
+    let shared: Shared<Both> = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Both>::with_settings(
             client,
             Role::Client,
             ConnectionConfig::default(),
@@ -132,8 +139,8 @@ fn undecided_datagrams_do_not_change_a_client_response() {
     // SETTINGS with extended CONNECT and HTTP Datagrams.
     let control = server.open_unidirectional();
     control.write(&[0x00, 0x04, 0x04, 0x08, 0x01, 0x33, 0x01]);
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
-    let handle = ConnectionHandle::new(shared.clone());
+    assert_eq!(settle(&mut shared.driver()), None);
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let Poll::Ready(Ok(mut request)) = poll(pin!(handle.open_request())) else {
         panic!("expected to open");
     };
@@ -155,7 +162,7 @@ fn undecided_datagrams_do_not_change_a_client_response() {
     ));
     let stream_peer = server.accept_bidirectional().unwrap();
     server.send_datagram(datagram(0, b"early")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     for index in [24, 25] {
         stream_peer.send.write(&status_frame(index));
         assert!(matches!(
@@ -170,7 +177,7 @@ fn undecided_datagrams_do_not_change_a_client_response() {
         assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
     }
     server.send_datagram(datagram(0, b"late")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0); 2]));
     assert_eq!(stream_peer.receive.reset_code(), None);
     assert_eq!(stream_peer.send.stopped(), None);
@@ -184,7 +191,7 @@ fn a_get_and_a_datagram_meet_in_either_order() {
         if early {
             client.send_datagram(datagram(0, b"A")).unwrap();
         }
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         let request = accept(&shared);
         let mut receive = request.receive;
         let mut send = request.send;
@@ -212,7 +219,7 @@ fn a_get_and_a_datagram_meet_in_either_order() {
         if !early {
             assert_eq!(opened.receive.reset_code(), None);
             client.send_datagram(datagram(0, b"B")).unwrap();
-            assert_eq!(settle(&mut shared.borrow_mut()), None);
+            assert_eq!(settle(&mut shared.driver()), None);
         }
         assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![]));
         assert_eq!(
@@ -254,7 +261,7 @@ fn a_get_and_a_datagram_meet_in_either_order() {
         ));
         assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
         assert_eq!(opened.receive.read_available(), Vec::<u8>::new());
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
     }
 }
 
@@ -269,12 +276,12 @@ fn a_loss_between_dispatch_and_accept_keeps_no_payload_but_still_counts() {
         };
         let (client, shared) = server(config);
         let opened = open_request(&client);
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         client
             .send_datagram(datagram(0, if oversized { b"ab" } else { b"" }))
             .unwrap();
         client.send_datagram(datagram(1, b"b")).unwrap();
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         assert_eq!(kept(&shared, stream(0)), (None, vec![stream(1)]));
         let request = accept(&shared);
         let receive = request.receive;
@@ -315,7 +322,7 @@ fn undecided_a_component_apart_from_its_end_can_forbid_before_the_first_response
         let (client, shared) = extended_server(Config::enabled());
         let opened = client.open_bidirectional();
         opened.send.write(EXTENDED_CONNECT);
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         let request = accept(&shared);
         let Removed {
             value: receive,
@@ -333,14 +340,14 @@ fn undecided_a_component_apart_from_its_end_can_forbid_before_the_first_response
         ));
         if receive_first {
             client.send_datagram(datagram(0, b"first")).unwrap();
-            assert_eq!(settle(&mut shared.borrow_mut()), None);
+            assert_eq!(settle(&mut shared.driver()), None);
             receive.forbid_datagrams().unwrap();
         } else {
             send.forbid_datagrams().unwrap();
             assert_eq!(opened.send.stopped(), None);
             assert_eq!(opened.receive.reset_code(), None);
             client.send_datagram(datagram(0, b"last")).unwrap();
-            assert_eq!(settle(&mut shared.borrow_mut()), None);
+            assert_eq!(settle(&mut shared.driver()), None);
         }
         drop((send, receive));
         assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
@@ -364,7 +371,7 @@ fn undecided_a_component_apart_from_its_end_can_forbid_before_the_first_response
             }))
         ));
         assert_eq!(opened.receive.read_available(), Vec::<u8>::new());
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
     }
 }
 
@@ -373,7 +380,7 @@ fn undecided_a_receive_uses_the_datagrams_and_a_send_that_must_wait_does_not() {
     let (client, shared) = server(Config::enabled());
     let _opened = open_request(&client);
     client.send_datagram(datagram(0, b"retained")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     let request = accept(&shared);
     let mut receive = request.receive;
     let mut send = request.send;
@@ -417,11 +424,11 @@ fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction()
             ..Config::enabled()
         };
         let (client, shared) = server(local);
-        let handle = ConnectionHandle::new(shared.clone());
+        let handle = ConnectionHandle::new(shared.clone()).unwrap();
         let lower = client.open_bidirectional();
         lower.send.write(&[0x40]);
         let _higher = open_request(&client);
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         let higher = accept(&shared);
         assert_eq!(higher.receive.id(), stream(1));
         assert!(poll(pin!(handle.accept_request())).is_pending());
@@ -429,7 +436,7 @@ fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction()
         if discard {
             client.send_datagram(datagram(2, b"b")).unwrap();
         }
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         let left = if discard {
             vec![stream(2)]
         } else {
@@ -438,7 +445,7 @@ fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction()
         assert_eq!(kept(&shared, stream(0)), (None, left));
         // The first field is now 40 01 instead of 01.
         lower.send.write(GET);
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         let mut request = accept(&shared);
         assert_eq!(request.receive.id(), stream(0));
         let mut reader = request.receive;
@@ -476,7 +483,7 @@ fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction()
             kept(&shared, stream(0)).1,
             if discard { vec![stream(2)] } else { vec![] }
         );
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
     }
 }
 
@@ -490,7 +497,7 @@ fn a_non_request_gives_back_an_eviction_mark_and_unclaimed_capacity() {
             },
             ..Config::enabled()
         });
-        let handle = ConnectionHandle::new(shared.clone());
+        let handle = ConnectionHandle::new(shared.clone()).unwrap();
         if refused_before_read {
             handle.send_goaway(GoawayId::new(VarInt::ZERO)).unwrap();
         }
@@ -498,10 +505,10 @@ fn a_non_request_gives_back_an_eviction_mark_and_unclaimed_capacity() {
         if !refused_before_read {
             lower.send.write(&[0x40]);
         }
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         client.send_datagram(datagram(0, b"wide")).unwrap();
         client.send_datagram(datagram(0, b"abc")).unwrap();
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         let lost = || {
             shared
                 .borrow_mut()
@@ -516,7 +523,7 @@ fn a_non_request_gives_back_an_eviction_mark_and_unclaimed_capacity() {
             // by FIN would end the connection.
             lower.send.write(&[0x10, 0x00]);
             lower.send.end();
-            assert_eq!(settle(&mut shared.borrow_mut()), None);
+            assert_eq!(settle(&mut shared.driver()), None);
             assert_eq!(
                 lower.receive.reset_code(),
                 Some(hatate_wire::error_code::ErrorCode::H3_REQUEST_INCOMPLETE)
@@ -525,7 +532,7 @@ fn a_non_request_gives_back_an_eviction_mark_and_unclaimed_capacity() {
         assert_eq!(lost(), 0);
         assert_eq!(kept(&shared, stream(0)), (None, vec![]));
         client.send_datagram(datagram(0, b"z")).unwrap();
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         assert_eq!(kept(&shared, stream(0)), (None, vec![]));
     }
 }
@@ -534,7 +541,7 @@ fn a_non_request_gives_back_an_eviction_mark_and_unclaimed_capacity() {
 fn sharing_datagrams_and_releasing_nonfinal_handles_does_not_enter_the_driver() {
     let (client, shared) = server(Config::enabled());
     let _source = open_request(&client);
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     let request = accept(&shared);
     let mut read = request.receive;
     let mut write = request.send;

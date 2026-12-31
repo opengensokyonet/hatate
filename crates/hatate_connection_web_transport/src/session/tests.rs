@@ -12,8 +12,8 @@ use core::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, LayerChoices,
-    PseudoHeaders, RequestStreamFrame, Server, SharedConnectionDriver,
+    Client, ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, HeadersFrame,
+    Http, LayerChoices, PseudoHeaders, RequestStreamFrame, Server,
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_connection_datagram::SendHttpDatagramError;
@@ -42,17 +42,17 @@ hatate_connection::composition!(
     ]
 );
 
-type Connection = Rc<RefCell<ConnectionDriver<Host>>>;
+type Connection = Rc<RefCell<ConnectionCore<Host>>>;
 
 struct End {
-    driver: RefCell<SharedConnectionDriver<Connection>>,
+    driver: RefCell<ConnectionDriver<Connection>>,
     handle: ConnectionHandle<Connection>,
 }
 
 impl End {
     fn new(layer: MemoryLayer, role: Role) -> Self {
         let shared = Rc::new(RefCell::new(
-            ConnectionDriver::<Host>::with_settings(
+            ConnectionCore::<Host>::with_settings(
                 layer,
                 role,
                 ConnectionConfig::default(),
@@ -66,8 +66,8 @@ impl End {
             .unwrap(),
         ));
         Self {
-            driver: RefCell::new(SharedConnectionDriver::new(shared.clone())),
-            handle: ConnectionHandle::new(shared),
+            driver: RefCell::new(ConnectionDriver::new(shared.clone()).unwrap()),
+            handle: ConnectionHandle::new(shared).unwrap(),
         }
     }
 

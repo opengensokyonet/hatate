@@ -19,7 +19,7 @@
 //!
 //! ```
 //! use hatate_connection::{
-//!     ConnectionConfig, ConnectionDriver, Http, LayerChoices,
+//!     ConnectionConfig, ConnectionCore, Http, LayerChoices,
 //!     test_support::{MemoryLayer, memory_layers},
 //! };
 //! use hatate_wire::Role;
@@ -37,14 +37,14 @@
 //! );
 //!
 //! let (_, layer) = memory_layers();
-//! let mut locals = ConnectionDriver::<Mine>::default_locals();
+//! let mut locals = ConnectionCore::<Mine>::default_locals();
 //! *locals.part_mut::<hatate_connection_extended_connect::Part, _>() =
 //!     hatate_connection_extended_connect::Settings::enabled();
 //! *locals.part_mut::<hatate_connection_datagram::Part, _>() =
 //!     hatate_connection_datagram::Config::enabled();
 //! *locals.part_mut::<hatate_connection_web_transport::Part, _>() =
 //!     hatate_connection_web_transport::Config::enabled();
-//! let driver = ConnectionDriver::<Mine>::with_settings(
+//! let driver = ConnectionCore::<Mine>::with_settings(
 //!     layer,
 //!     Role::Server,
 //!     ConnectionConfig::default(),
@@ -98,13 +98,13 @@
 //!
 //! ```
 //! # use std::{cell::RefCell, rc::Rc};
-//! # use hatate_connection::{Http, LayerChoices, ConnectionDriver, test_support::MemoryLayer};
+//! # use hatate_connection::{Http, LayerChoices, ConnectionCore, test_support::MemoryLayer};
 //! # struct Mine;
 //! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [
 //! #     Http, hatate_connection_extended_connect::Part,
 //! #     hatate_connection_datagram::Part, hatate_connection_web_transport::Part,
 //! # ]);
-//! # type Connection = Rc<RefCell<ConnectionDriver<Mine>>>;
+//! # type Connection = Rc<RefCell<ConnectionCore<Mine>>>;
 //! use hatate_connection_web_transport::{Commitment, SharedSession};
 //! use nitori_io::prelude::*;
 //!
@@ -141,8 +141,8 @@
 //!
 //! # Running a session
 //!
-//! Use [`Session::read_response_with`] or [`Session::write_response_with`] to
-//! select a [`nitori_sync::Synchronization`] other than the single-threaded default.
+//! Use [`SessionCore::run_with`] to select shared storage. For manual
+//! construction claim the optional reader first, then the driver and writers.
 //! [`RunningSession`] gives the application a cloneable session for streams
 //! and datagrams, and a driver, a reader and a writer for CONNECT.
 //! Poll [`SessionDriver`] to completion alongside the HTTP/3 connection
@@ -151,9 +151,8 @@
 //! ended the CONNECT stream too. Close the connection after that, or after a timeout.
 //!
 //! In the read loop, await [`SessionReader::next_event`] for each drain
-//! request, application capsule or peer close. Import [`FinishCapsule`]
-//! and call `capsule.finish()` on every application capsule, even an empty
-//! one. Dropping an outstanding payload ends the session. The writer can
+//! request, application capsule or peer close. Dropping a value lets the
+//! driver skip any remaining bytes of that capsule. The writer can
 //! send a capsule while the reader is processing another one.
 //!
 //! Use [`SessionWriter::request_drain`] and [`SessionWriter::close`] for
@@ -185,8 +184,8 @@ mod streams;
 pub use hatate_connection::quic::StreamDirection;
 pub use streams::opening::{OpenError, SharedUnidirectionalStreamError, StreamAccessError};
 pub use streams::{
-    AwaitCommitError, Commitment, Receive, ResetError, Send, SharedSession, StoppedError,
-    StreamError, StreamsEndedError,
+    AwaitCommitError, Commitment, Receive, ResetError, Send, SharedSession, SharedStream,
+    StoppedError, StreamError, StreamsEndedError,
 };
 mod connection;
 mod driver;
@@ -214,12 +213,12 @@ use session::SessionState;
 pub use session::{
     CapsuleValue, ClientRequirement, CloseSessionError, ClosingSession, ConnectStream,
     ConnectStreamReader, ConnectStreamWriter, DeclareDatagramError, DeclareSessionError,
-    FinishCapsule, FinishSessionError, ForbiddenSessionStatusError, Handshake, NextEventError,
+    FinishSessionError, ForbiddenSessionStatusError, Handshake, LocalSession, NextEventError,
     ReadCapsuleValueError, ReadResponse, ReadResponseError, ReceivedClose, RejectedSession,
     RequestDrainError, ResponseError, ResponseHeaders, RunningSession, ServerRequirement, Session,
-    SessionDriver, SessionEnd, SessionEvent, SessionReader, SessionWriter, TerminatedSessionError,
-    UninterpretedCapsule, WriteCapsuleError, WriteCloseSessionCapsuleError, WriteResponseError,
-    WtDatagramReceiver, WtDatagramSender,
+    SessionClaimError, SessionCore, SessionDriver, SessionEnd, SessionEvent, SessionReader,
+    SessionStorage, SessionWriter, TerminatedSessionError, UninterpretedCapsule, WriteCapsuleError,
+    WriteCloseSessionCapsuleError, WriteResponseError, WtDatagramReceiver, WtDatagramSender,
 };
 #[doc(hidden)]
 pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};
@@ -236,7 +235,7 @@ pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};
 /// ```compile_fail,E0423
 /// use std::{cell::RefCell, rc::Rc};
 /// use hatate_connection::{
-///     ConnectionDriver, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
+///     ConnectionCore, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
 /// };
 /// use hatate_connection_datagram as dg;
 /// use hatate_connection_extended_connect as ext;
@@ -251,7 +250,7 @@ pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};
 ///     impl for Mine: LayerChoices<MemoryLayer>,
 ///     [Http, ext::Part, dg::Part, Part]
 /// );
-/// type Shared = Rc<RefCell<ConnectionDriver<Mine>>>;
+/// type Shared = Rc<RefCell<ConnectionCore<Mine>>>;
 ///
 /// fn forge(handle: &ConnectionHandle<Shared>) {
 ///     handle.lend_connection_with::<Mut<WebTransportSessions<MemoryLayer, nitori_sync::SyncShare>>, WebTransportSessionsRemains, _>(
@@ -348,10 +347,10 @@ pub use crate::__web_transport_part_entry as Part;
 /// hatate_connection::composition!(
 ///     impl for Host: LayerChoices<MemoryLayer>, [Http, ext::Part, dg::Part, wt::Part]
 /// );
-/// use hatate_connection::ConnectionDriver;
+/// use hatate_connection::ConnectionCore;
 /// use wt::driver_declarations::WebTransportSessions;
 /// use nitori_driver::{need::Mut, nitori_hetero::List};
-/// fn borrow(driver: &mut ConnectionDriver<Host>) {
+/// fn borrow(driver: &mut hatate_connection::ConnectionOp<'_,Host>) {
 ///     driver.lend::<List![Mut<WebTransportSessions<MemoryLayer, nitori_sync::SyncShare>>, Mut<WebTransportSessions<MemoryLayer, nitori_sync::SyncShare>>], _>(|_| ());
 /// }
 /// ```
@@ -360,9 +359,9 @@ pub use crate::__web_transport_part_entry as Part;
 ///
 /// ```compile_fail,E0277
 /// use std::{cell::RefCell, rc::Rc};
-/// use hatate_connection::{ConnectionDriver, ConnectionHandle, LayerChoices, test_support::MemoryLayer};
+/// use hatate_connection::{ConnectionCore, ConnectionHandle, LayerChoices, test_support::MemoryLayer};
 /// use hatate_connection_extended_connect::ConnectProtocolExt;
-/// type Plain = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+/// type Plain = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
 /// fn query(handle: &ConnectionHandle<Plain>) {
 ///     let _ = ConnectProtocolExt::peer_enable_connect_protocol(handle);
 /// }

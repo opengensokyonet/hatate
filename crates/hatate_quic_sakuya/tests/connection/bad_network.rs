@@ -27,9 +27,9 @@ use std::{
 
 use bytes::{Buf as _, Bytes};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http, LayerChoices,
+    ConnectionConfig, ConnectionCore, ConnectionHandle, Data, HeadersFrame, Http, LayerChoices,
     OpenRequestError, QpackConfig, ReadRequestStreamError, ReceiveEnd, Removed, RequestStreamFrame,
-    SendEnd, SharedConnectionDriver, WriteRequestStreamError,
+    SendEnd, WriteRequestStreamError,
     error::ConnectionEnd,
     quic::{
         BidirectionalStream, CloseReason, ConnectionClose, LayerEnd, PeerResetCode as _,
@@ -49,7 +49,7 @@ use nitori_io::{
     ReadChunkExt as _, ReadChunkHostExt as _, ReceiveItemHostExt as _,
     calls::{SendError, SendHostExt as _, WriteAllError, WriteAllHostExt as _},
 };
-use nitori_sync::RefCellSynchronization;
+
 use sakuya_connection::prelude::*;
 use sakuya_endpoint_v1::config::BindingDeclarations;
 use sakuya_test_support::network::Direction;
@@ -80,7 +80,7 @@ const LIMIT: Duration = Duration::from_secs(1_200);
 const SHORTLY: Duration = Duration::from_secs(120);
 
 /// The connection of HTTP/3 that its handles share.
-type Shared<C> = Arc<Mutex<ConnectionDriver<C>>>;
+type Shared<C> = Arc<Mutex<ConnectionCore<C>>>;
 
 /// What a unidirectional stream of a session is for, which its first byte says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -31,7 +31,10 @@ pub use response::{
     ResponseHeaders, WriteResponseError,
 };
 use running::WriterEnd;
-pub use running::{RunningSession, SessionDriver, SessionReader, SessionWriter};
+pub use running::{
+    LocalSession, RunningSession, SessionClaimError, SessionCore, SessionDriver, SessionReader,
+    SessionStorage, SessionWriter,
+};
 
 pub use close::{CloseSessionError, RequestDrainError, WriteCloseSessionCapsuleError};
 pub use connect_stream::{ConnectStreamReader, ConnectStreamWriter};
@@ -40,8 +43,8 @@ pub use declare::{
     ClientRequirement, DeclareDatagramError, DeclareSessionError, ServerRequirement,
 };
 pub use event::{
-    CapsuleValue, FinishCapsule, NextEventError, ReadCapsuleValueError, ReceivedClose,
-    SessionEvent, UninterpretedCapsule,
+    CapsuleValue, NextEventError, ReadCapsuleValueError, ReceivedClose, SessionEvent,
+    UninterpretedCapsule,
 };
 
 /// The two ends of a request stream, as the connection hands them out.
@@ -99,9 +102,9 @@ pin_project_lite::pin_project! {
     ///
     /// # Running the session
     ///
-    /// A successful handshake returns a [`RunningSession`] with
-    /// a [`crate::SharedSession`] plus one driver, one reader and one writer
-    /// for CONNECT. Keep polling [`SessionDriver`]
+    /// A successful handshake returns a [`SessionCore`]. Use [`SessionCore::run_with`]
+    /// to choose storage, or claim a reader, driver and writers directly.
+    /// Keep polling [`SessionDriver`]
     /// alongside the connection driver. The reader and writer can run in
     /// separate tasks, each handling one capsule at a time.
     ///
@@ -113,9 +116,6 @@ pin_project_lite::pin_project! {
     /// driver handles DATA frame boundaries while that parser reads. The
     /// writer can send a capsule between reads of the current value.
     ///
-    /// Import [`FinishCapsule`] and call `capsule.finish()` even after a
-    /// type conversion or a complete read, including an empty value.
-    /// If you move out the payload, call [`CapsuleValue::finish`] on it.
     /// The driver skips any unread bytes before reading the next header.
     ///
     /// Use [`SessionWriter::request_drain`] or [`SessionWriter::close`] for
@@ -136,11 +136,9 @@ pin_project_lite::pin_project! {
     /// Until a read or write takes its turn, cancelling the wait preserves
     /// the driver's progress. A capsule offered to the reader stays available
     /// for the next call. While holding a payload, the application can cancel
-    /// an individual read and resume later. Dropping the payload without
-    /// returning it ends the session with [`SessionEnd::ReadCancelled`].
-    /// Cancelling a write after taking the write turn ends it with
-    /// [`SessionEnd::WriteCancelled`]. Both reset the CONNECT stream and
-    /// request that the peer stop sending with WT_SESSION_GONE.
+    /// an individual read and resume later. Dropping the payload skips the
+    /// remainder. A write may be cancelled up to the first DATA byte. After
+    /// that byte cancellation aborts CONNECT with [`SessionEnd::WriteCancelled`].
     ///
     /// After startup, [`SessionWriter::finish`] sends FIN without a close
     /// capsule and [`SessionWriter::abort`] aborts both directions.
@@ -163,6 +161,7 @@ pin_project_lite::pin_project! {
     /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
     /// [draft §5.4]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.4
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
+    #[must_use = "complete the handshake or explicitly end CONNECT"]
     pub struct Session<S: WebTransportConnection, R: RequestStreamRole> {
         id: StreamId,
         resets: crate::streams::StreamResets,
@@ -309,8 +308,8 @@ pub struct ConnectStream<'a, S: WebTransportConnection, R: RequestStreamRole> {
 /// ```compile_fail,E0599
 /// use hatate_connection::Server;
 /// use hatate_connection_web_transport::{RunningSession, WebTransportConnection};
-/// use nitori_sync::RefCellSynchronization;
-/// fn borrow<S: WebTransportConnection + 'static>(mut live: RunningSession<S, Server, RefCellSynchronization>) {
+///
+/// fn borrow<S: WebTransportConnection + 'static>(mut live: RunningSession<S,Server,hatate_connection_web_transport::LocalSession<S,Server>>) {
 ///     live.connect_stream();
 /// }
 /// ```
@@ -331,6 +330,7 @@ pub struct ConnectStream<'a, S: WebTransportConnection, R: RequestStreamRole> {
 ///     core::mem::replace(&mut stream.writer, other);
 /// }
 /// ```
+#[must_use = "complete the remaining HTTP exchange"]
 pub struct RejectedSession<S: WebTransportConnection, R: RequestStreamRole>(Session<S, R>);
 
 impl<S: WebTransportConnection, R: RequestStreamRole> RejectedSession<S, R> {
@@ -393,6 +393,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> RejectedSession<S, R> {
 ///     closing.read_response::<ResponseHeaders>();
 /// }
 /// ```
+#[must_use = "finish or abort the CONNECT stream"]
 pub struct ClosingSession<S: WebTransportConnection, R: RequestStreamRole>(Session<S, R>);
 
 impl<S: WebTransportConnection, R: RequestStreamRole> ClosingSession<S, R> {
@@ -429,7 +430,7 @@ pub enum SessionEnd {
     ReadFailed,
     /// A write or its final FIN failed.
     WriteFailed,
-    /// The application abandoned a capsule it had taken for reading.
+    /// An application poll unwound while reading a capsule value.
     ReadCancelled,
     /// The application abandoned a capsule write it had taken over.
     WriteCancelled,
@@ -450,6 +451,9 @@ pub struct TerminatedSessionError {
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum FinishSessionError<W> {
+    /// Another handle is writing a capsule. Retry at the next boundary.
+    #[snafu(display("a capsule write is in progress"))]
+    Writing,
     /// The session was terminated, and its CONNECT stream was ended
     /// already.
     #[snafu(transparent)]

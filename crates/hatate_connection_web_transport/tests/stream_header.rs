@@ -491,7 +491,7 @@ fn the_driver_goes_on_with_a_header_when_the_transport_wakes_it() {
         let pair = EstablishedPair::new();
         let handle = pair.client_session.session.clone();
         let drive = |signal: &Arc<Signal>| {
-            let mut driver = pair.client.shared.borrow_mut();
+            let mut driver = pair.client.shared.driver();
             assert!(signal.poll(Pin::new(&mut *driver)).is_pending());
         };
         let first = Arc::new(Signal::default());
@@ -533,7 +533,7 @@ fn the_driver_writes_a_header_that_joins_one_that_waits() {
     let handle = pair.client_session.session.clone();
     let signal = Arc::new(Signal::default());
     let drive = || {
-        let mut driver = pair.client.shared.borrow_mut();
+        let mut driver = pair.client.shared.driver();
         assert!(signal.poll(Pin::new(&mut *driver)).is_pending());
     };
     let open = || {

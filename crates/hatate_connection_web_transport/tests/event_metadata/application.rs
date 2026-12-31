@@ -1,7 +1,7 @@
 //! An application operation sees only its current value through the Read family.
 use super::{Rig, SessionEvent, complete, drive, poll};
 use crate::common::{data_after_head, data_frame, drain_capsule};
-use hatate_connection_web_transport::FinishCapsule as _;
+
 use nitori_call::{ReceiverAccess, call};
 use nitori_io::{
     Combine, Read, Value,
@@ -100,7 +100,7 @@ fn an_application_call_parses_a_record_across_data_frames_and_returns_the_value(
             second.start + 1
         ]
     );
-    capsule.finish();
+    drop(capsule);
     assert!(poll(driver.as_mut()).is_pending());
     let Poll::Ready(Ok(SessionEvent::DrainRequested(header))) =
         poll(pin!(rig.session.reader.next_event()))
@@ -128,7 +128,7 @@ fn an_unrecognized_type_returns_the_original_payload_for_handoff() {
         assert_eq!(original.header.capsule_type.metadata.bytes, [0x40, 6]);
         assert_eq!(original.header.length().get(), 2);
         let payload = original.payload;
-        payload.finish();
+        drop(payload);
     }
 
     let SessionEvent::UninterpretedCapsuleReceived(next) = rig.event() else {
@@ -136,7 +136,7 @@ fn an_unrecognized_type_returns_the_original_payload_for_handoff() {
     };
     assert_eq!(next.header.capsule_type().get().get(), 5);
     assert_eq!(next.header.capsule_type.metadata.offsets, [wire.start + 5]);
-    next.finish();
+    drop(next);
 }
 
 #[call]
@@ -181,5 +181,5 @@ fn the_same_session_can_drain_between_reads_in_one_application_call() {
     )
     .unwrap();
     assert_eq!(pair, *b"ab");
-    capsule.finish();
+    drop(capsule);
 }

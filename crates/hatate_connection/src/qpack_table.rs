@@ -249,7 +249,7 @@ impl<P, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
     pub(crate) fn poll_decode<T>(
         &mut self,
         closing: &mut Closing,
-        cx: &Context<'_>,
+        task: &mut Option<core::task::Waker>,
         stream: StreamId,
         decode: impl FnOnce(&DecoderTable<E>, &mut D) -> Result<Decoded<T>, DecodeHeadError>,
     ) -> Poll<Result<T, DecodeFailure>> {
@@ -275,10 +275,7 @@ impl<P, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
             }
             Ok(Decoded::Blocked {
                 required_insert_count,
-            }) => match self
-                .blocked
-                .block(stream, required_insert_count, cx.waker())
-            {
+            }) => match self.blocked.block(stream, required_insert_count, task) {
                 Ok(()) => Poll::Pending,
                 Err(TooManyBlockedStreamsError { maximum }) => {
                     Poll::Ready(Err(DecodeFailure::TooManyBlockedStreams { maximum }))
@@ -304,7 +301,7 @@ impl<P, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
     /// [RFC 9204 §4.5.1.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1.1
     pub(crate) fn poll_section_ready(
         &mut self,
-        cx: &Context<'_>,
+        task: &mut Option<core::task::Waker>,
         stream: StreamId,
         prefix: SectionPrefix,
     ) -> Poll<Result<(), DecodeFailure>> {
@@ -317,7 +314,7 @@ impl<P, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
                 required_insert_count,
             }) => match self
                 .blocked
-                .block(stream, required_insert_count.get(), cx.waker())
+                .block(stream, required_insert_count.get(), task)
             {
                 Ok(()) => Poll::Pending,
                 Err(TooManyBlockedStreamsError { maximum }) => {
@@ -422,7 +419,7 @@ mod tests {
     ) -> Poll<bool> {
         let cx = Context::from_waker(Waker::noop());
         tables
-            .poll_decode(closing, &cx, stream, |_, _| {
+            .poll_decode(closing, &mut Some(cx.waker().clone()), stream, |_, _| {
                 Ok(Decoded::<()>::Blocked {
                     required_insert_count: 1,
                 })
@@ -444,19 +441,29 @@ mod tests {
         let mut tables = tables();
         let mut closing = Closing::default();
         let cx = Context::from_waker(Waker::noop());
-        let read = tables.poll_decode(&mut closing, &cx, stream(1), |_, _| {
-            Ok(Decoded::Ready {
-                value: (),
-                required_insert_count: 0,
-            })
-        });
+        let read = tables.poll_decode(
+            &mut closing,
+            &mut Some(cx.waker().clone()),
+            stream(1),
+            |_, _| {
+                Ok(Decoded::Ready {
+                    value: (),
+                    required_insert_count: 0,
+                })
+            },
+        );
         assert!(matches!(read, Poll::Ready(Ok(()))));
-        let read = tables.poll_decode(&mut closing, &cx, stream(2), |_, _| {
-            Ok(Decoded::Ready {
-                value: (),
-                required_insert_count: 1,
-            })
-        });
+        let read = tables.poll_decode(
+            &mut closing,
+            &mut Some(cx.waker().clone()),
+            stream(2),
+            |_, _| {
+                Ok(Decoded::Ready {
+                    value: (),
+                    required_insert_count: 1,
+                })
+            },
+        );
         assert!(matches!(read, Poll::Ready(Ok(()))));
         // Only the section with a Required Insert Count is acknowledged: the
         // stream 8.
@@ -469,12 +476,17 @@ mod tests {
         let mut tables = tables();
         let mut closing = Closing::default();
         let cx = Context::from_waker(Waker::noop());
-        let read = tables.poll_decode(&mut closing, &cx, stream(1), |_, _| {
-            Ok(Decoded::<()>::Malformed {
-                source: MalformedMessageError::MissingStatus,
-                required_insert_count: 1,
-            })
-        });
+        let read = tables.poll_decode(
+            &mut closing,
+            &mut Some(cx.waker().clone()),
+            stream(1),
+            |_, _| {
+                Ok(Decoded::<()>::Malformed {
+                    source: MalformedMessageError::MissingStatus,
+                    required_insert_count: 1,
+                })
+            },
+        );
         assert!(matches!(
             read,
             Poll::Ready(Err(DecodeFailure::Malformed(
@@ -483,12 +495,17 @@ mod tests {
         ));
         assert_eq!(tables.poll_instruction_octets(&cx), Poll::Ready(vec![0x84]));
         // One that required none is not.
-        let read = tables.poll_decode(&mut closing, &cx, stream(2), |_, _| {
-            Ok(Decoded::<()>::Malformed {
-                source: MalformedMessageError::MissingStatus,
-                required_insert_count: 0,
-            })
-        });
+        let read = tables.poll_decode(
+            &mut closing,
+            &mut Some(cx.waker().clone()),
+            stream(2),
+            |_, _| {
+                Ok(Decoded::<()>::Malformed {
+                    source: MalformedMessageError::MissingStatus,
+                    required_insert_count: 0,
+                })
+            },
+        );
         assert!(matches!(
             read,
             Poll::Ready(Err(DecodeFailure::Malformed(_)))
@@ -504,7 +521,7 @@ mod tests {
         let cx = Context::from_waker(Waker::noop());
         let read = tables.poll_decode(
             &mut closing,
-            &cx,
+            &mut Some(cx.waker().clone()),
             stream(1),
             |_, _| -> Result<Decoded<()>, _> {
                 Err(DecodeHeadError::Prefix {
@@ -520,7 +537,7 @@ mod tests {
         assert_eq!(error.clone(), error);
         let read = tables.poll_decode(
             &mut closing,
-            &cx,
+            &mut Some(cx.waker().clone()),
             stream(2),
             |_, _| -> Result<Decoded<()>, _> { Err(DecodeHeadError::TooLarge) },
         );
@@ -557,7 +574,7 @@ mod tests {
         let cx = Context::from_waker(Waker::noop());
         let stream = stream(1);
         assert!(matches!(
-            tables.poll_section_ready(&cx, stream, prefix(0)),
+            tables.poll_section_ready(&mut Some(cx.waker().clone()), stream, prefix(0)),
             Poll::Ready(Ok(()))
         ));
         assert_eq!(tables.blocked_streams(), 0);
@@ -572,20 +589,20 @@ mod tests {
         // Encoded Insert Count 2: a Required Insert Count of 1.
         assert!(
             tables
-                .poll_section_ready(&cx, stream(1), prefix(2))
+                .poll_section_ready(&mut Some(cx.waker().clone()), stream(1), prefix(2))
                 .is_pending()
         );
         assert_eq!(tables.blocked_streams(), 1);
         // The same stream, polled again, is the same blocked stream.
         assert!(
             tables
-                .poll_section_ready(&cx, stream(1), prefix(2))
+                .poll_section_ready(&mut Some(cx.waker().clone()), stream(1), prefix(2))
                 .is_pending()
         );
         assert_eq!(tables.blocked_streams(), 1);
         insert_entry(&mut tables);
         assert!(matches!(
-            tables.poll_section_ready(&cx, stream(1), prefix(2)),
+            tables.poll_section_ready(&mut Some(cx.waker().clone()), stream(1), prefix(2)),
             Poll::Ready(Ok(()))
         ));
         assert_eq!(tables.blocked_streams(), 0, "it is not blocked any more");
@@ -598,7 +615,7 @@ mod tests {
         let mut tables = tables();
         let cx = Context::from_waker(Waker::noop());
         // Over twice the number of entries the maximum capacity holds.
-        let read = tables.poll_section_ready(&cx, stream(1), prefix(300));
+        let read = tables.poll_section_ready(&mut Some(cx.waker().clone()), stream(1), prefix(300));
         assert!(matches!(
             read,
             Poll::Ready(Err(DecodeFailure::Decompression(_)))
@@ -614,11 +631,12 @@ mod tests {
         for number in 0..maximum {
             assert!(
                 tables
-                    .poll_section_ready(&cx, stream(number), prefix(2))
+                    .poll_section_ready(&mut Some(cx.waker().clone()), stream(number), prefix(2))
                     .is_pending()
             );
         }
-        let read = tables.poll_section_ready(&cx, stream(maximum), prefix(2));
+        let read =
+            tables.poll_section_ready(&mut Some(cx.waker().clone()), stream(maximum), prefix(2));
         assert!(matches!(
             read,
             Poll::Ready(Err(DecodeFailure::TooManyBlockedStreams { .. }))

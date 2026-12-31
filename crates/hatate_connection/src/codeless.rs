@@ -22,7 +22,7 @@ use core::{
 use bytes::{Buf, BufMut};
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::{Receiver, ReceiverFamily};
-use nitori_io::{ChunkResult, Min, Read, ReadChunk, ReadResult, Skip};
+use nitori_io::{ChunkResult, Read, ReadChunk, ReadResult, Skip};
 
 use crate::{error::StreamReadError, origins::Position, quic::ReceiveStream};
 
@@ -140,17 +140,14 @@ impl<F: ReadChunk, P: Position> ReadChunk for Codeless<F, P> {
     }
 }
 
-impl<F: Skip<Count = usize>, P: Position> Skip for Codeless<F, P> {
-    type Count = F::Count;
-
-    fn poll_skip<'visit, M>(
+impl<F: Skip, P: Position> Skip for Codeless<F, P> {
+    fn poll_skip<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
-        maximum: M,
-    ) -> Poll<Result<Option<Self::Count>, <Self as Read>::Error>>
+        maximum: usize,
+    ) -> Poll<Result<Option<usize>, <Self as Read>::Error>>
     where
         Self: 'visit,
-        M: Min<Self::Count, Output = Self::Count> + Clone,
     {
         let parts = host.project();
         F::poll_skip(parts.input, cx, maximum)

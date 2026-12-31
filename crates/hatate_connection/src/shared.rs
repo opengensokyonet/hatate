@@ -1,7 +1,7 @@
 //! A connection in a wrapper the host chooses ([`SharedConnection`]), so that
 //! the application's handles reach it by borrowing it for one operation at a
 //! time, and the future that drives it from there
-//! ([`SharedConnectionDriver`]).
+//! ([`ConnectionDriver`]).
 //!
 //! The connection does not know whether it is shared, nor with what: the
 //! wrapper is the host's, `Rc<RefCell<…>>` for a connection that stays on one
@@ -9,17 +9,25 @@
 //! the `std` feature). Each operation of a handle borrows the connection once
 //! ([`nitori_sync::SharedState`]). The host spawns the future on the wrapper,
 //! not on the connection itself.
+use alloc::{
+    sync::{Arc, Weak},
+    task::Wake,
+};
 use core::{
     fmt,
     future::Future,
     pin::Pin,
-    task::{Context, Poll},
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll, Waker},
 };
 
-use nitori_sync::SharedState;
+use nitori_driver::host::{
+    Deferred, DriverClaim, DriverClaimedError, DriverHost, DriverLifecycle, Termination,
+};
+use nitori_sync::{MutState, SharedState};
 
 use crate::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle,
+    ConnectionComposition, ConnectionCore, ConnectionHandle, ConnectionOp,
     composition::Released,
     config::ConnectionChoices,
     error::ConnectionEnd,
@@ -27,95 +35,55 @@ use crate::{
     wakes::Wakes,
 };
 
-/// A [`ConnectionDriver`] in a [`SharedState`] wrapper that is cloned for
-/// each user: every `S` whose state is a driver and that is `Clone`, such as
-/// `Rc<RefCell<ConnectionDriver<T>>>` and `Arc<Mutex<ConnectionDriver<T>>>`.
-///
-/// A clone is the same connection. An operation of a user borrows it `&mut`
-/// for as long as the operation runs, and must not borrow it again in that
-/// time.
-pub trait SharedConnection: Clone {
-    /// The type choices parameterizing the connection.
-    type Choices: ConnectionChoices;
-    /// The composition shared with the driver.
-    type Composition: ConnectionComposition<Choices = Self::Choices> = Self::Choices;
-
-    /// Runs `op` on the connection, borrowed for as long as it runs.
-    ///
-    /// With the `std` feature, the `op` of this crate's operations does not
-    /// unwind: a panic in an operation goes on once this returned, so that it
-    /// does not poison a lock that this holds. Without the feature, or with an
-    /// `op` of the application, the panic can unwind through this. A wrapper
-    /// that cannot be borrowed after that leaves the tasks that wait on the
-    /// connection asleep, and dropping its [`SharedConnectionDriver`] panics.
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Composition>) -> R) -> R;
+/// Storage of a passive connection, including [`nitori_sync::Exclusive`].
+pub trait ConnectionState: MutState<State = ConnectionCore<Self::Protocol>> {
+    /// Protocol composition stored here.
+    type Protocol: ConnectionComposition;
+}
+impl<S, T: ConnectionComposition> ConnectionState for S
+where
+    S: MutState<State = ConnectionCore<T>>,
+{
+    type Protocol = T;
 }
 
-impl<S, T> SharedConnection for S
+/// Cloneable access to the same HTTP/3 connection.
+pub trait SharedConnection: SharedState<State = ConnectionCore<Self::Composition>> + Clone {
+    /// Implementation choices.
+    type Choices: ConnectionChoices;
+    /// Protocol composition.
+    type Composition: ConnectionComposition<Choices = Self::Choices> = Self::Choices;
+
+    /// Run an operation and release its effects after returning the borrow.
+    fn with_connection<R>(
+        &self,
+        op: impl FnOnce(&mut ConnectionOp<'_, Self::Composition>) -> R,
+    ) -> R {
+        self.operate(op)
+    }
+}
+impl<S, T: ConnectionComposition> SharedConnection for S
 where
-    S: SharedState<State = ConnectionDriver<T>> + Clone,
-    T: ConnectionComposition,
+    S: SharedState<State = ConnectionCore<T>> + Clone,
 {
     type Choices = T::Choices;
     type Composition = T;
-
-    /// What `op` leaves for later, such as waking tasks, is done after the
-    /// wrapper gave the borrow back.
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<T>) -> R) -> R {
-        operate_through(&State(self), op)
-    }
 }
 
-/// An operation of this crate on a shared connection.
 pub(crate) trait Operate: SharedConnection {
-    /// Runs `op` on the connection as [`with`](SharedConnection::with) does,
-    /// and what it leaves for later ([`Released`]) once `with` returned: also
-    /// a wrapper that the host wrote has given the borrow back then.
-    fn operate<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Composition>) -> R) -> R {
-        operate_through(&Connection(self), op)
+    fn operate<R>(&self, op: impl FnOnce(&mut ConnectionOp<'_, Self::Composition>) -> R) -> R {
+        let mut exit = Exit::new();
+        let out = SharedState::with(self, |core| exit.run(core, op));
+        exit.finish(out)
     }
 }
-
 impl<S: SharedConnection> Operate for S {}
-
-/// A way to borrow a shared connection.
-trait Borrow {
-    type Composition: ConnectionComposition;
-
-    fn borrow<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Composition>) -> R) -> R;
-}
-
-/// Through the wrapper itself ([`SharedState`]).
-struct State<'a, S>(&'a S);
-
-impl<S, T> Borrow for State<'_, S>
-where
-    S: SharedState<State = ConnectionDriver<T>>,
-    T: ConnectionComposition,
-{
-    type Composition = T;
-
-    fn borrow<R>(&self, op: impl FnOnce(&mut ConnectionDriver<T>) -> R) -> R {
-        self.0.with(op)
-    }
-}
-
-/// Through [`SharedConnection::with`].
-struct Connection<'a, S>(&'a S);
-
-impl<S: SharedConnection> Borrow for Connection<'_, S> {
-    type Composition = S::Composition;
-
-    fn borrow<R>(&self, op: impl FnOnce(&mut ConnectionDriver<S::Composition>) -> R) -> R {
-        self.0.with(op)
-    }
-}
 
 /// Ends an operation while its borrow lasts, and gives what it left for later
 /// to the caller, also when it unwinds: borrowing again then could panic, as a
 /// poisoned mutex does.
 struct Leaving<'a, T: ConnectionComposition> {
-    driver: &'a mut ConnectionDriver<T>,
+    driver: ConnectionOp<'a, T>,
     released: &'a mut Option<Released<T>>,
     /// How many holds there were when it began.
     holds: usize,
@@ -141,31 +109,56 @@ impl<T: ConnectionComposition> Drop for Leaving<'_, T> {
     }
 }
 
-fn operate_through<B: Borrow, R>(
-    shared: &B,
-    op: impl FnOnce(&mut ConnectionDriver<B::Composition>) -> R,
-) -> R {
-    let mut released = None;
-    let output = shared.borrow(|driver| {
+struct Exit<T: ConnectionComposition> {
+    released: Option<Released<T>>,
+    deferred: Deferred<'static, T::Driver>,
+}
+impl<T: ConnectionComposition> Exit<T> {
+    fn new() -> Self {
+        Self {
+            released: None,
+            deferred: Deferred::new(),
+        }
+    }
+    fn run<R>(
+        &mut self,
+        core: &mut ConnectionCore<T>,
+        op: impl FnOnce(&mut ConnectionOp<'_, T>) -> R,
+    ) -> Result<R, crate::unwinding::Panic> {
+        let mut driver = ConnectionOp {
+            core,
+            deferred: &mut self.deferred,
+        };
         let holds = driver.enter();
         let mut leaving = Leaving {
             driver,
-            released: &mut released,
+            released: &mut self.released,
             holds,
             outcome: Outcome::Unwinds,
         };
-        let output = catch(|| op(leaving.driver));
-        leaving.outcome = match output {
-            Ok(_) => Outcome::Completed,
-            Err(_) => Outcome::Caught,
+        let output = catch(|| op(&mut leaving.driver));
+        leaving.outcome = if output.is_ok() {
+            Outcome::Completed
+        } else {
+            Outcome::Caught
         };
         output
-    });
-    let mut steps = Steps::new();
-    if let Some(released) = released {
-        steps.run(|| drop(released));
     }
-    steps.finish_with(output)
+    fn finish<R>(self, out: Result<R, crate::unwinding::Panic>) -> R {
+        let mut steps = Steps::new();
+        steps.run(|| drop(self.released));
+        steps.run(|| self.deferred.release());
+        steps.finish_with(out)
+    }
+}
+
+impl<T: ConnectionComposition> ConnectionCore<T> {
+    /// Operate directly on an exclusively borrowed core.
+    pub fn direct<R>(&mut self, op: impl FnOnce(&mut ConnectionOp<'_, T>) -> R) -> R {
+        let mut exit = Exit::new();
+        let out = exit.run(self, op);
+        exit.finish(out)
+    }
 }
 
 /// Keeps the wakers that operations on a connection are done with, and what
@@ -192,16 +185,19 @@ impl<'a, S: SharedConnection> HeldWakes<'a, S> {
     /// Keeps those of the connection of `handle` from now on.
     pub fn new(handle: &'a ConnectionHandle<S>) -> Self {
         let shared = handle.shared();
-        let (connection, unwinds) = shared.operate(|driver| {
+        // Install the guard before returning through caller-provided storage.
+        // If that wrapper panics on its way out, unwind releases this hold
+        // after the borrow instead of stranding every subsequent wake.
+        let mut held = None;
+        shared.operate(|driver| {
             let connection = driver.hold();
-            let unwinds = connection.unwinds();
-            (connection, unwinds)
+            held = Some(Self {
+                shared,
+                unwinds: connection.unwinds(),
+                connection,
+            });
         });
-        Self {
-            shared,
-            connection,
-            unwinds,
-        }
+        held.expect("storage performed the operation")
     }
 }
 
@@ -219,51 +215,129 @@ impl<S: SharedConnection> Drop for HeldWakes<'_, S> {
     }
 }
 
-/// The future that drives a connection in a wrapper
-/// (`SharedConnectionDriver`): what the host spawns. It completes with how
-/// the connection ended ([RFC 9114 §8]), as a [`ConnectionDriver`] does, and
-/// is not polled again after that.
-///
-/// Dropping it before the connection ended ends the connection: nothing
-/// drives it any more, so it closes the layer with H3_INTERNAL_ERROR, and the
-/// connection ends with [`ConnectionEnd::DriverDropped`], which the tasks of
-/// the application that wait for it are woken to find. A host that wants
-/// another end closes the connection first ([`ConnectionHandle::close`]) and
-/// polls this future until it completes.
-///
-/// [`ConnectionEnd::DriverDropped`]: crate::error::ConnectionEnd::DriverDropped
-/// [`ConnectionHandle::close`]: crate::ConnectionHandle::close
-/// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
-pub struct SharedConnectionDriver<S: SharedConnection> {
-    connection: S,
+#[derive(Default)]
+pub(crate) struct Lifecycle {
+    pub(crate) end: Option<ConnectionEnd>,
+    action: Action,
 }
-
-impl<S: SharedConnection> SharedConnectionDriver<S> {
-    /// The future that drives `connection`.
-    pub const fn new(connection: S) -> Self {
-        Self { connection }
+#[derive(Default)]
+enum Action {
+    #[default]
+    None,
+    Poll,
+    Abandon,
+}
+impl<Q: nitori_driver::call::Composition> DriverLifecycle<Q> for Lifecycle {
+    fn terminated(&mut self, reason: Termination, _: &mut Deferred<'_, Q>) {
+        if reason == Termination::Panicked {
+            self.end = Some(ConnectionEnd::Panicked);
+        }
     }
 }
 
-impl<S: SharedConnection> Drop for SharedConnectionDriver<S> {
-    fn drop(&mut self) {
-        self.connection.operate(ConnectionDriver::abandon);
+struct Access<S>(S);
+impl<S: ConnectionState> MutState for Access<S> {
+    type State = DriverHost<<S::Protocol as ConnectionComposition>::Driver, Lifecycle>;
+    fn with_mut<R>(&mut self, op: impl FnOnce(&mut Self::State) -> R) -> R {
+        let mut exit = Exit::new();
+        let out = self.0.with_mut(|core| {
+            exit.run(core, |driver| {
+                driver.set_driving(true);
+                let result = op(&mut driver.host);
+                driver.set_driving(false);
+                match core::mem::take(&mut driver.host.lifecycle_mut().action) {
+                    Action::None => {}
+                    Action::Poll => driver.after_poll(),
+                    Action::Abandon => driver.abandon(),
+                }
+                result
+            })
+        });
+        exit.finish(out)
     }
 }
 
-/// Nothing of it is pinned structurally.
-impl<S: SharedConnection> Unpin for SharedConnectionDriver<S> {}
+// Ending a live DriverHost notifies the last poll even when the caller
+// ending it is the driver itself. Disarm only that notification on drop.
+// Keep a weak link here so the future never holds its own task alive.
+struct DriverTask {
+    waker: Waker,
+    active: AtomicBool,
+}
 
-impl<S: SharedConnection> Future for SharedConnectionDriver<S> {
+impl Wake for DriverTask {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self.active.load(Ordering::Acquire) {
+            self.waker.wake_by_ref();
+        }
+    }
+}
+
+/// The sole polling right for an HTTP/3 connection.
+#[must_use = "poll the driver, dropping it terminates the connection"]
+pub struct ConnectionDriver<S: ConnectionState> {
+    claim: DriverClaim<Access<S>, <S::Protocol as ConnectionComposition>::Driver, Lifecycle>,
+    task: Weak<DriverTask>,
+    completed: bool,
+}
+impl<S: ConnectionState> ConnectionDriver<S> {
+    /// Claim a connection once, before constructing any handles.
+    pub fn new(state: S) -> Result<Self, DriverClaimedError> {
+        Ok(Self {
+            claim: DriverHost::claim(Access(state))?,
+            task: Weak::new(),
+            completed: false,
+        })
+    }
+}
+impl<S: ConnectionState> Future for ConnectionDriver<S> {
     type Output = ConnectionEnd;
-
-    /// Polls the connection, which is borrowed while it runs.
-    ///
-    /// # Panics
-    ///
-    /// When polled again after it completed.
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
-        let waker = cx.waker().clone();
-        self.connection.operate(|driver| driver.drive(waker))
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        assert!(!this.completed, "polled completed connection");
+        let task = this
+            .task
+            .upgrade()
+            .filter(|task| task.waker.will_wake(cx.waker()))
+            .unwrap_or_else(|| {
+                Arc::new(DriverTask {
+                    waker: cx.waker().clone(),
+                    active: AtomicBool::new(true),
+                })
+            });
+        this.task = Arc::downgrade(&task);
+        let waker = Waker::from(task);
+        let ready = this.claim.transact_claim(|tx| {
+            tx.update(|life, _| life.action = Action::Poll);
+            tx.poll(waker).is_ready() || crate::composition::closing::<S::Protocol>(tx)
+        });
+        if !ready {
+            return Poll::Pending;
+        }
+        this.completed = true;
+        Poll::Ready(this.claim.transact(|tx| {
+            tx.host()
+                .lifecycle()
+                .end
+                .clone()
+                .unwrap_or(ConnectionEnd::Panicked)
+        }))
+    }
+}
+impl<S: ConnectionState> Drop for ConnectionDriver<S> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.upgrade() {
+            task.active.store(false, Ordering::Release);
+        }
+        if !self.completed {
+            let mut steps = Steps::new();
+            steps.run(|| {
+                self.claim
+                    .transact(|tx| tx.update(|life, _| life.action = Action::Abandon))
+            });
+        }
     }
 }

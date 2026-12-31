@@ -7,7 +7,7 @@ use std::panic::panic_any;
 use hatate_wire::Role;
 
 use crate::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, LayerChoices, SharedConnection,
+    ConnectionComposition, ConnectionCore, ConnectionHandle, LayerChoices,
     composition::DriverComposition,
     protocol::stream_ends::{ReceiveStart, SendStart, StartedStream},
     quic::StreamIdentity as _,
@@ -25,7 +25,7 @@ pub(crate) type Choices = LayerChoices<MemoryLayer>;
 
 /// A wrapper that counts how often it is borrowed.
 pub(crate) struct Counted<T: ConnectionComposition = Choices> {
-    driver: Rc<RefCell<ConnectionDriver<T>>>,
+    driver: Rc<RefCell<ConnectionCore<T>>>,
     pub(crate) borrows: Rc<Cell<usize>>,
     /// Whether the wrapper panics instead of being borrowed.
     pub(crate) refuses: Rc<Cell<bool>>,
@@ -41,11 +41,14 @@ impl<T: ConnectionComposition> Clone for Counted<T> {
     }
 }
 
-impl<T: ConnectionComposition> SharedConnection for Counted<T> {
-    type Choices = T::Choices;
-    type Composition = T;
-
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<T>) -> R) -> R {
+impl<T: ConnectionComposition> nitori_sync::MutState for Counted<T> {
+    type State = ConnectionCore<T>;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl<T: ConnectionComposition> nitori_sync::SharedState for Counted<T> {
+    fn with<R>(&self, op: impl FnOnce(&mut ConnectionCore<T>) -> R) -> R {
         if self.refuses.get() {
             panic_any("refused");
         }
@@ -67,10 +70,7 @@ where
 {
     let (peer, own) = memory_layers();
     let connection = Counted {
-        driver: Rc::new(RefCell::new(ConnectionDriver::new(
-            own.clone(),
-            Role::Server,
-        ))),
+        driver: Rc::new(RefCell::new(ConnectionCore::new(own.clone(), Role::Server))),
         borrows: Rc::default(),
         refuses: Rc::default(),
     };
@@ -80,7 +80,7 @@ where
 pub(crate) fn handle<T: ConnectionComposition>(
     connection: &Counted<T>,
 ) -> ConnectionHandle<Counted<T>> {
-    ConnectionHandle::new(connection.clone())
+    ConnectionHandle::from_claimed(connection.clone())
 }
 
 /// What the ends of a new stream of `connection` on the layer `own` are made

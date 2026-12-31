@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "QPACK's entries in the HTTP/3 registries: settings, stream types and error codes, and the critical QPACK streams"
 
+[features]
+default = ["std"]
+std = ["bytes/std", "hatate_qpack/std", "nitori_call/std", "nitori_codec/std", "nitori_io/std", "snafu/std"]
+
 [dependencies]
 bytes.workspace = true
 hatate_qpack.workspace = true

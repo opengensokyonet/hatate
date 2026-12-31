@@ -1,7 +1,7 @@
 //! A stream header that the transport takes none of for now: what it then
 //! refuses for good, and what the end of the session asks of it.
 use super::super::*;
-use hatate_connection::SharedConnectionDriver;
+
 use hatate_connection_web_transport::Send;
 use hatate_wire_web_transport::{StreamErrorCode, WT_SESSION_GONE};
 use nitori_io::calls::WriteAllHostExt as _;
@@ -106,7 +106,7 @@ fn wake(script: &RefCell<Script>, then: Then) {
 /// The transport goes on with the header.
 fn go_on(script: &RefCell<Script>, driver: &Shared, then: Then) {
     wake(script, then);
-    assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+    assert!(poll(Pin::new(&mut *driver.driver())).is_pending());
 }
 
 #[test]
@@ -253,7 +253,7 @@ fn what_follows_a_header_that_was_refused_does_not_go_before_the_end_of_the_stre
             }
         };
         let waker = Waker::from(std::sync::Arc::new(Does));
-        let mut driver = pin!(SharedConnectionDriver::new(rig.driver.clone()));
+        let mut driver = pin!(rig.driver.take_driver());
         // The header of the first is whole before that of the second is refused.
         wake(&script, Then::TakesNothing);
         wake(&first_script, Then::Writes);
@@ -313,7 +313,7 @@ fn the_last_handle_of_a_finished_stream_is_dropped_outside_the_connection() {
     let peer = rig.peer.accept_unidirectional().unwrap();
     send.finish().unwrap();
     drop(send);
-    let mut driver = pin!(SharedConnectionDriver::new(rig.driver.clone()));
+    let mut driver = pin!(rig.driver.take_driver());
     assert!(poll(driver.as_mut()).is_pending());
     // The connection waits for the peer to have all of it.
     assert_eq!(*outside.borrow(), None);
@@ -334,7 +334,7 @@ fn the_options_of_a_header_are_dropped_outside_the_connection() {
     for ends in [Ends::Written, Ends::Refused, Ends::Connection] {
         let rig = established();
         let streams = rig.session.session.clone();
-        let mut driver = Some(Box::pin(SharedConnectionDriver::new(rig.driver.clone())));
+        let mut driver = Some(Box::pin(rig.driver.take_driver()));
         let script = Rc::new(RefCell::new(Script::default()));
         rig.window.borrow_mut().opened.script = Some(script.clone());
         if let Ends::Connection = ends {

@@ -36,10 +36,10 @@ use nitori_io::{Read, Skip, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
 fn var_int(value: u64, width: VarIntWidth) -> Vec<u8> {
-    let (bytes, len) = VarIntField::new(VarInt::new(value).unwrap(), width)
+    let bytes = VarIntField::new(VarInt::new(value).unwrap(), width)
         .unwrap()
         .to_encoding();
-    bytes[..len].to_vec()
+    bytes.as_bytes().to_vec()
 }
 
 type Parts = List![hatate_wire::Part];
@@ -114,7 +114,7 @@ async fn walk<K: StreamKind, F>(
     take: usize,
 ) -> (Vec<Seen>, End)
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     Parts: FrameSetOn<K>,
 {
     let mut seen = Vec::new();
@@ -431,7 +431,7 @@ fn the_types_no_part_has_are_told_reserved_from_unknown() {
 #[call(sync)]
 async fn known_frames<F>(io: &mut impl ReceiverAccess<Family = F>) -> (Ty, Vec<Seen>, Seen, u64)
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 {
     let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server)
         .await
@@ -523,7 +523,7 @@ fn next_known_frame_of_a_stream_of_one_known_frame_ends_at_it() {
 #[call(sync)]
 async fn past_the_end<F>(io: &mut impl ReceiverAccess<Family = F>) -> Vec<u8>
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 {
     let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server)
         .await
@@ -584,7 +584,7 @@ fn the_access_comes_back_at_the_payload_of_the_current_frame() {
 /// Reads the SETTINGS and GOAWAY of a control stream with their readers.
 #[call(sync)]
 async fn settings_and_goaway<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 >(
     io: &mut impl ReceiverAccess<Family = F>,
 ) -> (usize, u64) {
@@ -639,7 +639,7 @@ fn the_frames_of_a_control_stream_read_with_their_readers() {
 /// readers, through the payload of the frame read from the stream.
 #[call(sync)]
 async fn cancel_push_and_max_push_id<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 >(
     io: &mut impl ReceiverAccess<Family = F>,
 ) -> (u64, usize, u64, usize) {
@@ -681,9 +681,7 @@ fn cancel_push_and_max_push_id_read_through_the_payload_of_the_current_frame() {
 /// payload of the frame read from the stream: the Push ID, the rest of the
 /// payload, and whether the stream ends after it.
 #[call(sync)]
-async fn push_promise<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
->(
+async fn push_promise<F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>>(
     io: &mut impl ReceiverAccess<Family = F>,
 ) -> (u64, Vec<u8>, bool) {
     let mut stream = BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Client)
@@ -713,7 +711,7 @@ fn push_promise_reads_its_push_id_through_the_payload_of_the_current_frame() {
 #[call(sync)]
 async fn copy_frames<
     K: StreamKind,
-    R: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    R: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     W: Write<(), Error = !, Report = ()>,
 >(
     input: &mut impl ReceiverAccess<Family = R>,

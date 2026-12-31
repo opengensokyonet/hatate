@@ -24,7 +24,7 @@ use std::{
 
 use application::{Common, Ended, Outcome, Writer, client, command, content, server};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, Http, LayerChoices,
+    ConnectionConfig, ConnectionCore, Http, LayerChoices,
     error::ConnectionEnd,
     quic::{ResetStream as _, StreamIdentity as _},
     test_support::{
@@ -363,7 +363,7 @@ fuzz_target!(|data: &[u8]| {
     } else {
         (Role::Client, client_layer, server_layer)
     };
-    let driver = ConnectionDriver::<Selected>::with_settings(
+    let driver = ConnectionCore::<Selected>::with_settings(
         own.clone(),
         role,
         ConnectionConfig::default(),

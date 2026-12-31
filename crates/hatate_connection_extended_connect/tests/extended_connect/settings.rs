@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn only_an_enabled_server_advertises_extended_connect() {
     let (server, peer) = memory_layers();
-    let (mut driver, _handle) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let (mut driver, _handle) = share(ConnectionCore::<Selected>::new(server, Role::Server));
     drive(&mut [&mut driver], async {});
     assert_eq!(extended_setting(&peer), None);
 
@@ -14,7 +14,7 @@ fn only_an_enabled_server_advertises_extended_connect() {
 
     let (client, peer) = memory_layers();
     let (mut driver, _handle) = share(
-        ConnectionDriver::<Selected>::with_settings(
+        ConnectionCore::<Selected>::with_settings(
             client,
             Role::Client,
             ConnectionConfig::default(),
@@ -31,7 +31,7 @@ fn the_slot_of_the_part_decides_what_each_role_sends() {
     let sent = |role, setting: Option<bool>| {
         let (local, peer) = memory_layers();
         let (mut driver, _handle) = share(
-            ConnectionDriver::<Selected>::with_settings(
+            ConnectionCore::<Selected>::with_settings(
                 local,
                 role,
                 ConnectionConfig::default(),
@@ -64,7 +64,7 @@ fn a_client_setting_cannot_authorize_extended_connect_on_a_server() {
         let (peer, server) = memory_layers();
         let observer = server.clone();
         let (mut driver, handle) = share(
-            ConnectionDriver::<Selected>::with_settings(
+            ConnectionCore::<Selected>::with_settings(
                 server,
                 Role::Server,
                 ConnectionConfig::default(),

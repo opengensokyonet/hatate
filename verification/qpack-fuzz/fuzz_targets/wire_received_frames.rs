@@ -213,9 +213,7 @@ async fn frames_of<I, B>(
     known: bool,
 ) -> Outcome
 where
-    I: ReceiverAccess<
-        Family: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
-    >,
+    I: ReceiverAccess<Family: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>>,
     B: ReceiverAccess<Family: Write<(), Error = !, Report = ()>>,
 {
     match kind & 3 {
@@ -228,7 +226,7 @@ where
 /// [`frames_of`] on a host that skips by itself.
 #[call(sync)]
 async fn native<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     W: Write<(), Error = !, Report = ()>,
 >(
     io: &mut impl ReceiverAccess<Family = F>,

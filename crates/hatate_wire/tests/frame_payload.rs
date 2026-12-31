@@ -67,7 +67,7 @@ struct Taken<E> {
 
 /// Opens the payload at the start of the stream and takes the steps on it.
 #[call(sync)]
-async fn script<F: Skip<Count = usize, Metadata = ()>, A: ReceiverAccess<Family = F>>(
+async fn script<F: Skip<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
     steps: &[Step],
 ) -> Taken<F::Error>
@@ -443,17 +443,15 @@ impl Read for Overskip<'_> {
 }
 
 impl Skip for Overskip<'_> {
-    type Count = usize;
-
-    fn poll_skip<'visit, M: nitori_io::Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'visit>(
         _host: Pin<&mut Self::ReceiverView<'visit>>,
         _cx: &mut Context<'_>,
-        maximum: M,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'visit,
     {
-        Poll::Ready(Ok(Some(nitori_io::Min::min(maximum, 8) + 1)))
+        Poll::Ready(Ok(Some(core::cmp::min(maximum, 8) + 1)))
     }
 }
 
@@ -557,7 +555,7 @@ fn a_value_dropped_on_a_receiver_interrupts_the_payload() {
 /// polls, and then skips the rest with `finish`, which gives the stream back
 /// at the end of the frame.
 #[call(sync)]
-async fn finish_after_a_drop<F: Skip<Count = usize, Metadata = ()>, A: ReceiverAccess<Family = F>>(
+async fn finish_after_a_drop<F: Skip<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
     polls: usize,
 ) -> u8
@@ -583,7 +581,7 @@ fn a_payload_left_inside_a_value_can_still_be_skipped() {
 
 /// `finish` and `into_source` on payloads in each state.
 #[call(sync)]
-async fn give_back<F: Skip<Count = usize, Metadata = ()>, A: ReceiverAccess<Family = F>>(
+async fn give_back<F: Skip<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> [(bool, u64); 3]
 where
@@ -779,7 +777,7 @@ where
 /// Opens the payload, reads a [`ReadThenRefuse`] that fails after one byte,
 /// then tries to read an integer, and finally skips with `finish`.
 #[call(sync)]
-async fn refuse_then_read<F: Skip<Count = usize, Metadata = ()>, A: ReceiverAccess<Family = F>>(
+async fn refuse_then_read<F: Skip<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> (
     bool,

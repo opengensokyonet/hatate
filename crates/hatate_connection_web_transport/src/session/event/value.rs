@@ -8,6 +8,7 @@ use super::{
     NextEventError, Outcome, ReadTurn, ReceiveErrorOf, SessionReader, TerminatedSessionError,
     WebTransportConnection,
 };
+use crate::SessionStorage;
 use bytes::BufMut;
 use core::{
     fmt,
@@ -19,10 +20,9 @@ use hatate_connection::{ContentSource, HttpReceive, ReadRequestStreamError, Requ
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_call::{Receiver, ReceiverFamily, Segmented};
 use nitori_io::{
-    AtEnd, ChunkResult, Min, Read, ReadChunk, ReadResult, Skip,
+    AtEnd, ChunkResult, Read, ReadChunk, ReadResult, Skip,
     adapters::{Limited, ReadLimit},
 };
-use nitori_sync::Synchronization;
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
@@ -44,16 +44,17 @@ pub enum ReadCapsuleValueError<E> {
     },
 }
 
-/// The bytes of one uninterpreted capsule. The caller must finish the
-/// enclosing capsule explicitly, including after reading its final byte.
+/// The bytes of one uninterpreted capsule. Dropping this cursor lets the driver
+/// skip its unread bytes before reading another header.
 /// The reader never sees payload from the next capsule. A FIN before
 /// the declared end terminates the session with [`SessionEnd::ReadFailed`].
 /// The read loop receives [`NextEventError::Truncated`] once.
+#[must_use = "dropping the value skips its remaining bytes"]
 pub struct CapsuleValue<
     'a,
     S: WebTransportConnection + 'static,
     R: RequestStreamRole,
-    Y: Synchronization,
+    Y: SessionStorage<S, R>,
 > {
     owner: Option<&'a mut SessionReader<S, R, Y>>,
 }
@@ -61,7 +62,7 @@ pub struct CapsuleValue<
 type Source<S, R> = Limited<ContentSource<S, R>, VarInt>;
 type Payload<'a, S, R> = <Source<S, R> as ReceiverFamily>::ReceiverView<'a>;
 
-impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
+impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>>
     CapsuleValue<'a, S, R, Y>
 {
     pub(super) fn new(reader: &'a mut SessionReader<S, R, Y>) -> Self {
@@ -69,29 +70,22 @@ impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchroni
             owner: Some(reader),
         }
     }
-    /// Explicitly returns a payload that was taken out of its capsule.
-    /// The driver will skip the remainder before reading the next header.
-    pub fn finish(mut self) {
-        if let Some(reader) = self.owner.take() {
-            let _ = reader.0.visit_only(|work| {
-                work.read = ReadTurn::Driver;
-                work.waits.forget(Task::AdvanceData);
-                work.waits.forget(Task::Reading);
-                work.waits.wake(Task::Resident);
-            });
-        }
-    }
 }
 
 // A synchronous application poll can unwind. Return its direction before
 // acting on cancellation so another task never waits for a lost reader.
-struct Reading<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> {
+struct Reading<
+    'a,
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: SessionStorage<S, R>,
+> {
     owner: &'a SessionReader<S, R, Y>,
     input: Option<HttpReceive<S, R>>,
     unread: VarInt,
 }
 
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> Drop
     for Reading<'_, S, R, Y>
 {
     fn drop(&mut self) {
@@ -115,12 +109,12 @@ pub struct CapsuleValueView<
     'v,
     S: WebTransportConnection + 'static,
     R: RequestStreamRole,
-    Y: Synchronization,
+    Y: SessionStorage<S, R>,
 > {
     reader: &'v SessionReader<S, R, Y>,
 }
 
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>>
     CapsuleValueView<'_, S, R, Y>
 {
     fn with_payload<T>(
@@ -131,12 +125,14 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             &mut Context<'_>,
         ) -> Poll<Result<T, ReadRequestStreamError<ReceiveErrorOf<S>>>>,
     ) -> Poll<Result<T, ReadCapsuleValueError<ReceiveErrorOf<S>>>> {
+        let mut task = Some(cx.waker().clone());
         let mut loan = ready!(self.reader.0.read_only(
             |work| {
                 if work.end().is_some() {
                     // A closing write or an outstanding poll can still
                     // affect the final result.
-                    work.waits.wait(Task::Reading, cx.waker());
+                    work.waits
+                        .wait_owned(Task::Reading, task.take().expect("one wait"));
                     return Poll::Pending;
                 }
                 let ReadTurn::Taken = work.read else {
@@ -151,7 +147,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                     if !work.waits.waits(Task::AdvanceData) {
                         work.waits.wake(Task::Resident);
                     }
-                    work.waits.wait(Task::AdvanceData, cx.waker());
+                    work.waits
+                        .wait_owned(Task::AdvanceData, task.take().expect("one wait"));
                     return Poll::Pending;
                 }
                 work.waits.forget(Task::Reading);
@@ -181,6 +178,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             let mut value = ReadLimit::borrowing(input.content_view(), &mut loan.unread);
             poll(&mut value, cx)
         };
+        let mut layer = result.is_pending().then(|| cx.waker().clone());
         let ended = self.reader.0.visit(|work| {
             work.reader
                 .returned(loan.input.take().expect("the poll returns the reader once"));
@@ -191,8 +189,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             }
             match &result {
                 Poll::Pending => {
-                    work.waits.wait(Task::Reading, cx.waker());
-                    work.waits.left_in_layer(cx.waker());
+                    work.waits
+                        .wait_owned(Task::Reading, task.take().expect("one wait"));
+                    work.waits
+                        .left_in_layer(layer.take().expect("pending read"));
                 }
                 Poll::Ready(Err(_)) if matches!(work.life, Life::Live) => {
                     work.interrupt(Outcome::End(SessionEnd::ReadFailed), WT_SESSION_GONE);
@@ -210,7 +210,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     }
 }
 
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> fmt::Debug
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> fmt::Debug
     for CapsuleValue<'_, S, R, Y>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -218,31 +218,30 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     }
 }
 
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> Drop
     for CapsuleValue<'_, S, R, Y>
 {
     fn drop(&mut self) {
         if let Some(reader) = self.owner.take() {
-            let _ = reader.0.visit(|work| {
+            let _ = reader.0.visit_only(|work| {
+                work.read = ReadTurn::Driver;
                 work.waits.forget(Task::AdvanceData);
                 work.waits.forget(Task::Reading);
-                if work.end().is_none() {
-                    work.interrupt(Outcome::End(SessionEnd::ReadCancelled), WT_SESSION_GONE);
-                }
+                work.waits.wake(Task::Resident);
             });
         }
     }
 }
 
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> ReceiverFamily
-    for CapsuleValue<'_, S, R, Y>
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>>
+    ReceiverFamily for CapsuleValue<'_, S, R, Y>
 {
     type ReceiverView<'v>
         = CapsuleValueView<'v, S, R, Y>
     where
         Self: 'v;
 }
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Receiver
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> Receiver
     for CapsuleValue<'_, S, R, Y>
 {
     type Family = Self;
@@ -260,7 +259,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     }
 }
 
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Read
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> Read
     for CapsuleValue<'_, S, R, Y>
 {
     type Error = ReadCapsuleValueError<ReceiveErrorOf<S>>;
@@ -278,7 +277,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         })
     }
 }
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> ReadChunk
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> ReadChunk
     for CapsuleValue<'_, S, R, Y>
 {
     type Chunk = <Source<S, R> as ReadChunk>::Chunk;
@@ -295,30 +294,28 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         })
     }
 }
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Skip
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> Skip
     for CapsuleValue<'_, S, R, Y>
 {
-    type Count = <Source<S, R> as Skip>::Count;
-    fn poll_skip<'v, M>(
+    fn poll_skip<'v>(
         view: Pin<&mut CapsuleValueView<'v, S, R, Y>>,
         cx: &mut Context<'_>,
-        maximum: M,
-    ) -> Poll<Result<Option<Self::Count>, Self::Error>>
+        maximum: usize,
+    ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'v,
-        M: Min<Self::Count, Output = Self::Count> + Clone,
     {
         view.get_mut().with_payload(cx, |value, cx| {
             if **value.quota() == VarInt::ZERO {
                 return Poll::Ready(Ok(None));
             }
             // Evaluate a caller-defined bound before borrowing the transport.
-            let bound = Min::min(maximum, usize::MAX);
+            let bound = maximum;
             Source::<S, R>::poll_skip(Pin::new(value), cx, bound)
         })
     }
 }
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> AtEnd
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> AtEnd
     for CapsuleValue<'_, S, R, Y>
 {
     type RemainderError = ReadCapsuleValueError<ReceiveErrorOf<S>>;

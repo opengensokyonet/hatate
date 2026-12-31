@@ -11,7 +11,7 @@ use iku_uri::{PathAndQuery, Scheme};
 use nitori_codec::EncodeInto as _;
 
 use super::{
-    BidirectionalStream, ConnectionDriver, ErrorCode, FieldIndexing, FieldLine, FieldName,
+    BidirectionalStream, ConnectionCore, ErrorCode, FieldIndexing, FieldLine, FieldName,
     FieldSection, FieldValue, Headers, MalformedMessageError, Method, PseudoHeaders,
     ReadRequestStreamError, RequestStreamFrame, Role, Selected, Sum2, WriteRequestStreamError,
     allow, drive, extended, headers_from_request, into_request, memory_layers, share, wire_headers,
@@ -82,7 +82,7 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
         let (client, server) = memory_layers();
         let client_obs = client.clone();
         let server_obs = server.clone();
-        let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+        let (mut client, ch) = share(ConnectionCore::<Selected>::new(client, Role::Client));
         let (mut server, sh) = share(super::enabled_server(server));
         let drivers = &mut [&mut client, &mut server];
 
@@ -296,7 +296,7 @@ fn a_successful_extended_connect_enters_a_tunnel_and_rejects_trailers() {
     {
         let (client, peer) = memory_layers();
         let client_obs = client.clone();
-        let (mut driver, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+        let (mut driver, ch) = share(ConnectionCore::<Selected>::new(client, Role::Client));
         let control = peer.open_unidirectional();
         control.write(&[0x00, 0x04, 0x02, 0x08, 0x01]);
         drive(
@@ -385,7 +385,7 @@ fn a_rejected_extended_connect_carries_content_length_data_and_trailers() {
     let (client, server) = memory_layers();
     let client_obs = client.clone();
     let server_obs = server.clone();
-    let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut client, ch) = share(ConnectionCore::<Selected>::new(client, Role::Client));
     let (mut server, sh) = share(super::enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
 
@@ -606,7 +606,7 @@ fn an_extended_connect_request_checks_scheme_authority_and_host_match() {
 
     // Sending side: the same rules are checked before writing the request.
     let (client, server) = memory_layers();
-    let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut client, ch) = share(ConnectionCore::<Selected>::new(client, Role::Client));
     let (mut server, _sh) = share(super::enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
     drive(
@@ -730,7 +730,7 @@ fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_au
             .collect(),
     };
     let (client, server) = memory_layers();
-    let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut client, ch) = share(ConnectionCore::<Selected>::new(client, Role::Client));
     let (mut server, sh) = share(super::enabled_server(server));
     let drivers = &mut [&mut client, &mut server];
     drive(
@@ -792,7 +792,7 @@ fn an_extended_connect_path_with_two_slashes_is_written_and_read_only_with_an_au
 fn a_response_is_not_read_as_a_tunnel_of_a_head_that_was_given_up() {
     let (client, peer) = memory_layers();
     let client_obs = client.clone();
-    let (mut driver, handle) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut driver, handle) = share(ConnectionCore::<Selected>::new(client, Role::Client));
     let control = peer.open_unidirectional();
     control.write(&[0x00, 0x04, 0x02, 0x08, 0x01]);
     drive(

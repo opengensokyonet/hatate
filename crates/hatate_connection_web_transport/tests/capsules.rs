@@ -18,8 +18,8 @@ use std::pin::{Pin, pin};
 
 use bytes::Bytes;
 use common::{
-    End, EstablishedPair, Shared, Sync, Wt, WtSession, bytes, complete, connect, default_pair,
-    drive, establish, poll, read_response, read_response_head, receive, request_streams,
+    End, EstablishedPair, Shared, Wt, WtSession, bytes, complete, connect, default_pair, drive,
+    establish, poll, read_response, read_response_head, receive, request_streams,
     request_streams_with_head, response, send, stays_pending, write_response,
 };
 use hatate_connection::{Data, HeadersFrame, RequestStreamFrame, RequestStreamRole};
@@ -55,9 +55,12 @@ fn close_session(code: u32, message: &str) -> CloseSession {
 
 /// Keep a sender borrowed before startup to check termination independently.
 struct Live<R: RequestStreamRole> {
-    driver: SessionDriver<Shared<Wt>, R, Sync>,
-    reader: SessionReader<Shared<Wt>, R, Sync>,
-    writer: SessionWriter<Shared<Wt>, R, Sync>,
+    driver:
+        SessionDriver<Shared<Wt>, R, hatate_connection_web_transport::LocalSession<Shared<Wt>, R>>,
+    reader:
+        SessionReader<Shared<Wt>, R, hatate_connection_web_transport::LocalSession<Shared<Wt>, R>>,
+    writer:
+        SessionWriter<Shared<Wt>, R, hatate_connection_web_transport::LocalSession<Shared<Wt>, R>>,
     sender: WtDatagramSender<Shared<Wt>>,
 }
 

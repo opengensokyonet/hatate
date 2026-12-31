@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "QPACK field line representations for HTTP/3"
 
+[features]
+default = ["std"]
+std = ["bytes/std", "nitori_call/std", "nitori_codec/std", "nitori_io/std", "snafu/std"]
+
 [dependencies]
 bytes.workspace = true
 iku_field_coding.workspace = true

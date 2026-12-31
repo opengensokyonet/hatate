@@ -51,13 +51,13 @@ type LayerErrorOf<S> = <LayerOf<<S as SharedConnection>::Choices> as QuicLayer>:
 /// use hatate_connection_datagram::HttpDatagramControl;
 /// use hatate_connection_web_transport::WtDatagramReceiver;
 /// # use std::{cell::RefCell, rc::Rc};
-/// # use hatate_connection::{Http, LayerChoices, ConnectionDriver, test_support::MemoryLayer};
+/// # use hatate_connection::{Http, LayerChoices, ConnectionCore, test_support::MemoryLayer};
 /// # struct Mine;
 /// # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [
 /// #     Http, hatate_connection_extended_connect::Part,
 /// #     hatate_connection_datagram::Part, hatate_connection_web_transport::Part,
 /// # ]);
-/// # type Connection = Rc<RefCell<ConnectionDriver<Mine>>>;
+/// # type Connection = Rc<RefCell<ConnectionCore<Mine>>>;
 ///
 /// fn decides<T: HttpDatagramControl>() {}
 /// decides::<WtDatagramReceiver<Connection>>();
@@ -80,13 +80,13 @@ pub struct WtDatagramReceiver<S: WebTransportConnection>(DatagramReceiver<S>);
 /// use hatate_connection_datagram::HttpDatagramControl;
 /// use hatate_connection_web_transport::WtDatagramSender;
 /// # use std::{cell::RefCell, rc::Rc};
-/// # use hatate_connection::{Http, LayerChoices, ConnectionDriver, test_support::MemoryLayer};
+/// # use hatate_connection::{Http, LayerChoices, ConnectionCore, test_support::MemoryLayer};
 /// # struct Mine;
 /// # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [
 /// #     Http, hatate_connection_extended_connect::Part,
 /// #     hatate_connection_datagram::Part, hatate_connection_web_transport::Part,
 /// # ]);
-/// # type Connection = Rc<RefCell<ConnectionDriver<Mine>>>;
+/// # type Connection = Rc<RefCell<ConnectionCore<Mine>>>;
 ///
 /// fn decides<T: HttpDatagramControl>() {}
 /// decides::<WtDatagramSender<Connection>>();

@@ -128,7 +128,7 @@ fn describe<E: Debug>(result: Result<Option<Instruction>, StartError<E>>) -> Str
         }))) => {
             let name = match name {
                 NameReference::Static { index } => {
-                    format!("static {}", text(index.value.value().entry().0))
+                    format!("static {}", text(index.value.value().entry().name))
                 }
                 NameReference::Relative { index } => format!("relative {}", index.value.value()),
             };

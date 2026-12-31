@@ -8,7 +8,7 @@ use crate::{
 };
 use hatate_wire::settings::{Setting, UnknownSetting};
 
-impl<T: ConnectionComposition> ConnectionDriver<T> {
+impl<T: ConnectionComposition> ConnectionCore<T> {
     /// Returns the defaults for every part. Use [`PartLocals::part_mut`]
     /// to configure one part before calling [`Self::with_settings`].
     pub fn default_locals() -> PartLocals<T> {
@@ -103,21 +103,23 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         Self {
             local_settings: settings.table,
             layer: Some(layer),
-            tree: Tree::Running(Driver::new(
-                StoppedClock,
-                start,
-                T::Driver::driver_args(driver_args),
-                WakePriority::Ordinary,
-            )),
+            tree: None,
+            host: DriverHost::new(
+                Driver::new(
+                    NoClock,
+                    start,
+                    T::Driver::driver_args(driver_args),
+                    WakePriority::Ordinary,
+                ),
+                Lifecycle::default(),
+            ),
             role,
-            opening: Waiters::new(),
-            writes: WaitingWrites::default(),
+            queues: Queues::default(),
             released: Kept::new(wakes),
             parts_later: false,
             entered: false,
             held: 0,
             unwound: false,
-            completed: false,
         }
     }
 }

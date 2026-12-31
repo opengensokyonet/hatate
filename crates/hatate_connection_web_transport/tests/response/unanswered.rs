@@ -120,7 +120,7 @@ fn at_server(rig: Rig, act: impl FnOnce(Rig)) -> Early {
     let streams = rig.session.share();
     early(
         &streams,
-        || assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending()),
+        || assert!(poll(Pin::new(&mut *driver.driver())).is_pending()),
         || act(rig),
     )
 }
@@ -233,7 +233,7 @@ fn a_head_that_the_peer_stopped_ends_the_early_waits() {
             assert_eq!(request.stopped(), None);
             let late = peer.open_unidirectional();
             late.write(&[0x40, 0x54, 0, b'u']);
-            assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+            assert!(poll(Pin::new(&mut *driver.driver())).is_pending());
             assert_eq!(late.stopped(), Some(WT_SESSION_GONE));
             check_slot(&peer, &driver, true);
             let closing = closing.unwrap();
@@ -257,7 +257,7 @@ fn check_slot(
 ) {
     let next = peer.open_bidirectional();
     next.send.write(&crate::common::wire_connect());
-    let handle = hatate_connection::ConnectionHandle::new(driver.clone());
+    let handle = hatate_connection::ConnectionHandle::new(driver.clone()).unwrap();
     let mut request = crate::complete(driver, handle.accept_request()).unwrap();
     assert!(matches!(
         crate::complete(

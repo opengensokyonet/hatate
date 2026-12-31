@@ -19,7 +19,7 @@ fn flaky(input: &[u8], fail_after: usize) -> PacedSlice<'_> {
 #[call(sync)]
 async fn through_a_failure<F>(io: &mut impl ReceiverAccess<Family = F>, count: usize) -> Vec<String>
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 {
     let mut stream =
         match BorrowedFrames::<Parts, RequestStreamKind>::read(&mut *io, Role::Server).await {

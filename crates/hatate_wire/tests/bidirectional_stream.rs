@@ -270,9 +270,7 @@ async fn read_some<A: ReceiverAccess<Family: Read<Metadata = ()>>>(
 async fn request_frames<L, I>(mut request: FrameStream<L, RequestStreamKind, I>) -> Started
 where
     L: hatate_wire::frame::set::FrameSetOn<RequestStreamKind>,
-    I: ReceiverAccess<
-        Family: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
-    >,
+    I: ReceiverAccess<Family: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>>,
 {
     let mut frames = Vec::new();
     let mut frame = request.frame();
@@ -318,7 +316,7 @@ macro_rules! start {
     ($name:ident, $list:ty, $class:ty, |$stream:ident| $known:expr) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -719,7 +717,7 @@ fn unclaimed_frames_at_the_start_of_a_client_stream_are_skipped() {
 /// second, as the frames are read.
 #[call(sync)]
 async fn rewrite<
-    R: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    R: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
     A: ReceiverAccess<Family = R>,
     W: Write<(), Report = ()>,
     B: ReceiverAccess<Family = W>,

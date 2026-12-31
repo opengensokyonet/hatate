@@ -54,16 +54,6 @@ fn advancing_input_can_release_a_sibling_stream() {
     );
 }
 
-#[derive(Clone)]
-struct Bound(SharedSession<Shared>);
-impl Min<usize> for Bound {
-    type Output = usize;
-    fn min(self, n: usize) -> usize {
-        let open = self.0.can_open(StreamDirection::Bidirectional).unwrap();
-        core::cmp::min(usize::from(open), n)
-    }
-}
-
 #[test]
 fn caller_defined_skip_bound_can_inspect_the_connection() {
     let rig = Rig::new();
@@ -73,7 +63,13 @@ fn caller_defined_skip_bound_can_inspect_the_connection() {
     src.write(b"ab");
     src.end();
     assert_eq!(
-        complete(&rig.driver, first.receive.skip_unpin(Bound(streams))).unwrap(),
+        complete(
+            &rig.driver,
+            first.receive.skip_unpin(usize::from(
+                streams.can_open(StreamDirection::Bidirectional).unwrap()
+            ))
+        )
+        .unwrap(),
         Some(1)
     );
     let mut data = Vec::new();

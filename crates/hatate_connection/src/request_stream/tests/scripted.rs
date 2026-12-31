@@ -14,7 +14,7 @@ use nitori_io::WriteSegment;
 
 use super::*;
 use crate::{
-    ConnectionDriver, LayerChoices, Server,
+    ConnectionCore, LayerChoices, Server,
     quic::{
         BidirectionalStream, FinishSending, LayerEnd, QuicLayer, ResetStream, StreamId,
         StreamIdentity,
@@ -192,7 +192,7 @@ impl QuicLayer for ScriptedLayer {
     }
 }
 
-pub(super) type ScriptedConnection = Rc<RefCell<ConnectionDriver<LayerChoices<ScriptedLayer>>>>;
+pub(super) type ScriptedConnection = Rc<RefCell<ConnectionCore<LayerChoices<ScriptedLayer>>>>;
 
 /// A writer of a server on a [`ScriptedStream`].
 pub(super) struct Scripted {
@@ -219,7 +219,7 @@ pub(super) fn opening(script: Script) -> Opening {
 pub(super) fn opening_with_limit(script: Script, limit: Option<usize>) -> Opening {
     let (own, peer) = memory_layers();
     let shared = Rc::new(RefCell::new(
-        ConnectionDriver::<LayerChoices<ScriptedLayer>>::new(
+        ConnectionCore::<LayerChoices<ScriptedLayer>>::new(
             ScriptedLayer(own.clone()),
             Role::Server,
         ),

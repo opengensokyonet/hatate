@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, FinishRequestStreamError, HttpReceive, HttpSend,
-    LayerChoices, ReadRequestStreamError, SharedConnectionDriver, WriteRequestStreamError,
+    ConnectionCore, ConnectionDriver, ConnectionHandle, FinishRequestStreamError, HttpReceive,
+    HttpSend, LayerChoices, ReadRequestStreamError, WriteRequestStreamError,
     error::ConnectionEnd,
     quic::{Metadata, QuicLayer, ReceiveError, SendError},
 };
@@ -17,15 +17,14 @@ use sakuya_connection::v1::application_handles::established_layer::EstablishedLa
 
 /// A connection of sakuya whose composition is `C`, in the wrapper that its
 /// handles and its driver share.
-pub(crate) type SharedQuic<C> =
-    Arc<Mutex<sakuya_connection::connection_driver::ConnectionDriver<C>>>;
+pub(crate) type SharedQuic<C> = Arc<Mutex<sakuya_connection::connection_driver::Connection<C>>>;
 /// The layer that HTTP/3 runs on, of a connection of sakuya whose composition
 /// is `C`: an early one is of the same type as the one after the handshake.
 pub(crate) type Layer<C> = LayerAdapter<EstablishedLayerHandle<SharedQuic<C>>>;
 
 /// A connection on a layer `Y`, in the wrapper that its handles and its driver
 /// share. It has the HTTP part of hatate alone.
-pub(crate) type Shared<Y> = Arc<Mutex<ConnectionDriver<LayerChoices<Y>>>>;
+pub(crate) type Shared<Y> = Arc<Mutex<ConnectionCore<LayerChoices<Y>>>>;
 /// The handle of a connection.
 pub(crate) type Connection<Y> = ConnectionHandle<Shared<Y>>;
 /// The reader of a request stream, for the side `R`.
@@ -47,15 +46,15 @@ pub(crate) type FinishError<Y> = FinishRequestStreamError<SendError<Y>>;
 ///
 /// The programs run on one thread; the driver is `Send` all the same, so that
 /// what they run could go to others.
-pub(crate) fn start<Y>(layer: Y, role: Role) -> (Connection<Y>, SharedConnectionDriver<Shared<Y>>)
+pub(crate) fn start<Y>(layer: Y, role: Role) -> (Connection<Y>, ConnectionDriver<Shared<Y>>)
 where
     Y: QuicLayer,
     Metadata<Y>: Combine + Clone + Unpin,
-    SharedConnectionDriver<Shared<Y>>: Send,
+    ConnectionDriver<Shared<Y>>: Send,
 {
-    let shared = Arc::new(Mutex::new(ConnectionDriver::new(layer, role)));
-    let driver = SharedConnectionDriver::new(shared.clone());
-    (ConnectionHandle::new(shared), driver)
+    let shared = Arc::new(Mutex::new(ConnectionCore::new(layer, role)));
+    let driver = ConnectionDriver::new(shared.clone()).unwrap();
+    (ConnectionHandle::new(shared).unwrap(), driver)
 }
 
 /// How a connection ended, for standard error.

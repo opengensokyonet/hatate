@@ -8,7 +8,6 @@ mod common;
 mod streams;
 
 use std::{
-    cell::RefCell,
     num::NonZeroUsize,
     ops::Range,
     pin::{Pin, pin},
@@ -17,9 +16,9 @@ use std::{
 };
 
 use bytes::{BufMut, Bytes};
-use common::{CLIENT_CONTROL, Sync, data_frame, drive, poll, response, wire_connect};
+use common::{CLIENT_CONTROL, data_frame, drive, poll, response, wire_connect};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices, RequestStreamFrame,
+    ConnectionConfig, ConnectionCore, ConnectionHandle, Http, LayerChoices, RequestStreamFrame,
     Server,
     quic::{
         BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ResetStreamAtLayer,
@@ -32,14 +31,14 @@ use hatate_connection::{
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
-    FinishCapsule as _, NextEventError, ReceivedClose, RunningSession, Session, SessionEnd,
-    SessionEvent, TerminatedSessionError,
+    NextEventError, ReceivedClose, RunningSession, Session, SessionEnd, SessionEvent,
+    TerminatedSessionError,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_call::{Receiver, family_receiver};
 use nitori_driver::nitori_hetero::list::list;
 use nitori_io::{
-    ChunkResult, ChunkSegment, Combine, Min, Read, ReadChunk, ReadChunkHostExt as _, ReadResult,
+    ChunkResult, ChunkSegment, Combine, Read, ReadChunk, ReadChunkHostExt as _, ReadResult,
     ReadSegment, Skip,
 };
 use sakuya_var_int::VarIntWidth;
@@ -142,11 +141,10 @@ impl ReadChunk for Marked {
 }
 
 impl Skip for Marked {
-    type Count = usize;
-    fn poll_skip<'v, M: Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'v>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut Context<'_>,
-        maximum: M,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, MemoryReadError>>
     where
         Self: 'v,
@@ -280,7 +278,7 @@ hatate_connection::composition!(
     ]
 );
 
-type Shared = Rc<RefCell<ConnectionDriver<MarkedWt>>>;
+type Shared = Rc<hatate_connection::test_support::Driven<MarkedWt>>;
 
 /// A bare client and the established session of the marked server.
 struct Rig {
@@ -288,7 +286,11 @@ struct Rig {
     streams: hatate_connection_web_transport::SharedSession<Shared>,
     stream: MemoryBidirectionalStream,
     sent: usize,
-    session: RunningSession<Shared, Server, Sync>,
+    session: RunningSession<
+        Shared,
+        Server,
+        hatate_connection_web_transport::LocalSession<Shared, Server>,
+    >,
     driver: Shared,
 }
 
@@ -298,7 +300,7 @@ fn complete<F: Future>(driver: &Shared, future: F) -> F::Output {
         if let Poll::Ready(result) = poll(f.as_mut()) {
             return result;
         }
-        assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+        assert!(poll(Pin::new(&mut *driver.driver())).is_pending());
     }
     panic!("the operation did not complete")
 }
@@ -306,8 +308,8 @@ fn complete<F: Future>(driver: &Shared, future: F) -> F::Output {
 impl Rig {
     fn new() -> Self {
         let (peer, layer) = memory_layers();
-        let driver = Rc::new(RefCell::new(
-            ConnectionDriver::<MarkedWt>::with_settings(
+        let driver = Rc::new(hatate_connection::test_support::Driven::new(
+            ConnectionCore::<MarkedWt>::with_settings(
                 MarkedLayer(layer),
                 Role::Server,
                 ConnectionConfig::default(),
@@ -320,8 +322,8 @@ impl Rig {
             )
             .unwrap(),
         ));
-        let handle = ConnectionHandle::new(driver.clone());
-        assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+        let handle = ConnectionHandle::new(driver.clone()).unwrap();
+        assert!(poll(Pin::new(&mut *driver.driver())).is_pending());
         let control = peer.open_unidirectional();
         control.write(&CLIENT_CONTROL);
         let stream = peer.open_bidirectional();
@@ -380,7 +382,14 @@ impl Rig {
         assert!(poll(event.as_mut()).is_pending());
     }
 
-    fn event(&mut self) -> SessionEvent<'_, Shared, Server, Sync> {
+    fn event(
+        &mut self,
+    ) -> SessionEvent<
+        '_,
+        Shared,
+        Server,
+        hatate_connection_web_transport::LocalSession<Shared, Server>,
+    > {
         complete(
             &self.driver,
             drive(&mut self.session.driver, self.session.reader.next_event()),
@@ -598,7 +607,7 @@ fn skipped_tail_does_not_leak_into_drain() {
         )
         .unwrap()
         .unwrap();
-        capsule.finish();
+        drop(capsule);
         assert_eq!(&first.chunk[..], b"a");
         assert_eq!(first.metadata.bytes, b"a");
     }
@@ -637,7 +646,7 @@ fn field_offsets_survive_fragmented_skip_and_wait_for_fin() {
         )
         .unwrap()
         .unwrap();
-        capsule.finish();
+        drop(capsule);
         assert_eq!(&first.chunk[..], &[0]);
         assert_eq!(first.metadata.bytes, [0]);
         assert_eq!(first.metadata.offsets, &unknown[4..5]);

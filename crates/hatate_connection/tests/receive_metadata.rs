@@ -17,8 +17,8 @@ use std::{
 use bytes::{BufMut, Bytes};
 use common::{CONTROL_WITH_SETTINGS, poll_once, qpack::static_get};
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, Headers, LayerChoices, ReceiveEnd, ReleasedReceiveStream,
-    RequestStreamFrame, Server, SharedConnectionDriver,
+    ConnectionCore, ConnectionDriver, ConnectionHandle, Headers, LayerChoices, ReceiveEnd,
+    ReleasedReceiveStream, RequestStreamFrame, Server,
     quic::{
         AbortReading, BidirectionalStream, PeerResetCode, QuicLayer, ResetReceived, StopSending,
         StreamId, StreamIdentity,
@@ -30,7 +30,7 @@ use hatate_connection::{
 use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_call::{Receiver, family_receiver};
 use nitori_io::{
-    ChunkResult, ChunkSegment, Combine, ExactLenExt as _, Min, Read, ReadChunk, ReadChunkExt as _,
+    ChunkResult, ChunkSegment, Combine, ExactLenExt as _, Read, ReadChunk, ReadChunkExt as _,
     ReadChunkHostExt as _, ReadResult, ReadSegment, Skip, calls::ReadToEndHostExt as _,
 };
 use sakuya_var_int::VarIntWidth;
@@ -113,11 +113,10 @@ impl ReadChunk for Marked {
 }
 
 impl Skip for Marked {
-    type Count = usize;
-    fn poll_skip<'v, M: Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'v>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut Context<'_>,
-        maximum: M,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, MemoryReadError>>
     where
         Self: 'v,
@@ -221,16 +220,16 @@ impl QuicLayer for MarkedLayer {
     }
 }
 
-type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MarkedLayer>>>>;
+type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MarkedLayer>>>>;
 
 fn with_request(test: impl AsyncFnOnce(ReceiveEnd<Shared, Server>, MemorySendStream)) {
     let (peer, server) = memory_layers();
-    let shared: Shared = Rc::new(RefCell::new(ConnectionDriver::new(
+    let shared: Shared = Rc::new(RefCell::new(ConnectionCore::new(
         MarkedLayer(server),
         Role::Server,
     )));
-    let handle = ConnectionHandle::new(shared.clone());
-    let driver = SharedConnectionDriver::new(shared);
+    let driver = ConnectionDriver::new(shared.clone()).unwrap();
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let control = peer.open_unidirectional();
     control.write(&CONTROL_WITH_SETTINGS);
     let raw = peer.open_bidirectional();

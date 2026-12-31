@@ -19,7 +19,7 @@ use std::{
 };
 
 use hatate_connection::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, SharedConnectionDriver,
+    ConnectionComposition, ConnectionCore, ConnectionDriver, ConnectionHandle,
     error::ConnectionEnd, test_support::MemoryLayer,
 };
 use sakuya_var_int::VarInt;
@@ -152,7 +152,7 @@ impl<F: Future + Unpin> Woken<F> {
     }
 }
 
-pub type Shared<T> = Rc<RefCell<ConnectionDriver<T>>>;
+pub type Shared<T> = Rc<RefCell<ConnectionCore<T>>>;
 type Task = Pin<Box<dyn Future<Output = ()>>>;
 
 /// How many rounds without rest are a loop that never ends: an input makes
@@ -174,7 +174,7 @@ pub struct Endpoint<T: ConnectionComposition> {
     pub handle: ConnectionHandle<Shared<T>>,
     /// The layer of the endpoint.
     layer: MemoryLayer,
-    driver: Option<Woken<SharedConnectionDriver<Shared<T>>>>,
+    driver: Option<Woken<ConnectionDriver<Shared<T>>>>,
     tasks: Vec<Woken<Task>>,
     pub spawner: Spawner,
     /// How the connection ended.
@@ -182,12 +182,12 @@ pub struct Endpoint<T: ConnectionComposition> {
 }
 
 impl<T: ConnectionComposition> Endpoint<T> {
-    pub fn new(layer: MemoryLayer, driver: ConnectionDriver<T>) -> Self {
+    pub fn new(layer: MemoryLayer, driver: ConnectionCore<T>) -> Self {
         let shared = Rc::new(RefCell::new(driver));
         Self {
-            handle: ConnectionHandle::new(shared.clone()),
+            driver: Some(Woken::new(ConnectionDriver::new(shared.clone()).unwrap())),
+            handle: ConnectionHandle::new(shared).unwrap(),
             layer,
-            driver: Some(Woken::new(SharedConnectionDriver::new(shared))),
             tasks: Vec::new(),
             spawner: Spawner::default(),
             end: None,

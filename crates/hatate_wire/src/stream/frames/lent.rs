@@ -19,7 +19,7 @@ use nitori_call::{
 };
 use nitori_codec::poisonable::{Poisonable, PoisonableError, PoisonableSource};
 use nitori_codec::{Poison, PoisonState};
-use nitori_io::{Combine, Infinite, Min, Read, ReadResult, Skip};
+use nitori_io::{Combine, Read, ReadResult, Skip};
 use sakuya_var_int::VarInt;
 
 /// A receiver family whose views lend a [`FrameStream`] that lives in a
@@ -172,9 +172,7 @@ pub async fn next_known_frame_lent<A, F, M>(
 where
     A: ReceiverAccess<Family = F>,
     F: LendFrameStream<Metadata = M>,
-    IoFamily<F>: Skip<Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>, Metadata = M>,
-    VarInt: Min<<IoFamily<F> as Skip>::Count, Output = <IoFamily<F> as Skip>::Count>,
-    Infinite: Min<<IoFamily<F> as Skip>::Count, Output = <IoFamily<F> as Skip>::Count>,
+    IoFamily<F>: Skip<Metadata = M>,
     M: Combine + Clone,
 {
     // The poison state of the heads while no frame stream is lent, so that
@@ -242,9 +240,7 @@ impl<L, K, I, M> FrameStream<L, K, I, M>
 where
     L: FrameSetOn<K>,
     K: StreamKind,
-    I: Receiver<Family: Skip<Count: Clone + PartialOrd + Min<VarInt, Output = VarInt>>> + Unpin,
-    VarInt: Min<<I::Family as Skip>::Count, Output = <I::Family as Skip>::Count>,
-    Infinite: Min<<I::Family as Skip>::Count, Output = <I::Family as Skip>::Count>,
+    I: Receiver<Family: Skip> + Unpin,
 {
     /// Answers when no head is to be read, as
     /// [`FrameStreamState::advance`](super::FrameStreamState) does, and skips
@@ -267,7 +263,7 @@ where
             let skipped = ready!(<nitori_codec::payload::PayloadSource<
                 PoisonableSource<I::Family>,
                 VarInt,
-            > as Skip>::poll_skip(view, cx, Infinite));
+            > as Skip>::poll_skip(view, cx, usize::MAX));
             if let Err(source) = skipped {
                 return Poll::Ready(Err(match source.into_host() {
                     Ok(source) => NextFrameError::Skip { source },

@@ -20,8 +20,8 @@ use hatate_connection::{
 use hatate_connection_datagram::HttpDatagramControl as _;
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
-    FinishCapsule as _, Handshake, Receive, ResponseHeaders, RunningSession, Send, Session,
-    SessionEvent, SessionReader, SessionWriter, SharedSession,
+    Handshake, Receive, ResponseHeaders, RunningSession, Send, Session, SessionEvent,
+    SessionReader, SessionWriter, SharedSession,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
@@ -61,7 +61,7 @@ hatate_connection::composition!(
 );
 
 pub type Connection = Shared<Selected>;
-type Sync = nitori_sync::RefCellSynchronization;
+
 type Reader<R> = ReceiveEnd<Connection, R>;
 type Request<R> = BidirectionalStream<Reader<R>, SendEnd<Connection, R>>;
 
@@ -72,8 +72,20 @@ pub const GIVEN_UP: ErrorCode = ErrorCode::new(VarInt::from_u32(0x5a5a));
 const CHUNK: NonZeroUsize = NonZeroUsize::new(500).unwrap();
 
 pub enum Writer {
-    Server(SessionWriter<Connection, Server, Sync>),
-    Client(SessionWriter<Connection, Client, Sync>),
+    Server(
+        SessionWriter<
+            Connection,
+            Server,
+            hatate_connection_web_transport::LocalSession<Connection, Server>,
+        >,
+    ),
+    Client(
+        SessionWriter<
+            Connection,
+            Client,
+            hatate_connection_web_transport::LocalSession<Connection, Client>,
+        >,
+    ),
 }
 
 /// What the application and the target share.
@@ -334,7 +346,7 @@ where
             }
             Ok(Some(_)) => {}
             Ok(None) => {
-                let _ = send.take::<Http>().value.finish();
+                let _ = send.take::<Http>().drop(value);
                 return;
             }
             Err(_) => return,
@@ -459,7 +471,7 @@ pub async fn request(handle: ConnectionHandle<Connection>, kind: Kind, common: R
                 match response.handshake {
                     Handshake::Informational(next) => session = next,
                     Handshake::Established(running) => {
-                        return run(running, common, Writer::Client).await;
+                        return run(running.run_local(), common, Writer::Client).await;
                     }
                     Handshake::Rejected { session, status } => {
                         if matches!(status.get(), 204..=206) {
@@ -487,14 +499,20 @@ async fn serve_session(request: Request<Server>, choice: u8, common: Rc<Common>)
     if let Ok(Handshake::Established(running)) =
         session.write_response(response(status, choice)).await
     {
-        run(running, common, Writer::Server).await;
+        run(running.run_local(), common, Writer::Server).await;
     }
 }
 
 async fn run<R: RequestStreamRole>(
-    running: RunningSession<Connection, R, Sync>,
+    running: RunningSession<
+        Connection,
+        R,
+        hatate_connection_web_transport::LocalSession<Connection, R>,
+    >,
     common: Rc<Common>,
-    writer: fn(SessionWriter<Connection, R, Sync>) -> Writer,
+    writer: fn(
+        SessionWriter<Connection, R, hatate_connection_web_transport::LocalSession<Connection, R>>,
+    ) -> Writer,
 ) {
     let RunningSession {
         session,
@@ -517,7 +535,11 @@ async fn run<R: RequestStreamRole>(
 }
 
 async fn read_capsules<R: RequestStreamRole>(
-    mut reader: SessionReader<Connection, R, Sync>,
+    mut reader: SessionReader<
+        Connection,
+        R,
+        hatate_connection_web_transport::LocalSession<Connection, R>,
+    >,
     common: &Common,
 ) {
     loop {
@@ -534,7 +556,7 @@ async fn read_capsules<R: RequestStreamRole>(
         if choice & 3 == 3 {
             return;
         }
-        capsule.finish();
+        drop(capsule);
     }
 }
 
@@ -604,9 +626,13 @@ pub async fn open(bidirectional: bool, common: Rc<Common>) {
 
 /// Ends the session, or asks the peer to end it.
 pub async fn command<R: RequestStreamRole>(
-    mut writer: SessionWriter<Connection, R, Sync>,
+    mut writer: SessionWriter<
+        Connection,
+        R,
+        hatate_connection_web_transport::LocalSession<Connection, R>,
+    >,
     kind: u8,
-) -> SessionWriter<Connection, R, Sync> {
+) -> SessionWriter<Connection, R, hatate_connection_web_transport::LocalSession<Connection, R>> {
     // It fails when the session is over.
     match kind & 3 {
         0 => {

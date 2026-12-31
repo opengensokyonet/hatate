@@ -193,7 +193,7 @@ fn a_payload_cut_short_fails_the_connection_while_the_application_holds_it() {
                         let mut room = Vec::with_capacity(64);
                         payload.read(&mut room).await.map(|s| s.is_some())
                     }
-                    Taking::Skips => payload.skip(64_u64).await.map(|s| s.is_some()),
+                    Taking::Skips => payload.skip(64usize).await.map(|s| s.is_some()),
                 };
                 match taken {
                     Ok(more) => assert!(more, "the payload ended without a failure"),

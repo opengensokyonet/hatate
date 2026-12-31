@@ -28,9 +28,9 @@ use endpoints::{
     within,
 };
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http,
-    LayerChoices, PseudoHeaders, Removed, RequestPseudoHeaders, RequestStreamFrame, Server,
-    SharedConnectionDriver, error::ConnectionEnd, quic::BidirectionalStream,
+    Client, ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, Data,
+    HeadersFrame, Http, LayerChoices, PseudoHeaders, Removed, RequestPseudoHeaders,
+    RequestStreamFrame, Server, error::ConnectionEnd, quic::BidirectionalStream,
 };
 use hatate_connection_datagram::DatagramLimitsAccess as _;
 use hatate_connection_extended_connect::Headers;
@@ -57,7 +57,7 @@ use nitori_io::{
     Read, ReadChunk, ReadChunkExt as _, ReadChunkHostExt as _, ReceiveItemHostExt as _,
     calls::{SendHostExt as _, WriteAllError, WriteAllHostExt as _},
 };
-use nitori_sync::RefCellSynchronization;
+
 use sakuya_connection::prelude::*;
 use sakuya_connection_datagram::application::{Datagrams, LocalDatagrams};
 use sakuya_endpoint_v1::config::BindingDeclarations;
@@ -94,10 +94,14 @@ where
 /// The configuration of HTTP/3 on that layer.
 type Http3Config<C> = ConnectionConfig<LayerChoices<Layer<C>>>;
 
-type Http3Handle<C> = ConnectionHandle<Arc<Mutex<ConnectionDriver<C>>>>;
+type Http3Handle<C> = ConnectionHandle<Arc<Mutex<ConnectionCore<C>>>>;
 
 /// The session of a side of that connection.
-type SessionOf<C, R> = RunningSession<Arc<Mutex<ConnectionDriver<C>>>, R, RefCellSynchronization>;
+type SessionOf<C, R> = RunningSession<
+    Arc<Mutex<ConnectionCore<C>>>,
+    R,
+    hatate_connection_web_transport::LocalSession<Arc<Mutex<ConnectionCore<C>>>, R>,
+>;
 
 /// HTTP/3 with WebTransport for one side, on the connections of a composition
 /// of sakuya: the type of the layer is different on each side.
@@ -140,7 +144,7 @@ macro_rules! http3 {
             ) -> (Http3Handle<Self>, JoinHandle<ConnectionEnd>) {
                 fn assert_send(_: &impl Send) {}
 
-                let shared = Arc::new(Mutex::new(ConnectionDriver::<Self>::with_settings(
+                let shared = Arc::new(Mutex::new(ConnectionCore::<Self>::with_settings(
                     layer,
                     $role,
                     config,
@@ -151,10 +155,10 @@ macro_rules! http3 {
                         hatate_connection_web_transport::Config::enabled(),
                     ]),
                 ).unwrap()));
-                let driver = SharedConnectionDriver::new(shared.clone());
+                let driver = hatate_connection::ConnectionDriver::new(shared.clone()).unwrap();
                 assert_send(&driver);
                 let driving = spawn_local(driver);
-                (ConnectionHandle::new(shared), driving)
+                (ConnectionHandle::new(shared).unwrap(), driving)
             }
         }
     };
@@ -458,7 +462,7 @@ async fn accept_session(http: &Http3Handle<Http3Server>) -> SessionOf<Http3Serve
     let Handshake::Established(running) = session.write_response(ok()).await.unwrap() else {
         panic!("expected establishment")
     };
-    running
+    running.run_local()
 }
 
 /// Asks the server for a session, and waits until it is established.
@@ -476,7 +480,7 @@ async fn open_session(http: &Http3Handle<Http3Client>) -> SessionOf<Http3Client,
     let Handshake::Established(running) = head.handshake else {
         panic!("expected establishment")
     };
-    running
+    running.run_local()
 }
 
 /// The client ends a session, and closes the connection once the driver of the
@@ -599,12 +603,12 @@ pub fn run(paused: bool, test: impl Future<Output = ()>) {
     LocalSet::new().block_on(&runtime, within("the test ends", test));
 }
 
-fn loopback() -> UdpBinding<TokioClock> {
+fn loopback(config: UdpBindingConfig) -> UdpBinding<TokioClock> {
     UdpLinkDriver::new(TokioClock)
         .unwrap()
         .bind(
             &UdpBindingRequest::address(Ipv4Addr::LOCALHOST.into(), 0),
-            UdpBindingConfig::default(),
+            config,
         )
         .unwrap()
 }
@@ -615,7 +619,7 @@ async fn over_udp() -> Connected {
         Service::default(),
         Limits::default(),
         |server| {
-            let binding = loopback();
+            let binding = loopback(UdpBindingConfig::server());
             let address = binding.local_address();
             let (_, driver) = server
                 .add_accepting_binding(binding, BindingDeclarations::default())
@@ -625,7 +629,10 @@ async fn over_udp() -> Connected {
         },
         async |client, server| {
             let (binding, driver) = client
-                .add_connect_only_binding(loopback(), BindingDeclarations::default())
+                .add_connect_only_binding(
+                    loopback(UdpBindingConfig::client()),
+                    BindingDeclarations::default(),
+                )
                 .unwrap();
             spawn_local(driver);
             binding.connect_link(server).await.unwrap()

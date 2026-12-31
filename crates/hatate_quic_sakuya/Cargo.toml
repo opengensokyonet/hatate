@@ -8,7 +8,7 @@ description = "The QUIC interface of hatate on an established layer of a sakuya 
 
 [dependencies]
 bytes.workspace = true
-hatate_connection.workspace = true
+hatate_connection = { workspace = true, features = ["std"] }
 hatate_wire.workspace = true
 nitori_call.workspace = true
 nitori_io.workspace = true

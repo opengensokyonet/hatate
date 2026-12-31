@@ -552,6 +552,7 @@ enum Operation<T> {
 
 /// An in-memory operation. A stream is only taken on the poll that returns
 /// it. Waking a waiter never reserves stream credit.
+#[must_use = "poll the operation to complete it"]
 pub struct MemoryLayerFuture<'a, T> {
     layer: &'a MemoryLayer,
     operation: Operation<T>,

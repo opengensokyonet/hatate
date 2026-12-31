@@ -8,7 +8,7 @@
 ///
 /// ```
 /// use hatate_connection::{
-///     ConnectionConfig, ConnectionDriver, Http, LayerChoices,
+///     ConnectionConfig, ConnectionCore, Http, LayerChoices,
 ///     test_support::{MemoryLayer, memory_layers},
 /// };
 /// use hatate_wire::Role;
@@ -18,11 +18,11 @@
 /// hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http]);
 ///
 /// let (_, layer) = memory_layers();
-/// let driver = ConnectionDriver::<Mine>::with_settings(
+/// let driver = ConnectionCore::<Mine>::with_settings(
 ///     layer,
 ///     Role::Server,
 ///     ConnectionConfig::default(),
-///     ConnectionDriver::<Mine>::default_locals(),
+///     ConnectionCore::<Mine>::default_locals(),
 /// ).unwrap();
 /// ```
 ///
@@ -36,9 +36,9 @@
 /// implementations: the choices are the given ones, and the protocol parts
 /// ([`Protocol`](crate::ConnectionComposition::Protocol)) are the listed
 /// ones, which fold from left to right. A connection of `Mine` is made with
-/// [`ConnectionDriver::<Mine>::new`](crate::ConnectionDriver::new),
-/// [`with_config`](crate::ConnectionDriver::with_config) or
-/// [`with_settings`](crate::ConnectionDriver::with_settings), which takes the
+/// [`ConnectionCore::<Mine>::new`](crate::ConnectionCore::new),
+/// [`with_config`](crate::ConnectionCore::with_config) or
+/// [`with_settings`](crate::ConnectionCore::with_settings), which takes the
 /// parameters of the parts in the same order. A host that selects no
 /// extension uses its choices as the composition directly.
 ///
@@ -50,7 +50,7 @@
 /// and those the listed parts bring, in the order of the parts. A protocol
 /// part brings one or none, and builds it from its share of its parameters
 /// ([`PartStart::DriverArgs`](crate::protocol::PartStart::DriverArgs)),
-/// which [`with_settings`](crate::ConnectionDriver::with_settings) divides
+/// which [`with_settings`](crate::ConnectionCore::with_settings) divides
 /// ([`DivideLocal`](crate::protocol::DivideLocal)).
 ///
 /// # What a protocol part provides
@@ -188,7 +188,7 @@ macro_rules! __composition {
                 // equality fixes T to the local host, its own driver composition.
                 $crate::driver_declarations::nitori_driver::__composition_with_driver! {
                     [__hatate_nitori_driver]
-                    impl<T> for __HatateHost: Connection<T>, StoppedClock, WakePriority
+                    impl<T> for __HatateHost: Connection<T>, NoClock, WakePriority
                     where
                         __HatateHost: ConnectionComposition<Driver = T>,
                         T: ConnectionComposition<

@@ -65,12 +65,14 @@ where
     if with_http(io, |http| http.past_head()).await {
         return Err(ReadRequestStreamError::Failed);
     }
-    N::authorize(proof);
+    let mut proof = Some(nitori_driver::driver::AuthorizedProof::<N>::new(proof));
     let frame = next_frame_with::<A, S, Client, B>(
         io,
-        &mut |driver: &mut crate::ConnectionDriver<S::Composition>, status, content| {
+        &mut |driver: &mut crate::ConnectionOp<'_, S::Composition>, status, content| {
             driver
-                .lend::<N, _>(|needs| settled(needs, status, content))
+                .lend_checked::<N, _>(proof.take().expect("one final response"), |needs| {
+                    settled(needs, status, content)
+                })
                 // invariant: the section was decoded in this borrow of the
                 // connection, which is live.
                 .expect("the connection is live");

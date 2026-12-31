@@ -28,7 +28,6 @@ use crate::{
     protocol::{SettingList, StreamSide, request_ends::RequestEnds as _, streams::Wires},
     quic::{Metadata, QuicLayer, ResetStream as _, StreamId},
     request_record::RequestRecord,
-    waiters::{WaiterKey, Waiters},
     wakes::Wakes,
 };
 
@@ -42,13 +41,13 @@ pub struct QuicTag;
 /// ```compile_fail,E0624
 /// use std::{cell::RefCell, rc::Rc};
 /// use hatate_connection::{
-///     ConnectionDriver, ConnectionHandle, LayerChoices,
+///     ConnectionCore, ConnectionHandle, LayerChoices,
 ///     driver_declarations::Quic,
 ///     test_support::MemoryLayer,
 /// };
 /// use nitori_driver::need::Ref;
 ///
-/// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+/// type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
 /// fn leak(handle: &ConnectionHandle<Shared>) {
 ///     handle.lend_connection::<Ref<Quic<MemoryLayer>>, (), _>(|loan| {
 ///         if let hatate_connection::ConnectionLoan::Live(quic) = loan {
@@ -198,8 +197,6 @@ pub struct PeerSide<T: crate::ConnectionComposition> {
     pub(crate) qpack_encoder: bool,
     pub(crate) qpack_decoder: bool,
     pub(crate) received: PeerSummary<T>,
-    /// The waits for the peer's SETTINGS frame.
-    settings_waiters: Waiters,
     wakes: Wakes,
 }
 
@@ -222,7 +219,6 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
             qpack_encoder: false,
             qpack_decoder: false,
             received: PeerSummary::empty(),
-            settings_waiters: Waiters::new(),
         }
     }
 
@@ -239,29 +235,6 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
     /// after it ends.
     pub(crate) fn take_summary(&mut self) -> PeerSummary<T> {
         core::mem::replace(&mut self.received, PeerSummary::empty())
-    }
-
-    /// The wait that keeps `key` waits for the peer's SETTINGS frame: `waker`
-    /// is woken for it, and no other it left.
-    pub(crate) fn wait_for_settings(&mut self, key: &mut Option<WaiterKey>, waker: &Waker) {
-        self.settings_waiters.register(key, waker, &mut self.wakes);
-    }
-
-    /// The wait for the settings that kept `key` is over.
-    pub(crate) fn settings_wait_over(&mut self, key: WaiterKey) {
-        self.settings_waiters.withdraw(key, &mut self.wakes);
-    }
-
-    /// Wakes the tasks waiting for the peer's SETTINGS frame, to look again:
-    /// the frame arrived or the connection ended.
-    pub(crate) fn wake_settings_waiters(&mut self) {
-        self.settings_waiters.wake_all(&mut self.wakes);
-    }
-}
-
-impl<T: crate::ConnectionComposition> Drop for PeerSide<T> {
-    fn drop(&mut self) {
-        self.wake_settings_waiters();
     }
 }
 
@@ -653,8 +626,7 @@ pub struct Incoming<T: ConnectionComposition> {
     // gap from a stream it will never hand over. Allocate on the first open.
     arrivals: Option<Box<arrivals::Arrivals>>,
     queue: VecDeque<DispatchedRequest<T>>,
-    /// The waits for a request.
-    waiters: Waiters,
+
     /// The highest stream of a request that was queued, if one was: the
     /// application has taken it, or it waits to be taken.
     dispatched: Option<StreamId>,
@@ -673,7 +645,7 @@ impl<T: ConnectionComposition> Incoming<T> {
         Self {
             wakes,
             queue: VecDeque::new(),
-            waiters: Waiters::new(),
+
             dispatched: None,
             held: BTreeMap::new(),
             arrivals: None,
@@ -681,13 +653,13 @@ impl<T: ConnectionComposition> Incoming<T> {
     }
 
     pub(crate) fn opened(&mut self, stream: StreamId) {
-        if crate::ConnectionDriver::<T>::TRACKS {
+        if crate::ConnectionCore::<T>::TRACKS {
             self.arrivals.get_or_insert_default().opened(stream);
         }
     }
 
     pub(crate) fn retire(&mut self, stream: StreamId) {
-        if crate::ConnectionDriver::<T>::TRACKS {
+        if crate::ConnectionCore::<T>::TRACKS {
             self.arrivals.get_or_insert_default().retire(stream);
         }
     }
@@ -745,18 +717,13 @@ impl<T: ConnectionComposition> Incoming<T> {
         self.dispatched
     }
 
-    /// Queues a request stream, and wakes the tasks waiting for one: each looks
-    /// again, and the first takes it.
+    /// Publish the arrival at the end of the driver poll.
     pub(crate) fn push(&mut self, request: DispatchedRequest<T>) {
         self.dispatched = self.dispatched.max(Some(request.id));
         self.queue.push_back(request);
-        self.wake_all();
     }
-
-    /// Wakes the tasks waiting for a request, to look again or for the
-    /// connection ended.
-    pub(crate) fn wake_all(&mut self) {
-        self.waiters.wake_all(&mut self.wakes);
+    pub(crate) fn has_requests(&self) -> bool {
+        !self.queue.is_empty()
     }
 
     pub(crate) const fn wakes_mut(&mut self) -> &mut Wakes {
@@ -777,40 +744,16 @@ impl<T: ConnectionComposition> Incoming<T> {
         self.queue.capacity()
     }
 
-    /// The request that was queued first, waiting for one as the wait that
-    /// keeps `key`. Any number may wait: each is woken when a request is
-    /// queued.
-    pub(crate) fn poll_next(
-        &mut self,
-        key: &mut Option<WaiterKey>,
-        cx: &Context<'_>,
-    ) -> Poll<DispatchedRequest<T>> {
+    pub(crate) fn poll_next(&mut self) -> Poll<DispatchedRequest<T>> {
         match self.queue.pop_front() {
             Some(request) => {
                 if self.queue.is_empty() {
                     self.queue.shrink_to(KEPT_ROOM);
                 }
                 self.retire(request.id);
-                if let Some(key) = key.take() {
-                    self.wait_over(key);
-                }
                 Poll::Ready(request)
             }
-            None => {
-                self.waiters.register(key, cx.waker(), &mut self.wakes);
-                Poll::Pending
-            }
+            None => Poll::Pending,
         }
-    }
-
-    /// The wait for a request that kept `key` is over.
-    pub(crate) fn wait_over(&mut self, key: WaiterKey) {
-        self.waiters.withdraw(key, &mut self.wakes);
-    }
-}
-
-impl<T: ConnectionComposition> Drop for Incoming<T> {
-    fn drop(&mut self) {
-        self.wake_all();
     }
 }

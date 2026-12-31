@@ -211,9 +211,7 @@ fn the_first_use_can_come_after_the_end_of_the_connection() {
         let mut streams = request_streams(&client, &server);
         let mut receiver = unused_incoming(&client, &server, &mut streams);
         if dropped {
-            drop(hatate_connection::SharedConnectionDriver::new(
-                server.shared.clone(),
-            ));
+            drop(server.shared.take_driver());
             assert!(server.handle.end().is_some());
         } else {
             server.handle.close(ErrorCode::H3_NO_ERROR).unwrap();

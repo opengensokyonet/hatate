@@ -203,11 +203,12 @@ impl<S: SharedConnection, R: RequestStreamRole> SendState<S, R> {
     fn begin_data_frame(&mut self, length: usize) -> Result<DataFrameProgress<S>, WriteErrorOf<S>> {
         let (begun, encoded_length) = self.begin_data_of(Widen::<u64>::widen(length))?;
         let mut head = [0; 2 * VarInt::MAX_ENCODED_LEN];
-        let (r#type, type_len) =
-            VarIntField::shortest(VarInt::from(Http3FrameType::Data)).to_encoding();
-        let (encoded, length_len) = VarIntField::shortest(encoded_length).to_encoding();
-        head[..type_len].copy_from_slice(&r#type[..type_len]);
-        head[type_len..type_len + length_len].copy_from_slice(&encoded[..length_len]);
+        let r#type = VarIntField::shortest(VarInt::from(Http3FrameType::Data)).to_encoding();
+        let type_len = r#type.encoded_len();
+        let encoded = VarIntField::shortest(encoded_length).to_encoding();
+        let length_len = encoded.encoded_len();
+        head[..type_len].copy_from_slice(r#type.as_bytes());
+        head[type_len..type_len + length_len].copy_from_slice(encoded.as_bytes());
         Ok(DataFrameProgress {
             begun,
             taken: false,

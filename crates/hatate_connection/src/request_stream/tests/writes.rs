@@ -272,7 +272,9 @@ fn indexed() -> crate::Headers {
 }
 
 pub(super) fn outstanding(rig: &Rig) -> usize {
-    rig.shared.borrow_mut().outstanding_sections()
+    rig.shared
+        .borrow_mut()
+        .direct(|op| op.outstanding_sections())
 }
 
 #[test]

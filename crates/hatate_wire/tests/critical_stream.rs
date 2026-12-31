@@ -89,11 +89,10 @@ impl ReadChunk for Failing {
 }
 
 impl Skip for Failing {
-    type Count = usize;
-    fn poll_skip<'visit, M: nitori_io::Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'visit>(
         _host: Pin<&mut Self::ReceiverView<'visit>>,
         _cx: &mut Context<'_>,
-        _maximum: M,
+        _maximum: usize,
     ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'visit,
@@ -141,7 +140,7 @@ where
 
 /// Skips until the failure: how many bytes were skipped, and the failure.
 #[call(sync)]
-async fn skip_to_failure<F: Skip<Count = usize, Metadata = ()>, A: ReceiverAccess<Family = F>>(
+async fn skip_to_failure<F: Skip<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     io: &mut A,
 ) -> (usize, CriticalStreamError<F::Error>) {
     let mut critical = CriticalStream::new(io);
@@ -194,7 +193,7 @@ fn a_critical_stream_that_ends_is_closed_on_every_path() {
 #[call(sync)]
 async fn read_before_the_end<
     F: ReadChunk<Chunk = &'static [u8], Error = !, Metadata = ()>
-        + Skip<Count = usize, Metadata = ()>
+        + Skip<Metadata = ()>
         + AtEnd<RemainderError = !>,
     A: ReceiverAccess<Family = F>,
 >(
@@ -306,7 +305,7 @@ enum Then {
 /// frame cannot be read, else of the failure of `then`.
 #[call(sync)]
 async fn control_failure<
-    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -461,9 +460,7 @@ fn the_control_stream_ending_before_its_first_frame_is_closed() {
 /// and gives the code of the failure.
 #[call(sync)]
 async fn encoder_failure<
-    F: Read<Error = PacedSliceError, Metadata = ()>
-        + ReadChunk<Metadata = ()>
-        + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + ReadChunk<Metadata = ()> + Skip<Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -554,7 +551,7 @@ fn the_encoder_stream_ending_in_a_value_is_closed() {
 /// Reads the decoder stream's instructions until one fails.
 #[call(sync)]
 async fn decoder_failure<
-    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -602,7 +599,7 @@ fn the_decoder_stream_ending_is_closed_at_a_boundary_and_inside_a_number() {
 /// `count` frames, or the code of the failure.
 #[call(sync)]
 async fn request_ends<
-    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -625,7 +622,7 @@ async fn request_ends<
 
 #[call(sync)]
 async fn push_ends<
-    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,

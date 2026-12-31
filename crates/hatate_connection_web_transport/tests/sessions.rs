@@ -15,7 +15,7 @@ use common::{
     reset_code, response, send, settle, wire_connect, write_response,
 };
 use hatate_connection::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, LayerChoices,
+    ConnectionComposition, ConnectionCore, ConnectionHandle, HeadersFrame, Http, LayerChoices,
     RequestStreamFrame,
     protocol::Fold,
     quic::{DatagramFrameLimits, QuicLayer},
@@ -59,7 +59,7 @@ fn extended_connect_selection_is_independent_of_datagram_position_and_web_transp
     fn check<C: ConnectionComposition<Driver = C>>()
     where
         C::Protocol: Fold<C::Choices, (), Output = hatate_connection_extended_connect::Part>,
-        ConnectionDriver<C>: Send,
+        ConnectionCore<C>: Send,
         ConnectionHandle<Shared<C>>: ConnectProtocolExt,
     {
     }
@@ -74,14 +74,14 @@ fn extended_connect_selection_is_independent_of_datagram_position_and_web_transp
 fn sessions_and_datagrams_can_be_borrowed_together_with_datagrams_last() {
     use hatate_connection_datagram::driver_declarations::StreamDatagrams;
     use hatate_connection_web_transport::driver_declarations::WebTransportSessions;
-    use nitori_driver::{need::Mut, nitori_hetero::List};
+    use nitori_driver::{need::Ref, nitori_hetero::List};
 
     type Both = List![
-        Mut<WebTransportSessions<MemoryLayer, nitori_sync::SyncShare>>,
-        Mut<StreamDatagrams<MemoryLayer>>
+        Ref<WebTransportSessions<MemoryLayer, nitori_sync::SyncShare>>,
+        Ref<StreamDatagrams<MemoryLayer>>
     ];
     let (_client, server) = memory_layers();
-    let mut driver = ConnectionDriver::<DatagramsLast>::new(server, Role::Server);
+    let mut driver = ConnectionCore::<DatagramsLast>::new(server, Role::Server);
     assert_eq!(driver.lend::<Both, _>(|_| ()), Some(()));
 }
 

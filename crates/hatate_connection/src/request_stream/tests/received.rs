@@ -17,8 +17,8 @@ use iku_semantics::{
 use nitori_call::OnReceiver;
 
 use crate::{
-    ConnectionDriver, Headers, LayerChoices, PseudoHeaders, ReadRequestStreamError,
-    RequestPseudoHeaders, SharedConnectionDriver,
+    ConnectionCore, ConnectionDriver, Headers, LayerChoices, PseudoHeaders, ReadRequestStreamError,
+    RequestPseudoHeaders,
     codeless::{CodelessReceiveStream, StoppedOnDrop},
     error::ConnectionEnd,
     head::test_support::section,
@@ -30,7 +30,7 @@ use crate::{
     },
 };
 
-pub(crate) type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+pub(crate) type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
 /// The failure of a read of a request stream on the in-memory layer.
 pub(crate) type ReadError = ReadRequestStreamError<MemoryReadError>;
 
@@ -51,7 +51,7 @@ pub(crate) struct Peer {
 /// A server connection whose peer is played by the test.
 pub(crate) struct Rig {
     pub(crate) shared: Shared,
-    pub(crate) driver: SharedConnectionDriver<Shared>,
+    pub(crate) driver: ConnectionDriver<Shared>,
     pub(crate) end: Option<ConnectionEnd>,
     pub(crate) own: MemoryLayer,
     pub(crate) peer: MemoryLayer,
@@ -67,12 +67,12 @@ pub(crate) struct Opened {
 impl Rig {
     pub(crate) fn new() -> Self {
         let (client, server) = memory_layers();
-        let shared = Rc::new(RefCell::new(ConnectionDriver::new(
+        let shared = Rc::new(RefCell::new(ConnectionCore::new(
             server.clone(),
             Role::Server,
         )));
         Self {
-            driver: SharedConnectionDriver::new(shared.clone()),
+            driver: ConnectionDriver::new(shared.clone()).unwrap(),
             shared,
             end: None,
             own: server,
@@ -192,7 +192,7 @@ impl Rig {
     }
 
     pub(crate) fn blocked_streams(&self) -> usize {
-        self.shared.borrow_mut().blocked_streams()
+        self.shared.borrow_mut().direct(|op| op.blocked_streams())
     }
 }
 

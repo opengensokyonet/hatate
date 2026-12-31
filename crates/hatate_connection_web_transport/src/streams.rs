@@ -20,7 +20,7 @@ use hatate_connection::{
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::{SessionId, StreamErrorCode, StreamHeader, WT_SESSION_GONE};
 use nitori_call::{Receiver, family_receiver};
-use nitori_io::{ChunkResult, Min, Read, ReadChunk, ReadResult, Skip, Write, WriteResult};
+use nitori_io::{ChunkResult, Read, ReadChunk, ReadResult, Skip, Write, WriteResult};
 use nitori_sync::IntoShared;
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
@@ -492,6 +492,7 @@ enum ReadPhase {
 /// The application reader of one WebTransport data stream. Reads on
 /// a locally opened stream wait for local establishment. Dropping the
 /// reader early requests that the peer stop sending with application code zero.
+#[must_use = "dropping this end abandons the unfinished stream direction"]
 pub struct Receive<S: WebTransportConnection> {
     streams: SessionAddress<S>,
     io: Reader<S>,
@@ -605,11 +606,10 @@ where
 }
 
 impl<S: WebTransportConnection> Skip for Receive<S> {
-    type Count = usize;
-    fn poll_skip<'v, M: Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'v>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut Context<'_>,
-        max: M,
+        max: usize,
     ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'v,
@@ -626,3 +626,60 @@ impl<S: WebTransportConnection> Drop for Receive<S> {
         let _ = self.stop_sending(StreamErrorCode::new(0));
     }
 }
+
+/// Cloneable ownership of a WebTransport stream end. All owners retain the
+/// same direction. Resume exclusive I/O after the other owners release it.
+#[must_use = "the last owner releases the stream direction"]
+pub struct SharedStream<T>(alloc::sync::Arc<T>);
+
+impl<T> core::fmt::Debug for SharedStream<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SharedStream")
+            .field("owners", &alloc::sync::Arc::strong_count(&self.0))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Clone for SharedStream<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+impl<T> SharedStream<T> {
+    /// Borrow the stream for I/O if this is the remaining owner.
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        alloc::sync::Arc::get_mut(&mut self.0)
+    }
+    /// Recover the original stream, retaining this owner on contention.
+    pub fn into_exclusive(self) -> Result<T, Self> {
+        alloc::sync::Arc::try_unwrap(self.0).map_err(Self)
+    }
+}
+impl<T: nitori_sync::IsExclusive> nitori_sync::IsExclusive for SharedStream<T> {
+    fn is_exclusive(&self) -> bool {
+        alloc::sync::Arc::strong_count(&self.0) == 1 && self.0.is_exclusive()
+    }
+}
+macro_rules! share_direction {
+    ($end:ident) => {
+        // Admission verifies exclusive QUIC ownership. The session retains
+        // only its private termination and prefix machinery. All application
+        // owners of the direction share this one count and one cursor.
+        impl<S: WebTransportConnection> nitori_sync::IsExclusive for $end<S> {
+            fn is_exclusive(&self) -> bool {
+                true
+            }
+        }
+        impl<S: WebTransportConnection, R> IntoShared<R> for $end<S>
+        where
+            SharedStream<Self>: nitori_sync::SatisfiesShare<R>,
+        {
+            type Shared = SharedStream<Self>;
+            fn into_shared(self) -> Self::Shared {
+                SharedStream(alloc::sync::Arc::new(self))
+            }
+        }
+    };
+}
+share_direction!(Receive);
+share_direction!(Send);

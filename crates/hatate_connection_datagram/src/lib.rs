@@ -8,7 +8,7 @@
 //!
 //! ```
 //! use hatate_connection::{
-//!     ConnectionConfig, ConnectionDriver, Http, LayerChoices,
+//!     ConnectionConfig, ConnectionCore, Http, LayerChoices,
 //!     test_support::{MemoryLayer, memory_layers},
 //! };
 //! use hatate_connection_datagram::{Config, Part};
@@ -19,9 +19,9 @@
 //! hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
 //!
 //! let (_, layer) = memory_layers();
-//! let mut locals = ConnectionDriver::<Mine>::default_locals();
+//! let mut locals = ConnectionCore::<Mine>::default_locals();
 //! *locals.part_mut::<Part, _>() = Config::enabled();
-//! let driver = ConnectionDriver::<Mine>::with_settings(
+//! let driver = ConnectionCore::<Mine>::with_settings(
 //!     layer,
 //!     Role::Server,
 //!     ConnectionConfig::default(),
@@ -47,7 +47,7 @@
 //! ```
 //! # use std::{cell::RefCell, rc::Rc};
 //! # use hatate_connection::{
-//! #     ConnectionDriver, ConnectionHandle, Http, LayerChoices, quic::BidirectionalStream,
+//! #     ConnectionCore, ConnectionHandle, Http, LayerChoices, quic::BidirectionalStream,
 //! #     test_support::MemoryLayer,
 //! # };
 //! use hatate_connection::Removed;
@@ -58,7 +58,7 @@
 //!
 //! /// Echoes datagrams on a connection dedicated to an extension that
 //! /// supports them on every request.
-//! async fn echo(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {
+//! async fn echo(handle: ConnectionHandle<Rc<RefCell<ConnectionCore<Mine>>>>) {
 //!     let Ok(BidirectionalStream { receive, send }) = handle.accept_request().await else {
 //!         return;
 //!     };
@@ -85,14 +85,14 @@
 //! ```
 //! # use std::{cell::RefCell, rc::Rc};
 //! # use hatate_connection::{
-//! #     ConnectionDriver, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
+//! #     ConnectionCore, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
 //! # };
 //! # use hatate_connection_datagram::Part;
 //! # struct Mine;
 //! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
 //! use nitori_sync::IsExclusive;
 //!
-//! async fn share(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {
+//! async fn share(handle: ConnectionHandle<Rc<RefCell<ConnectionCore<Mine>>>>) {
 //!     let mut reader = handle.accept_request().await.unwrap().receive;
 //!     let receiver = reader.part_mut::<Part>().share_receiver();
 //!     assert!(!reader.is_exclusive());
@@ -170,14 +170,14 @@
 //! ```
 //! # use std::{cell::RefCell, rc::Rc};
 //! # use hatate_connection::{
-//! #     ConnectionDriver, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
+//! #     ConnectionCore, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
 //! # };
 //! # use hatate_connection_datagram::Part;
 //! # struct Mine;
 //! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
 //! use hatate_connection_datagram::HttpDatagramControl as _;
 //!
-//! async fn accept(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {
+//! async fn accept(handle: ConnectionHandle<Rc<RefCell<ConnectionCore<Mine>>>>) {
 //!     let reader = handle.accept_request().await.unwrap().receive;
 //!     reader.part::<Part>().disable_fallback().unwrap();
 //!     // The head of the request is read next.
@@ -265,7 +265,7 @@ pub use control::{
 #[doc(hidden)]
 pub use driver::DatagramDriverArgs;
 #[doc(hidden)]
-pub use protocol::{ProtocolDatagrams, ProtocolLoan, ProtocolNeeds, Takeover};
+pub use protocol::{ProtocolDatagrams, ProtocolLoan, ProtocolNeeds, Takeover, protocol_proof};
 pub use receive::{DatagramReceive, DatagramReceiver};
 pub use send::{
     DatagramLimits, DatagramLimitsError, DatagramSend, DatagramSender, SendHttpDatagramError,
@@ -287,7 +287,7 @@ pub use streams::{DatagramAuthority, StreamDatagramsRemains};
 /// ```compile_fail,E0423
 /// use std::{cell::RefCell, rc::Rc};
 /// use hatate_connection::{
-///     ConnectionDriver, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
+///     ConnectionCore, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
 /// };
 /// use hatate_connection_datagram::{
 ///     DatagramAuthority, Part, StreamDatagramsRemains, driver_declarations::StreamDatagrams,
@@ -296,7 +296,7 @@ pub use streams::{DatagramAuthority, StreamDatagramsRemains};
 ///
 /// struct Mine;
 /// hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
-/// type Shared = Rc<RefCell<ConnectionDriver<Mine>>>;
+/// type Shared = Rc<RefCell<ConnectionCore<Mine>>>;
 ///
 /// fn forge(handle: &ConnectionHandle<Shared>) {
 ///     handle.lend_connection_with::<Mut<StreamDatagrams<MemoryLayer>>, StreamDatagramsRemains<MemoryLayer>, _>(

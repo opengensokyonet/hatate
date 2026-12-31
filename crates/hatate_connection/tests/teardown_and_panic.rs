@@ -7,7 +7,6 @@ mod empty_part;
 
 use nitori_codec::EncodeInto as _;
 use std::{
-    cell::RefCell,
     future::Future,
     marker::PhantomData,
     pin::{Pin, pin},
@@ -21,9 +20,9 @@ use std::{
 
 use hatate_connection::{
     AcceptRequestError, CloseError, ConnectionChoices, ConnectionComposition, ConnectionConfig,
-    ConnectionDriver, ConnectionEnded, ConnectionHandle, ConnectionLoan, Headers, HeadersFrame,
-    Http, LayerChoices, OpenRequestError, PseudoHeaders, ReadRequestStreamError, RemainsOfPart,
-    RequestPseudoHeaders, SharedConnectionDriver, WriteRequestStreamError,
+    ConnectionCore, ConnectionEnded, ConnectionHandle, ConnectionLoan, Headers, HeadersFrame, Http,
+    LayerChoices, OpenRequestError, PseudoHeaders, ReadRequestStreamError, RemainsOfPart,
+    RequestPseudoHeaders, WriteRequestStreamError,
     driver_declarations::{Connection, ConnectionStart, PeerSide},
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError},
     protocol::{
@@ -185,7 +184,7 @@ mod tracker {
     impl<T: LendsTrackState> PartKeeps<T> for TrackPart {
         type Kept = TrackRemains;
 
-        fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
+        fn take_kept(driver: &mut hatate_connection::ConnectionOp<'_, T>) -> Self::Kept {
             driver
                 .lend::<Ref<TrackState>, _>(|state| TrackRemains {
                     final_value: state.value,
@@ -220,7 +219,7 @@ hatate_connection::composition!(
     impl for Tracked: LayerChoices<MemoryLayer>, [Http, tracker::TrackPart]
 );
 
-type Shared = Rc<RefCell<ConnectionDriver<Tracked>>>;
+type Shared = Rc<hatate_connection::test_support::Driven<Tracked>>;
 
 struct CountingWaker(AtomicUsize);
 
@@ -256,7 +255,9 @@ impl Capability for PanickingProofCap {
 }
 
 impl AuthorizedCapability for PanickingProofCap {
-    fn proof() -> <Self::Needs as nitori_driver::driver::AuthorizedNeed>::Proof {
+    fn proof(
+        _: nitori_driver::driver::AuthorizeToken<Self>,
+    ) -> <Self::Needs as nitori_driver::driver::AuthorizedNeed>::Proof {
         panic!("proof panicked before entering driver");
     }
 }
@@ -273,8 +274,8 @@ fn tracked_pair(
     MemoryLayer,
 ) {
     let (client_layer, server_layer) = memory_layers();
-    let client_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Tracked>::with_settings(
+    let client_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Tracked>::with_settings(
             client_layer.clone(),
             Role::Client,
             ConnectionConfig::default(),
@@ -287,8 +288,8 @@ fn tracked_pair(
         )
         .unwrap(),
     ));
-    let server_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Tracked>::with_settings(
+    let server_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Tracked>::with_settings(
             server_layer.clone(),
             Role::Server,
             ConnectionConfig::default(),
@@ -303,10 +304,10 @@ fn tracked_pair(
     ));
     (
         client_shared.clone(),
-        ConnectionHandle::new(client_shared),
+        ConnectionHandle::new(client_shared).unwrap(),
         client_layer,
         server_shared.clone(),
-        ConnectionHandle::new(server_shared),
+        ConnectionHandle::new(server_shared).unwrap(),
         server_layer,
     )
 }
@@ -319,13 +320,13 @@ fn settle_drivers(
     for _ in 0..30 {
         if c_end.is_none()
             && let Poll::Ready(end) =
-                Pin::new(&mut *client.borrow_mut()).poll(&mut Context::from_waker(Waker::noop()))
+                Pin::new(&mut *client.driver()).poll(&mut Context::from_waker(Waker::noop()))
         {
             c_end = Some(end);
         }
         if s_end.is_none()
             && let Poll::Ready(end) =
-                Pin::new(&mut *server.borrow_mut()).poll(&mut Context::from_waker(Waker::noop()))
+                Pin::new(&mut *server.driver()).poll(&mut Context::from_waker(Waker::noop()))
         {
             s_end = Some(end);
         }
@@ -457,7 +458,7 @@ fn dropping_shared_driver_tears_down_tree_and_keeps_summary() {
             .is_pending()
     );
 
-    let driver = SharedConnectionDriver::new(server_shared.clone());
+    let driver = server_shared.take_driver();
     assert_eq!(server_drops.load(Ordering::SeqCst), 0);
     drop(driver);
 
@@ -527,7 +528,7 @@ fn panic_in_lend_wakes_driver_drops_tree_wakes_waiters_and_never_cascades() {
     // Settle client & server partially before server settings arrive on client?
     // First test waking a peer_settings() waiter on a fresh unpolled peer, plus
     // accept_request() waiter and QPACK blocked stream waiter on server.
-    let mut server_driver = SharedConnectionDriver::new(server_shared.clone());
+    let mut server_driver = server_shared.take_driver();
     let (drv_woken, drv_waker) = counting_waker();
     assert!(
         Pin::new(&mut server_driver)
@@ -612,19 +613,20 @@ fn panic_in_lend_wakes_driver_drops_tree_wakes_waiters_and_never_cascades() {
     }));
     assert!(panicked.is_err());
 
-    // UnwindNotice (and driver unwind guard) woke the driving future immediately!
+    // The failing entry retires the tree and wakes every waiter before
+    // the driver is polled or a handle probes the connection.
     assert!(drv_woken.woken() > wakes_before);
-    assert_eq!(server_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(server_drops.load(Ordering::SeqCst), 1);
+    assert!(settings_woken.woken() >= 1);
+    assert!(qpack_woken.woken() >= 1);
+    assert!(accept2_woken.woken() >= 1);
 
-    // Polling the driving future tears down the tree, wakes all waiters, and returns Panicked!
+    // The driver observes the published end without dropping the tree twice.
     assert_eq!(
         Pin::new(&mut server_driver).poll(&mut Context::from_waker(&drv_waker)),
         Poll::Ready(ConnectionEnd::Panicked)
     );
     assert_eq!(server_drops.load(Ordering::SeqCst), 1);
-    assert!(settings_woken.woken() >= 1);
-    assert!(qpack_woken.woken() >= 1);
-    assert!(accept2_woken.woken() >= 1);
 
     // Every existing waiter resolves cleanly with ConnectionEnd::Panicked!
     assert_eq!(
@@ -707,7 +709,7 @@ fn panic_in_lend_wakes_driver_drops_tree_wakes_waiters_and_never_cascades() {
         },
     );
 
-    // Dropping the completed SharedConnectionDriver does not double-drop or overwrite Panicked.
+    // Dropping the completed ConnectionDriver does not double-drop or overwrite Panicked.
     drop(server_driver);
     assert_eq!(server.end(), Some(ConnectionEnd::Panicked));
     assert_eq!(server_drops.load(Ordering::SeqCst), 1);
@@ -721,7 +723,7 @@ fn handle_probe_before_driver_poll_tears_down_after_panic_and_driver_still_compl
     let (client_shared, client, _, server_shared, _server, _) =
         tracked_pair(client_drops.clone(), server_drops.clone());
 
-    let mut client_driver = SharedConnectionDriver::new(client_shared.clone());
+    let mut client_driver = client_shared.take_driver();
     assert!(
         Pin::new(&mut client_driver)
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -734,9 +736,9 @@ fn handle_probe_before_driver_poll_tears_down_after_panic_and_driver_still_compl
         });
     }));
     assert!(panicked.is_err());
-    assert_eq!(client_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(client_drops.load(Ordering::SeqCst), 1);
 
-    // Calling handle.end() BEFORE polling client_driver tears down the tree immediately!
+    // The probe observes the end already published by the failed operation.
     assert_eq!(client.end(), Some(ConnectionEnd::Panicked));
     assert_eq!(client_drops.load(Ordering::SeqCst), 1);
 
@@ -833,4 +835,43 @@ fn writer_and_reader_after_panic_return_panicked_without_cascading() {
     drop(writer);
     drop(reader);
     let _ = server;
+}
+
+#[test]
+fn a_failed_loan_closes_queues_before_the_first_driver_poll() {
+    for client_side in [true, false] {
+        let (_c, client, layer, _s, server, _) = tracked_pair(Arc::default(), Arc::default());
+        let handle = if client_side { &client } else { &server };
+        layer.limit_bidirectional_streams(0);
+        let (count, waker) = counting_waker();
+        let cx = &mut Context::from_waker(&waker);
+        let mut opening = pin!(client.open_request());
+        if client_side {
+            assert!(opening.as_mut().poll(cx).is_pending());
+            assert_eq!(count.woken(), 0);
+        }
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.lend_connection::<Ref<tracker::TrackState>, (), _>(|_| panic!("failed loan"));
+        }));
+        assert!(panic.is_err());
+        let end = ConnectionEndedError {
+            end: ConnectionEnd::Panicked,
+        };
+        if client_side {
+            assert!(count.woken() > 0);
+            assert!(matches!(opening.poll(cx),
+                Poll::Ready(Err(OpenRequestError::ConnectionEnded { source })) if source == end));
+        } else {
+            assert!(matches!(pin!(server.accept_request()).poll(cx),
+                Poll::Ready(Err(AcceptRequestError::ConnectionEnded { source })) if source == end));
+        }
+        assert_eq!(
+            pin!(handle.peer_settings(|_| ())).poll(cx),
+            Poll::Ready(Err(end))
+        );
+        assert_eq!(
+            layer.closed(),
+            Some((client_side, ErrorCode::H3_INTERNAL_ERROR))
+        );
+    }
 }

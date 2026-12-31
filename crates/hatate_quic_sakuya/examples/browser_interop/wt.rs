@@ -5,16 +5,14 @@ use super::{
 };
 use bytes::{Buf, Bytes};
 use hatate_connection::{Server, quic::BidirectionalStream};
-use hatate_connection_web_transport::{
-    FinishCapsule, Receive, RunningSession, Send, SessionEvent, SharedSession,
-};
+use hatate_connection_web_transport::{Receive, RunningSession, Send, SessionEvent, SharedSession};
 use hatate_wire_web_transport::StreamErrorCode;
 use iku_web_transport::{ApplicationErrorMessage, CloseSession};
 use nitori_io::{
     ReadChunkHostExt, ReceiveItemHostExt,
     calls::{SendHostExt, WriteAllHostExt},
 };
-use nitori_sync::RefCellSynchronization;
+
 use sakuya_var_int::VarInt;
 use std::{num::NonZeroUsize, time::Duration};
 use tokio::{task::JoinSet, time::timeout};
@@ -22,7 +20,11 @@ use tokio::{task::JoinSet, time::timeout};
 // Reject oversized uploads and abandon stalled streams. At most eight stream
 // tasks are resident per session, inclusive of server-initiated replies.
 pub const LIMIT: usize = 4 << 20;
-type Running = RunningSession<Shared<HttpServer>, Server, RefCellSynchronization>;
+type Running = RunningSession<
+    Shared<HttpServer>,
+    Server,
+    hatate_connection_web_transport::LocalSession<Shared<HttpServer>, Server>,
+>;
 type Business = SharedSession<Shared<HttpServer>>;
 type Incoming = Receive<Shared<HttpServer>>;
 const RESET: u32 = 0x17;
@@ -156,7 +158,7 @@ pub async fn run(running: Running) -> Result<()> {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 }
                 SessionEvent::DrainRequested(_) => println!("[wt] peer drain"),
-                SessionEvent::UninterpretedCapsuleReceived(capsule) => capsule.finish(),
+                SessionEvent::UninterpretedCapsuleReceived(capsule) => drop(capsule),
             }
         }
     };

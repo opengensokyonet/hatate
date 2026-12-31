@@ -361,12 +361,12 @@ pub enum ConnectionEnd {
         /// The code the application closed it with.
         code: ErrorCode,
     },
-    /// The [`SharedConnectionDriver`] was dropped before the connection
+    /// The [`ConnectionDriver`] was dropped before the connection
     /// ended: nothing drives the connection any more, so it closed the layer
     /// with H3_INTERNAL_ERROR ([RFC 9114 §8]) and what waits for it fails
     /// with this.
     ///
-    /// [`SharedConnectionDriver`]: crate::SharedConnectionDriver
+    /// [`ConnectionDriver`]: crate::ConnectionDriver
     /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
     DriverDropped,
     /// An earlier poll of the driver or operation on a handle panicked: the

@@ -141,10 +141,10 @@ async fn goaway_dropped<
 }
 
 fn field(value: u64, width: VarIntWidth) -> Vec<u8> {
-    let (bytes, len) = VarIntField::new(VarInt::new(value).unwrap(), width)
+    let bytes = VarIntField::new(VarInt::new(value).unwrap(), width)
         .unwrap()
         .to_encoding();
-    bytes[..len].to_vec()
+    bytes.as_bytes().to_vec()
 }
 
 #[test]
@@ -208,7 +208,7 @@ async fn one_setting<S: ReceiverAccess<Family: Read<Error = PacedSliceError, Met
 /// the end of the payload.
 #[call(sync)]
 async fn setting_dropped<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -359,7 +359,7 @@ struct Dropped {
 
 #[call(sync)]
 async fn drop_next<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -567,7 +567,7 @@ fn a_next_frame_dropped_at_the_boundary_gives_what_one_never_dropped_gives() {
 /// after `polls` polls, and again if `again`.
 #[call(sync)]
 async fn skip_dropped<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -608,7 +608,7 @@ fn a_payload_skipped_in_part_and_dropped_keeps_the_count_exact() {
 /// polls.
 #[call(sync)]
 async fn first_frame_dropped<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,
@@ -640,7 +640,7 @@ fn the_first_frame_dropped_while_read_consumes_only_what_it_reached() {
 /// A frame head that was rejected, and then another call.
 #[call(sync)]
 async fn after_a_rejected_head<
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     A: ReceiverAccess<Family = F>,
 >(
     io: &mut A,

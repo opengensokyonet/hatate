@@ -3,6 +3,7 @@
 //! ([`SessionWriter::request_drain`]), each the payload of a DATA frame of its own.
 use core::{future::poll_fn, pin::pin, task::Poll};
 
+use crate::SessionStorage;
 use hatate_connection::{
     Data, FinishRequestStreamError, HttpSend, HttpSendSource, RequestStreamRole,
     WriteRequestStreamError,
@@ -15,7 +16,6 @@ use iku_web_transport::{
 use nitori_call::{CallSlot, DirectAccess, IntoReceiverAccess, ReceiverAccess, ReceiverSlot};
 use nitori_codec::{EncodeInto, EncodeOn, Widen, host::EncodeOperation};
 use nitori_io::{Combine, KnownLen, Write};
-use nitori_sync::Synchronization;
 use snafu::{ResultExt as _, Snafu};
 
 use super::{
@@ -196,12 +196,18 @@ enum Turn<S: WebTransportConnection, R: RequestStreamRole> {
     Polling(HttpSend<S, R>),
 }
 
-struct Writing<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> {
+struct Writing<
+    'a,
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: SessionStorage<S, R>,
+> {
     writer: &'a mut SessionWriter<S, R, Y>,
     turn: Turn<S, R>,
+    committed: bool,
 }
 
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> Drop
     for Writing<'_, S, R, Y>
 {
     fn drop(&mut self) {
@@ -212,6 +218,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                     work.writer.returned(writer);
                 }
                 work.waits.forget(Task::Writing);
+                work.writing = false;
+                if !self.committed {
+                    return;
+                }
                 if matches!(work.life, Life::Live | Life::LocalClose) {
                     work.interrupt(Outcome::End(SessionEnd::WriteCancelled), WT_SESSION_GONE);
                 } else {
@@ -260,13 +270,17 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
 /// layer may wake a task from the very call that finishes or resets it, and the
 /// task uses the session. Dropping this records the result, also when such a
 /// task panics.
-struct Finishing<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
-{
+struct Finishing<
+    'a,
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: SessionStorage<S, R>,
+> {
     session: &'a Shared<S, R, Y>,
     finished: bool,
 }
 
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>> Drop
     for Finishing<'_, S, R, Y>
 {
     fn drop(&mut self) {
@@ -274,7 +288,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     }
 }
 
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>>
     SessionWriter<S, R, Y>
 {
     /// Finishes the stream with the `writer` of [`Work::start_finish`].
@@ -309,68 +323,81 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 Error = WriteRequestStreamError<SendErrorOf<S>, !, W>,
             >,
     {
+        let mut turn = pin!(nitori_sync::Turn::new(self.0.state.clone(), |core| {
+            &mut core.writers
+        }));
+        let _grant = turn.as_mut().acquire().await;
+        let mut relay = crate::relay::Relay::default();
         // The frame waits here for its first poll, and then runs in the slot.
         let mut frame = Some(EncodeOperation::new(Data(payload)));
         let mut call = pin!(CallSlot::<HttpSendSource<S, R>, EncodeOperation<Data<P>>>::new());
         let mut writing = Writing {
             writer: self,
             turn: Turn::Waiting,
+            committed: false,
         };
         let result = poll_fn(|cx| {
-            let start = writing.writer.0.visit(|work| {
-                if matches!(writing.turn, Turn::Waiting) {
-                    work.active()?;
-                    if close {
+            relay.poll(cx, |cx| {
+                let start = writing.writer.0.visit(|work| {
+                    if !close || !writing.committed || !matches!(work.life, Life::LocalClose) {
+                        work.active()?;
+                    }
+                    work.writing = true;
+                    work.waits.wait(Task::Writing, cx.waker());
+                    Ok::<_, TerminatedSessionError>(work.writer.take_for_poll())
+                });
+                let writer = start.and_then(core::convert::identity).map_err(&inactive)?;
+                writing.turn = Turn::Polling(writer);
+                writing.committed = true;
+                let poll = {
+                    let Turn::Polling(writer) = &mut writing.turn else {
+                        unreachable!("the write just took the sending end")
+                    };
+                    writer.poll_access(cx, |access, cx| {
+                        call.as_mut()
+                            .poll_with(access.into_pin(), cx, |_| frame.take())
+                            .map(|written| written.expect("the frame is written once"))
+                    })
+                };
+                let Turn::Polling(writer) =
+                    core::mem::replace(&mut writing.turn, Turn::BetweenPolls)
+                else {
+                    unreachable!("only this poll holds the sending end")
+                };
+                writing.committed = poll.is_ready() || writer.frame_started();
+                // Return the writing end before propagating either result.
+                let returned = writing.writer.0.visit(|work| {
+                    work.writer.returned(writer);
+                    if close && writing.committed && matches!(work.life, Life::Live) {
                         work.close_directions();
                         work.life = Life::LocalClose;
                     }
-                } else if !close || !matches!(work.life, Life::LocalClose) {
-                    work.active()?;
-                }
-                work.waits.wait(Task::Writing, cx.waker());
-                Ok::<_, TerminatedSessionError>(work.writer.take_for_poll())
-            });
-            let writer = start.and_then(core::convert::identity).map_err(&inactive)?;
-            writing.turn = Turn::Polling(writer);
-            let poll = {
-                let Turn::Polling(writer) = &mut writing.turn else {
-                    unreachable!("the write just took the sending end")
-                };
-                writer.poll_access(cx, |access, cx| {
-                    call.as_mut()
-                        .poll_with(access.into_pin(), cx, |_| frame.take())
-                        .map(|written| written.expect("the frame is written once"))
-                })
-            };
-            let Turn::Polling(writer) = core::mem::replace(&mut writing.turn, Turn::BetweenPolls)
-            else {
-                unreachable!("only this poll holds the sending end")
-            };
-            // Return the writing end before propagating either result.
-            let returned = writing.writer.0.visit(|work| {
-                work.writer.returned(writer);
-                if (!close || !matches!(work.life, Life::LocalClose))
-                    && let Some(end) = work.end()
-                {
-                    work.waits.wake(Task::Resident);
-                    work.waits.wake(Task::Reading);
-                    return Err(inactive(TerminatedSessionError { end }));
-                }
-                if poll.is_ready() {
-                    work.waits.forget(Task::Writing);
-                    if matches!(&poll, Poll::Ready(Err(_))) {
-                        work.interrupt(Outcome::End(SessionEnd::WriteFailed), WT_SESSION_GONE);
-                    } else if close {
-                        return Ok(Some(work.start_finish()));
+                    if poll.is_ready() {
+                        work.writing = false;
                     }
-                }
-                Ok(None)
-            });
-            // The encoder may have read a value from this same session.
-            // Preserve its error even when that read also ended the session.
-            let sent = poll.map_err(&write_error)?;
-            let writer = returned.map_err(&inactive)??;
-            sent.map(|sent| Ok((sent, writer)))
+                    if (!close || !matches!(work.life, Life::LocalClose))
+                        && let Some(end) = work.end()
+                    {
+                        work.waits.wake(Task::Resident);
+                        work.waits.wake(Task::Reading);
+                        return Err(inactive(TerminatedSessionError { end }));
+                    }
+                    if poll.is_ready() {
+                        work.waits.forget(Task::Writing);
+                        if matches!(&poll, Poll::Ready(Err(_))) {
+                            work.interrupt(Outcome::End(SessionEnd::WriteFailed), WT_SESSION_GONE);
+                        } else if close {
+                            return Ok(Some(work.start_finish()));
+                        }
+                    }
+                    Ok(None)
+                });
+                // The encoder may have read a value from this same session.
+                // Preserve its error even when that read also ended the session.
+                let sent = poll.map_err(&write_error)?;
+                let writer = returned.map_err(&inactive)??;
+                sent.map(|sent| Ok((sent, writer)))
+            })
         })
         .await;
         writing.turn = Turn::Waiting;
@@ -382,7 +409,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     ///
     /// # Cancellation
     ///
-    /// After the writer takes the frame, cancellation terminates the session.
+    /// Cancellation before the first DATA byte leaves the session usable.
+    /// Later cancellation terminates the session.
     ///
     /// # Errors
     ///
@@ -400,7 +428,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     }
 
     /// Ends the session, writes the close capsule and sends FIN. Datagram
-    /// and stream admission ends as soon as the writer takes the close.
+    /// and stream admission ends at the first committed DATA byte.
     ///
     /// When this returns, the peer may not have received the capsule yet. If the
     /// connection is closed right after, the peer can see the connection end
@@ -411,8 +439,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     ///
     /// # Cancellation
     ///
-    /// Abandoning the frame resets CONNECT and requests a stop with
-    /// WT_SESSION_GONE even if the first byte is still blocked.
+    /// Before the first DATA byte the wait can be cancelled safely. After it,
+    /// cancellation resets CONNECT and requests a stop with WT_SESSION_GONE.
     ///
     /// # Errors
     ///
@@ -448,7 +476,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     pub fn finish(&mut self) -> Result<(), FinishSessionError<SendErrorOf<S>>> {
         let writer = self.0.visit(|work| {
             work.active()?;
-            Ok::<_, TerminatedSessionError>(work.start_finish())
+            if work.writing {
+                return Err(FinishSessionError::Writing);
+            }
+            Ok::<_, FinishSessionError<SendErrorOf<S>>>(work.start_finish())
         })??;
         self.finish_with(writer)
             .context(finish_session_error::FinishSnafu)

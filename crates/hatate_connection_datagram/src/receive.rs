@@ -6,7 +6,7 @@ use core::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle,
+    ConnectionHandle,
     driver_declarations::{ConnectionIdentity, Steps},
     protocol::{
         StreamSide,
@@ -77,6 +77,7 @@ use crate::{
 ///     finish_part::<S, _>(part, ());
 /// }
 /// ```
+#[must_use = "dropping this handle releases its datagram endpoint"]
 pub struct DatagramReceive<S: DatagramConnection> {
     pub(crate) connection: ConnectionHandle<S>,
     identity: ConnectionIdentity,
@@ -92,6 +93,7 @@ pub struct DatagramReceive<S: DatagramConnection> {
 ///
 /// A copy receives and stops, and leaves it to the component to decide who
 /// answers for the request.
+#[must_use = "dropping this handle releases its datagram endpoint"]
 pub struct DatagramReceiver<S: DatagramConnection> {
     pub(crate) connection: ConnectionHandle<S>,
     quarter_stream_id: VarIntField<QuarterStreamId>,
@@ -200,7 +202,7 @@ impl<S: DatagramConnection> StreamEndPart<S> for DatagramReceive<S> {
     fn prepare_in_driver(
         &mut self,
         _: hatate_connection::protocol::stream_ends::Dropping<Self>,
-        driver: Option<&mut ConnectionDriver<S::Composition>>,
+        driver: Option<&mut hatate_connection::ConnectionOp<'_, S::Composition>>,
         (): &mut (),
     ) {
         let last = self.share.release();

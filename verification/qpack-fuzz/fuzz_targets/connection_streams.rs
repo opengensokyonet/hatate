@@ -17,7 +17,7 @@ use std::{
 };
 
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, Headers, LayerChoices, ReadRequestStreamError,
+    ConnectionConfig, ConnectionCore, Headers, LayerChoices, ReadRequestStreamError,
     RequestStreamFrame,
     error::ConnectionEnd,
     quic::ResetStream as _,
@@ -318,7 +318,7 @@ fuzz_target!(|data: &[u8]| {
         (Role::Client, client, server)
     };
     let driver =
-        ConnectionDriver::<Choices>::with_config(own.clone(), role, ConnectionConfig::default());
+        ConnectionCore::<Choices>::with_config(own.clone(), role, ConnectionConfig::default());
     let mut endpoint = Endpoint::new(own.clone(), driver);
     let mut peer = Peer {
         role,

@@ -269,7 +269,7 @@ macro_rules! walk {
 /// `expected`.
 #[call(sync)]
 async fn walk<
-    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+    F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
     A: ReceiverAccess<Family = F>,
     W: Write<(), Error = !, Report = ()>,
     B: ReceiverAccess<Family = W>,

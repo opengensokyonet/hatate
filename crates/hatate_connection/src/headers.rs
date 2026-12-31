@@ -17,7 +17,7 @@
 use alloc::vec::Vec;
 
 use bytes::Bytes;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 use bytes::BytesMut;
 use iku_pseudo_headers::IntoRequestControlError;
 use iku_semantics::{
@@ -487,7 +487,7 @@ pub(crate) fn flatten_pseudo(
     out
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn flatten_headers(headers: Headers) -> Vec<FlattenedField> {
     let mut out = flatten_pseudo(headers.pseudo);
     out.extend(headers.fields.into_iter().map(|line| FlattenedField {
@@ -500,7 +500,7 @@ pub(crate) fn flatten_headers(headers: Headers) -> Vec<FlattenedField> {
 
 /// Writes the headers as the payload of a HEADERS frame: the pseudo-header
 /// fields, then the fields as they are.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn encode_headers(headers: &Headers, output: &mut BytesMut) {
     crate::head::encode_headers(headers, output);
 }

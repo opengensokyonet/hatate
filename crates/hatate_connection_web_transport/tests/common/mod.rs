@@ -3,7 +3,7 @@
 //! writes.
 #![allow(dead_code, reason = "each test file uses some of the helpers")]
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     future::Future,
     pin::{Pin, pin},
     rc::Rc,
@@ -16,7 +16,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle,
+    Client, ConnectionComposition, ConnectionConfig, ConnectionCore, ConnectionHandle,
     HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd,
     RequestPseudoHeaders, RequestSendStream, RequestStreamFrame, SendEnd, Server, SharedConnection,
     error::StreamReadError,
@@ -80,11 +80,10 @@ hatate_connection::composition!(
     ]
 );
 
-pub type Shared<T> = Rc<RefCell<ConnectionDriver<T>>>;
+pub type Shared<T> = Rc<hatate_connection::test_support::Driven<T>>;
 
 /// A session of [`Wt`].
 pub type WtSession<R> = Session<Shared<Wt>, R>;
-pub type Sync = nitori_sync::RefCellSynchronization;
 
 /// Poll the session and the application task in the same context. The
 /// driver may finish before the application consumes its final event.
@@ -111,8 +110,8 @@ pub struct End<T: ConnectionComposition> {
 
 impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
     pub fn new(layer: MemoryLayer, role: Role, locals: PartLocals<T>) -> Self {
-        let shared = Rc::new(RefCell::new(
-            ConnectionDriver::<T>::with_settings(
+        let shared = Rc::new(hatate_connection::test_support::Driven::new(
+            ConnectionCore::<T>::with_settings(
                 layer.clone(),
                 role,
                 ConnectionConfig::default(),
@@ -121,7 +120,7 @@ impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
             .unwrap(),
         ));
         Self {
-            handle: ConnectionHandle::new(shared.clone()),
+            handle: ConnectionHandle::new(shared.clone()).unwrap(),
             shared,
             layer,
             ended: Cell::new(false),
@@ -133,7 +132,7 @@ impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
             return;
         }
         let polled =
-            Pin::new(&mut *self.shared.borrow_mut()).poll(&mut Context::from_waker(Waker::noop()));
+            Pin::new(&mut *self.shared.driver()).poll(&mut Context::from_waker(Waker::noop()));
         self.ended.set(polled.is_ready());
     }
 }
@@ -410,19 +409,16 @@ use hatate_connection_web_transport::{
     Handshake, ReadResponse, RejectedSession, ResponseHeaders, RunningSession,
     WebTransportConnection,
 };
-pub type Running<R> = RunningSession<Shared<Wt>, R, Sync>;
+pub type Running<R> =
+    RunningSession<Shared<Wt>, R, hatate_connection_web_transport::LocalSession<Shared<Wt>, R>>;
 
-pub fn running<
-    S: WebTransportConnection + 'static,
-    R: RequestStreamRole,
-    Y: nitori_sync::Synchronization,
->(
-    outcome: Handshake<S, R, Y>,
-) -> RunningSession<S, R, Y> {
+pub fn running<S: WebTransportConnection + 'static, R: RequestStreamRole>(
+    outcome: Handshake<S, R>,
+) -> RunningSession<S, R, hatate_connection_web_transport::LocalSession<S, R>> {
     let Handshake::Established(running) = outcome else {
         panic!("expected establishment")
     };
-    running
+    running.run_local()
 }
 
 pub fn rejected<S: WebTransportConnection + 'static, R: RequestStreamRole>(
@@ -663,4 +659,18 @@ pub fn stop_code<S: SharedConnection<Choices = LayerChoices<MemoryLayer>>>(
         })) => Some(code),
         _ => None,
     }
+}
+
+pub fn running_with<
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: hatate_connection_web_transport::SessionStorage<S, R>,
+>(
+    outcome: Handshake<S, R>,
+    wrap: impl FnOnce(hatate_connection_web_transport::SessionCore<S, R>) -> Y,
+) -> RunningSession<S, R, Y> {
+    let Handshake::Established(core) = outcome else {
+        panic!("expected establishment")
+    };
+    core.run_with(wrap).unwrap()
 }

@@ -30,7 +30,7 @@ fn exercise(outcome: Response) {
         .send_datagram(Bytes::from_static(b"\x00early"))
         .unwrap();
     // Admit the three arrivals before borrowing the CONNECT stream.
-    assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
+    assert!(poll(Pin::new(&mut *rig.driver.driver())).is_pending());
 
     let mut one = pin!(streams.accept_unidirectional());
     let mut two = pin!(streams.accept_bidirectional());

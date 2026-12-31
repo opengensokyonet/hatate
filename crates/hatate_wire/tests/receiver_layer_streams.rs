@@ -161,7 +161,7 @@ macro_rules! start_log {
                                     EncoderInstruction::InsertWithNameReference(instruction) => {
                                         let name = match instruction.name {
                                             NameReference::Static { index } => {
-                                                index.value.value().entry().0.to_vec()
+                                                index.value.value().entry().name.to_vec()
                                             }
                                             NameReference::Relative { index } => {
                                                 vec![index.value.value().get() as u8]
@@ -210,7 +210,7 @@ macro_rules! start_pair {
         #[allow(unreachable_code)]
         async fn $call<F, A: ReceiverAccess<Family = F>>(io: &mut A, discard: bool) -> Outcome
         where
-            F: Skip<Count = usize, Metadata = ()>
+            F: Skip<Metadata = ()>
                 + Read<Error = PacedSliceError, Metadata = ()>
                 + ReadChunk<Metadata = ()>,
         {
@@ -227,7 +227,7 @@ macro_rules! start_pair {
             discard: bool,
         ) -> (Vec<String>, Option<I>)
         where
-            F: Skip<Count = usize, Metadata = ()>
+            F: Skip<Metadata = ()>
                 + Read<Error = PacedSliceError, Metadata = ()>
                 + ReadChunk<Metadata = ()>,
         {
@@ -409,7 +409,7 @@ macro_rules! bidi_log {
 #[call(sync)]
 async fn bidi_in_call<F, A: ReceiverAccess<Family = F>>(io: &mut A, discard: bool) -> Outcome
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 {
     let (log, back) = bidi_log!(&mut *io, aw, OnAccess, discard);
     match back {
@@ -423,7 +423,7 @@ fn bidi_on_receiver<F, I: Receiver<Family = F> + Unpin>(
     discard: bool,
 ) -> (Vec<String>, Option<I>)
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
 {
     bidi_log!(io, ru, OnReceiver, discard)
 }

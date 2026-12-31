@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "HTTP Datagrams (RFC 9297) on the request streams of an HTTP/3 connection"
 
+[features]
+default = ["std"]
+std = ["bytes/std", "hatate_connection/std", "hatate_wire/std", "hatate_wire_datagram/std", "nitori_call/std", "nitori_driver/std", "nitori_io/std", "nitori_sync/std", "snafu/std"]
+
 [dependencies]
 hatate_connection.workspace = true
 hatate_wire.workspace = true
@@ -19,7 +23,7 @@ sakuya_var_int.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]
-hatate_connection = { workspace = true, features = ["test-support"] }
+hatate_connection = { workspace = true, features = ["test-util"] }
 hatate_connection_extended_connect.workspace = true
 iku_pseudo_headers_extended_connect.workspace = true
 iku_semantics.workspace = true

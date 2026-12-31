@@ -15,7 +15,7 @@ use nitori_call::{
     AccessPlan, Lent, ProvideAccess, Receiver, ReceiverAccess, ReceiverFamily, ViewLoan,
     ViewProjection, project_access,
 };
-use nitori_io::{AtEnd, ChunkResult, ExactLen, Min, Read, ReadChunk, ReadResult, Skip};
+use nitori_io::{AtEnd, ChunkResult, ExactLen, Read, ReadChunk, ReadResult, Skip};
 
 use super::{
     DataPayload, Marker,
@@ -267,16 +267,13 @@ impl<S: SharedConnection, R: RequestStreamRole> ReadChunk for ContentSource<S, R
 }
 
 impl<S: SharedConnection, R: RequestStreamRole> Skip for ContentSource<S, R> {
-    type Count = <Payload<S> as Skip>::Count;
-
-    fn poll_skip<'v, N>(
+    fn poll_skip<'v>(
         view: Pin<&mut ContentView<'v, S, R>>,
         cx: &mut Context<'_>,
-        maximum: N,
-    ) -> Poll<Result<Option<Self::Count>, ReadErrorOf<S>>>
+        maximum: usize,
+    ) -> Poll<Result<Option<usize>, ReadErrorOf<S>>>
     where
         Self: 'v,
-        N: Min<Self::Count, Output = Self::Count> + Clone,
     {
         poll_content(view, None, |payload| {
             <Payload<S> as Skip>::poll_skip(pin!(Pin::new(payload).view()), cx, maximum)

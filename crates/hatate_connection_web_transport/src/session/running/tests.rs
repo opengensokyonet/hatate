@@ -12,8 +12,8 @@ use core::{
 use std::thread_local;
 
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices, PseudoHeaders,
-    RequestStreamFrame, Server, SharedConnectionDriver,
+    ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
+    PseudoHeaders, RequestStreamFrame, Server,
     protocol::{RequestAbort, RequestAbortHandle, StreamSide},
     quic::ResetStream as _,
     test_support::{
@@ -31,7 +31,7 @@ use iku_semantics::{
 use nitori_call::Receiver as _;
 use nitori_driver::nitori_hetero::list::list;
 use nitori_io::Write as _;
-use nitori_sync::{LocalShare, SharedState};
+use nitori_sync::SharedState;
 
 use super::*;
 use crate::{WebTransportAuthority, WebTransportSessionsRemains};
@@ -49,7 +49,7 @@ hatate_connection::composition!(
     ]
 );
 
-type Connection = Rc<RefCell<ConnectionDriver<Host>>>;
+type Connection = Rc<RefCell<ConnectionCore<Host>>>;
 
 const DRIVING: usize = 0;
 const READING: usize = 1;
@@ -67,11 +67,8 @@ thread_local! {
 /// Notes while the state of a session is borrowed.
 enum Noting {}
 
-impl Synchronization for Noting {
-    type SharedState<T> = Noted<T>;
-    type DefaultShare = LocalShare;
-
-    fn share<T>(state: T) -> Noted<T> {
+impl Noting {
+    pub(super) fn share<T>(state: T) -> Noted<T> {
         Noted(Rc::new(RefCell::new(state)))
     }
 }
@@ -84,9 +81,13 @@ impl<T> Clone for Noted<T> {
     }
 }
 
-impl<T> SharedState for Noted<T> {
+impl<T> nitori_sync::MutState for Noted<T> {
     type State = T;
-
+    fn with_mut<U>(&mut self, op: impl FnOnce(&mut T) -> U) -> U {
+        self.with(op)
+    }
+}
+impl<T> SharedState for Noted<T> {
     fn with<R>(&self, op: impl FnOnce(&mut T) -> R) -> R {
         let mut state = self.0.borrow_mut();
         BORROWED.set(true);
@@ -134,9 +135,9 @@ fn headers_frame(lines: &[(&str, &str)]) -> Vec<u8> {
 /// An established session of a server, whose peer writes the bytes of the
 /// CONNECT stream itself.
 struct Case {
-    connection: SharedConnectionDriver<Connection>,
+    connection: ConnectionDriver<Connection>,
     peer: MemorySendStream,
-    session: RunningSession<Connection, Server, Noting>,
+    session: RunningSession<Connection, Server, Noted<crate::SessionCore<Connection, Server>>>,
     abort: RequestAbortHandle,
     handle: ConnectionHandle<Connection>,
     /// What the peer reads on the CONNECT stream.
@@ -150,7 +151,7 @@ impl Case {
     fn new() -> Self {
         let (client, server) = memory_layers();
         let shared = Rc::new(RefCell::new(
-            ConnectionDriver::<Host>::with_settings(
+            ConnectionCore::<Host>::with_settings(
                 server,
                 Role::Server,
                 ConnectionConfig::default(),
@@ -163,7 +164,7 @@ impl Case {
             )
             .unwrap(),
         ));
-        let mut connection = SharedConnectionDriver::new(shared.clone());
+        let mut connection = ConnectionDriver::new(shared.clone()).unwrap();
         // SETTINGS_H3_DATAGRAM and SETTINGS_WT_ENABLED with the value 1.
         let control = client.open_unidirectional();
         control.write(&[0x00, 0x04, 0x07, 0x33, 0x01, 0xa0, 0xb8, 0x93, 0x3b, 0x01]);
@@ -178,7 +179,7 @@ impl Case {
         let MemoryBidirectionalStream { receive, send } = client.open_bidirectional();
         send.write(&request);
 
-        let handle = ConnectionHandle::new(shared);
+        let handle = ConnectionHandle::new(shared).unwrap();
         let mut accepted = complete(&mut connection, handle.accept_request()).unwrap();
         let head = complete(
             &mut connection,
@@ -200,17 +201,15 @@ impl Case {
             }),
             fields: FieldSection::new(),
         };
-        let crate::Handshake::Established(session) = complete(
-            &mut connection,
-            session.write_response_with::<Noting, _>(accepts),
-        )
-        .unwrap() else {
+        let crate::Handshake::Established(session) =
+            complete(&mut connection, session.write_response(accepts)).unwrap()
+        else {
             panic!("expected establishment")
         };
         Self {
             connection,
             peer: send,
-            session,
+            session: session.run_with(Noting::share).unwrap(),
             abort,
             handle,
             received: receive,
@@ -220,10 +219,7 @@ impl Case {
 }
 
 /// Polls `future` until it completes, with the connection in between.
-fn complete<F: Future>(
-    connection: &mut SharedConnectionDriver<Connection>,
-    future: F,
-) -> F::Output {
+fn complete<F: Future>(connection: &mut ConnectionDriver<Connection>, future: F) -> F::Output {
     let mut future = pin!(future);
     let cx = &mut Context::from_waker(Waker::noop());
     for _ in 0..50 {
@@ -429,4 +425,69 @@ fn the_stream_of_a_closed_session_is_let_go_of_outside_the_state_of_the_session(
     ] {
         assert_leaves_outside_the_state(leaves);
     }
+}
+
+#[test]
+fn cancelling_the_first_writer_schedules_the_next_outside_the_session() {
+    let mut case = Case::new();
+    case.received.limit_new_response(0);
+    let first = &mut case.session.writer;
+    let mut second = SessionWriter::new(first.0.state.clone()).unwrap();
+    let waker = probe(WRITING);
+    let mut cx = Context::from_waker(&waker);
+    let mut queued = pin!(second.request_drain());
+    {
+        let mut blocked = pin!(first.request_drain());
+        assert!(
+            blocked
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        WOKEN.set([0; 4]);
+    }
+    assert_eq!(WOKEN.get()[WRITING], 1);
+    case.received.grant_write(64);
+    assert!(matches!(queued.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+}
+
+#[test]
+fn unwinding_through_the_resident_releases_reader_and_queued_writer_immediately() {
+    use core::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
+    let mut case = Case::new();
+    case.received.limit_new_response(0);
+    let session = &mut case.session;
+    let mut second = SessionWriter::new(session.writer.0.state.clone()).unwrap();
+    let mut blocked = pin!(session.writer.request_drain());
+    let mut queued = pin!(second.request_drain());
+    let mut read = pin!(session.reader.next_event());
+    let mut noop = Context::from_waker(Waker::noop());
+    assert!(blocked.as_mut().poll(&mut noop).is_pending());
+    assert!(
+        queued
+            .as_mut()
+            .poll(&mut Context::from_waker(&probe(WRITING)))
+            .is_pending()
+    );
+    assert!(
+        read.as_mut()
+            .poll(&mut Context::from_waker(&probe(READING)))
+            .is_pending()
+    );
+    WOKEN.set([0; 4]);
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        session.driver.with_connection(|state, later| {
+            let _ = state.visit(later, |_| panic!("inside resident"));
+        });
+    }));
+    assert!(panic.is_err());
+    assert_eq!(WOKEN.get()[READING], 1);
+    assert_eq!(WOKEN.get()[WRITING], 1);
+    assert!(matches!(
+        queued.as_mut().poll(&mut noop),
+        Poll::Ready(Err(_))
+    ));
+    assert!(matches!(read.as_mut().poll(&mut noop), Poll::Ready(Err(_))));
 }

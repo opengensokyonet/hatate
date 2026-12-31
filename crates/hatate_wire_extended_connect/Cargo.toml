@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "Extended CONNECT (RFC 9220) on HTTP/3: the SETTINGS_ENABLE_CONNECT_PROTOCOL setting"
 
+[features]
+default = ["std"]
+std = ["hatate_wire/std", "nitori_call/std", "nitori_io/std", "snafu/std"]
+
 [dependencies]
 nitori_hetero.workspace = true
 hatate_wire.workspace = true

@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "HTTP Datagrams (RFC 9297) on HTTP/3: the SETTINGS_H3_DATAGRAM setting and the datagram payload"
 
+[features]
+default = ["std"]
+std = ["bytes/std", "hatate_wire/std", "nitori_call/std", "nitori_io/std", "snafu/std"]
+
 [dependencies]
 bytes.workspace = true
 nitori_hetero.workspace = true
@@ -16,7 +20,7 @@ sakuya_var_int.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]
-hatate_wire = { workspace = true, features = ["test-support"] }
+hatate_wire = { workspace = true, features = ["test-util"] }
 hatate_wire_extended_connect.workspace = true
 hatate_wire_qpack.workspace = true
 nitori_call.workspace = true

@@ -144,8 +144,12 @@ fn waits_of_one_task_are_kept_apart() {
     assert_eq!(Arc::strong_count(&task), alone + 2);
 
     request(&mut played);
-    assert_eq!(woken(&task), 2);
+    assert_eq!(woken(&task), 1);
+    assert_eq!(Arc::strong_count(&task), alone + 1);
     assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(true));
+    // Completing the head hands the turn to the third registration.
+    assert_eq!(woken(&task), 2);
+    assert_eq!(Arc::strong_count(&task), alone);
     assert!(third.as_mut().poll(&mut cx).is_pending());
     drop(first);
     assert_eq!(Arc::strong_count(&task), alone + 1);
@@ -163,10 +167,17 @@ fn a_wait_that_was_woken_takes_no_waker_of_another_with_it() {
     }
     let [woken_only, mut takes, mut waits_again] = waits;
     request(&mut played);
+    assert_eq!(woken(&task), 1);
+    assert!(poll_anew(&mut takes, &task).is_pending());
+    assert_eq!(Arc::strong_count(&task), alone + 2);
+    drop(woken_only);
+    assert_eq!(woken(&task), 2);
+    assert_eq!(Arc::strong_count(&task), alone + 1);
     assert_eq!(poll_anew(&mut takes, &task), Poll::Ready(true));
+    assert_eq!(woken(&task), 3);
+    assert_eq!(Arc::strong_count(&task), alone);
     assert!(poll_anew(&mut waits_again, &task).is_pending());
     let before = woken(&task);
-    drop(woken_only);
     assert_eq!(Arc::strong_count(&task), alone + 1);
     request(&mut played);
     assert_eq!(woken(&task), before + 1);
@@ -183,10 +194,23 @@ fn waits_are_dropped_in_any_order() {
         for wait in &mut waits {
             assert!(poll_anew(wait, &task).is_pending());
         }
-        drop(waits.remove(first));
+        let mut index = first;
+        let mut handoffs = 0;
         while !waits.is_empty() {
+            drop(waits.remove(index));
+            let passed = index == 0 && !waits.is_empty();
+            handoffs += usize::from(passed);
+            assert_eq!(woken(&task), handoffs);
+            // A handoff consumes the successor's waker before it repolls.
+            assert_eq!(
+                Arc::strong_count(&task),
+                alone + waits.len() - usize::from(passed)
+            );
+            if passed {
+                assert!(poll_anew(&mut waits[0], &task).is_pending());
+            }
             assert_eq!(Arc::strong_count(&task), alone + waits.len());
-            drop(waits.remove(0));
+            index = 0;
         }
         assert_eq!(Arc::strong_count(&task), alone);
     }

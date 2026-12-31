@@ -5,9 +5,9 @@ use super::{
 };
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http, LayerChoices,
-    PseudoHeaders, ReceiveEnd, RequestPseudoHeaders, RequestStreamFrame, SendEnd, Server,
-    SharedConnectionDriver, quic::BidirectionalStream,
+    ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, Data, HeadersFrame, Http,
+    LayerChoices, PseudoHeaders, ReceiveEnd, RequestPseudoHeaders, RequestStreamFrame, SendEnd,
+    Server, quic::BidirectionalStream,
 };
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{Handshake, Session};
@@ -28,7 +28,7 @@ use std::{
 use tokio::{sync::watch, task::JoinSet, time::timeout};
 
 type Layer<C> = LayerAdapter<Established<C>, DatagramHandles<Established<C>>>;
-pub type Shared<C> = Arc<Mutex<ConnectionDriver<C>>>;
+pub type Shared<C> = Arc<Mutex<ConnectionCore<C>>>;
 pub type Handle<C> = ConnectionHandle<Shared<C>>;
 type Request = BidirectionalStream<
     ReceiveEnd<Shared<HttpServer>, Server>,
@@ -53,7 +53,7 @@ macro_rules! http3 {
                 layer: Established<$quic>,
                 web_transport: hatate_connection_web_transport::Config,
             ) -> Result<Shared<Self>> {
-                Ok(Arc::new(Mutex::new(ConnectionDriver::<Self>::with_settings(
+                Ok(Arc::new(Mutex::new(ConnectionCore::<Self>::with_settings(
                     LayerAdapter::try_with_datagrams(layer)?,
                     $role,
                     ConnectionConfig::default(),
@@ -78,9 +78,10 @@ pub async fn serve(
     port: u16,
 ) -> Result<()> {
     let shared = HttpServer::start(layer, hatate_connection_web_transport::Config::enabled())?;
-    let http = ConnectionHandle::new(shared.clone());
+    let driver = ConnectionDriver::new(shared.clone())?;
+    let http = ConnectionHandle::new(shared)?;
     let mut tasks = JoinSet::new();
-    let driver = SharedConnectionDriver::new(shared);
+
     tokio::pin!(driver);
     loop {
         tokio::select! {
@@ -231,7 +232,7 @@ async fn request(http: Handle<HttpServer>, mut stream: Request, port: u16) -> Re
                 let Handshake::Established(running) = session.write_response(ok).await? else {
                     return Err("CONNECT rejected".into());
                 };
-                return wt::run(running).await;
+                return wt::run(running.run_local()).await;
             }
         }
         _ => (),

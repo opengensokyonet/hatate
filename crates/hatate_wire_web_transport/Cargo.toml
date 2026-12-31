@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "WebTransport over HTTP/3 settings, stream headers and error codes (draft-ietf-webtrans-http3-17)"
 
+[features]
+default = ["std"]
+std = ["hatate_wire/std", "nitori_call/std", "nitori_codec/std", "nitori_io/std", "snafu/std"]
+
 [dependencies]
 nitori_codec.workspace = true
 nitori_hetero.workspace = true
@@ -16,7 +20,7 @@ sakuya_var_int.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]
-hatate_wire = { workspace = true, features = ["test-support"] }
+hatate_wire = { workspace = true, features = ["test-util"] }
 hatate_wire_datagram.workspace = true
 hatate_wire_extended_connect.workspace = true
 hatate_wire_qpack.workspace = true

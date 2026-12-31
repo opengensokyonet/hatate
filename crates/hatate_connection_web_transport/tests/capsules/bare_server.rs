@@ -2,7 +2,7 @@ use std::pin::Pin;
 
 use hatate_connection::HeadersFrame;
 use hatate_connection::test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers};
-use hatate_connection_web_transport::FinishCapsule as _;
+
 use hatate_wire_web_transport::WT_ALPN_ERROR;
 use nitori_codec::EncodeInto as _;
 
@@ -77,7 +77,7 @@ fn a_client_session_reads_the_capsules_of_the_server() {
             panic!("expected a capsule, got {event:?}");
         };
         assert_eq!(capsule.header.capsule_type().get().get(), 0x1234);
-        capsule.finish();
+        drop(capsule);
     }
     assert!(matches!(
         complete(

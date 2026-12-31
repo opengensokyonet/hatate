@@ -378,6 +378,7 @@ impl NameListPolicy {
 
     /// Sets the divisor applied to `table_capacity` when checking the maximum
     /// allowed `entry_size` (`entry_size <= table_capacity / divisor`).
+    #[must_use = "use the returned value to retain this change"]
     pub const fn with_max_entry_divisor(mut self, divisor: NonZeroU64) -> Self {
         self.max_entry_divisor = divisor;
         self

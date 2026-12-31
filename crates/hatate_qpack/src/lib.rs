@@ -15,7 +15,8 @@
 //! let line: FieldLine<&[u8], BytesMut> = read_field_line(&mut input, 4096)?;
 //! assert_eq!(input, &[0x10]);
 //! if let FieldLine::Indexed { index: TableIndex::Static { index } } = &line {
-//!     assert_eq!(index.value().entry(), (&b":method"[..], &b"GET"[..]));
+//!     assert_eq!(index.value().entry().name, b":method");
+//!     assert_eq!(index.value().entry().value, b"GET");
 //! }
 //! let mut output = Vec::new();
 //! write_field_line(&mut output, line)?;

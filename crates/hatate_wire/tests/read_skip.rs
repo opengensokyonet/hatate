@@ -99,7 +99,7 @@ async fn walk<K: StreamKind, F>(
     take: usize,
 ) -> Vec<Seen>
 where
-    F: Skip<Count = usize, Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
+    F: Skip<Metadata = ()> + Read<Error = PacedSliceError, Metadata = ()>,
     Parts: FrameSetOn<K>,
 {
     let mut seen = Vec::new();

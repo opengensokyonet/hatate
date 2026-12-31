@@ -12,10 +12,10 @@ use crate::common::{
     qpack::{CAPACITY_220, insert_with_literal_name, insert_with_static_name},
 };
 use hatate_connection::{
-    BuildHeaders, Client, ConnectionChoices, ConnectionDriver, ConnectionHandle, DecodedField,
-    DecoderOrigins, Headers, HeadersFrame, Insertion, PseudoHeaders, RangesOnly, ReceiveEnd,
-    ReceivedFieldLine, ReceivedStart, RequestPseudoHeaders, RequestStreamFrame, RequestStreamRole,
-    Server, SharedConnectionDriver, WithReadSegments,
+    BuildHeaders, Client, ConnectionChoices, ConnectionCore, ConnectionDriver, ConnectionHandle,
+    DecodedField, DecoderOrigins, Headers, HeadersFrame, Insertion, PseudoHeaders, RangesOnly,
+    ReceiveEnd, ReceivedFieldLine, ReceivedStart, RequestPseudoHeaders, RequestStreamFrame,
+    RequestStreamRole, Server, WithReadSegments,
     quic::{StreamId, StreamIdentity},
     test_support::{MemorySendStream, memory_layers},
 };
@@ -54,16 +54,16 @@ struct Peer {
 fn with_dynamic_request<D: DecoderOrigins<Marks> + Default + 'static>(
     width: usize,
     blocked: bool,
-    test: impl AsyncFnOnce(ReceiveEnd<Rc<RefCell<ConnectionDriver<Tracked<D>>>>, Server>, Peer),
+    test: impl AsyncFnOnce(ReceiveEnd<Rc<RefCell<ConnectionCore<Tracked<D>>>>, Server>, Peer),
 ) {
     let previous = LIMIT.replace(NonZeroUsize::new(width).unwrap());
     let (peer, server) = memory_layers();
-    let shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked<D>>::new(
+    let shared = Rc::new(RefCell::new(ConnectionCore::<Tracked<D>>::new(
         MarkedLayer(server),
         Role::Server,
     )));
-    let handle = ConnectionHandle::new(shared.clone());
-    let driver = SharedConnectionDriver::new(shared);
+    let driver = ConnectionDriver::new(shared.clone()).unwrap();
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let control = peer.open_unidirectional();
     control.write(&CONTROL_WITH_SETTINGS);
     let encoder = peer.open_unidirectional();
@@ -424,7 +424,7 @@ fn field_origins_survive_split_reads_and_qpack_blocking() {
 #[test]
 fn non_sync_metadata_can_still_travel_with_a_send_reader() {
     use std::sync::{Arc, Mutex};
-    type Shared = Arc<Mutex<ConnectionDriver<Tracked<History>>>>;
+    type Shared = Arc<Mutex<ConnectionCore<Tracked<History>>>>;
     fn send<T: Send>(_: &T) {}
     fn check<R: RequestStreamRole>(mut reader: ReceiveEnd<Shared, R>) {
         send(
@@ -729,14 +729,15 @@ fn informational_and_final_responses_each_begin_with_their_own_status_source() {
     use iku_semantics::method::Method;
 
     let (client, peer) = memory_layers();
-    let shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked<History>>::new(
+    let shared = Rc::new(RefCell::new(ConnectionCore::<Tracked<History>>::new(
         MarkedLayer(client),
         Role::Client,
     )));
-    let handle = ConnectionHandle::new(shared.clone());
+    let driver = ConnectionDriver::new(shared.clone()).unwrap();
+    let handle = ConnectionHandle::new(shared).unwrap();
     let control = peer.open_unidirectional();
     control.write(&CONTROL_WITH_SETTINGS);
-    drive(SharedConnectionDriver::new(shared), async {
+    drive(driver, async {
         let mut request = handle.open_request().await.unwrap();
         HeadersFrame(&request_headers(Method::GET, "/", &[]))
             .encode_into(request.send.part_mut::<hatate_connection::Http>())

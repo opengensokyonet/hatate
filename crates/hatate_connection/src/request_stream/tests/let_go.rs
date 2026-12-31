@@ -24,8 +24,8 @@ use super::{
     *,
 };
 use crate::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, ReleasedReceiveStream,
-    RequestSendStream, Server, SharedConnection,
+    ConnectionComposition, ConnectionHandle, ReleasedReceiveStream, RequestSendStream, Server,
+    SharedConnection,
     composition::DriverComposition,
     frame::IntoHeaders,
     protocol::{Selected, SendRequest, StreamSide},
@@ -69,7 +69,7 @@ where
         let id = stream.receive.stream_id();
         let record = RequestRecord::new();
         let (receive, send, kept) = KeptRequestEnds::<T>::share(stream.receive, stream.send);
-        connection.with(|driver| driver.request_delivered(id, kept, &record));
+        connection.with_connection(|driver| driver.request_delivered(id, kept, &record));
         Self {
             receive: HttpReceive::unread(connection.clone(), id, receive, record.clone()),
             send: HttpSend::new(connection.clone(), send, record.clone()),
@@ -118,7 +118,7 @@ impl<S: SharedConnection> StreamEndPart<S> for Beside<S> {
     fn prepare_in_driver(
         &mut self,
         _: crate::stream_ends::Dropping<Self>,
-        driver: Option<&mut ConnectionDriver<S::Composition>>,
+        driver: Option<&mut crate::ConnectionOp<'_, S::Composition>>,
         local: &mut Option<Log<&'static str>>,
     ) {
         if core::mem::replace(&mut self.held, false) {
@@ -274,7 +274,7 @@ fn an_abort_that_is_due_is_carried_out_in_the_same_borrow() {
             case.record.abort_handle().abort(side, REASON);
         }
         if ended {
-            case.connection.with(ConnectionDriver::abandon);
+            case.connection.with_connection(|op| op.abandon());
         }
         assert_eq!(
             borrows(

@@ -62,7 +62,7 @@ run "test" cargo test --locked --workspace --all-targets
 run "test --all-features" cargo test --locked --workspace --all-targets --all-features
 run "doctest" cargo test --locked --workspace --doc
 run "doc" env RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
-run "no_std build" cargo build --locked "${no_std_args[@]}" --target x86_64-unknown-none
+run "no_std build" cargo build --locked --no-default-features "${no_std_args[@]}" --target x86_64-unknown-none
 for package in $no_std_packages; do
   run "no_std clippy: $package" cargo clippy --locked -p "$package" --no-default-features --target x86_64-unknown-none -- -D warnings
 done

@@ -149,7 +149,7 @@ macro_rules! start {
     ($name:ident, $list:ty, |$known:ident| $whose:expr) => {
         #[call(sync)]
         async fn $name<
-            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Count = usize, Metadata = ()>,
+            F: Read<Error = PacedSliceError, Metadata = ()> + Skip<Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,

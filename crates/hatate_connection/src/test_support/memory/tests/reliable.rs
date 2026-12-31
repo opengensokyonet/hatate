@@ -26,7 +26,7 @@ fn chunk(stream: &mut MemoryReceiveStream, limit: usize) -> Result<Bytes, Memory
 }
 fn skip(stream: &mut MemoryReceiveStream, max: usize) -> Result<usize, MemoryReadError> {
     let mut view = Pin::new(stream).view();
-    match MemoryReceiveStream::poll_skip(
+    match <MemoryReceiveStream as Skip>::poll_skip(
         Pin::new(&mut view),
         &mut Context::from_waker(Waker::noop()),
         max,

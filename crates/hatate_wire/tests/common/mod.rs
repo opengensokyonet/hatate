@@ -154,11 +154,10 @@ impl nitori_io::ReadChunk for Broken {
 }
 
 impl nitori_io::Skip for Broken {
-    type Count = usize;
-    fn poll_skip<'visit, M: nitori_io::Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'visit>(
         _host: Pin<&mut Self::ReceiverView<'visit>>,
         _cx: &mut Context<'_>,
-        _maximum: M,
+        _maximum: usize,
     ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'visit,
@@ -209,11 +208,10 @@ impl nitori_io::Read for Failing<'_> {
 }
 
 impl nitori_io::Skip for Failing<'_> {
-    type Count = usize;
-    fn poll_skip<'visit, M: nitori_io::Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         _cx: &mut Context<'_>,
-        maximum: M,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'visit,
@@ -222,7 +220,7 @@ impl nitori_io::Skip for Failing<'_> {
         if this.input.is_empty() {
             return Poll::Ready(Err(Boom));
         }
-        let count = nitori_io::Min::min(maximum, this.input.len());
+        let count = core::cmp::min(maximum, this.input.len());
         this.input = &this.input[count..];
         Poll::Ready(Ok(Some(count)))
     }
@@ -360,16 +358,15 @@ impl nitori_io::Read for Overskip<'_> {
 }
 
 impl nitori_io::Skip for Overskip<'_> {
-    type Count = usize;
-    fn poll_skip<'visit, M: nitori_io::Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'visit>(
         _host: Pin<&mut Self::ReceiverView<'visit>>,
         _cx: &mut Context<'_>,
-        maximum: M,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'visit,
     {
-        Poll::Ready(Ok(Some(nitori_io::Min::min(maximum, 8) + 1)))
+        Poll::Ready(Ok(Some(core::cmp::min(maximum, 8) + 1)))
     }
 }
 /// The type of a frame as the tests compare it: its value on the wire, and
@@ -407,8 +404,8 @@ pub const fn known(frame_type: Http3FrameType) -> Ty {
 pub fn field_bytes<T: Copy + Into<sakuya_var_int::VarInt> + TryFrom<sakuya_var_int::VarInt>>(
     field: sakuya_var_int::VarIntField<T>,
 ) -> Vec<u8> {
-    let (bytes, length) = field.to_encoding();
-    bytes[..length].to_vec()
+    let bytes = field.to_encoding();
+    bytes.as_bytes().to_vec()
 }
 
 /// The bytes of a frame of the type `frame_type` with the payload `payload`:

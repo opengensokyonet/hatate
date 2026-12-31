@@ -2,16 +2,18 @@
 use core::task::Context;
 
 use crate::{
-    SharedConnection, composition::WaitingWriteKey, error::ConnectionEndedError, quic::StreamId,
-    request_record::RequestRecord, shared::Operate as _, unwinding::Steps,
+    SharedConnection, error::ConnectionEndedError, quic::StreamId, request_record::RequestRecord,
+    shared::Operate as _, unwinding::Steps, waiters::WriteAccess,
 };
+
+type Registration<S> = core::pin::Pin<alloc::boxed::Box<nitori_sync::Wait<WriteAccess<S>>>>;
 
 /// Owns one registration and, only during encoding, the right to write.
 pub(crate) struct WaitingWrite<S: SharedConnection> {
     stream: StreamId,
     request: RequestRecord,
     claimed: bool,
-    kept: Option<(S, WaitingWriteKey)>,
+    kept: Option<Registration<S>>,
 }
 
 impl<S: SharedConnection> WaitingWrite<S> {
@@ -47,35 +49,21 @@ impl<S: SharedConnection> WaitingWrite<S> {
     /// abort after this, not only before: one that came before the connection had
     /// the waker woke nothing. Gives the end of the connection if it ended before,
     /// when nothing would wake the task any more.
-    pub(crate) fn on(&mut self, shared: &S, cx: &Context<'_>) -> Option<ConnectionEndedError> {
-        // The host may panic before we get a key, then again on drop.
-        struct Owner<S>(Option<S>);
-        impl<S> Drop for Owner<S> {
-            fn drop(&mut self) {
-                if let Some(owner) = self.0.take() {
-                    let mut steps = Steps::new();
-                    steps.run(|| drop(owner));
-                    steps.finish();
-                }
-            }
-        }
-
-        let kept = self.kept.as_ref().map(|(_, key)| *key);
-        // Take the key as soon as the driver has the waker, before giving
-        // the borrow back can panic.
-        let mut owner = Owner(kept.is_none().then(|| shared.clone()));
-        let registered = shared.operate(|driver| {
-            let key = driver.write_waits(self.stream, kept, cx.waker())?;
-            if let Some(owner) = owner.0.take() {
-                self.kept = Some((owner, key));
-            }
-            Ok(())
+    pub(crate) fn on(&mut self, shared: &S, cx: &mut Context<'_>) -> Option<ConnectionEndedError> {
+        // A write may move between disjoint views. Only allocate the
+        // pinned registration once the first poll actually blocks.
+        let wait = self.kept.get_or_insert_with(|| {
+            alloc::boxed::Box::pin(nitori_sync::Wait::new(
+                WriteAccess(shared.clone(), self.stream),
+                |queue| queue,
+            ))
         });
-        registered.err().map(|end| {
-            // The end took the waker.
-            self.kept = None;
-            ConnectionEndedError { end }
-        })
+        if wait.as_mut().poll_if(cx, |_| true).is_pending() {
+            return None;
+        }
+        shared
+            .operate(|op| op.end_mut().cloned())
+            .map(|end| ConnectionEndedError { end })
     }
 }
 impl<S: SharedConnection> Drop for WaitingWrite<S> {
@@ -83,10 +71,9 @@ impl<S: SharedConnection> Drop for WaitingWrite<S> {
         if self.claimed {
             self.request.release_write();
         }
-        if let Some((owner, key)) = self.kept.take() {
+        if let Some(wait) = self.kept.take() {
             let mut steps = Steps::new();
-            steps.run(|| owner.operate(|driver| driver.write_waits_no_more(key)));
-            steps.run(|| drop(owner));
+            steps.run(|| drop(wait));
             steps.finish();
         }
     }

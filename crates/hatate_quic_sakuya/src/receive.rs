@@ -14,7 +14,7 @@ use hatate_connection::quic::{
 };
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use nitori_call::{Receiver, ReceiverFamily};
-use nitori_io::{ChunkSegment, Min, Read, ReadChunk, ReadSegment, Skip};
+use nitori_io::{ChunkSegment, Read, ReadChunk, ReadSegment, Skip};
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 use sakuya_connection::{
     prelude as sakuya,
@@ -195,14 +195,12 @@ where
 
 impl<E> Skip for ReceiveAdapter<E>
 where
-    E: Skip<Count = usize, Error: core::error::Error + 'static>,
+    E: Skip<Error: core::error::Error + 'static>,
 {
-    type Count = usize;
-
-    fn poll_skip<'visit, M: Min<usize, Output = usize> + Clone>(
+    fn poll_skip<'visit>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
         cx: &mut Context<'_>,
-        maximum: M,
+        maximum: usize,
     ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'visit,
@@ -364,5 +362,30 @@ where
             size: None,
             offset: None,
         }
+    }
+}
+
+impl<E: nitori_io::AtEnd> nitori_io::AtEnd for ReceiveAdapter<E> {
+    type RemainderError = E::RemainderError;
+    fn poll_at_end<'v>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<bool, Self::RemainderError>>
+    where
+        Self: 'v,
+    {
+        E::poll_at_end(host.project().inner, cx)
+    }
+}
+impl<E: nitori_io::ExactLen> nitori_io::ExactLen for ReceiveAdapter<E> {
+    type Length = E::Length;
+    fn poll_remaining_len<'v>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::Length, Self::RemainderError>>
+    where
+        Self: 'v,
+    {
+        E::poll_remaining_len(host.project().inner, cx)
     }
 }

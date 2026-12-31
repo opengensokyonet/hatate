@@ -769,5 +769,5 @@ pub(crate) fn bind(address: SocketAddr) -> Result<UdpBinding<TokioClock>, OpenBi
         ip => UdpBindingRequest::address(ip, address.port()),
     };
     let driver = UdpLinkDriver::new(TokioClock)?;
-    Ok(driver.bind(&request, UdpBindingConfig::default())?)
+    Ok(driver.bind(&request, UdpBindingConfig::client())?)
 }

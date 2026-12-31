@@ -336,7 +336,7 @@ fn lookup<S, H, T: DynamicTable>(
 ) -> Result<Entry<S, H, T::Bytes>, ReferenceError> {
     let ReferencedEntry { index, entry } = match index {
         TableIndex::Static { index } => {
-            let (name, value) = index.value().entry();
+            let crate::static_table::StaticEntry { name, value } = index.value().entry();
             return Ok(Entry {
                 name: FieldBytes::Static(name),
                 name_len: name.len(),

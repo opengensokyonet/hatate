@@ -8,15 +8,15 @@ use common::{
     response, wire_connect,
 };
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, RequestStreamFrame,
-    SharedConnectionDriver, test_support::memory_layers,
+    ConnectionConfig, ConnectionCore, ConnectionDriver, ConnectionHandle, RequestStreamFrame,
+    test_support::memory_layers,
 };
 use hatate_connection_extended_connect::Headers;
-use hatate_connection_web_transport::{FinishCapsule as _, Session, SessionEnd, SessionEvent};
+use hatate_connection_web_transport::{Session, SessionEnd, SessionEvent};
 use hatate_wire::Role;
 use iku_capsule::{Capsule, CapsuleHeader, CapsuleType};
 use nitori_io::ReadChunkHostExt as _;
-use nitori_sync::MutexSynchronization;
+
 use sakuya_var_int::VarInt;
 use std::{
     num::NonZeroUsize,
@@ -25,11 +25,11 @@ use std::{
     task::Poll,
 };
 
-type Shared = Arc<Mutex<ConnectionDriver<Wt>>>;
+type Shared = Arc<Mutex<ConnectionCore<Wt>>>;
 
 fn assert_send<T: Send>(_: &T) {}
 
-fn complete<F: Future>(connection: &mut SharedConnectionDriver<Shared>, future: F) -> F::Output {
+fn complete<F: Future>(connection: &mut ConnectionDriver<Shared>, future: F) -> F::Output {
     let mut task = pin!(future);
     for _ in 0..50 {
         if let Poll::Ready(output) = poll(task.as_mut()) {
@@ -44,7 +44,7 @@ fn complete<F: Future>(connection: &mut SharedConnectionDriver<Shared>, future: 
 fn the_driver_reader_writer_and_their_capsule_operations_are_send() {
     let (peer, layer) = memory_layers();
     let shared = Arc::new(Mutex::new(
-        ConnectionDriver::<Wt>::with_settings(
+        ConnectionCore::<Wt>::with_settings(
             layer,
             Role::Server,
             ConnectionConfig::default(),
@@ -52,8 +52,8 @@ fn the_driver_reader_writer_and_their_capsule_operations_are_send() {
         )
         .unwrap(),
     ));
-    let handle = ConnectionHandle::new(shared.clone());
-    let mut connection = SharedConnectionDriver::new(shared);
+    let mut connection = ConnectionDriver::new(shared.clone()).unwrap();
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     assert!(poll(Pin::new(&mut connection)).is_pending());
     let control = peer.open_unidirectional();
     control.write(&CLIENT_CONTROL);
@@ -72,17 +72,15 @@ fn the_driver_reader_writer_and_their_capsule_operations_are_send() {
     ));
     complete(&mut connection, handle.peer_settings(|_| ())).unwrap();
     let session = Session::declare(request).unwrap();
-    let session = crate::common::running(
-        complete(
-            &mut connection,
-            session.write_response_with::<MutexSynchronization, _>(response(200)),
-        )
-        .unwrap(),
+    let session = crate::common::running_with(
+        complete(&mut connection, session.write_response(response(200))).unwrap(),
+        |core| Arc::new(Mutex::new(core)),
     );
     let mut running = session;
     assert_send(&running.driver);
     assert_send(&running.reader);
     assert_send(&running.writer);
+    check_sync_streams(complete(&mut connection, running.session.open_bidirectional()).unwrap());
 
     let mut wait = pin!(running.reader.next_event());
     assert!(poll(Pin::new(&mut running.driver)).is_pending());
@@ -100,7 +98,7 @@ fn the_driver_reader_writer_and_their_capsule_operations_are_send() {
     assert_send(&read);
     let chunk = complete(&mut connection, read).unwrap().unwrap();
     assert_eq!(bytes(chunk.chunk), b"x");
-    received.finish();
+    drop(received);
 
     let drain = running.writer.request_drain();
     assert_send(&drain);
@@ -123,4 +121,22 @@ fn the_driver_reader_writer_and_their_capsule_operations_are_send() {
         poll(Pin::new(&mut running.driver)),
         Poll::Ready(SessionEnd::LocallyClosed)
     );
+}
+
+fn check_sync_streams(
+    stream: hatate_connection::quic::BidirectionalStream<
+        hatate_connection_web_transport::Receive<Shared>,
+        hatate_connection_web_transport::Send<Shared>,
+    >,
+) {
+    use nitori_sync::{IntoShared, IsExclusive, SyncShare};
+    fn check<T: Send + Sync + Clone + IsExclusive + std::fmt::Debug>(end: T) {
+        assert!(end.is_exclusive());
+        let other = end.clone();
+        assert!(!other.is_exclusive() && !end.is_exclusive());
+        drop(other);
+        assert!(end.is_exclusive());
+    }
+    check(IntoShared::<SyncShare>::into_shared(stream.receive));
+    check(IntoShared::<SyncShare>::into_shared(stream.send));
 }

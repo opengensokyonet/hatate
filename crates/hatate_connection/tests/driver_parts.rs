@@ -20,7 +20,7 @@ use std::{
 };
 
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, ConnectionLoan, Http, LayerChoices,
+    ConnectionConfig, ConnectionCore, ConnectionHandle, ConnectionLoan, Http, LayerChoices,
     driver_declarations::{PeerSide, Quic},
     error::{ConnectionEnd, ConnectionError},
     test_support::{MemoryLayer, memory_layers},
@@ -266,7 +266,7 @@ hatate_connection::composition!(impl for Probed: LayerChoices<MemoryLayer>, [Htt
 
 use probe::{ProbeLocal, ProbeState};
 
-type Shared = Rc<RefCell<ConnectionDriver<Probed>>>;
+type Shared = Rc<RefCell<ConnectionCore<Probed>>>;
 
 /// What the handle reads of the probe's component.
 fn probe(handle: &ConnectionHandle<Shared>) -> Option<(u32, bool)> {
@@ -276,7 +276,9 @@ fn probe(handle: &ConnectionHandle<Shared>) -> Option<(u32, bool)> {
     })
 }
 
-fn poll_driver(driver: &mut ConnectionDriver<Probed>) -> Poll<ConnectionEnd> {
+fn poll_driver(
+    driver: &mut hatate_connection::test_support::LocalDriver<Probed>,
+) -> Poll<ConnectionEnd> {
     Pin::new(driver).poll(&mut Context::from_waker(Waker::noop()))
 }
 
@@ -284,7 +286,7 @@ fn poll_driver(driver: &mut ConnectionDriver<Probed>) -> Poll<ConnectionEnd> {
 fn a_driver_part_is_built_from_its_arguments_and_its_call_runs() {
     let (_, server) = memory_layers();
     let shared: Shared = Rc::new(RefCell::new(
-        ConnectionDriver::with_settings(
+        ConnectionCore::with_settings(
             server,
             Role::Server,
             ConnectionConfig::default(),
@@ -298,18 +300,19 @@ fn a_driver_part_is_built_from_its_arguments_and_its_call_runs() {
         )
         .unwrap(),
     ));
-    let handle = ConnectionHandle::new(shared.clone());
+    let mut driver = hatate_connection::ConnectionDriver::new(shared.clone()).unwrap();
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     // Built when the connection is made, before it is polled.
     assert_eq!(probe(&handle), Some((7, false)));
 
-    assert!(poll_driver(&mut shared.borrow_mut()).is_pending());
+    assert!(poll_driver(&mut driver).is_pending());
     assert_eq!(probe(&handle), Some((7, true)));
 }
 
 #[test]
 fn with_config_gives_the_driver_part_the_default_arguments() {
     let (_, server) = memory_layers();
-    let mut driver = ConnectionDriver::<Probed>::new(server, Role::Server);
+    let mut driver = ConnectionCore::<Probed>::new(server, Role::Server);
     assert_eq!(
         driver.lend::<Ref<ProbeState>, _>(|state| state.value),
         Some(0)
@@ -320,7 +323,7 @@ fn with_config_gives_the_driver_part_the_default_arguments() {
 fn the_driver_of_a_composition_with_a_driver_part_is_send() {
     fn assert_send<T: Send>(_: &T) {}
     let (_, server) = memory_layers();
-    let driver = Arc::new(Mutex::new(ConnectionDriver::<Probed>::new(
+    let driver = Arc::new(Mutex::new(ConnectionCore::<Probed>::new(
         server,
         Role::Server,
     )));
@@ -331,29 +334,43 @@ fn the_driver_of_a_composition_with_a_driver_part_is_send() {
 /// settings of the client reached the server's core and the call, woken if it
 /// waited, has had its turn; and how the server's connection ended, if it
 /// did.
-fn run_with_settings(local: ProbeLocal) -> (ConnectionDriver<Probed>, Option<ConnectionEnd>) {
+fn run_with_settings(
+    local: ProbeLocal,
+) -> (
+    Rc<hatate_connection::test_support::Driven<Probed>>,
+    Option<ConnectionEnd>,
+) {
     let (client_layer, server_layer) = memory_layers();
-    let mut client = ConnectionDriver::<LayerChoices<MemoryLayer>>::new(client_layer, Role::Client);
-    let mut server = ConnectionDriver::<Probed>::with_settings(
+    let client = ConnectionCore::<LayerChoices<MemoryLayer>>::new(client_layer, Role::Client);
+    let server = ConnectionCore::<Probed>::with_settings(
         server_layer,
         Role::Server,
         ConnectionConfig::default(),
         hatate_connection::protocol::PartLocals(list![(), local]),
     )
     .unwrap();
+    let server = Rc::new(hatate_connection::test_support::Driven::new(server));
+    let mut client =
+        hatate_connection::ConnectionDriver::new(nitori_sync::Exclusive::new(client)).unwrap();
     let (mut end, mut client_end) = (None, None);
     for round in 0..12 {
         if round == 10 && end.is_none() {
             // The probe has no event of its own to wake a call that waits.
             let waker = server
-                .lend::<Mut<ProbeState>, _>(|state| state.waker.take())
+                .borrow_mut()
+                .direct(|op| {
+                    op.lend_checked::<Mut<ProbeState>, _>(
+                        nitori_driver::driver::AuthorizedProof::new(()),
+                        |state| state.waker.take(),
+                    )
+                })
                 .expect("the driver can be entered");
             if let Some(waker) = waker {
                 waker.wake();
             }
         }
         if end.is_none()
-            && let Poll::Ready(ended) = poll_driver(&mut server)
+            && let Poll::Ready(ended) = poll_driver(&mut server.driver())
         {
             end = Some(ended);
         }
@@ -371,20 +388,25 @@ fn run_with_settings(local: ProbeLocal) -> (ConnectionDriver<Probed>, Option<Con
 
 #[test]
 fn the_call_borrows_the_layer_the_role_and_the_settings_of_the_peer() {
-    let (mut server, end) = run_with_settings(ProbeLocal::default());
+    let (server, end) = run_with_settings(ProbeLocal::default());
     assert_eq!(end, None);
     // The core's components, as an extension's own handle reads them.
     assert_eq!(
-        server.lend::<Ref<Quic<MemoryLayer>>, _>(|quic| quic.role()),
+        server
+            .borrow_mut()
+            .lend::<Ref<Quic<MemoryLayer>>, _>(|quic| quic.role()),
         Some(Role::Server)
     );
     assert_eq!(
-        server.lend::<Ref<PeerSide<Probed>>, _>(|peer| peer.settings().is_some()),
+        server
+            .borrow_mut()
+            .lend::<Ref<PeerSide<Probed>>, _>(|peer| peer.settings().is_some()),
         Some(true)
     );
     // The call read the layer and the role when it started, and the settings
     // of the client (SETTINGS_MAX_FIELD_SECTION_SIZE 16384) once they arrived.
     let read = server
+        .borrow_mut()
         .lend::<Ref<ProbeState>, _>(|state| {
             (
                 state.role,
@@ -406,4 +428,7 @@ fn the_call_fails_the_connection_through_the_core() {
         panic!("the connection did not fail: {end:?}");
     };
     assert_eq!(error, ConnectionError::PushNotAllowed);
+}
+impl nitori_driver::driver::ExternalAuthority for ProbeState {
+    type Authority = ();
 }

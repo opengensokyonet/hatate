@@ -37,7 +37,7 @@ use nitori_call::{
     ReceiverFamily, ViewProjection, project_access,
 };
 use nitori_codec::staged::MapIo;
-use nitori_io::{AtEnd, ChunkSegment, Min, Read, ReadChunk, ReadSegment, Skip};
+use nitori_io::{AtEnd, ChunkSegment, Read, ReadChunk, ReadSegment, Skip};
 use snafu::{ResultExt, Snafu};
 
 use crate::QpackMaxTableCapacity;
@@ -184,12 +184,11 @@ impl<F: ReadChunk> ReadChunk for CriticalSource<F> {
 }
 
 impl<F: Skip> Skip for CriticalSource<F> {
-    type Count = F::Count;
-    fn poll_skip<'v, M: Min<F::Count, Output = F::Count> + Clone>(
+    fn poll_skip<'v>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut Context<'_>,
-        maximum: M,
-    ) -> Poll<Result<Option<F::Count>, Self::Error>>
+        maximum: usize,
+    ) -> Poll<Result<Option<usize>, Self::Error>>
     where
         Self: 'v,
     {

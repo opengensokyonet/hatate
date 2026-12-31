@@ -38,7 +38,7 @@ use std::rc::Rc;
 
 use application::{Common, Selected, serve};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, error::ConnectionEnd, test_support::memory_layers,
+    ConnectionConfig, ConnectionCore, error::ConnectionEnd, test_support::memory_layers,
 };
 use hatate_wire::Role;
 use hostile::{Endpoint, Input};
@@ -98,7 +98,7 @@ fn run(mut input: Input<'_>) {
     };
     let before = memory::live();
     let mut endpoint = memory::running(|| {
-        let driver = ConnectionDriver::<Selected>::with_settings(
+        let driver = ConnectionCore::<Selected>::with_settings(
             own.clone(),
             role,
             ConnectionConfig::default(),

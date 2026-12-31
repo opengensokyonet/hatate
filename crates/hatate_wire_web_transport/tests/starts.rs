@@ -84,10 +84,10 @@ fn run<F: Future>(future: F) -> F::Output {
 
 fn wire(field: VarIntField<VarInt>, id: VarIntField<VarInt>) -> Vec<u8> {
     let mut v = Vec::new();
-    let (bytes, n) = field.to_encoding();
-    v.extend_from_slice(&bytes[..n]);
-    let (bytes, n) = id.to_encoding();
-    v.extend_from_slice(&bytes[..n]);
+    let bytes = field.to_encoding();
+    v.extend_from_slice(bytes.as_bytes());
+    let bytes = id.to_encoding();
+    v.extend_from_slice(bytes.as_bytes());
     v.extend(b"body");
     v
 }

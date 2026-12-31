@@ -32,7 +32,7 @@ use nitori_clock_tokio::TokioClock;
 use nitori_crypto::Random as _;
 use nitori_crypto_aws_lc::AwsLcBackend;
 use sakuya_connection::{
-    connection_driver::ConnectionDriver,
+    connection_driver::Connection,
     prelude::*,
     v1::{
         self,
@@ -241,7 +241,7 @@ macro_rules! part_configs {
     }};
 }
 
-type Shared<C> = Arc<Mutex<ConnectionDriver<C>>>;
+type Shared<C> = Arc<Mutex<Connection<C>>>;
 
 /// The handle of the established layer of a connection.
 pub type Established<C> = EstablishedLayerHandle<Shared<C>>;
@@ -299,11 +299,9 @@ fn server_tls(identity: &Identity) -> Result<ServerTls> {
     })
 }
 
-fn udp(addr: SocketAddr) -> Result<UdpBinding<TokioClock>> {
-    Ok(UdpLinkDriver::new(TokioClock)?.bind(
-        &UdpBindingRequest::address(addr.ip(), addr.port()),
-        UdpBindingConfig::default(),
-    )?)
+fn udp(addr: SocketAddr, config: UdpBindingConfig) -> Result<UdpBinding<TokioClock>> {
+    Ok(UdpLinkDriver::new(TokioClock)?
+        .bind(&UdpBindingRequest::address(addr.ip(), addr.port()), config)?)
 }
 
 const DATAGRAM: VarInt = VarInt::from_u32(datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE as u32);
@@ -338,7 +336,7 @@ pub async fn run(options: super::Options, identity: Identity) -> Result<()> {
         });
         options.quic
     } else {
-        let socket = udp(options.quic)?;
+        let socket = udp(options.quic, UdpBindingConfig::server())?;
         let addr = socket.local_address();
         let (_, binding) =
             endpoint.add_accepting_binding(socket, BindingDeclarations::default())?;
@@ -442,7 +440,7 @@ async fn serve(
         server_tls(&identity)?,
         |d| Arc::new(Mutex::new(d)),
     );
-    let connection = ConnectionHandle::new(connection);
+    let connection = ConnectionHandle::new(connection).unwrap();
     let serve = async {
         let layer = timeout(Duration::from_secs(10), connection.established()).await??;
         println!("[tls] established alpn=h3");
@@ -489,7 +487,7 @@ async fn client(
         binding.connect_link(addr).await?
     } else {
         let (binding, driver) = endpoint.add_connect_only_binding(
-            udp(SocketAddr::new(addr.ip(), 0))?,
+            udp(SocketAddr::new(addr.ip(), 0), UdpBindingConfig::client())?,
             BindingDeclarations::default(),
         )?;
         background.spawn_local(async move {
@@ -518,7 +516,7 @@ async fn client(
         .start()?;
     let SharedStart { connection, driver } =
         driving::share(start, tls, |d| Arc::new(Mutex::new(d)));
-    let connection = ConnectionHandle::new(connection);
+    let connection = ConnectionHandle::new(connection).unwrap();
     tokio::select! {
         result = async { self_test::check(connection.established().await?, addr, dialect).await } => result,
         _ = driver => Err(format!("client ended: {:?}", connection.closed().await).into()),

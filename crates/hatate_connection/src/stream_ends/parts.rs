@@ -15,9 +15,8 @@ use nitori_driver::{
 };
 
 use crate::{
-    ConnectionDriver, ConnectionHandle, SharedConnection,
-    protocol::positions::for_positioned_shapes, quic::StreamId, shared::Operate as _,
-    unwinding::Steps, wakes::ConnectionIdentity,
+    ConnectionHandle, SharedConnection, protocol::positions::for_positioned_shapes, quic::StreamId,
+    shared::Operate as _, unwinding::Steps, wakes::ConnectionIdentity,
 };
 
 /// Proof that the owner is dropping this particular component or component list.
@@ -87,7 +86,7 @@ pub trait StreamEndPart<S: SharedConnection>: Unpin + Sized {
     fn prepare_in_driver(
         &mut self,
         _: crate::stream_ends::Dropping<Self>,
-        driver: Option<&mut ConnectionDriver<S::Composition>>,
+        driver: Option<&mut crate::ConnectionOp<'_, S::Composition>>,
         local: &mut Self::LocalDrop,
     );
 
@@ -124,7 +123,7 @@ pub trait StreamEndParts<S: SharedConnection>: List + Unpin {
     fn prepare_all_in_driver(
         &mut self,
         _: crate::stream_ends::Dropping<Self>,
-        driver: Option<&mut ConnectionDriver<S::Composition>>,
+        driver: Option<&mut crate::ConnectionOp<'_, S::Composition>>,
         locals: &mut Self::LocalDrops,
     );
 
@@ -151,7 +150,7 @@ impl<S: SharedConnection> StreamEndParts<S> for List0 {
     fn prepare_all_in_driver(
         &mut self,
         _: crate::stream_ends::Dropping<Self>,
-        _: Option<&mut ConnectionDriver<S::Composition>>,
+        _: Option<&mut crate::ConnectionOp<'_, S::Composition>>,
         (): &mut (),
     ) {
     }
@@ -164,7 +163,7 @@ impl<S: SharedConnection> StreamEndParts<S> for List0 {
 /// connection than the one that could not be borrowed.
 fn belongs_to<S: SharedConnection, P: StreamEndPart<S>>(
     part: &P,
-    driver: Option<&ConnectionDriver<S::Composition>>,
+    driver: Option<&crate::ConnectionOp<'_, S::Composition>>,
 ) -> bool {
     match (part.connection_identity(), driver) {
         (Some(own), Some(driver)) => own == driver.identity(),
@@ -197,7 +196,7 @@ macro_rules! stream_end_parts {
             fn prepare_all_in_driver(
                 &mut self,
                 _: Dropping<Self>,
-                mut driver: Option<&mut ConnectionDriver<S::Composition>>,
+                mut driver: Option<&mut crate::ConnectionOp<'_,S::Composition>>,
                 locals: &mut Self::LocalDrops,
             ) {
                 let mut steps = Steps::new();
@@ -274,7 +273,7 @@ pub fn finish_part<S: SharedConnection, P: StreamEndPart<S>>(part: &mut P, _: P:
 /// the borrow does, and the second is done all the same.
 fn finish<S: SharedConnection, L: Default>(
     connection: Option<&ConnectionHandle<S>>,
-    mut prepare: impl FnMut(Option<&mut ConnectionDriver<S::Composition>>, &mut L),
+    mut prepare: impl FnMut(Option<&mut crate::ConnectionOp<'_, S::Composition>>, &mut L),
     finish: impl FnOnce(L, &mut Steps),
 ) {
     let mut local = L::default();

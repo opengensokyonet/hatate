@@ -1,7 +1,7 @@
 //! The session drives one response at a time until the final one.
 use super::{
-    ClosingSession, ConnectWriter, ReceiveErrorOf, RejectedSession, RunningSession, SendErrorOf,
-    Session, SessionEnd, SessionState, TerminatedSessionError, WebTransportConnection,
+    ClosingSession, ConnectWriter, ReceiveErrorOf, RejectedSession, SendErrorOf, Session,
+    SessionCore, SessionEnd, SessionState, TerminatedSessionError, WebTransportConnection,
     WtDatagramReceiver,
 };
 use crate::{
@@ -25,7 +25,7 @@ use iku_semantics::{
     status::{StatusClass, StatusCode},
 };
 use iku_uri::Authority;
-use nitori_sync::{RefCellSynchronization, Synchronization};
+
 use snafu::{ResultExt as _, Snafu};
 
 /// Collects the response status and all ordinary fields, with their
@@ -163,16 +163,12 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
 
 /// Ownership after one response head. Only informational responses allow
 /// another handshake operation.
-#[must_use]
-pub enum Handshake<
-    S: WebTransportConnection + 'static,
-    R: RequestStreamRole,
-    Y: Synchronization = RefCellSynchronization,
-> {
+#[must_use = "continue the handshake or drive the established session"]
+pub enum Handshake<S: WebTransportConnection + 'static, R: RequestStreamRole> {
     /// Exchange the next head with this session.
     Informational(Session<S, R>),
-    /// The driver and both application handles are ready.
-    Established(RunningSession<S, R, Y>),
+    /// Choose storage for this session before claiming its roles.
+    Established(SessionCore<S, R>),
     /// The application can complete the remaining HTTP exchange.
     Rejected {
         /// The checked status, available even on local collection failure.
@@ -183,16 +179,12 @@ pub enum Handshake<
 }
 
 /// A checked response. Local collection can fail independently of the handshake.
-#[must_use]
-pub struct ReadResponse<
-    S: WebTransportConnection + 'static,
-    B: CollectHeaders<S>,
-    Y: Synchronization = RefCellSynchronization,
-> {
+#[must_use = "continue the handshake or drive the established session"]
+pub struct ReadResponse<S: WebTransportConnection + 'static, B: CollectHeaders<S>> {
     /// The result of the application's builder.
     pub headers: Result<B::Output, B::Error>,
     /// Ownership determined by the checked status.
-    pub handshake: Handshake<S, Client, Y>,
+    pub handshake: Handshake<S, Client>,
 }
 
 /// A failed response operation and the remaining authority over CONNECT.
@@ -239,7 +231,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole, E: core::fmt::Debug> core:
 }
 
 impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
-    fn outcome<Y: Synchronization>(self, status: Option<StatusCode>) -> Handshake<S, R, Y> {
+    fn outcome(self, status: Option<StatusCode>) -> Handshake<S, R> {
         match self.phase {
             SessionState::Declared => Handshake::Informational(self),
             SessionState::Established => Handshake::Established(self.start()),
@@ -313,20 +305,8 @@ impl<S: WebTransportConnection + 'static> Session<S, Client> {
     /// handshake. Dropping this future abandons the CONNECT exchange.
     /// Use [`ResponseHeaders`] to collect every field.
     pub async fn read_response<B: CollectHeaders<S>>(
-        self,
-    ) -> Result<ReadResponse<S, B>, ResponseError<S, Client, ReadResponseError<ReceiveErrorOf<S>>>>
-    where
-        B::Output: iku_semantics::head::ResponseControl,
-    {
-        self.read_response_with::<B, RefCellSynchronization>().await
-    }
-
-    /// Like [`Self::read_response`], selecting the synchronization family of
-    /// the established session. A prohibited field on an accepting head
-    /// aborts CONNECT before returning any builder result.
-    pub async fn read_response_with<B: CollectHeaders<S>, Y: Synchronization>(
         mut self,
-    ) -> Result<ReadResponse<S, B, Y>, ResponseError<S, Client, ReadResponseError<ReceiveErrorOf<S>>>>
+    ) -> Result<ReadResponse<S, B>, ResponseError<S, Client, ReadResponseError<ReceiveErrorOf<S>>>>
     where
         B::Output: iku_semantics::head::ResponseControl,
     {
@@ -413,22 +393,9 @@ impl<S: WebTransportConnection + 'static> Session<S, Server> {
     /// Establishment waits for QUIC to take the entire HEADERS frame.
     /// Dropping the future abandons CONNECT, even before the first byte.
     pub async fn write_response<H: IntoHeaders>(
-        self,
-        headers: H,
-    ) -> Result<Handshake<S, Server>, ResponseError<S, Server, WriteResponseError<SendErrorOf<S>>>>
-    where
-        Selected<S::Composition>: SendRequest<H::Request>,
-    {
-        self.write_response_with::<RefCellSynchronization, H>(headers)
-            .await
-    }
-
-    /// Like [`Self::write_response`], selecting the synchronization family of
-    /// the established session. Correct an invalid head with [`ResponseError::Retry`].
-    pub async fn write_response_with<Y: Synchronization, H: IntoHeaders>(
         mut self,
         headers: H,
-    ) -> Result<Handshake<S, Server, Y>, ResponseError<S, Server, WriteResponseError<SendErrorOf<S>>>>
+    ) -> Result<Handshake<S, Server>, ResponseError<S, Server, WriteResponseError<SendErrorOf<S>>>>
     where
         Selected<S::Composition>: SendRequest<H::Request>,
     {

@@ -22,7 +22,7 @@ use std::{
 
 use bytes::Buf;
 use hatate_connection::{
-    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, HeadersFrame, Http, HttpReceive,
+    Client, ConnectionConfig, ConnectionCore, ConnectionHandle, HeadersFrame, Http, HttpReceive,
     LayerChoices, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, RequestStreamFrame,
     RequestStreamRole, Server,
     error::ConnectionEnd,
@@ -651,7 +651,7 @@ fuzz_target!(|data: &[u8]| {
         inserts: Cell::new(0),
         extended: options & 2 == 0,
     });
-    let driver = ConnectionDriver::<Selected>::with_settings(
+    let driver = ConnectionCore::<Selected>::with_settings(
         own.clone(),
         role,
         ConnectionConfig::default(),

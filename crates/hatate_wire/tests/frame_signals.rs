@@ -85,8 +85,8 @@ fn only_signals_are_rejected_before_length() {
         assert_eq!(Parts::FRAME_TYPES.contains(value), claimed);
         assert_eq!(Reversed::FRAME_TYPES.contains(value), claimed);
 
-        let (bytes, len) = VarIntField::shortest(value).to_encoding();
-        let mut io = PacedSlice::new(&bytes[..len]);
+        let bytes = VarIntField::shortest(value).to_encoding();
+        let mut io = PacedSlice::new(bytes.as_bytes());
         let (Err(error), _) = run(Request::<Parts>::read(&mut io, Role::Server)) else {
             panic!("unexpected success for bare type {value:?}")
         };

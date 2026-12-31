@@ -10,7 +10,7 @@
 //! [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 //! [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
 use crate::{
-    ConnectionDriver, SharedConnection,
+    ConnectionCore, SharedConnection,
     protocol::{RequestAbort, SettledRequestHead, StreamSide},
     shared::Operate as _,
 };
@@ -236,7 +236,7 @@ pub(crate) struct RequestRecord(Arc<Shared>);
 /// A protocol part can notify either end of this request that it was
 /// aborted, which the next operation of the reader or the writer reports. This
 /// grants no access to the stream and wakes nothing: the part then has the
-/// connection abort the stream ([`ConnectionDriver::abort_request_end`]),
+/// connection abort the stream ([`crate::ConnectionOp::abort_request_end`]),
 /// which wakes an operation that waits.
 /// Dropping a handle cannot withdraw an abort left through any of them.
 #[derive(Clone, Debug)]
@@ -264,13 +264,13 @@ impl RequestAbortHandle {
     }
 
     /// Independent request for a protocol component's tests.
-    #[cfg(feature = "test-support")]
+    #[cfg(feature = "test-util")]
     pub fn for_test() -> Self {
         RequestRecord::new().abort_handle()
     }
 
     /// Simulate one operation of a live request end in component tests.
-    #[cfg(feature = "test-support")]
+    #[cfg(feature = "test-util")]
     pub fn test_take(&self, side: StreamSide) -> Option<RequestAbort> {
         self.0.take(side)
     }
@@ -300,7 +300,7 @@ impl RequestRecord {
         shared: &S,
         side: StreamSide,
     ) -> Option<RequestAbort> {
-        if !ConnectionDriver::<S::Composition>::TRACKS {
+        if !ConnectionCore::<S::Composition>::TRACKS {
             return None;
         }
         let reason = self.0.take(side)?;

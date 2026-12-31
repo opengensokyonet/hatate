@@ -4,12 +4,12 @@ use super::{
     RequestStreamRole, SendErrorOf, SessionCapsuleType, SessionWriter, TerminatedSessionError,
     WebTransportConnection,
 };
+use crate::SessionStorage;
 use hatate_connection::{Data, HttpSendSource, WriteRequestStreamError};
 use iku_capsule::{Capsule, CapsuleHeader, CapsuleType, TlvOutput};
 use nitori_call::ReceiverSlot;
 use nitori_codec::EncodeInto;
 use nitori_io::{KnownLen, Value};
-use nitori_sync::Synchronization;
 use sakuya_var_int::{OutOfRangeError, VarInt, VarIntField, VarIntWidthError};
 use snafu::{ResultExt as _, Snafu};
 
@@ -50,7 +50,7 @@ pub enum WriteCapsuleError<W, E> {
     },
 }
 
-impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: SessionStorage<S, R>>
     SessionWriter<S, R, Y>
 {
     /// Sends one application capsule in a DATA frame and returns the
@@ -67,7 +67,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     ///
     /// # Cancellation
     ///
-    /// Abandoning a write after the handoff terminates this session.
+    /// Only cancellation after the first DATA byte terminates the session.
     ///
     /// # Errors
     ///

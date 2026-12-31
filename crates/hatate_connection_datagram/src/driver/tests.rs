@@ -3,7 +3,6 @@
 //! the connection carries out and the readers and writers report.
 use alloc::{rc::Rc, vec, vec::Vec};
 use core::{
-    cell::RefCell,
     future::Future,
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
@@ -11,7 +10,7 @@ use core::{
 
 use bytes::Bytes;
 use hatate_connection::{
-    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, Headers,
+    ConnectionComposition, ConnectionConfig, ConnectionCore, ConnectionHandle, Data, Headers,
     HeadersFrame, Http, LayerChoices, PseudoHeaders, ReadRequestStreamError, ReceiveEnd, SendEnd,
     Server, WriteRequestStreamError,
     driver_declarations::PeerSide,
@@ -27,12 +26,7 @@ use iku_semantics::{
     status::StatusCode,
 };
 use nitori_codec::EncodeInto as _;
-use nitori_driver::{
-    call::RootOf,
-    driver::Lend,
-    need::{Mut, Ref},
-    nitori_hetero::list::list,
-};
+use nitori_driver::{call::RootOf, driver::Lend, need::Ref, nitori_hetero::list::list};
 use sakuya_var_int::VarInt;
 
 use crate::{Config, HttpDatagramControl as _, streams::StreamDatagrams};
@@ -48,14 +42,16 @@ hatate_connection::composition!(
     [Http, hatate_connection_extended_connect::Part, crate::Part]
 );
 
-type Shared<T = Datagrams> = Rc<RefCell<ConnectionDriver<T>>>;
+type Shared<T = Datagrams> = Rc<hatate_connection::test_support::Driven<T>>;
 
 fn poll<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// Polls `driver` a few times: `Ready` once it ended.
-fn settle<T: ConnectionComposition>(driver: &mut ConnectionDriver<T>) -> Option<ConnectionEnd> {
+fn settle<T: ConnectionComposition>(
+    driver: &mut hatate_connection::test_support::LocalDriver<T>,
+) -> Option<ConnectionEnd> {
     (0..20).find_map(|_| match poll(Pin::new(&mut *driver)) {
         Poll::Ready(end) => Some(end),
         Poll::Pending => None,
@@ -64,14 +60,17 @@ fn settle<T: ConnectionComposition>(driver: &mut ConnectionDriver<T>) -> Option<
 
 fn server(config: Config) -> (MemoryLayer, Shared) {
     let (client, server) = memory_layers();
-    let driver = ConnectionDriver::<Datagrams>::with_settings(
+    let driver = ConnectionCore::<Datagrams>::with_settings(
         server,
         Role::Server,
         ConnectionConfig::default(),
         hatate_connection::protocol::PartLocals(list![(), config]),
     )
     .unwrap();
-    (client, Rc::new(RefCell::new(driver)))
+    (
+        client,
+        Rc::new(hatate_connection::test_support::Driven::new(driver)),
+    )
 }
 
 /// The request stream with the Quarter Stream ID `quarter`.
@@ -105,7 +104,7 @@ where
 
 /// The peer's SETTINGS_H3_DATAGRAM, once the peer's SETTINGS arrived.
 fn peer_h3_datagram<T: ConnectionComposition>(
-    driver: &mut ConnectionDriver<T>,
+    driver: &mut ConnectionCore<T>,
 ) -> Option<Option<H3Datagram>>
 where
     T::Driver: Lend<RootOf<T::Driver>, Ref<PeerSide<T>>>,
@@ -123,40 +122,42 @@ where
 fn exchange<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
     client: hatate_connection::protocol::PartLocals<T>,
     server: hatate_connection::protocol::PartLocals<T>,
-) -> (ConnectionDriver<T>, ConnectionDriver<T>) {
+) -> (Shared<T>, Shared<T>) {
     let (client_layer, server_layer) = memory_layers();
-    let mut client = ConnectionDriver::<T>::with_settings(
+    let client = ConnectionCore::<T>::with_settings(
         client_layer,
         Role::Client,
         ConnectionConfig::default(),
         client,
     )
     .unwrap();
-    let mut server = ConnectionDriver::<T>::with_settings(
+    let server = ConnectionCore::<T>::with_settings(
         server_layer,
         Role::Server,
         ConnectionConfig::default(),
         server,
     )
     .unwrap();
-    assert_eq!(settle(&mut client), None);
-    assert_eq!(settle(&mut server), None);
-    assert_eq!(settle(&mut client), None);
+    let client = Rc::new(hatate_connection::test_support::Driven::new(client));
+    let server = Rc::new(hatate_connection::test_support::Driven::new(server));
+    assert_eq!(settle(&mut client.driver()), None);
+    assert_eq!(settle(&mut server.driver()), None);
+    assert_eq!(settle(&mut client.driver()), None);
     (client, server)
 }
 
 #[test]
 fn both_ends_send_the_setting_with_the_value_one_when_enabled() {
-    let (mut client, mut server) = exchange::<Datagrams>(
+    let (client, server) = exchange::<Datagrams>(
         hatate_connection::protocol::PartLocals(list![(), Config::enabled()]),
         hatate_connection::protocol::PartLocals(list![(), Config::enabled()]),
     );
     assert_eq!(
-        peer_h3_datagram(&mut client),
+        peer_h3_datagram(&mut client.borrow_mut()),
         Some(Some(H3Datagram::new(true)))
     );
     assert_eq!(
-        peer_h3_datagram(&mut server),
+        peer_h3_datagram(&mut server.borrow_mut()),
         Some(Some(H3Datagram::new(true)))
     );
 }
@@ -164,21 +165,24 @@ fn both_ends_send_the_setting_with_the_value_one_when_enabled() {
 #[test]
 fn default_config_omits_the_setting() {
     let none = Config::default();
-    let (mut client, mut server) = exchange::<Datagrams>(
+    let (client, server) = exchange::<Datagrams>(
         hatate_connection::protocol::PartLocals(list![(), none]),
         hatate_connection::protocol::PartLocals(list![(), Config::enabled()]),
     );
-    assert_eq!(peer_h3_datagram(&mut server), Some(None));
+    assert_eq!(peer_h3_datagram(&mut server.borrow_mut()), Some(None));
     assert_eq!(
-        peer_h3_datagram(&mut client),
+        peer_h3_datagram(&mut client.borrow_mut()),
         Some(Some(H3Datagram::new(true)))
     );
-    assert_eq!(client.local_settings().find::<H3Datagram>(), None);
+    assert_eq!(
+        client.borrow_mut().local_settings().find::<H3Datagram>(),
+        None
+    );
 }
 
 #[test]
 fn the_part_follows_extended_connect() {
-    let (mut client, mut server) = exchange::<Both>(
+    let (client, server) = exchange::<Both>(
         hatate_connection::protocol::PartLocals(list![
             (),
             hatate_connection_extended_connect::Settings::enabled(),
@@ -191,14 +195,15 @@ fn the_part_follows_extended_connect() {
         ]),
     );
     assert_eq!(
-        peer_h3_datagram(&mut client),
+        peer_h3_datagram(&mut client.borrow_mut()),
         Some(Some(H3Datagram::new(true)))
     );
     assert_eq!(
-        peer_h3_datagram(&mut server),
+        peer_h3_datagram(&mut server.borrow_mut()),
         Some(Some(H3Datagram::new(true)))
     );
     let enabled = client
+        .borrow_mut()
         .lend::<Ref<PeerSide<Both>>, _>(|peer| {
             peer.settings()
                 .and_then(|settings| settings.find::<EnableConnectProtocol>())
@@ -224,15 +229,15 @@ fn open_request(
 fn unclaimed_datagrams_move_when_the_application_says_so_after_accept() {
     let (client, shared) = server(Config::enabled());
     client.send_datagram(datagram(0, b"early")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert_eq!(kept(&shared, stream(0)), (None, vec![stream(0)]));
 
     let _opened = open_request(&client);
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     // Dispatched, not accepted: still unclaimed.
     assert_eq!(kept(&shared, stream(0)), (None, vec![stream(0)]));
 
-    let handle = ConnectionHandle::new(shared.clone());
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let Poll::Ready(Ok(BidirectionalStream {
         receive: reader,
         send: _writer,
@@ -247,7 +252,7 @@ fn unclaimed_datagrams_move_when_the_application_says_so_after_accept() {
     client.send_datagram(datagram(0, b"later")).unwrap();
     // A stream past the accepted one waits unclaimed.
     client.send_datagram(datagram(1, b"next")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert_eq!(kept(&shared, stream(0)), (Some((2, 10)), vec![stream(1)]));
 }
 
@@ -259,7 +264,7 @@ fn datagrams_are_dropped_by_an_endpoint_that_did_not_send_the_setting_with_one()
             ..Config::default()
         });
         client.send_datagram(datagram(0, b"early")).unwrap();
-        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(settle(&mut shared.driver()), None);
         assert_eq!(kept(&shared, stream(0)), (None, vec![]));
     }
 }
@@ -274,7 +279,7 @@ fn the_server_checks_stream_ordinals_before_the_datagram_setting() {
             });
             client.limit_bidirectional_streams(limit);
             client.send_datagram(datagram(quarter, b"early")).unwrap();
-            let result = settle(&mut shared.borrow_mut());
+            let result = settle(&mut shared.driver());
             if u64::from(quarter) < limit {
                 assert_eq!(result, None);
                 assert_eq!(kept(&shared, stream(1)).1.len(), usize::from(enabled));
@@ -314,7 +319,7 @@ fn the_full_quic_stream_count_includes_the_last_ordinal() {
             0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         ]))
         .unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert_eq!(kept(&shared, stream(0)).1[0].get().get(), (1 << 62) - 4);
 }
 
@@ -322,12 +327,12 @@ fn the_full_quic_stream_count_includes_the_last_ordinal() {
 fn a_queued_datagram_cannot_turn_layer_end_into_an_id_error() {
     use hatate_connection::quic::{CloseReason, ConnectionClose, LayerEnd, QuicLayer as _};
     let (client, shared) = server(Config::enabled());
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     client.limit_bidirectional_streams(0);
     client.send_datagram(datagram(0, b"queued")).unwrap();
     client.close(ErrorCode::H3_NO_ERROR);
     assert!(matches!(
-        settle(&mut shared.borrow_mut()),
+        settle(&mut shared.driver()),
         Some(ConnectionEnd::LayerEnded {
             end: LayerEnd::ConnectionClosed {
                 reason: CloseReason::Peer(ConnectionClose::Application {
@@ -355,7 +360,7 @@ fn a_malformed_datagram_fails_the_connection_with_h3_datagram_error() {
         client
             .send_datagram(Bytes::copy_from_slice(malformed))
             .unwrap();
-        let Some(ConnectionEnd::Failed { error }) = settle(&mut shared.borrow_mut()) else {
+        let Some(ConnectionEnd::Failed { error }) = settle(&mut shared.driver()) else {
             panic!("the connection fails");
         };
         assert!(matches!(error, ConnectionError::Datagram { .. }));
@@ -382,8 +387,8 @@ fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
     let (client, shared) = server(Config::enabled());
     let opened = open_request(&client);
     client.send_datagram(datagram(0, b"early")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
-    let handle = ConnectionHandle::new(shared.clone());
+    assert_eq!(settle(&mut shared.driver()), None);
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let Poll::Ready(Ok(BidirectionalStream {
         receive: mut reader,
         send: mut writer,
@@ -441,8 +446,8 @@ fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
 fn a_datagram_after_the_final_response_aborts_at_once() {
     let (client, shared) = server(Config::enabled());
     let opened = open_request(&client);
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
-    let handle = ConnectionHandle::new(shared.clone());
+    assert_eq!(settle(&mut shared.driver()), None);
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let Poll::Ready(Ok(BidirectionalStream {
         receive: _reader,
         send: mut writer,
@@ -457,7 +462,7 @@ fn a_datagram_after_the_final_response_aborts_at_once() {
     // This is still possible after the final response.
     writer.part::<crate::Part>().forbid_datagrams().unwrap();
     client.send_datagram(datagram(0, b"late")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     let written = poll(pin!(
@@ -478,8 +483,8 @@ fn a_datagram_after_the_final_response_aborts_at_once() {
 fn a_closed_stream_is_forgotten_and_its_datagrams_dropped() {
     let (client, shared) = server(Config::enabled());
     let _opened = open_request(&client);
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
-    let handle = ConnectionHandle::new(shared.clone());
+    assert_eq!(settle(&mut shared.driver()), None);
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let Poll::Ready(Ok(BidirectionalStream { receive, send })) =
         poll(pin!(handle.accept_request()))
     else {
@@ -488,15 +493,15 @@ fn a_closed_stream_is_forgotten_and_its_datagrams_dropped() {
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![]));
     drop(receive);
     client.send_datagram(datagram(0, b"dropped")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![]));
     drop(send);
     assert_eq!(kept(&shared, stream(0)), (None, vec![]));
-    // The component is reached with a mutable loan as well.
+    // The component can still be inspected after the request ends.
     assert!(
         shared
             .borrow_mut()
-            .lend::<Mut<StreamDatagrams<MemoryLayer>>, _>(|_| ())
+            .lend::<Ref<StreamDatagrams<MemoryLayer>>, _>(|_| ())
             .is_some()
     );
 }
@@ -509,8 +514,8 @@ fn status_frame(index: u8) -> [u8; 5] {
 #[test]
 fn a_client_forbidding_datagrams_after_an_informational_response_aborts_both_ends() {
     let (client, server) = memory_layers();
-    let shared: Shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Datagrams>::with_settings(
+    let shared: Shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Datagrams>::with_settings(
             client,
             Role::Client,
             ConnectionConfig::default(),
@@ -518,7 +523,7 @@ fn a_client_forbidding_datagrams_after_an_informational_response_aborts_both_end
         )
         .unwrap(),
     ));
-    let handle = ConnectionHandle::new(shared.clone());
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let Poll::Ready(Ok(BidirectionalStream {
         receive: mut reader,
         send: mut writer,
@@ -530,7 +535,7 @@ fn a_client_forbidding_datagrams_after_an_informational_response_aborts_both_end
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![]));
     let opened = server.accept_bidirectional().expect("the stream is open");
     server.send_datagram(datagram(0, b"early")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
 
     // An informational response does not judge (`:status 103`).
@@ -588,8 +593,8 @@ fn aborted_after_the_response() -> (
 ) {
     let (client, shared) = server(Config::enabled());
     let opened = open_request(&client);
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
-    let handle = ConnectionHandle::new(shared.clone());
+    assert_eq!(settle(&mut shared.driver()), None);
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let Poll::Ready(Ok(BidirectionalStream {
         receive: reader,
         send: mut writer,
@@ -604,7 +609,7 @@ fn aborted_after_the_response() -> (
     // This is still possible after the final response.
     writer.part::<crate::Part>().forbid_datagrams().unwrap();
     client.send_datagram(datagram(0, b"late")).unwrap();
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(settle(&mut shared.driver()), None);
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     (client, shared, opened, reader, writer)
@@ -655,8 +660,8 @@ fn giving_the_streams_up_after_an_abort_leaves_its_code() {
 fn without_an_abort_a_dropped_writer_resets_with_h3_request_cancelled() {
     let (client, shared) = server(Config::enabled());
     let opened = open_request(&client);
-    assert_eq!(settle(&mut shared.borrow_mut()), None);
-    let handle = ConnectionHandle::new(shared.clone());
+    assert_eq!(settle(&mut shared.driver()), None);
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     let Poll::Ready(Ok(BidirectionalStream {
         receive: _reader,
         send: writer,
@@ -680,7 +685,7 @@ fn a_local_transport_mismatch_fails_before_starting_http() {
     // The peer observes the local endpoint's advertised frame limit.
     peer.set_datagram_frame_limits(None);
     let start = |config| {
-        ConnectionDriver::<Datagrams>::with_settings(
+        ConnectionCore::<Datagrams>::with_settings(
             local.clone(),
             Role::Server,
             ConnectionConfig::default(),

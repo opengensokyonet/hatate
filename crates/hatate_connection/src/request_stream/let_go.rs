@@ -13,7 +13,7 @@ use super::{
     send::{HttpSend, Step},
 };
 use crate::{
-    ConnectionDriver, ConnectionHandle, RequestStreamRole, SharedConnection,
+    ConnectionCore, ConnectionHandle, RequestStreamRole, SharedConnection,
     message::SendStreamOf,
     protocol::{RequestAbort, StreamSide},
     quic::{ResetStream as _, StreamId},
@@ -43,10 +43,10 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// The abort of `side` that is due, if the connection did not end.
 fn due_abort<S: SharedConnection>(
     request: &RequestRecord,
-    driver: &mut ConnectionDriver<S::Composition>,
+    driver: &mut crate::ConnectionOp<'_, S::Composition>,
     side: StreamSide,
 ) -> Option<RequestAbort> {
-    if !ConnectionDriver::<S::Composition>::TRACKS || driver.end_mut().is_some() {
+    if !ConnectionCore::<S::Composition>::TRACKS || driver.end_mut().is_some() {
         return None;
     }
     request.take_abort(side)
@@ -103,7 +103,7 @@ impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpReceive
     fn prepare_in_driver(
         &mut self,
         _: crate::stream_ends::Dropping<Self>,
-        driver: Option<&mut ConnectionDriver<S::Composition>>,
+        driver: Option<&mut crate::ConnectionOp<'_, S::Composition>>,
         local: &mut LeftReceiveStream<S>,
     ) {
         let open = self.0.0.take_io();
@@ -184,7 +184,7 @@ impl<S: SharedConnection, R: RequestStreamRole> StreamEndPart<S> for HttpSend<S,
     fn prepare_in_driver(
         &mut self,
         _: crate::stream_ends::Dropping<Self>,
-        driver: Option<&mut ConnectionDriver<S::Composition>>,
+        driver: Option<&mut crate::ConnectionOp<'_, S::Composition>>,
         local: &mut LeftSendStream<S>,
     ) {
         local.stream = self.0.0.stream.take();

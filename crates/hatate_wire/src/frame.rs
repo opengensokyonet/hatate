@@ -514,6 +514,7 @@ impl<T, M> FrameHeader<T, M> {
         FrameHeader(self.0.without_metadata())
     }
     /// Attach a payload. Encoding checks it against the declared length.
+    #[must_use = "use the returned value to retain this change"]
     pub const fn with_payload<P>(self, payload: P) -> Frame<T, P, M> {
         Frame {
             header: self,

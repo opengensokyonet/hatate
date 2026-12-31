@@ -15,7 +15,7 @@
 //! RFC 9204 §6.
 //!
 //! It uses QUIC through the [`QuicLayer`](quic::QuicLayer) interface, which is
-//! defined here and has an in-memory implementation behind the `test-support`
+//! defined here and has an in-memory implementation behind the `test-util`
 //! feature. The package works with `no_std` and an allocator; the `std` feature
 //! makes the driver `Send` when the layer, its streams and the futures of its
 //! methods are.
@@ -44,9 +44,9 @@
 //! # Handles
 //!
 //! The application reaches the connection through handles. The host puts the
-//! [`ConnectionDriver`] in a `nitori_sync::SharedState` wrapper of its choice
+//! [`ConnectionCore`] in a `nitori_sync::SharedState` wrapper of its choice
 //! (`Rc<RefCell<…>>`, or `Arc<Mutex<…>>` with the `std` feature), spawns a
-//! [`SharedConnectionDriver`] on a clone, which completes with how the
+//! [`ConnectionDriver`] on a clone, which completes with how the
 //! connection ended, and gives the application a [`ConnectionHandle`] on
 //! another. A client opens a request with
 //! [`open_request`](ConnectionHandle::open_request) and a server takes one with
@@ -90,13 +90,13 @@
 //! use core::num::NonZeroUsize;
 //! use std::{cell::RefCell, rc::Rc};
 //! use hatate_connection::{
-//!     ConnectionDriver, ConnectionHandle, Data, Headers, HeadersFrame, LayerChoices,
+//!     ConnectionCore, ConnectionHandle, Data, Headers, HeadersFrame, LayerChoices,
 //!     RequestStreamFrame, quic::BidirectionalStream, test_support::MemoryLayer,
 //! };
 //! use nitori_codec::EncodeInto as _;
 //! use nitori_io::ReadChunkExt as _;
 //!
-//! type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+//! type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
 //!
 //! async fn echo(connection: &ConnectionHandle<Shared>, response: &Headers) -> Option<()> {
 //!     let BidirectionalStream { receive, send } =
@@ -236,17 +236,17 @@
 //! still needs its Length field before the reader reports a misplaced type. A
 //! stream that a request reader gave up keeps the list of its connection.
 //!
-//! Passing the choices directly to [`ConnectionDriver`] selects HTTP alone. It
+//! Passing the choices directly to [`ConnectionCore`] selects HTTP alone. It
 //! ignores the extended CONNECT setting and rejects `:protocol` as an unknown
 //! pseudo-header. A host that selects extensions declares its composition with
 //! [`composition!`], which lists the parts by the paths of their types after
 //! `Http` and implements the composition for a local type of the host:
 //! `composition!(impl for Mine: Choices, [Http, hatate_connection_extended_connect::Part]);`
-//! selects extended CONNECT (RFC 9220) for `ConnectionDriver<Mine>`. A part can
+//! selects extended CONNECT (RFC 9220) for `ConnectionCore<Mine>`. A part can
 //! bring a driver part of its own, with state and calls on the connection; the
 //! macro composes it after those of HTTP/3.
 //!
-//! Each part fills its own settings. `ConnectionDriver::with_settings` takes the
+//! Each part fills its own settings. `ConnectionCore::with_settings` takes the
 //! parameters of the parts as a list with one entry per part of the composition
 //! (`()` for `Http`), such as `protocol::PartLocals(list![(), Settings::default()])`, and
 //! `with_config` uses the default of each part. A part with a driver part builds
@@ -318,7 +318,6 @@ extern crate alloc;
 #[cfg(any(test, feature = "std"))]
 extern crate std;
 
-mod clock;
 mod codeless;
 mod composition;
 mod config;
@@ -330,34 +329,22 @@ mod head;
 mod headers;
 mod message;
 mod origins;
-#[allow(
-    missing_docs,
-    reason = "its calls are public for the hidden driver declarations only, and the fields of a call have no documentation"
-)]
 mod peer;
 mod policy;
 pub mod protocol;
 mod qpack_table;
 pub mod quic;
-#[allow(
-    missing_docs,
-    reason = "its calls are public for the hidden driver declarations only, and the fields of a call have no documentation"
-)]
 mod request;
 mod request_record;
 mod request_role;
 mod request_stream;
 mod reserved_values;
-#[allow(
-    missing_docs,
-    reason = "its calls are public for the hidden driver declarations only, and the fields of a call have no documentation"
-)]
 mod session;
 mod shared;
 mod state;
 mod stream_ends;
 mod structure;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 mod unwinding;
 mod waiters;
@@ -367,17 +354,19 @@ mod wakes;
 /// What [`composition!`] writes for [`Http`].
 #[doc(hidden)]
 pub use crate::__http_part_entry as Http;
-pub use composition::{ConnectionDriver, DriverComposition, Http3};
+pub use composition::{ConnectionCore, ConnectionOp, DriverComposition, Http3};
 pub use config::{
     ConnectionChoices, ConnectionConfig, DecoderOriginsOf, EncoderPolicyOf, EncoderTableStorageOf,
     LayerChoices, LayerOf, QpackConfig, ReservedValuePolicyOf, StreamShareOf,
 };
 pub use entry::{ConnectionEnded, ConnectionLoan, KeptOutside, RemainsOfPart};
+pub use handle::DriverUnclaimedError;
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};
 pub use headers::{
     Headers, HeadersKind, Http, PlainHttp, PseudoHeaders, RequestHead, RequestHeadFromHeadersError,
     RequestPseudoHeaders, ResponseHead, ResponsePseudoHeaders, WrongPseudoHeadersError,
 };
+pub use nitori_driver::host::DriverClaimedError;
 pub use origins::{
     DecodedField, DecoderOrigins, FieldCapture, FieldRead, Insertion, RangesOnly, ReferencedEntry,
     WithReadSegments,
@@ -403,7 +392,7 @@ pub use request_stream::{
     WholeDataSink, WriteDataFrame, WriteDataPayloadError, WriteRequestStreamError,
 };
 pub use reserved_values::{OneReservedSetting, ReservedValuePolicy};
-pub use shared::{SharedConnection, SharedConnectionDriver};
+pub use shared::{ConnectionDriver, ConnectionState, SharedConnection};
 pub use state::{PeerControl, ReceivedControlId, ReceivedSettings};
 pub use stream_ends::{ReceiveEnd, Removed, SendEnd, Split};
 
@@ -420,6 +409,7 @@ pub mod frame {
 #[doc(hidden)]
 pub mod driver_declarations {
     pub use nitori_driver;
+    pub use nitori_driver::clock::NoClock;
     pub use nitori_driver::{
         call::{CallKind, Composition, PartsOf},
         component::{ArgsOf, Build, Component, Part, PartList},
@@ -433,7 +423,6 @@ pub mod driver_declarations {
 
     pub use crate::{
         ConnectionComposition, LayerOf, ReservedValuePolicyOf, StreamShareOf,
-        clock::StoppedClock,
         composition::{CoreNeeds, DriverComposition},
         protocol::{
             PartDriverArgs,

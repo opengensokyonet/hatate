@@ -147,7 +147,7 @@ pub trait PartStart {
     /// The ends of request streams this part needs: those of the QUIC layer by
     /// default, or [`AbortableRequestEnds`](request_ends::AbortableRequestEnds)
     /// for a part that aborts requests
-    /// ([`ConnectionDriver::abort_request_end`]), whose layer shares them.
+    /// ([`crate::ConnectionOp::abort_request_end`]), whose layer shares them.
     /// Such a part sets [`TrackRequestStreams::TRACKS`]: without it the
     /// connection does not learn when the application is done with an end,
     /// and keeps nothing.
@@ -208,7 +208,7 @@ impl PartStart for Http {
 pub trait PartListStart: List {
     /// The [`PartStart::Local`] of every part, in the order of the parts:
     /// the list the host gives to
-    /// [`ConnectionDriver::with_settings`](crate::ConnectionDriver::with_settings).
+    /// [`ConnectionCore::with_settings`](crate::ConnectionCore::with_settings).
     type Locals: List;
     /// The [`PartStart::Wire`] of every part, in the order of the parts.
     type Wires: List;
@@ -356,9 +356,9 @@ macro_rules! part_list_settings {
 for_list_shapes!(part_list_settings);
 
 /// The parameters of the parts of the composition `T`, in the order of the
-/// parts. Start with [`ConnectionDriver::default_locals`](crate::ConnectionDriver::default_locals),
+/// parts. Start with [`ConnectionCore::default_locals`](crate::ConnectionCore::default_locals),
 /// configure individual parts with [`Self::part_mut`], and pass the result to
-/// [`ConnectionDriver::with_settings`](crate::ConnectionDriver::with_settings).
+/// [`ConnectionCore::with_settings`](crate::ConnectionCore::with_settings).
 pub struct PartLocals<T: ConnectionComposition>(pub <T::Protocol as PartListStart>::Locals);
 impl<T: ConnectionComposition> PartLocals<T> {
     /// Borrows the configuration of `P` exclusively. The protocol determines the slot.

@@ -95,7 +95,7 @@ fn seen() -> Vec<Seen> {
 /// Aborts both sides of `stream` if the test asks for it here.
 fn abort_at<T: ConnectionComposition>(
     here: AbortAt,
-    driver: &mut ConnectionDriver<T>,
+    driver: &mut hatate_connection::ConnectionOp<'_, T>,
     stream: StreamId,
 ) {
     if ABORT_AT.get() != Some(here) {
@@ -112,13 +112,17 @@ fn abort_at<T: ConnectionComposition>(
 impl<T: ConnectionComposition> TrackRequestStreams<T> for Hooks {
     const TRACKS: bool = true;
 
-    fn delivered(_: &mut ConnectionDriver<T>, _: StreamId, abort: RequestAbortHandle) {
+    fn delivered(
+        _: &mut hatate_connection::ConnectionOp<'_, T>,
+        _: StreamId,
+        abort: RequestAbortHandle,
+    ) {
         SEEN.with_borrow_mut(|seen| seen.push(Seen::Delivered));
         HANDLE.set(Some(abort));
     }
 
     fn request_head_settled(
-        driver: &mut ConnectionDriver<T>,
+        driver: &mut hatate_connection::ConnectionOp<'_, T>,
         stream: StreamId,
         head: SettledRequestHead<'_>,
     ) {
@@ -142,7 +146,7 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Hooks {
     }
 
     fn final_response(
-        driver: &mut ConnectionDriver<T>,
+        driver: &mut hatate_connection::ConnectionOp<'_, T>,
         stream: StreamId,
         side: StreamSide,
         status: StatusCode,
@@ -159,7 +163,7 @@ impl<T: ConnectionComposition> TrackRequestStreams<T> for Hooks {
     }
 }
 
-type Driver = SharedConnectionDriver<Shared<Hooked>>;
+type Driver = ConnectionDriver<Shared<Hooked>>;
 type Handle = ConnectionHandle<Shared<Hooked>>;
 type Stream<R> = BidirectionalStream<
     hatate_connection::ReceiveEnd<Shared<Hooked>, R>,
@@ -176,7 +180,7 @@ fn server_reading(
 ) {
     let (peer, server) = memory_layers();
     let (mut driver, handle) = share(
-        ConnectionDriver::<Hooked>::with_settings(
+        ConnectionCore::<Hooked>::with_settings(
             server,
             Role::Server,
             ConnectionConfig::default(),
@@ -201,10 +205,7 @@ fn client_opening(
     MemoryBidirectionalStream,
 ) {
     let (client, peer) = memory_layers();
-    let (mut driver, handle) = share(ConnectionDriver::<Hooked>::new(
-        client.clone(),
-        Role::Client,
-    ));
+    let (mut driver, handle) = share(ConnectionCore::<Hooked>::new(client.clone(), Role::Client));
     peer.open_unidirectional().write(settings);
     let stream = drive(&mut [&mut driver], handle.open_request()).unwrap();
     let raw = peer.accept_bidirectional().unwrap();

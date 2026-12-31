@@ -14,30 +14,29 @@ use iku_uri::{Authority, PathAndQuery, Scheme};
 use sakuya_var_int::VarInt;
 
 use crate::{
-    AcceptRequestError, ConnectionDriver, ConnectionHandle, Headers, HeadersFrame, LayerChoices,
-    OpenRequestError, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
-    SharedConnectionDriver,
+    AcceptRequestError, ConnectionCore, ConnectionDriver, ConnectionHandle, Headers, HeadersFrame,
+    LayerChoices, OpenRequestError, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError},
     request_stream::tests::received::marked,
     test_support::{MemoryLayer, memory_layers},
 };
 use nitori_codec::EncodeInto as _;
 
-type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+type Shared = Rc<RefCell<ConnectionCore<LayerChoices<MemoryLayer>>>>;
 type Handle = ConnectionHandle<Shared>;
 
 /// One endpoint: its handle, and the future that drives it.
 struct Side {
     handle: Handle,
-    driver: SharedConnectionDriver<Shared>,
+    driver: ConnectionDriver<Shared>,
 }
 
 impl Side {
     fn new(layer: MemoryLayer, role: Role) -> Self {
-        let shared = Rc::new(RefCell::new(ConnectionDriver::new(layer, role)));
+        let shared = Rc::new(RefCell::new(ConnectionCore::new(layer, role)));
         Self {
-            handle: ConnectionHandle::new(shared.clone()),
-            driver: SharedConnectionDriver::new(shared),
+            driver: ConnectionDriver::new(shared.clone()).unwrap(),
+            handle: ConnectionHandle::new(shared.clone()).unwrap(),
         }
     }
 
@@ -226,7 +225,13 @@ fn a_connection_keeps_little_room_once_its_requests_are_accepted() {
             stream
         })
         .collect();
-    let room = |side: &Side| side.handle.shared.borrow_mut().request_room().unwrap();
+    let room = |side: &Side| {
+        side.handle
+            .shared
+            .borrow_mut()
+            .direct(|op| op.request_room())
+            .unwrap()
+    };
     pair.server.poll();
     assert!(room(&pair.server) >= REQUESTS);
     let server = pair.server.handle.clone();
@@ -599,4 +604,29 @@ fn cancelling_a_blocked_request_withdraws_both_wakers() {
     pair.server.poll();
     pair.client.poll();
     assert_eq!(wakes(&counter), 1);
+}
+
+#[test]
+fn cancelling_the_notified_accept_passes_the_request_to_the_next_waiter() {
+    let mut pair = pair();
+    let server = pair.server.handle.clone();
+    let mut first = Box::pin(server.accept_request());
+    let mut next = core::pin::pin!(server.accept_request());
+    let (a, w1) = counted();
+    let (b, w2) = counted();
+    let mut cx = Context::from_waker(&w2);
+    assert!(
+        first
+            .as_mut()
+            .poll(&mut Context::from_waker(&w1))
+            .is_pending()
+    );
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    let stream = pair.layers.0.open_bidirectional();
+    stream.send.write(&[1, 16]);
+    pair.server.poll();
+    assert_eq!((wakes(&a), wakes(&b)), (1, 0));
+    drop(first);
+    assert_eq!(wakes(&b), 1);
+    assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
 }

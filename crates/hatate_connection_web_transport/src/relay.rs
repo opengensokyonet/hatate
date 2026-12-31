@@ -33,10 +33,19 @@ impl Wake for Relayed {
 
     fn wake_by_ref(self: &Arc<Self>) {
         let Some(task) = self.0.upgrade() else { return };
+        task.wake_by_ref();
+    }
+}
+
+impl Wake for TaskWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
         // Store before checking, in reverse order to the end of the poll.
-        task.woken.store(true, Ordering::SeqCst);
-        if !task.polling.load(Ordering::SeqCst) {
-            task.outer.wake_by_ref();
+        self.woken.store(true, Ordering::SeqCst);
+        if !self.polling.load(Ordering::SeqCst) {
+            self.outer.wake_by_ref();
         }
     }
 }
@@ -56,19 +65,41 @@ impl Relay {
         {
             self.0 = None;
         }
-        let entry = self.0.get_or_insert_with(|| {
-            let task = Arc::new(TaskWake {
-                outer: cx.waker().clone(),
-                polling: AtomicBool::new(false),
-                woken: AtomicBool::new(false),
-            });
-            let waker = Waker::from(Arc::new(Relayed(Arc::downgrade(&task))));
-            Registration { task, waker }
+        self.0
+            .get_or_insert_with(|| Registration::new(cx))
+            .poll(|io, _| poll(io))
+    }
+}
+
+/// The stream entry owns this registration while the transport holds a
+/// weak notification. The waiting future must not retain its own task. An
+/// executor may just drop the last wake instead of polling on shutdown.
+pub(crate) fn poll_registered<T>(
+    cx: &Context<'_>,
+    poll: impl FnOnce(&mut Context<'_>, &Context<'_>) -> Poll<T>,
+) -> Poll<T> {
+    Registration::new(cx).poll(|io, task| {
+        let owner = Waker::from(task.clone());
+        poll(io, &Context::from_waker(&owner))
+    })
+}
+
+impl Registration {
+    fn new(cx: &Context<'_>) -> Self {
+        let task = Arc::new(TaskWake {
+            outer: cx.waker().clone(),
+            polling: AtomicBool::new(false),
+            woken: AtomicBool::new(false),
         });
-        let task = &entry.task;
+        let waker = Waker::from(Arc::new(Relayed(Arc::downgrade(&task))));
+        Self { task, waker }
+    }
+
+    fn poll<T>(&self, poll: impl FnOnce(&mut Context<'_>, &Arc<TaskWake>) -> Poll<T>) -> Poll<T> {
+        let task = &self.task;
         task.woken.swap(false, Ordering::SeqCst);
         task.polling.store(true, Ordering::SeqCst);
-        let polled = poll(&mut Context::from_waker(&entry.waker));
+        let polled = poll(&mut Context::from_waker(&self.waker), task);
         task.polling.store(false, Ordering::SeqCst);
         if polled.is_pending() && task.woken.load(Ordering::SeqCst) {
             task.outer.wake_by_ref();

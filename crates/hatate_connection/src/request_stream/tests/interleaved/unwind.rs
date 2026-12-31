@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::{
-    ConnectionDriver, LayerChoices,
+    ConnectionCore, LayerChoices,
     request_stream::tests::scripted::{
         Opening, Script, ScriptedConnection, opening_with_limit, ready,
     },
@@ -48,12 +48,19 @@ impl Drop for Returning {
     }
 }
 
-impl SharedConnection for Returning {
-    type Choices = LayerChoices<MemoryLayer>;
-
-    fn with<T>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Choices>) -> T) -> T {
+impl nitori_sync::MutState for Returning {
+    type State = ConnectionCore<LayerChoices<MemoryLayer>>;
+    fn with_mut<U>(&mut self, f: impl FnOnce(&mut Self::State) -> U) -> U {
+        nitori_sync::SharedState::with(self, f)
+    }
+}
+impl nitori_sync::SharedState for Returning {
+    fn with<T>(&self, op: impl FnOnce(&mut ConnectionCore<LayerChoices<MemoryLayer>>) -> T) -> T {
         self.borrows.update(|count| count + 1);
-        let driver = self.driver.lock().unwrap();
+        let driver = self
+            .driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let output = op(&mut driver.borrow_mut());
         let left = self.remaining.get();
         self.remaining.set(left.saturating_sub(1));
@@ -115,11 +122,11 @@ fn assert_poisoned(wait: For) {
     host.assert_poisoned(2, 1, || {
         let _ = poll_write(second.as_mut(), &mut frame, &mut http, &waker);
     });
-    // The driver still has the registration: it refused the cleanup borrow.
+    // Withdrawal must still reach a linked node after an unwind.
     drop(waker);
     assert_eq!(
         Arc::strong_count(&other),
-        if wait == For::Length { 2 } else { 3 }
+        if wait == For::Length { 1 } else { 2 }
     );
 }
 
@@ -171,11 +178,11 @@ fn a_poisoned_lock_during_headers_cleanup_preserves_the_original_panic() {
     let mut slot = pin!(CallSlot::new());
     let mut frame = Some(EncodeOperation::new(HeadersFrame(get(&[]))));
     // Check, encode a section that refers to the table, then register.
-    // Both withdrawal and rollback try to borrow the poisoned lock.
+    // Both withdrawal and rollback recover the poisoned lock and run cleanly.
     host.assert_poisoned(3, 2, || {
         let _ = poll_write(slot.as_mut(), &mut frame, &mut http, Waker::noop());
     });
-    assert_eq!(outstanding(&rig), 1);
+    assert_eq!(outstanding(&rig), 0);
 }
 
 #[test]

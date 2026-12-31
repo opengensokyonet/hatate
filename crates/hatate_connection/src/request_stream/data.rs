@@ -210,6 +210,7 @@ where
 /// write that fails, or that takes nothing though it is given octets, leaves
 /// the writer abandoned too, and this sink writes no more.
 #[derive(Debug)]
+#[must_use = "complete the DATA payload before releasing the writer"]
 pub struct DataPayloadSink<W> {
     io: W,
     missing: MissingPayload,

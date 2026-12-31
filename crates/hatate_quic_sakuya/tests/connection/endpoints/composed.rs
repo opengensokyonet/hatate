@@ -63,7 +63,7 @@ macro_rules! part_configs {
     }};
 }
 
-type Shared<C> = Arc<Mutex<ConnectionDriver<C>>>;
+type Shared<C> = Arc<Mutex<Connection<C>>>;
 
 /// The handle of the established layer of a connection.
 pub type Established<C> = EstablishedLayerHandle<Shared<C>>;
@@ -71,7 +71,7 @@ pub type Established<C> = EstablishedLayerHandle<Shared<C>>;
 /// One side of an established connection.
 pub struct Side<C>
 where
-    Shared<C>: sakuya_connection::shared::SharedConnection<Composition = C>,
+    Shared<C>: sakuya_connection::shared::ConnectionState<Composition = C>,
     C: sakuya_connection::connection_driver::ConnectionComposition,
 {
     pub connection: ConnectionHandle<Shared<C>>,
@@ -244,7 +244,7 @@ pub async fn start(
                 );
                 let driver = spawn_local(async { drop(driver.await) });
                 // After the test took its connection nobody waits for another.
-                let _ = started.send((ConnectionHandle::new(connection), driver));
+                let _ = started.send((ConnectionHandle::new(connection).unwrap(), driver));
             });
         }
     });
@@ -288,7 +288,7 @@ pub async fn start(
         |driver| Arc::new(Mutex::new(driver)),
     );
     let client_driver = spawn_local(async { drop(driver.await) });
-    let client = ConnectionHandle::new(connection);
+    let client = ConnectionHandle::new(connection).unwrap();
 
     let (server, server_driver) = within("an incoming connection", later.recv())
         .await

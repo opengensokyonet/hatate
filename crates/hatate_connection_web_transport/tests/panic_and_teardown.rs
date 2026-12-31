@@ -11,8 +11,7 @@ use common::{
     response, send, settle, write_response,
 };
 use hatate_connection::{
-    FinishRequestStreamError, ReadRequestStreamError, RequestStreamRole, SharedConnectionDriver,
-    WriteRequestStreamError,
+    FinishRequestStreamError, ReadRequestStreamError, RequestStreamRole, WriteRequestStreamError,
     driver_declarations::LocalSide,
     error::{ConnectionEnd, ConnectionEndedError},
     quic::QuicLayer as _,
@@ -57,7 +56,7 @@ impl EndKind {
                 }
             }
             Self::DriverDropped => {
-                let drv = SharedConnectionDriver::new(target.shared.clone());
+                let drv = target.shared.take_driver();
                 drop(drv);
                 ConnectionEnd::DriverDropped
             }

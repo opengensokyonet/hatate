@@ -2,7 +2,7 @@
 //! ends (`PartKeeps`, `PartListKeeps`, `FindPartKept`).
 
 use super::positions;
-use crate::{ConnectionComposition, ConnectionDriver, Http};
+use crate::{ConnectionComposition, Http};
 use nitori_driver::nitori_hetero::list::{FullList, List, List0, for_list_shapes};
 
 /// What a protocol part keeps outside the connection's tree once the
@@ -20,7 +20,7 @@ pub trait PartKeeps<T: ConnectionComposition> {
 
     /// Extracts the record to keep outside the tree just before the live tree
     /// is dropped.
-    fn take_kept(_driver: &mut ConnectionDriver<T>) -> Self::Kept {
+    fn take_kept(_driver: &mut crate::ConnectionOp<'_, T>) -> Self::Kept {
         Default::default()
     }
 }
@@ -37,7 +37,7 @@ pub trait PartListKeeps<T: ConnectionComposition>: List {
     type KeptList: List + 'static;
 
     /// Extracts each part's kept record just before the live tree is dropped.
-    fn take_kept_list(driver: &mut ConnectionDriver<T>) -> Self::KeptList;
+    fn take_kept_list(driver: &mut crate::ConnectionOp<'_, T>) -> Self::KeptList;
 
     /// Builds default kept records for every part after a panic dropped the
     /// tree before extraction could run.
@@ -47,7 +47,7 @@ pub trait PartListKeeps<T: ConnectionComposition>: List {
 impl<T: ConnectionComposition> PartListKeeps<T> for List0 {
     type KeptList = List0;
 
-    fn take_kept_list(_driver: &mut ConnectionDriver<T>) -> Self::KeptList {
+    fn take_kept_list(_driver: &mut crate::ConnectionOp<'_, T>) -> Self::KeptList {
         List0
     }
 
@@ -72,7 +72,7 @@ macro_rules! part_list_keeps {
         {
             type KeptList = $krate::list::$shape<$head::Kept, $($ty::Kept,)* $r::KeptList>;
 
-            fn take_kept_list(driver: &mut ConnectionDriver<T>) -> Self::KeptList {
+            fn take_kept_list(driver: &mut crate::ConnectionOp<'_,T>) -> Self::KeptList {
                 $krate::list::$shape(
                     $head::take_kept(driver),
                     $($ty::take_kept(driver),)*

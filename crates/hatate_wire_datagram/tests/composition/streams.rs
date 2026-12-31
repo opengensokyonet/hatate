@@ -78,7 +78,7 @@ macro_rules! streams {
         /// A client-initiated bidirectional stream.
         #[call(sync)]
         async fn $request<
-            F: Read + Skip<Count = usize, Metadata = ()>,
+            F: Read + Skip<Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,
@@ -109,7 +109,7 @@ macro_rules! streams {
         /// the server opened it.
         #[call(sync)]
         async fn $unidirectional<
-            F: Read + Skip<Count = usize, Metadata = ()>,
+            F: Read + Skip<Metadata = ()>,
             A: ReceiverAccess<Family = F>,
         >(
             io: &mut A,

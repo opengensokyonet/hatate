@@ -1,8 +1,8 @@
-use core::task::{Context, Poll};
+use core::task::{Poll, Waker};
 
 use hatate_qpack::section::SectionPrefix;
 
-use super::ConnectionDriver;
+use super::ConnectionOp;
 #[cfg(doc)]
 use crate::qpack_table::QpackTables;
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
     quic::StreamId,
 };
 
-impl<T: ConnectionComposition> ConnectionDriver<T> {
+impl<T: ConnectionComposition> ConnectionOp<'_, T> {
     /// Reads the field section of the stream `stream` with `decode` against
     /// the decoder's dynamic table, for a task of the application: the waker
     /// of `cx` is woken when the table has the entries the section
@@ -27,7 +27,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// How the connection ended, if it did.
     pub(crate) fn poll_decode_section<R>(
         &mut self,
-        cx: &Context<'_>,
+        task: &mut Option<Waker>,
         stream: StreamId,
         decode: impl FnOnce(
             &DecoderTable<EntryOf<T::Choices>>,
@@ -37,7 +37,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         let mut decode = Some(decode);
         if let Some(polled) = self.try_enter(|core| {
             let decode = decode.take().expect("decode runs at most once");
-            core.tables.poll_decode(core.closing, cx, stream, decode)
+            core.tables.poll_decode(core.closing, task, stream, decode)
         }) {
             return polled.map(Ok);
         }
@@ -55,12 +55,12 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// How the connection ended, if it did.
     pub(crate) fn poll_section_ready(
         &mut self,
-        cx: &Context<'_>,
+        task: &mut Option<Waker>,
         stream: StreamId,
         prefix: SectionPrefix,
     ) -> Poll<Result<Result<(), DecodeFailure>, ConnectionEnd>> {
         if let Some(polled) =
-            self.try_enter(|core| core.tables.poll_section_ready(cx, stream, prefix))
+            self.try_enter(|core| core.tables.poll_section_ready(task, stream, prefix))
         {
             return polled.map(Ok);
         }

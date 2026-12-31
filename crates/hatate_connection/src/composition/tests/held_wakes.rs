@@ -13,13 +13,13 @@ use std::{
 
 use hatate_wire::Role;
 
-use super::{Choices, ConnectionDriver, memory_layers};
+use super::{Choices, ConnectionCore, memory_layers};
 use crate::{ConnectionHandle, SharedConnection, shared::HeldWakes};
 
 /// How often each thread does its part.
 const ROUNDS: usize = 20_000;
 
-type Shared = Arc<Mutex<ConnectionDriver<Choices>>>;
+type Shared = Arc<Mutex<ConnectionCore<Choices>>>;
 
 /// A waker that counts when it is dropped.
 struct Counting {
@@ -61,18 +61,18 @@ fn discard(shared: &Shared, all: &Arc<AtomicUsize>) -> Arc<AtomicUsize> {
         all: all.clone(),
         own: own.clone(),
     }));
-    shared.with(|driver| driver.released.wakes.discard(waker));
+    shared.with_connection(|driver| driver.released.wakes.discard(waker));
     own
 }
 
 fn hold_and_discard(shared: &Shared, all: &Arc<AtomicUsize>, unwinding: &Unwinding) {
-    let handle = ConnectionHandle::new(shared.clone());
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     for _ in 0..ROUNDS {
         let before = unwinding.none_runs();
         let held = HeldWakes::new(&handle);
         let dropped = discard(shared, all);
         // Another operation, which would take what is not kept.
-        shared.with(|_| ());
+        shared.with_connection(|_| ());
         let kept = dropped.load(SeqCst) == 0;
         // An unwind ends what is kept.
         assert!(
@@ -90,10 +90,11 @@ fn panic_quietly() {
 
 fn unwind(shared: &Shared, unwinding: &Unwinding) {
     for round in 0..ROUNDS {
-        // The shared connection catches the first, which ends nothing. The
-        // second is of a caller that has the driver itself.
+        // Both operations catch the panic in Exit::run. Shared access releases
+        // the mutex before resuming it. The direct caller still owns the guard
+        // when direct resumes the panic, so that guard poisons the mutex.
         let caught = catch_unwind(AssertUnwindSafe(|| {
-            SharedConnection::with(shared, |_| panic_quietly());
+            SharedConnection::with_connection(shared, |_| panic_quietly());
         }));
         assert!(caught.is_err());
         unwinding.begun.fetch_add(1, SeqCst);
@@ -114,7 +115,8 @@ fn unwind(shared: &Shared, unwinding: &Unwinding) {
 fn wakers_are_kept_and_let_go_among_threads_that_unwind() {
     for (holders, unwinders) in [(4, 0), (4, 1), (3, 3)] {
         let (_peer, layer) = memory_layers();
-        let shared: Shared = Arc::new(Mutex::new(ConnectionDriver::new(layer, Role::Server)));
+        let shared: Shared = Arc::new(Mutex::new(ConnectionCore::new(layer, Role::Server)));
+        let _driver = crate::ConnectionDriver::new(shared.clone()).unwrap();
         let all = Arc::<AtomicUsize>::default();
         let unwinding = Unwinding::default();
         thread::scope(|scope| {
@@ -126,7 +128,7 @@ fn wakers_are_kept_and_let_go_among_threads_that_unwind() {
             }
         });
         // Nothing keeps them any more: the next operation takes the last.
-        shared.with(|_| ());
+        shared.with_connection(|_| ());
         assert_eq!(all.load(SeqCst), holders * ROUNDS, "kept for good");
     }
 }

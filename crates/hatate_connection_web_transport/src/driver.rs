@@ -1,15 +1,11 @@
 //! The driver part of WebTransport: what it keeps on the connection node
 //! ([`WebTransportSessions`]), and what it is told of the request streams.
 //! Not stable.
-#![allow(
-    missing_docs,
-    reason = "its declarations are public for the hidden driver declarations only"
-)]
 
 use core::marker::PhantomData;
 
 use hatate_connection::{
-    ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf, StreamShareOf,
+    ConnectionChoices, ConnectionComposition, LayerOf, StreamShareOf,
     driver_declarations::{
         Closing, Connection, ConnectionStart, Incoming, NotRequest, StreamReady, Wakes,
     },
@@ -41,6 +37,7 @@ use crate::{
 };
 
 #[derive(Numbered)]
+/// Identity of the WebTransport driver part.
 pub struct WebTransportDriverPartTag;
 
 /// The driver part of WebTransport: the session of the connection on the
@@ -118,15 +115,22 @@ where
     const TRACKS: bool = true;
     type Later = GivenUp<LayerOf<T::Choices>, StreamShareOf<T::Choices>>;
 
-    fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId, _: RequestAbortHandle) {
-        driver.lend::<SessionNeeds<T>, _>(|sessions| sessions.streams.delivered(stream));
+    fn delivered(
+        driver: &mut hatate_connection::ConnectionOp<'_, T>,
+        stream: StreamId,
+        _: RequestAbortHandle,
+    ) {
+        driver.lend_checked::<SessionNeeds<T>, _>(
+            nitori_driver::driver::AuthorizedProof::new(crate::WebTransportAuthority::grant()),
+            |sessions| sessions.streams.delivered(stream),
+        );
     }
 
     /// A client has the whole head of the response here, which settles the
     /// session. A server took the status: a refusal settles it at once, and an
     /// acceptance once the head is written.
     fn final_response(
-        driver: &mut ConnectionDriver<T>,
+        driver: &mut hatate_connection::ConnectionOp<'_, T>,
         stream: StreamId,
         side: StreamSide,
         status: StatusCode,
@@ -139,7 +143,10 @@ where
         //
         // [RFC 9297 §3.2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-3.2
         let forbidden = accepts && content_field.is_some();
-        let live = driver.lend::<ProtocolNeeds<T, SessionsOf<T>>, _>(
+        let live = driver.lend_checked::<ProtocolNeeds<T, SessionsOf<T>>, _>(
+            hatate_connection_datagram::protocol_proof::<T, SessionsOf<T>>(
+                crate::WebTransportAuthority::grant(),
+            ),
             |list_pat![sessions, datagrams, _peer, _local]| {
                 if !sessions.keeps(stream) {
                     sessions.unclaimed_response(stream);
@@ -172,8 +179,15 @@ where
 
     /// A session that is not established by then never is: nobody can receive
     /// what came for it early. The application still ends it.
-    fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
-        driver.lend::<ProtocolNeeds<T, SessionsOf<T>>, _>(
+    fn side_closed(
+        driver: &mut hatate_connection::ConnectionOp<'_, T>,
+        stream: StreamId,
+        side: StreamSide,
+    ) {
+        driver.lend_checked::<ProtocolNeeds<T, SessionsOf<T>>, _>(
+            hatate_connection_datagram::protocol_proof::<T, SessionsOf<T>>(
+                crate::WebTransportAuthority::grant(),
+            ),
             |list_pat![sessions, datagrams, _peer, _local]| {
                 if sessions.side_closed(stream, side) {
                     datagrams.request(stream).close_datagrams_for_protocol(true);
@@ -182,9 +196,16 @@ where
         );
     }
 
-    fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
+    fn released(
+        driver: &mut hatate_connection::ConnectionOp<'_, T>,
+        stream: StreamId,
+        side: StreamSide,
+    ) {
         if driver
-            .lend::<SessionNeeds<T>, _>(|sessions| sessions.released(stream, side))
+            .lend_checked::<SessionNeeds<T>, _>(
+                nitori_driver::driver::AuthorizedProof::new(crate::WebTransportAuthority::grant()),
+                |sessions| sessions.released(stream, side),
+            )
             .is_none()
         {
             driver.with_part_kept_mut::<crate::Part, _>(|remains| remains.released(stream, side));
@@ -193,8 +214,11 @@ where
 
     /// Datagrams that came for a session before it was established are not
     /// received once the connection ended.
-    fn connection_ended(driver: &mut ConnectionDriver<T>) {
-        driver.lend::<ProtocolNeeds<T, SessionsOf<T>>, _>(
+    fn connection_ended(driver: &mut hatate_connection::ConnectionOp<'_, T>) {
+        driver.lend_checked::<ProtocolNeeds<T, SessionsOf<T>>, _>(
+            hatate_connection_datagram::protocol_proof::<T, SessionsOf<T>>(
+                crate::WebTransportAuthority::grant(),
+            ),
             |list_pat![sessions, datagrams, _peer, _local]| {
                 if let Some(stream) = sessions.declared() {
                     datagrams.request(stream).close_datagrams_for_protocol(true);
@@ -203,15 +227,21 @@ where
         );
     }
 
-    fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
-        driver.lend::<SessionNeeds<T>, _>(|sessions| sessions.streams.give_wakes(wakes));
+    fn collect_wakes(driver: &mut hatate_connection::ConnectionOp<'_, T>, wakes: &mut Wakes) {
+        driver.lend_checked::<SessionNeeds<T>, _>(
+            nitori_driver::driver::AuthorizedProof::new(crate::WebTransportAuthority::grant()),
+            |sessions| sessions.streams.give_wakes(wakes),
+        );
     }
 
-    fn collect_later(driver: &mut ConnectionDriver<T>, later: &mut Self::Later) {
-        let aborts = driver.lend::<SessionNeeds<T>, _>(|sessions| {
-            sessions.streams.live.give_up_to(later);
-            sessions.take_flow_control_aborts()
-        });
+    fn collect_later(driver: &mut hatate_connection::ConnectionOp<'_, T>, later: &mut Self::Later) {
+        let aborts = driver.lend_checked::<SessionNeeds<T>, _>(
+            nitori_driver::driver::AuthorizedProof::new(crate::WebTransportAuthority::grant()),
+            |sessions| {
+                sessions.streams.live.give_up_to(later);
+                sessions.take_flow_control_aborts()
+            },
+        );
         for (stream, side) in aborts.unwrap_or_default() {
             driver.abort_request_end(stream, side, RequestAbort::WtFlowControl);
         }
@@ -224,15 +254,19 @@ impl<T: ConnectionComposition> PartStreamEnds<T> for crate::Part {}
 impl<T: LendsWebTransportSessions> PartKeeps<T> for crate::Part {
     type Kept = WebTransportSessionsRemains;
 
-    fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
+    fn take_kept(driver: &mut hatate_connection::ConnectionOp<'_, T>) -> Self::Kept {
         driver
-            .lend::<SessionNeeds<T>, _>(WebTransportSessions::take_remains)
+            .lend_checked::<SessionNeeds<T>, _>(
+                nitori_driver::driver::AuthorizedProof::new(crate::WebTransportAuthority::grant()),
+                WebTransportSessions::take_remains,
+            )
             .unwrap_or_default()
     }
 }
 
 use hatate_connection::protocol::streams::{Extensions, Select};
 use nitori_driver::react::Reaction;
+/// Route an incoming WebTransport stream to its session.
 pub struct WhenReady<T>(PhantomData<fn() -> T>);
 #[export_needs(export)]
 impl<T: ConnectionComposition> Reaction<StreamReady<T>> for WhenReady<T>
@@ -255,6 +289,7 @@ where
     }
 }
 
+/// Retire a stream that cannot host a session.
 pub struct RetireRequest<T>(PhantomData<fn() -> T>);
 #[export_needs(export)]
 impl<T: ConnectionComposition> Reaction<NotRequest> for RetireRequest<T>
@@ -285,6 +320,7 @@ where
         DriveStreams::new()
     }
 }
+/// Drive stream prefixes and observe completion of released stream ends.
 #[call]
 pub async fn drive_streams<
     T: ConnectionComposition,

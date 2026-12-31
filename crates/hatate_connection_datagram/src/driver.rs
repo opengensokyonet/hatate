@@ -1,16 +1,11 @@
 //! The driver part of HTTP Datagrams: what it keeps on the connection node
 //! ([`StreamDatagrams`]), the call that receives the datagrams of the peer,
 //! and what it is told of the request streams. Not stable.
-#![allow(
-    missing_docs,
-    reason = "its call is public for the hidden driver declarations only, and the fields of a call have no documentation"
-)]
 
 use core::marker::PhantomData;
 
 use hatate_connection::{
-    ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf, RequestStreamRole,
-    SharedConnection,
+    ConnectionChoices, ConnectionComposition, LayerOf, RequestStreamRole, SharedConnection,
     driver_declarations::{
         Closing, Connection, ConnectionStart, Incoming, NotRequest, Quic, Wakes,
     },
@@ -65,6 +60,7 @@ pub struct DatagramDriverArgs {
 }
 
 #[derive(Numbered)]
+/// Identity of the HTTP Datagrams driver part.
 pub struct DatagramDriverPartTag;
 
 /// The driver part of HTTP Datagrams: the datagrams of the request streams
@@ -87,6 +83,7 @@ part! {
     }
 }
 
+/// Discard queued datagrams for a non-request stream.
 pub struct RemovePending<T>(PhantomData<fn() -> T>);
 #[export_needs(export)]
 impl<T: ConnectionComposition> Reaction<NotRequest> for RemovePending<T>
@@ -235,12 +232,16 @@ where
 {
     const TRACKS: bool = true;
 
-    fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId, abort: RequestAbortHandle) {
+    fn delivered(
+        driver: &mut hatate_connection::ConnectionOp<'_, T>,
+        stream: StreamId,
+        abort: RequestAbortHandle,
+    ) {
         with_datagrams(driver, |datagrams| datagrams.delivered(stream, abort));
     }
 
     fn request_head_settled(
-        driver: &mut ConnectionDriver<T>,
+        driver: &mut hatate_connection::ConnectionOp<'_, T>,
         stream: StreamId,
         head: SettledRequestHead<'_>,
     ) {
@@ -255,20 +256,27 @@ where
         });
     }
 
-    fn request_head_given_up(driver: &mut ConnectionDriver<T>, stream: StreamId) {
+    fn request_head_given_up(
+        driver: &mut hatate_connection::ConnectionOp<'_, T>,
+        stream: StreamId,
+    ) {
         // The application may take the stream out after the connection ended.
         with_store_in::<T>(driver, |store, _| store.head_given_up(stream));
     }
 
-    fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
+    fn side_closed(
+        driver: &mut hatate_connection::ConnectionOp<'_, T>,
+        stream: StreamId,
+        side: StreamSide,
+    ) {
         with_datagrams(driver, |datagrams| datagrams.side_closed(stream, side));
     }
 
-    fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
+    fn collect_wakes(driver: &mut hatate_connection::ConnectionOp<'_, T>, wakes: &mut Wakes) {
         with_datagrams(driver, |datagrams| datagrams.give_wakes(wakes));
     }
 
-    fn collect_later(driver: &mut ConnectionDriver<T>, (): &mut ()) {
+    fn collect_later(driver: &mut hatate_connection::ConnectionOp<'_, T>, (): &mut ()) {
         for (stream, side) in
             with_datagrams(driver, StreamDatagrams::take_aborts).unwrap_or_default()
         {
@@ -335,7 +343,7 @@ where
 impl<T: LendsStreamDatagrams> PartKeeps<T> for crate::Part {
     type Kept = StreamDatagramsRemains<LayerOf<T::Choices>>;
 
-    fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
+    fn take_kept(driver: &mut hatate_connection::ConnectionOp<'_, T>) -> Self::Kept {
         with_datagrams(driver, StreamDatagrams::take_remains).unwrap_or_default()
     }
 }
@@ -344,16 +352,23 @@ impl<T: LendsStreamDatagrams> PartKeeps<T> for crate::Part {
 /// `None` when the driver cannot be entered: it ended, or an earlier entry
 /// panicked, and the connection is not used after that.
 fn with_datagrams<T: LendsStreamDatagrams, R>(
-    driver: &mut ConnectionDriver<T>,
+    driver: &mut hatate_connection::ConnectionOp<'_, T>,
     op: impl FnOnce(&mut StreamDatagrams<LayerOf<T::Choices>>) -> R,
 ) -> Option<R> {
-    driver.lend::<DatagramNeeds<T>, _>(|list_pat![datagrams, _, _]| op(datagrams))
+    driver.lend_checked::<DatagramNeeds<T>, _>(
+        nitori_driver::driver::AuthorizedProof::new(nitori_driver::nitori_hetero::list![
+            crate::DatagramAuthority::grant(),
+            (),
+            ()
+        ]),
+        |list_pat![datagrams, _, _]| op(datagrams),
+    )
 }
 
 /// Runs `op` on the store of the connection `S`, whose `driver` is borrowed
 /// already.
 pub(crate) fn with_store_of<S: DatagramConnection>(
-    driver: &mut ConnectionDriver<S::Composition>,
+    driver: &mut hatate_connection::ConnectionOp<'_, S::Composition>,
     op: impl FnOnce(&mut DatagramStore<MetadataOf<S>>, &mut Effects),
 ) {
     with_store_in(driver, op);
@@ -362,7 +377,7 @@ pub(crate) fn with_store_of<S: DatagramConnection>(
 /// Runs `op` on the store of `driver`, or on what the connection left of it
 /// once it ended.
 fn with_store_in<T: LendsStreamDatagrams>(
-    driver: &mut ConnectionDriver<T>,
+    driver: &mut hatate_connection::ConnectionOp<'_, T>,
     op: impl FnOnce(
         &mut DatagramStore<<LayerOf<T::Choices> as DatagramLayer>::DatagramMetadata>,
         &mut Effects,

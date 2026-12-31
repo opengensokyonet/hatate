@@ -387,7 +387,7 @@ fn a_peer_setting_does_not_enable_extended_connect_for_a_base_server() {
     let control = rig.peer.open_unidirectional();
     control.write(&[0x00, 0x04, 0x02, 0x08, 0x01]);
     rig.settle();
-    let handle = crate::ConnectionHandle::new(rig.shared.clone());
+    let handle = crate::ConnectionHandle::new(rig.shared.clone()).unwrap();
     assert!(handle.peer_settings_received());
 
     let raw = rig.peer.open_bidirectional();

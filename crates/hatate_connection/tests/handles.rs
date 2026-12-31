@@ -566,7 +566,7 @@ fn a_task_that_waits_to_open_a_stream_is_woken_when_the_peer_allows_one() {
 }
 
 #[test]
-fn every_task_that_waits_to_accept_is_woken_by_a_request() {
+fn a_request_wakes_only_the_first_accept_until_it_hands_off() {
     let mut pair = pair();
     let (client, server) = (pair.client.handle(), pair.server.handle());
     pair.settle();
@@ -588,21 +588,16 @@ fn every_task_that_waits_to_accept_is_woken_by_a_request() {
         kept = Some((reader, writer));
     })]);
     pair.settle();
-    assert!(woken(&first_counter) > 0, "the first task is woken");
-    assert!(woken(&second_counter) > 0, "the second task is woken");
-    // The request goes to one of them, and the other goes on waiting.
-    let taken = [
-        first
-            .as_mut()
-            .poll(&mut first_cx)
-            .map(|taken| taken.is_ok()),
-        second
-            .as_mut()
-            .poll(&mut second_cx)
-            .map(|taken| taken.is_ok()),
-    ];
-    assert_eq!(taken.iter().filter(|polled| polled.is_ready()).count(), 1);
-    drop((taken, kept));
+    assert_eq!((woken(&first_counter), woken(&second_counter)), (1, 0));
+    // Even a speculative poll cannot bypass the first waiter.
+    assert!(second.as_mut().poll(&mut second_cx).is_pending());
+    assert!(matches!(
+        first.as_mut().poll(&mut first_cx),
+        Poll::Ready(Ok(_))
+    ));
+    assert_eq!((woken(&first_counter), woken(&second_counter)), (1, 1));
+    assert!(second.as_mut().poll(&mut second_cx).is_pending());
+    drop(kept);
 }
 
 #[test]
@@ -623,9 +618,9 @@ fn cancelling_a_woken_accept_leaves_the_request_for_another_waiter() {
     let raw = played.peer.open_bidirectional();
     raw.send.write(&get_request_bytes());
     played.settle();
-    assert!(woken(&first_count) > 0);
-    assert!(woken(&second_count) > 0);
+    assert_eq!((woken(&first_count), woken(&second_count)), (1, 0));
     drop(first);
+    assert_eq!((woken(&first_count), woken(&second_count)), (1, 1));
     let Poll::Ready(Ok(request)) = second.as_mut().poll(&mut second_cx) else {
         panic!("the second waiter gets the pending request");
     };

@@ -24,7 +24,7 @@ use std::{
 };
 
 use common::{EstablishedPair, poll, var_int};
-use hatate_connection::{SharedConnection as _, SharedConnectionDriver};
+use hatate_connection::SharedConnection as _;
 use hatate_wire_web_transport::StreamErrorCode;
 use nitori_io::{ReadChunkHostExt as _, calls::WriteAllHostExt as _};
 use sakuya_var_int::VarInt;
@@ -55,7 +55,9 @@ impl Wake for Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        if let Some(task) = TASK.take() {
+        // If an assertion fails with an owner still parked, destruction of
+        // TASK can itself drop that owner. The TLS slot is then inaccessible.
+        if let Ok(Some(task)) = TASK.try_with(RefCell::take) {
             drop(task);
             GONE.set(true);
         }
@@ -79,7 +81,7 @@ fn an_arrival_and_the_end_wake_what_waits_for_a_stream_outside_the_connection() 
     for end in [false, true] {
         for runs in [false, true] {
             let pair = EstablishedPair::new();
-            let mut driver = SharedConnectionDriver::new(pair.server.shared.clone());
+            let mut driver = pair.server.shared.take_driver();
             let session = pair.server_session.session.id();
             let streams = pair.server_session.session.clone();
             GONE.set(false);
@@ -107,6 +109,21 @@ thread_local! {
     /// How often each task was woken.
     static WOKEN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
     static DROPPED: Cell<usize> = const { Cell::new(0) };
+}
+
+// The probe checks reentry while the connection exists. It must not
+// prolong the life of a driver (and its parked tasks) until TLS teardown.
+fn probe_connection(shared: &common::Shared<common::Wt>) {
+    let shared = Rc::downgrade(shared);
+    BORROW.set(Some(Rc::new(move || {
+        assert!(
+            !session::BORROWED.get(),
+            "the state of the session is borrowed"
+        );
+        if let Some(shared) = shared.upgrade() {
+            shared.with_connection(|_| ());
+        }
+    })));
 }
 
 /// The waker of a task, by its index in [`WOKEN`]. It needs the connection
@@ -152,9 +169,8 @@ fn reset() {
 #[test]
 fn several_tasks_that_wait_for_a_stream_are_woken_outside_the_connection() {
     let pair = EstablishedPair::new();
-    let mut driver = SharedConnectionDriver::new(pair.server.shared.clone());
-    let shared = pair.server.shared.clone();
-    BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+    let mut driver = pair.server.shared.take_driver();
+    probe_connection(&pair.server.shared);
     let session = pair.server_session.session.id();
     let streams = pair.server_session.session.clone();
     let mut first = pin!(streams.accept_unidirectional());
@@ -172,9 +188,8 @@ fn several_tasks_that_wait_for_a_stream_are_woken_outside_the_connection() {
 fn a_read_of_a_stream_is_woken_or_let_go_outside_the_connection() {
     for ended in [false, true] {
         let pair = EstablishedPair::new();
-        let mut driver = SharedConnectionDriver::new(pair.server.shared.clone());
-        let shared = pair.server.shared.clone();
-        BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+        let mut driver = pair.server.shared.take_driver();
+        probe_connection(&pair.server.shared);
         let session = pair.server_session.session.id();
         let streams = pair.server_session.session.clone();
         let peer = pair.client.layer.open_unidirectional();
@@ -211,9 +226,8 @@ fn what_waits_for_a_stream_header_is_woken_outside_the_connection() {
     }
     for waits in [Waits::Write, Waits::Finish, Waits::Reset] {
         let pair = EstablishedPair::new();
-        let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
-        let shared = pair.client.shared.clone();
-        BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+        let mut driver = pair.client.shared.take_driver();
+        probe_connection(&pair.client.shared);
         let streams = pair.client_session.session.clone();
         pair.client.layer.limit_next_write(1);
         let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.open_unidirectional())) else {

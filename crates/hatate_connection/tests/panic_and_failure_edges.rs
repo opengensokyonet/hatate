@@ -11,7 +11,6 @@ mod empty_part;
 
 use nitori_codec::EncodeInto as _;
 use std::{
-    cell::RefCell,
     future::{Future, poll_fn},
     marker::PhantomData,
     pin::{Pin, pin},
@@ -24,10 +23,9 @@ use std::{
 };
 
 use hatate_connection::{
-    AcceptRequestError, ConnectionChoices, ConnectionComposition, ConnectionConfig,
+    AcceptRequestError, ConnectionChoices, ConnectionComposition, ConnectionConfig, ConnectionCore,
     ConnectionDriver, ConnectionHandle, Data, Headers, HeadersFrame, Http, LayerChoices,
-    OpenRequestError, PseudoHeaders, RemainsOfPart, RequestPseudoHeaders, SharedConnectionDriver,
-    WriteRequestStreamError,
+    OpenRequestError, PseudoHeaders, RemainsOfPart, RequestPseudoHeaders, WriteRequestStreamError,
     driver_declarations::{Connection, ConnectionStart, LocalSide},
     error::{ConnectionEnd, ConnectionEndedError},
     protocol::{
@@ -244,7 +242,7 @@ mod tracker {
     impl<T: LendsTrackState> PartKeeps<T> for TrackPart {
         type Kept = TrackRemains;
 
-        fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
+        fn take_kept(driver: &mut hatate_connection::ConnectionOp<'_, T>) -> Self::Kept {
             let should_panic = driver
                 .lend::<Ref<TrackState>, _>(|state| {
                     state
@@ -289,7 +287,7 @@ hatate_connection::composition!(
     impl for Tracked: LayerChoices<MemoryLayer>, [Http, tracker::TrackPart]
 );
 
-type Shared = Rc<RefCell<ConnectionDriver<Tracked>>>;
+type Shared = Rc<hatate_connection::test_support::Driven<Tracked>>;
 
 struct CountingWaker(AtomicUsize);
 
@@ -325,7 +323,9 @@ impl Capability for PanickingProofCap {
 }
 
 impl AuthorizedCapability for PanickingProofCap {
-    fn proof() -> <Self::Needs as nitori_driver::driver::AuthorizedNeed>::Proof {
+    fn proof(
+        _: nitori_driver::driver::AuthorizeToken<Self>,
+    ) -> <Self::Needs as nitori_driver::driver::AuthorizedNeed>::Proof {
         panic!("proof panicked before entering driver");
     }
 }
@@ -357,13 +357,13 @@ fn settle_drivers(
     for _ in 0..30 {
         if c_end.is_none()
             && let Poll::Ready(end) =
-                Pin::new(&mut *client.borrow_mut()).poll(&mut Context::from_waker(Waker::noop()))
+                Pin::new(&mut *client.driver()).poll(&mut Context::from_waker(Waker::noop()))
         {
             c_end = Some(end);
         }
         if s_end.is_none()
             && let Poll::Ready(end) =
-                Pin::new(&mut *server.borrow_mut()).poll(&mut Context::from_waker(Waker::noop()))
+                Pin::new(&mut *server.driver()).poll(&mut Context::from_waker(Waker::noop()))
         {
             s_end = Some(end);
         }
@@ -376,8 +376,8 @@ fn connection_end_failed_tears_down_tree_and_keeps_summary() {
     let client_drops = Arc::new(AtomicUsize::new(0));
     let server_drops = Arc::new(AtomicUsize::new(0));
     let (client_layer, server_layer) = memory_layers();
-    let client_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Tracked>::with_settings(
+    let client_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Tracked>::with_settings(
             client_layer.clone(),
             Role::Client,
             ConnectionConfig::default(),
@@ -392,8 +392,8 @@ fn connection_end_failed_tears_down_tree_and_keeps_summary() {
         )
         .unwrap(),
     ));
-    let server_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Tracked>::with_settings(
+    let server_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Tracked>::with_settings(
             server_layer,
             Role::Server,
             ConnectionConfig::default(),
@@ -408,7 +408,7 @@ fn connection_end_failed_tears_down_tree_and_keeps_summary() {
         )
         .unwrap(),
     ));
-    let server = ConnectionHandle::new(server_shared.clone());
+    let server = ConnectionHandle::new(server_shared.clone()).unwrap();
 
     settle_drivers(&client_shared, &server_shared);
     assert!(server.peer_settings_received());
@@ -444,8 +444,8 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
     let drops = Arc::new(AtomicUsize::new(0));
     let panic_switch = Arc::new(tracker::PanicSwitch::default());
     let (peer_layer, layer) = memory_layers();
-    let driver_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Tracked>::with_settings(
+    let driver_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Tracked>::with_settings(
             layer.clone(),
             Role::Server,
             ConnectionConfig::default(),
@@ -460,10 +460,10 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
         )
         .unwrap(),
     ));
-    let handle = ConnectionHandle::new(driver_shared.clone());
+    let handle = ConnectionHandle::new(driver_shared.clone()).unwrap();
 
     assert!(
-        Pin::new(&mut *driver_shared.borrow_mut())
+        Pin::new(&mut *driver_shared.driver())
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending()
     );
@@ -471,8 +471,8 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
 
     panic_switch.turn_on();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = Pin::new(&mut *driver_shared.borrow_mut())
-            .poll(&mut Context::from_waker(Waker::noop()));
+        let _ =
+            Pin::new(&mut *driver_shared.driver()).poll(&mut Context::from_waker(Waker::noop()));
     }));
     assert!(panicked.is_err());
 
@@ -481,7 +481,7 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(layer.closed(), Some((true, ErrorCode::H3_INTERNAL_ERROR)));
     assert_eq!(
-        Pin::new(&mut *driver_shared.borrow_mut()).poll(&mut Context::from_waker(Waker::noop())),
+        Pin::new(&mut *driver_shared.driver()).poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(ConnectionEnd::Panicked)
     );
     let _ = peer_layer;
@@ -491,8 +491,8 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
 fn panicking_proof_on_lend_connection_with_and_on_ended_connections() {
     let drops = Arc::new(AtomicUsize::new(0));
     let (client_layer, server_layer) = memory_layers();
-    let client_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Tracked>::with_settings(
+    let client_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Tracked>::with_settings(
             client_layer,
             Role::Client,
             ConnectionConfig::default(),
@@ -507,8 +507,8 @@ fn panicking_proof_on_lend_connection_with_and_on_ended_connections() {
         )
         .unwrap(),
     ));
-    let server_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Tracked>::with_settings(
+    let server_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Tracked>::with_settings(
             server_layer,
             Role::Server,
             ConnectionConfig::default(),
@@ -523,7 +523,7 @@ fn panicking_proof_on_lend_connection_with_and_on_ended_connections() {
         )
         .unwrap(),
     ));
-    let client = ConnectionHandle::new(client_shared.clone());
+    let client = ConnectionHandle::new(client_shared.clone()).unwrap();
 
     settle_drivers(&client_shared, &server_shared);
 
@@ -575,7 +575,7 @@ fn panic_on_another_thread(poisons: bool) {
     let drops = Arc::new(AtomicUsize::new(0));
     let (_peer, layer) = memory_layers();
     let shared = Arc::new(Mutex::new(
-        ConnectionDriver::<Tracked>::with_settings(
+        ConnectionCore::<Tracked>::with_settings(
             layer.clone(),
             Role::Server,
             ConnectionConfig::default(),
@@ -590,8 +590,8 @@ fn panic_on_another_thread(poisons: bool) {
         )
         .unwrap(),
     ));
-    let handle = ConnectionHandle::new(shared.clone());
-    let mut driver = SharedConnectionDriver::new(shared.clone());
+    let mut driver = ConnectionDriver::new(shared.clone()).unwrap();
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
     assert!(
         Pin::new(&mut driver)
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -627,8 +627,8 @@ fn panic_on_another_thread(poisons: bool) {
 fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
     let drops = Arc::new(AtomicUsize::new(0));
     let (client_layer, server_layer) = memory_layers();
-    let client_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Tracked>::with_settings(
+    let client_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Tracked>::with_settings(
             client_layer.clone(),
             Role::Client,
             ConnectionConfig::default(),
@@ -643,8 +643,8 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
         )
         .unwrap(),
     ));
-    let server_shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Tracked>::with_settings(
+    let server_shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Tracked>::with_settings(
             server_layer,
             Role::Server,
             ConnectionConfig::default(),
@@ -659,7 +659,7 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
         )
         .unwrap(),
     ));
-    let client = ConnectionHandle::new(client_shared.clone());
+    let client = ConnectionHandle::new(client_shared.clone()).unwrap();
 
     settle_drivers(&client_shared, &server_shared);
 
@@ -762,8 +762,8 @@ fn take_kept_panic_unwinds_into_panicked_and_wakes_accept_and_peer_settings() {
     let drops = Arc::new(AtomicUsize::new(0));
     let panic_on_take_kept = Arc::new(AtomicBool::new(false));
     let (_peer_layer, layer) = memory_layers();
-    let shared = Rc::new(RefCell::new(
-        ConnectionDriver::<Tracked>::with_settings(
+    let shared = Rc::new(hatate_connection::test_support::Driven::new(
+        ConnectionCore::<Tracked>::with_settings(
             layer,
             Role::Server,
             ConnectionConfig::default(),
@@ -778,8 +778,8 @@ fn take_kept_panic_unwinds_into_panicked_and_wakes_accept_and_peer_settings() {
         )
         .unwrap(),
     ));
-    let handle = ConnectionHandle::new(shared.clone());
-    let mut driver = SharedConnectionDriver::new(shared.clone());
+    let handle = ConnectionHandle::new(shared.clone()).unwrap();
+    let mut driver = shared.take_driver();
     assert!(
         Pin::new(&mut driver)
             .poll(&mut Context::from_waker(Waker::noop()))

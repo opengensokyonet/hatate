@@ -13,7 +13,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use hatate_connection::{Client, SharedConnectionDriver, test_support::MemoryReceiveStream};
+use hatate_connection::{Client, test_support::MemoryReceiveStream};
 use hatate_connection_web_transport::Commitment;
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::{StreamErrorCode, WT_SESSION_GONE};
@@ -104,7 +104,7 @@ fn before_its_end(
             then();
         })));
     })));
-    let mut driver = Box::pin(SharedConnectionDriver::new(client.shared.clone()));
+    let mut driver = Box::pin(client.shared.take_driver());
     first_peer.grant_write(100);
     second_peer.grant_write(100);
     assert!(poll(driver.as_mut()).is_pending());

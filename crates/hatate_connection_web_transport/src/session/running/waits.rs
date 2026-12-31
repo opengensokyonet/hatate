@@ -52,6 +52,12 @@ impl Waits {
         }
     }
 
+    pub(in super::super) fn wait_owned(&mut self, task: Task, waker: Waker) {
+        if let Some(old) = self.tasks[task as usize].replace(waker) {
+            self.wakes.discard(old)
+        }
+    }
+
     pub(in super::super) fn wake(&mut self, task: Task) {
         if let Some(waker) = self.tasks[task as usize].take() {
             self.wakes.wake(waker);
@@ -66,10 +72,9 @@ impl Waits {
     }
 
     /// A read of the application waits in the QUIC layer with `waker`.
-    pub(in super::super) fn left_in_layer(&mut self, waker: &Waker) {
-        match &mut self.in_layer {
-            Some(kept) => self.wakes.replace(kept, waker),
-            none => *none = Some(waker.clone()),
+    pub(in super::super) fn left_in_layer(&mut self, waker: Waker) {
+        if let Some(old) = self.in_layer.replace(waker) {
+            self.wakes.discard(old)
         }
     }
 
