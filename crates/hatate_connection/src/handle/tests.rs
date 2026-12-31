@@ -483,3 +483,120 @@ fn a_dropped_wait_for_the_peer_settings_leaves_nothing_to_clean_up() {
         Poll::Ready(Ok(5))
     );
 }
+
+#[test]
+fn an_immediate_open_never_registers_a_shutdown_waker() {
+    let pair = pair();
+    let client = &pair.client.handle;
+    let (counter, waker) = counted();
+    // Even an immediately withdrawn registration would retain its waker
+    // until the hold ends. QUIC releases its own copy on a ready poll.
+    let held = crate::shared::HeldWakes::new(client);
+    let mut opening = core::pin::pin!(client.open_request());
+    let Poll::Ready(Ok(_stream)) = opening.as_mut().poll(&mut Context::from_waker(&waker)) else {
+        panic!("the first stream has credit");
+    };
+    assert_eq!(alloc::sync::Arc::strong_count(&counter), 2);
+    drop(held);
+    assert_eq!(wakes(&counter), 0);
+}
+
+#[test]
+fn goaway_wakes_a_request_blocked_on_stream_credit() {
+    let mut pair = pair();
+    exchange_settings(&mut pair);
+    pair.layers.0.limit_bidirectional_streams(0);
+    let client = pair.client.handle.clone();
+    let mut opening = core::pin::pin!(client.open_request());
+    let (previous, previous_waker) = counted();
+    assert!(
+        opening
+            .as_mut()
+            .poll(&mut Context::from_waker(&previous_waker))
+            .is_pending()
+    );
+    let (counter, waker) = counted();
+    let mut cx = Context::from_waker(&waker);
+    assert!(opening.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(alloc::sync::Arc::strong_count(&previous), 2);
+    assert_eq!(alloc::sync::Arc::strong_count(&counter), 4);
+    assert_eq!(wakes(&counter), 0);
+
+    let goaway = GoawayId::new(VarInt::from_u32(4));
+    pair.server.handle.send_goaway(goaway).unwrap();
+    pair.server.poll();
+    pair.client.poll();
+    assert_eq!(client.peer_goaway(), Some(goaway));
+    assert_eq!(wakes(&previous), 0);
+    assert_eq!(wakes(&counter), 1);
+    assert_eq!(
+        opening.as_mut().poll(&mut cx).map(Result::err),
+        Poll::Ready(Some(OpenRequestError::Goaway { goaway }))
+    );
+    assert_eq!(alloc::sync::Arc::strong_count(&counter), 2);
+    pair.layers.0.limit_bidirectional_streams(1);
+    assert_eq!(wakes(&counter), 1);
+}
+
+#[test]
+fn peer_close_completes_a_request_blocked_on_stream_credit() {
+    let mut pair = pair();
+    exchange_settings(&mut pair);
+    pair.layers.0.limit_bidirectional_streams(0);
+    let client = pair.client.handle.clone();
+    let mut opening = core::pin::pin!(client.open_request());
+    let (counter, waker) = counted();
+    let mut cx = Context::from_waker(&waker);
+    assert!(opening.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(alloc::sync::Arc::strong_count(&counter), 4);
+    assert_eq!(wakes(&counter), 0);
+
+    let code = ErrorCode::H3_NO_ERROR;
+    pair.server.handle.close(code).unwrap();
+    pair.server.poll();
+    assert_eq!(wakes(&counter), 1);
+    // Do not poll the open between the transport wake and HTTP/3 teardown.
+    // The second wake must come from the already registered shutdown wait.
+    pair.client.poll();
+    assert_eq!(wakes(&counter), 2);
+    let end = ConnectionEnd::LayerEnded {
+        end: crate::test_support::closed_by_peer(code),
+    };
+    assert_eq!(
+        opening.as_mut().poll(&mut cx).map(Result::err),
+        Poll::Ready(Some(OpenRequestError::ConnectionEnded {
+            source: ConnectionEndedError { end },
+        }))
+    );
+    assert_eq!(alloc::sync::Arc::strong_count(&counter), 2);
+}
+
+#[test]
+fn cancelling_a_blocked_request_withdraws_both_wakers() {
+    let mut pair = pair();
+    exchange_settings(&mut pair);
+    pair.layers.0.limit_bidirectional_streams(0);
+    let client = pair.client.handle.clone();
+    let (counter, waker) = counted();
+    let mut cx = Context::from_waker(&waker);
+    let mut second = core::pin::pin!(client.open_request());
+    {
+        let mut first = core::pin::pin!(client.open_request());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(alloc::sync::Arc::strong_count(&counter), 6);
+    }
+    // Only the second operation's transport and connection slots remain.
+    assert_eq!(alloc::sync::Arc::strong_count(&counter), 4);
+    pair.layers.0.limit_bidirectional_streams(1);
+    assert_eq!(wakes(&counter), 1);
+    assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    assert_eq!(alloc::sync::Arc::strong_count(&counter), 2);
+    pair.server
+        .handle
+        .send_goaway(GoawayId::new(VarInt::ZERO))
+        .unwrap();
+    pair.server.poll();
+    pair.client.poll();
+    assert_eq!(wakes(&counter), 1);
+}

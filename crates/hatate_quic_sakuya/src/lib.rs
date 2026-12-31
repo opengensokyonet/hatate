@@ -121,3 +121,6 @@ pub use layer::LayerAdapter;
 pub use mapped::Mapped;
 pub use receive::{ReceiveAdapter, ReceiveStreamError, ReceiveView};
 pub use send::{SendAdapter, SendStreamError};
+
+#[cfg(test)]
+mod exclusivity;

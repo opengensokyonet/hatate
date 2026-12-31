@@ -75,8 +75,8 @@ pub(crate) enum WaitsFor {
     Request,
     /// The peer's SETTINGS frame.
     Settings,
-    /// How the connection ended, after the layer did.
-    End,
+    /// GOAWAY or the end of the connection while opening a request.
+    Opening,
 }
 
 #[derive(Numbered)]
@@ -336,8 +336,7 @@ pub struct ConnectionDriver<T: ConnectionComposition> {
     /// The settings the protocol parts put in this endpoint's SETTINGS.
     local_settings: hatate_wire::settings::set::Settings<SettingList<T>>,
     role: Role,
-    /// The waits of the application for the connection to end, after the layer
-    /// ended while they opened a request stream.
+    /// Requests blocked on stream credit or waiting for the layer end to settle.
     opening: Waiters,
     /// The tasks of the application whose writes wait, maybe for their
     /// payloads and not for their streams.
@@ -575,23 +574,29 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         Err(RequestLayerError::Ended { end })
     }
 
-    /// How the connection ended, for a task of the application whose layer
-    /// ended: the connection completes soon, and the waker of `cx` is woken
-    /// then, for the wait that keeps `key`.
-    pub(crate) fn poll_end(
+    /// Check and subscribe under one borrow, so neither GOAWAY nor teardown
+    /// can fall between the check and registration.
+    pub(crate) fn poll_open_stopped(
         &mut self,
         key: &mut Option<WaiterKey>,
-        cx: &Context<'_>,
-    ) -> Poll<ConnectionEnd> {
-        if let Some(end) = self.end_mut() {
-            let end = end.clone();
-            // The end took the waker.
-            *key = None;
-            return Poll::Ready(end);
+        waker: Waker,
+    ) -> Poll<RequestLayerError> {
+        let error = match self.try_enter(|core| core.peer.view().goaway) {
+            None => RequestLayerError::Ended {
+                end: self.end().cloned().expect("ended after try_enter failed"),
+            },
+            Some(Some(goaway)) => RequestLayerError::Goaway { goaway },
+            Some(None) => {
+                self.opening
+                    .register_owned(key, waker, &mut self.released.wakes);
+                return Poll::Pending;
+            }
+        };
+        self.released.wakes.discard(waker);
+        if let Some(key) = key.take() {
+            self.opening.withdraw(key, &mut self.released.wakes);
         }
-        self.opening
-            .register(key, cx.waker(), &mut self.released.wakes);
-        Poll::Pending
+        Poll::Ready(error)
     }
 
     /// The wait for `what` that kept `key` was dropped: its waker is dropped,
@@ -604,13 +609,25 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             WaitsFor::Settings => {
                 self.try_enter(|core| core.peer.settings_wait_over(key));
             }
-            WaitsFor::End => self.opening.withdraw(key, &mut self.released.wakes),
+            WaitsFor::Opening => self.opening.withdraw(key, &mut self.released.wakes),
         }
     }
 
     /// How the connection ended, once its closing call has settled it.
     fn take_end(&mut self) -> Option<ConnectionEnd> {
-        self.try_enter(|core| core.closing.end.take()).flatten()
+        // The control stream publishes GOAWAY during this driver poll.
+        // Broadcast before yielding, even when QUIC has no credit to give.
+        let mut goaway = false;
+        let end = self
+            .try_enter(|core| {
+                goaway = core.peer.view().goaway.is_some();
+                core.closing.end.take()
+            })
+            .flatten();
+        if goaway {
+            self.opening.wake_all(&mut self.released.wakes);
+        }
+        end
     }
 
     /// Ends the connection, which nothing drives any more:

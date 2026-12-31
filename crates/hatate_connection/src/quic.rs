@@ -149,7 +149,8 @@ pub struct BidirectionalStream<R, W> {
 /// or the count is given back ([RFC 9000 §4.6]): the next open takes the
 /// place. The futures are woken when they can go on, and a future that was
 /// woken and is dropped before it was polled does not leave another waiting
-/// future unwoken.
+/// future unwoken. Dropping an open future must also withdraw its registered
+/// waker or disconnect it from the waiting task immediately.
 ///
 /// # Threads
 ///

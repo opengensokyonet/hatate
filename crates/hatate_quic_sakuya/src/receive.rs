@@ -49,7 +49,11 @@ pin_project_lite::pin_project! {
 /// Each visit lends one native I/O view. The adapter also notifies reset
 /// observers of local delivery and abandonment. The layer supplies the last
 /// possible wake for an unreachable peer target.
-pub struct ReceiveAdapter<E, W = ()> {
+///
+/// Only the result of `into_shared` is cloneable. An already shared input
+/// remains ineligible for exclusive takeover, even after an upgrade.
+pub struct ReceiveAdapter<E, W = (), const SHARED: bool = false> {
+    admitted: bool,
     reader: E,
     observations: W,
     progress: Progress,
@@ -57,9 +61,10 @@ pub struct ReceiveAdapter<E, W = ()> {
     offset: Option<Box<E>>,
 }
 
-impl<E, L: sakuya::EstablishedLayerEnded> ReceiveAdapter<E, Observations<L>> {
+impl<E: IsExclusive, L: sakuya::EstablishedLayerEnded> ReceiveAdapter<E, Observations<L>> {
     pub(crate) fn new(reader: E, layer: L) -> Self {
         Self {
+            admitted: reader.is_exclusive(),
             reader,
             observations: Observations::new(layer),
             progress: Progress::Exclusive(None),
@@ -69,19 +74,20 @@ impl<E, L: sakuya::EstablishedLayerEnded> ReceiveAdapter<E, Observations<L>> {
     }
 }
 
-impl<E: Clone, W: Clone> Clone for ReceiveAdapter<E, W> {
+impl<E: Clone, W: Clone> Clone for ReceiveAdapter<E, W, true> {
     fn clone(&self) -> Self {
         Self {
+            admitted: self.admitted,
             reader: self.reader.clone(),
             observations: self.observations.clone(),
-            progress: self.progress.clone(),
+            progress: self.progress.another_handle(),
             size: None,
             offset: None,
         }
     }
 }
 
-impl<E: core::fmt::Debug, W> core::fmt::Debug for ReceiveAdapter<E, W> {
+impl<E: core::fmt::Debug, W, const SHARED: bool> core::fmt::Debug for ReceiveAdapter<E, W, SHARED> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ReceiveAdapter")
             .field("reader", &self.reader)
@@ -96,7 +102,7 @@ impl<E: ReceiverFamily> ReceiverFamily for ReceiveAdapter<E> {
         Self: 'v;
 }
 
-impl<E: Receiver + Unpin, W: Unpin> Receiver for ReceiveAdapter<E, W> {
+impl<E: Receiver + Unpin, W: Unpin, const SHARED: bool> Receiver for ReceiveAdapter<E, W, SHARED> {
     type Family = ReceiveAdapter<E::Family>;
 
     fn view<'v>(self: Pin<&'v mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'v>
@@ -210,13 +216,15 @@ where
     }
 }
 
-impl<E: sakuya::StreamIdAccess, W> StreamIdentity for ReceiveAdapter<E, W> {
+impl<E: sakuya::StreamIdAccess, W, const SHARED: bool> StreamIdentity
+    for ReceiveAdapter<E, W, SHARED>
+{
     fn stream_id(&self) -> StreamId {
         stream_id(self.reader.stream_id())
     }
 }
 
-impl<E: sakuya::StopStream, W> StopSending for ReceiveAdapter<E, W> {
+impl<E: sakuya::StopStream, W, const SHARED: bool> StopSending for ReceiveAdapter<E, W, SHARED> {
     fn stop_sending(&mut self, code: ErrorCode) {
         // It fails when there is nothing to stop any more, or when the peer
         // was asked with another code before, which stays.
@@ -224,7 +232,9 @@ impl<E: sakuya::StopStream, W> StopSending for ReceiveAdapter<E, W> {
     }
 }
 
-impl<E: sakuya::AbortReading + sakuya::ReadProgress, W> AbortReading for ReceiveAdapter<E, W> {
+impl<E: sakuya::AbortReading + sakuya::ReadProgress, W, const SHARED: bool> AbortReading
+    for ReceiveAdapter<E, W, SHARED>
+{
     fn abort_reading(&mut self, code: ErrorCode) {
         self.reader.abort_reading(application_code(code));
         self.progress.notify();
@@ -235,7 +245,7 @@ impl<E: sakuya::AbortReading + sakuya::ReadProgress, W> AbortReading for Receive
     }
 }
 
-impl<E, R, C, F, L> ResetReceived for ReceiveAdapter<E, Observations<L>>
+impl<E, R, C, F, L, const SHARED: bool> ResetReceived for ReceiveAdapter<E, Observations<L>, SHARED>
 where
     L: sakuya::EstablishedLayerEnded<CloseCause = C> + Clone,
     E: sakuya::PeerReceive<CloseCause = C, Reset = F>
@@ -261,7 +271,7 @@ where
     }
 }
 
-impl<E, R, C, F, L> ReceiveAdapter<E, Observations<L>>
+impl<E, R, C, F, L, const SHARED: bool> ReceiveAdapter<E, Observations<L>, SHARED>
 where
     L: sakuya::EstablishedLayerEnded<CloseCause = C> + Clone,
     E: sakuya::PeerReceive<CloseCause = C, Reset = F>
@@ -317,7 +327,8 @@ fn peer_reset(reset: impl RemoteResetFacts) -> PeerTermination {
     }
 }
 
-impl<E, R, C, F, W> PeerResetCode<ReceiveStreamError<ReadError<R, C, F>>> for ReceiveAdapter<E, W>
+impl<E, R, C, F, W, const SHARED: bool> PeerResetCode<ReceiveStreamError<ReadError<R, C, F>>>
+    for ReceiveAdapter<E, W, SHARED>
 where
     F: RemoteResetFacts,
     ReadError<R, C, F>: core::error::Error + 'static,
@@ -330,9 +341,9 @@ where
     }
 }
 
-impl<E: IsExclusive, W> IsExclusive for ReceiveAdapter<E, W> {
+impl<E, W, const SHARED: bool> IsExclusive for ReceiveAdapter<E, W, SHARED> {
     fn is_exclusive(&self) -> bool {
-        self.progress.is_exclusive(&self.reader)
+        self.admitted && self.progress.is_exclusive()
     }
 }
 
@@ -340,12 +351,13 @@ impl<R, E, L> IntoShared<R> for ReceiveAdapter<E, Observations<L>>
 where
     L: sakuya::EstablishedLayerEnded,
     E: IntoShared<R>,
-    ReceiveAdapter<E::Shared, Observations<L>>: SatisfiesShare<R>,
+    ReceiveAdapter<E::Shared, Observations<L>, true>: SatisfiesShare<R>,
 {
-    type Shared = ReceiveAdapter<E::Shared, Observations<L>>;
+    type Shared = ReceiveAdapter<E::Shared, Observations<L>, true>;
 
     fn into_shared(self) -> Self::Shared {
         ReceiveAdapter {
+            admitted: self.admitted,
             reader: self.reader.into_shared(),
             observations: self.observations,
             progress: self.progress.into_shared(),

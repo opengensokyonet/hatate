@@ -59,19 +59,17 @@ impl Progress {
         }
     }
 
-    pub(super) fn is_exclusive(&self, reader: &impl IsExclusive) -> bool {
+    pub(super) fn is_exclusive(&self) -> bool {
         match self {
-            Self::Exclusive(_) => reader.is_exclusive(),
+            Self::Exclusive(_) => true,
             // Internal shares that wait for peer facts are not user handles.
             Self::Shared { tasks, .. } => Arc::strong_count(tasks) == 1,
         }
     }
-}
 
-impl Clone for Progress {
-    fn clone(&self) -> Self {
+    pub(super) fn another_handle(&self) -> Self {
         match self {
-            Self::Exclusive(_) => Self::Exclusive(None),
+            Self::Exclusive(_) => unreachable!("only upgraded handles can clone"),
             Self::Shared { tasks, .. } => Self::Shared {
                 tasks: tasks.clone(),
                 registration: None,

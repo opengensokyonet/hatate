@@ -438,3 +438,72 @@ impl Read for PauseAtEnd {
         <Direct<&[u8]> as Read>::poll_read(pin!(Pin::new(source).view()), cx, output)
     }
 }
+
+struct PartialTransfer;
+family_receiver!(impl [] for PartialTransfer);
+
+impl Read for PartialTransfer {
+    type Error = !;
+    type Metadata = ();
+
+    fn poll_read<'v, B: BufMut + ?Sized>(
+        _: Pin<&mut Self::ReceiverView<'v>>,
+        _: &mut Context<'_>,
+        output: &mut B,
+    ) -> Poll<ReadResult<Self>>
+    where
+        Self: 'v,
+    {
+        output.put_u8(1);
+        panic!("after reading")
+    }
+}
+
+impl Write<()> for PartialTransfer {
+    type Error = !;
+    type Report = ();
+
+    fn poll_write<'v, B: Buf + ?Sized>(
+        _: Pin<&mut Self::ReceiverView<'v>>,
+        _: &mut Context<'_>,
+        input: &mut B,
+        _: &(),
+    ) -> Poll<WriteResult<Self, ()>>
+    where
+        Self: 'v,
+    {
+        input.advance(1);
+        panic!("after writing")
+    }
+}
+
+#[test]
+fn unwinding_polls_leave_the_instruction_interrupted() {
+    extern crate std;
+    use crate::instruction::InstructionProgress::{Boundary, Inside};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut progress = Boundary;
+    let mut output = [0; 2];
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut source = Progress::borrowing(PartialTransfer, &mut progress);
+            let _ = Pin::new(&mut source).poll_read(&mut context(), &mut &mut output[..]);
+        }))
+        .is_err()
+    );
+    assert_eq!(output, [1, 0]);
+    assert!(matches!(progress, Inside));
+
+    let mut progress = Boundary;
+    let mut input = &b"ab"[..];
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut sink = Progress::borrowing(PartialTransfer, &mut progress);
+            let _ = Pin::new(&mut sink).poll_write(&mut context(), &mut input, &());
+        }))
+        .is_err()
+    );
+    assert_eq!(input, b"b");
+    assert!(matches!(progress, Inside));
+}

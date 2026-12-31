@@ -16,6 +16,8 @@ mod tests;
 pub struct Panic(
     #[cfg(feature = "std")] Payload,
     #[cfg(not(feature = "std"))] !,
+    // Match the Send but non-Sync panic payload even when no panic is caught.
+    #[cfg(not(feature = "std"))] core::marker::PhantomData<core::cell::Cell<()>>,
 );
 
 #[cfg(feature = "std")]
@@ -98,4 +100,28 @@ impl Steps {
             None => unreachable!("no step takes the panic of another"),
         }
     }
+}
+
+// Compile in library builds too: the test-support dev-dependency enables std
+// even for cargo test --no-default-features.
+const _: fn() = panic_and_steps_are_send_but_not_sync;
+
+fn panic_and_steps_are_send_but_not_sync() {
+    fn send<T: Send>() {}
+    send::<Panic>();
+    send::<Steps>();
+
+    // A Sync type would have two possible implementations for the inferred tag.
+    trait Check<Tag> {
+        fn check() {}
+    }
+    impl<T> Check<()> for T {}
+    impl<T: Sync> Check<u8> for T {}
+    <Panic as Check<_>>::check();
+    <Steps as Check<_>>::check();
+}
+
+#[test]
+fn panic_and_steps_keep_their_thread_traits() {
+    panic_and_steps_are_send_but_not_sync();
 }

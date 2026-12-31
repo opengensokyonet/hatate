@@ -66,11 +66,15 @@ type Writer<L> = StreamWriter<<L as OpenStreams>::SendStream>;
 /// Both ends of a stream, as sakuya gives them.
 type Halves<L> = (Writer<L>, <L as OpenStreams>::ReceiveStream);
 
-fn send<L: OpenStreams>(given: Result<Writer<L>, Failure<L>>) -> Result<Send<L>, Failure<L>> {
+fn send<L: OpenStreams<SendStream: IsExclusive>>(
+    given: Result<Writer<L>, Failure<L>>,
+) -> Result<Send<L>, Failure<L>> {
     given.map(SendAdapter::new)
 }
 
-fn both<L: OpenStreams + EstablishedLayerEnded>(
+fn both<
+    L: OpenStreams<SendStream: IsExclusive, ReceiveStream: IsExclusive> + EstablishedLayerEnded,
+>(
     layer: L,
     given: Result<Halves<L>, Failure<L>>,
 ) -> Result<BidirectionalStream<Receive<L>, Send<L>>, Failure<L>> {
@@ -143,8 +147,11 @@ where
     E: TransportClose,
     H: TransportClose,
     A: ApplicationClose,
-    L: OpenStreams<CloseCause = LocalCloseCause<E, H, A, R>>
-        + AcceptStreams<
+    L: OpenStreams<
+            CloseCause = LocalCloseCause<E, H, A, R>,
+            SendStream: IsExclusive,
+            ReceiveStream: IsExclusive,
+        > + AcceptStreams<
             SendStream = <L as OpenStreams>::SendStream,
             ReceiveStream = <L as OpenStreams>::ReceiveStream,
         > + EstablishedLayerEnded

@@ -1,9 +1,6 @@
 //! How an end and its components let go of the stream.
 use alloc::{sync::Arc, task::Wake, vec::Vec};
-use core::{
-    panic::AssertUnwindSafe,
-    task::{Context, Waker},
-};
+use core::{panic::AssertUnwindSafe, task::Waker};
 use std::panic::{catch_unwind, panic_any};
 
 use hatate_wire::error_code::ErrorCode;
@@ -270,11 +267,9 @@ impl Case {
     /// woken.
     fn wait_with_a_waker_that_panics(&self) {
         let waker = Waker::from(Arc::new(Panics));
-        let waits = self.connection.with(|driver| {
-            driver
-                .poll_end(&mut None, &Context::from_waker(&waker))
-                .is_pending()
-        });
+        let waits = self
+            .connection
+            .with(|driver| driver.poll_open_stopped(&mut None, waker).is_pending());
         assert!(waits);
         self.borrows();
     }

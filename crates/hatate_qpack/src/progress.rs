@@ -20,14 +20,39 @@ use nitori_io::{
     ReadResult, Skip, Write, WriteLent, WriteLentResult, WriteResult,
 };
 
-/// Tracks whether a poll transferred any bytes.
+/// Tracks actual transfers and possible transfers during unwinding.
 pub trait TrackProgress {
-    /// At least one byte was read, skipped, or accepted by a write.
+    /// A poll moved bytes or unwound before ruling out progress.
+    /// This may run during unwinding and must not panic.
     fn progressed(&mut self);
 }
 
+// A normal poll reports its exact progress. An unwind can follow a partial
+// transfer, including while inspecting the returned chunk or skip count.
+struct Transfer<'a, P: TrackProgress + ?Sized> {
+    tracker: &'a mut P,
+    moved: bool,
+}
+
+impl<'a, P: TrackProgress + ?Sized> Transfer<'a, P> {
+    fn begin(tracker: &'a mut P) -> Self {
+        Self {
+            tracker,
+            moved: true,
+        }
+    }
+}
+
+impl<P: TrackProgress + ?Sized> Drop for Transfer<'_, P> {
+    fn drop(&mut self) {
+        if self.moved {
+            self.tracker.progressed();
+        }
+    }
+}
+
 pin_project_lite::pin_project! {
-    /// IO that notifies its borrowed tracker once per poll that transfers bytes.
+    /// IO that reports each transfer or unwinding transfer poll to its tracker.
     pub struct Progress<'p, IO, P: ?Sized> {
         #[pin]
         io: IO,
@@ -107,10 +132,9 @@ impl<F: Read, P: TrackProgress + ?Sized> Read for Progressing<F, P> {
         Self: 'v,
     {
         let this = host.project();
+        let mut transfer = Transfer::begin(*this.tracker);
         let result = F::poll_read(this.io, cx, destination);
-        if matches!(result, Poll::Ready(Ok(Some(_)))) {
-            this.tracker.progressed();
-        }
+        transfer.moved = matches!(result, Poll::Ready(Ok(Some(_))));
         result
     }
 }
@@ -127,10 +151,10 @@ impl<F: ReadChunk, P: TrackProgress + ?Sized> ReadChunk for Progressing<F, P> {
         Self: 'v,
     {
         let this = host.project();
+        let mut transfer = Transfer::begin(*this.tracker);
         let result = F::poll_read_chunk(this.io, cx, maximum);
-        if matches!(&result, Poll::Ready(Ok(Some(segment))) if segment.chunk.has_remaining()) {
-            this.tracker.progressed();
-        }
+        transfer.moved =
+            matches!(&result, Poll::Ready(Ok(Some(segment))) if segment.chunk.has_remaining());
         result
     }
 }
@@ -150,11 +174,9 @@ where
         Self: 'v,
     {
         let this = host.project();
+        let mut transfer = Transfer::begin(*this.tracker);
         let result = F::poll_skip(this.io, cx, maximum);
-        if matches!(&result, Poll::Ready(Ok(Some(count))) if Min::<usize>::min(count.clone(), 1) != 0)
-        {
-            this.tracker.progressed();
-        }
+        transfer.moved = matches!(&result, Poll::Ready(Ok(Some(count))) if Min::<usize>::min(count.clone(), 1) != 0);
         result
     }
 }
@@ -201,10 +223,9 @@ impl<F: Write<O>, O, P: TrackProgress + ?Sized> Write<O> for Progressing<F, P> {
         Self: 'v,
     {
         let this = host.project();
+        let mut transfer = Transfer::begin(*this.tracker);
         let result = F::poll_write(this.io, cx, input, options);
-        if matches!(result, Poll::Ready(Ok(Some(_)))) {
-            this.tracker.progressed();
-        }
+        transfer.moved = matches!(result, Poll::Ready(Ok(Some(_))));
         result
     }
 }
@@ -223,10 +244,9 @@ impl<F: WriteLent<O>, O, P: TrackProgress + ?Sized> WriteLent<O> for Progressing
         Fill: for<'l> FnOnce(&mut LentBuffer<Self::Buffer<'l>>) -> Result<Filled<T, O>, A>,
     {
         let this = host.project();
+        let mut transfer = Transfer::begin(*this.tracker);
         let result = F::poll_write_lent(this.io, cx, wanted, fill);
-        if matches!(result, Poll::Ready(Ok(Some(LentOutcome::Kept(_))))) {
-            this.tracker.progressed();
-        }
+        transfer.moved = matches!(result, Poll::Ready(Ok(Some(LentOutcome::Kept(_)))));
         result
     }
 }

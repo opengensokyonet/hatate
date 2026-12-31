@@ -32,7 +32,11 @@ use snafu::{ResultExt as _, Snafu};
 use crate::codes::{application_code, http3_code, stream_id};
 
 /// A stream's writer as the sending end an HTTP/3 connection writes.
-pub struct SendAdapter<E: StreamSendOptions> {
+///
+/// Only the result of `into_shared` is cloneable. An already shared input
+/// remains ineligible for exclusive takeover, even after an upgrade.
+pub struct SendAdapter<E: StreamSendOptions, const SHARED: bool = false> {
+    admitted: bool,
     writer: StreamWriter<E>,
     /// Final size and confirmation share one wait in sakuya. Keep a separate
     /// share only while a final size observer is pending.
@@ -42,9 +46,10 @@ pub struct SendAdapter<E: StreamSendOptions> {
     end: Option<Arc<OnceLock<CommittedEnd>>>,
 }
 
-impl<E: StreamSendOptions> SendAdapter<E> {
-    pub(crate) const fn new(writer: StreamWriter<E>) -> Self {
+impl<E: StreamSendOptions + IsExclusive> SendAdapter<E> {
+    pub(crate) fn new(writer: StreamWriter<E>) -> Self {
         Self {
+            admitted: writer.is_exclusive(),
             writer,
             size: None,
             end: None,
@@ -52,19 +57,21 @@ impl<E: StreamSendOptions> SendAdapter<E> {
     }
 }
 
-impl<E: StreamSendOptions> Clone for SendAdapter<E>
+impl<E: StreamSendOptions> Clone for SendAdapter<E, true>
 where
     StreamWriter<E>: Clone,
 {
     fn clone(&self) -> Self {
         Self {
             end: self.end.clone(),
-            ..Self::new(self.writer.clone())
+            writer: self.writer.clone(),
+            admitted: self.admitted,
+            size: None,
         }
     }
 }
 
-impl<E: StreamSendOptions> core::fmt::Debug for SendAdapter<E>
+impl<E: StreamSendOptions, const SHARED: bool> core::fmt::Debug for SendAdapter<E, SHARED>
 where
     StreamWriter<E>: core::fmt::Debug,
 {
@@ -79,7 +86,7 @@ where
 /// through it go to the stream together, when it is dropped at the latest. If
 /// the stream ends before that, they are lost though they were reported as
 /// written, and the next write or `finish` tells why.
-impl<E: StreamSendOptions> ReceiverFamily for SendAdapter<E>
+impl<E: StreamSendOptions, const SHARED: bool> ReceiverFamily for SendAdapter<E, SHARED>
 where
     StreamWriter<E>: ReceiverFamily,
 {
@@ -89,7 +96,7 @@ where
         Self: 'visit;
 }
 
-impl<E: StreamSendOptions> Receiver for SendAdapter<E>
+impl<E: StreamSendOptions, const SHARED: bool> Receiver for SendAdapter<E, SHARED>
 where
     StreamWriter<E>: Receiver<Family = StreamWriter<E>> + ReceiverFamily + Unpin,
 {
@@ -153,7 +160,7 @@ where
     }
 }
 
-impl<E, O, R, C> Write<O> for SendAdapter<E>
+impl<E, O, R, C, const SHARED: bool> Write<O> for SendAdapter<E, SHARED>
 where
     E: StreamSendOptions,
     StreamWriter<E>: Write<O, Error = WriteError<R, C>>,
@@ -178,7 +185,7 @@ where
 }
 
 /// The storage is that of the writer of sakuya.
-impl<E, O, R, C> WriteLent<O> for SendAdapter<E>
+impl<E, O, R, C, const SHARED: bool> WriteLent<O> for SendAdapter<E, SHARED>
 where
     E: StreamSendOptions,
     StreamWriter<E>: WriteLent<O, Error = WriteError<R, C>>,
@@ -202,13 +209,15 @@ where
     }
 }
 
-impl<E: StreamSendOptions + sakuya::StreamIdAccess> StreamIdentity for SendAdapter<E> {
+impl<E: StreamSendOptions + sakuya::StreamIdAccess, const SHARED: bool> StreamIdentity
+    for SendAdapter<E, SHARED>
+{
     fn stream_id(&self) -> StreamId {
         stream_id(self.writer.stream_id())
     }
 }
 
-impl<E, R, C> FinishSending for SendAdapter<E>
+impl<E, R, C, const SHARED: bool> FinishSending for SendAdapter<E, SHARED>
 where
     E: StreamSendOptions + CloseStream<CloseCause = C>,
     StreamWriter<E>: Write<(), Error = WriteError<R, C>>,
@@ -222,7 +231,9 @@ where
     }
 }
 
-impl<E: StreamSendOptions + sakuya::ResetStream> ResetStream for SendAdapter<E> {
+impl<E: StreamSendOptions + sakuya::ResetStream, const SHARED: bool> ResetStream
+    for SendAdapter<E, SHARED>
+{
     fn reset(&mut self, code: ErrorCode) {
         // It fails when the stream is over, or when it was reset with another
         // code before, which stays. With the same code it takes the place of a
@@ -231,7 +242,7 @@ impl<E: StreamSendOptions + sakuya::ResetStream> ResetStream for SendAdapter<E> 
     }
 }
 
-impl<E, R, C> PeerStopCode<SendStreamError<R, C>> for SendAdapter<E>
+impl<E, R, C, const SHARED: bool> PeerStopCode<SendStreamError<R, C>> for SendAdapter<E, SHARED>
 where
     E: StreamSendOptions,
     WriteError<R, C>: core::error::Error + 'static,
@@ -242,14 +253,15 @@ where
     }
 }
 
-impl<E: StreamSendOptions + IsExclusive> IsExclusive for SendAdapter<E> {
+impl<E: StreamSendOptions, const SHARED: bool> IsExclusive for SendAdapter<E, SHARED> {
     fn is_exclusive(&self) -> bool {
-        // A pending size wait holds an internal clone. Count application
-        // handles through the acknowledgement shared by those handles only.
-        self.end.as_ref().map_or_else(
-            || self.writer.is_exclusive(),
-            |end| Arc::strong_count(end) == 1,
-        )
+        // Only application handles share the acknowledgement. The private
+        // size observer cannot write or expose another handle.
+        self.admitted
+            && self
+                .end
+                .as_ref()
+                .is_none_or(|end| Arc::strong_count(end) == 1)
     }
 }
 
@@ -258,21 +270,23 @@ where
     E: StreamSendOptions + IntoShared<R, Shared = F>,
     F: StreamSendOptions,
     StreamWriter<E>: IntoShared<R, Shared = StreamWriter<F>>,
-    SendAdapter<F>: SatisfiesShare<R>,
+    SendAdapter<F, true>: SatisfiesShare<R>,
 {
-    type Shared = SendAdapter<F>;
+    type Shared = SendAdapter<F, true>;
 
     fn into_shared(self) -> Self::Shared {
         SendAdapter {
             end: Some(self.end.unwrap_or_default()),
-            ..SendAdapter::new(self.writer.into_shared())
+            writer: self.writer.into_shared(),
+            admitted: self.admitted,
+            size: None,
         }
     }
 }
 
 // ---- reliable resets ----
 
-impl<E> ResetStreamAt for SendAdapter<E>
+impl<E, const SHARED: bool> ResetStreamAt for SendAdapter<E, SHARED>
 where
     E: StreamSendOptions + reliable::ResetStreamAt,
     reliable::ResetAtError<E::CloseCause>: core::error::Error + 'static,
@@ -288,7 +302,7 @@ where
     }
 }
 
-impl<E> RequirePrefix for SendAdapter<E>
+impl<E, const SHARED: bool> RequirePrefix for SendAdapter<E, SHARED>
 where
     E: StreamSendOptions + reliable::required_prefix::RequirePrefix,
     E::Parameters: Default + 'static,
@@ -323,7 +337,7 @@ fn committed_end(end: ConfirmedEnd<ConfirmedResetAt>) -> CommittedEnd {
 /// An end that a handle was told stays known to it, and to every clone of a
 /// shared one, after the layer ended. One that nobody asked for before may be
 /// lost with the layer.
-impl<E, C> Committed for SendAdapter<E>
+impl<E, C, const SHARED: bool> Committed for SendAdapter<E, SHARED>
 where
     E: StreamSendOptions + LocalSend<CloseCause = C, Reset = ConfirmedResetAt>,
     LayerEndedError<C>: core::error::Error + 'static,
@@ -343,7 +357,7 @@ where
     }
 }
 
-impl<E, C> LocalFinalSize for SendAdapter<E>
+impl<E, C, const SHARED: bool> LocalFinalSize for SendAdapter<E, SHARED>
 where
     E: StreamSendOptions + LocalSend<CloseCause = C>,
     StreamWriter<E>: Clone,

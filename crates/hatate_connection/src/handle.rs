@@ -1,7 +1,11 @@
 //! The application's handle on a connection ([`ConnectionHandle`]): the
 //! request streams a server accepts and a client opens, and what either
 //! observes and asks of the connection.
-use core::future::poll_fn;
+use core::{
+    future::poll_fn,
+    pin::pin,
+    task::{Context, Poll},
+};
 
 use hatate_wire::{
     Role,
@@ -124,8 +128,8 @@ pub enum CloseError {
 /// future that drives it to be polled. Each wake of a task that waits to
 /// accept a request wakes every such task, for each to look again: it costs
 /// as much as there are tasks that wait, which the application bounds. A
-/// task that waits to open a stream waits on the layer of QUIC, with a waker
-/// of its own.
+/// blocked open waits independently for QUIC stream credit and for
+/// GOAWAY or connection shutdown.
 ///
 /// Once an operation or driver poll panics, the live connection tree is torn
 /// down on the next entry (or driving poll, woken via the unwind notice) and
@@ -253,9 +257,8 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// Dropping the future before the stream was opened loses nothing. The
     /// stream is opened by the last step of the future, so a future that
     /// succeeds gives both ends. A shared stream is given up in that
-    /// same step. A future that waited for the connection to end, after the
-    /// layer did, borrows the connection as it is dropped, to take its waker
-    /// back.
+    /// same step. Dropping a blocked open cancels the QUIC wait and borrows
+    /// the connection to withdraw its GOAWAY and shutdown registration.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
@@ -280,15 +283,41 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             .shared
             .operate(|driver| driver.request_layer())
             .map_err(to_error)?;
-        let BidirectionalStream { receive, send } = match layer.open_bidirectional().await {
-            Ok(opened) => crate::exclusive::take_bidirectional(opened)?,
-            Err(_) => {
-                // The layer ended: the connection completes soon.
-                let mut wait = Wait::new(&self.shared, WaitsFor::End);
-                let end = poll_fn(|cx| wait.poll(|driver, key| driver.poll_end(key, cx))).await;
-                return Err(ConnectionEndedError { end }.into());
-            }
+        let opened = {
+            let mut wait = Wait::new(&self.shared, WaitsFor::Opening);
+            let mut opening = pin!(Some(layer.open_bidirectional()));
+            poll_fn(|cx| -> Poll<Result<_, OpenRequestError>> {
+                let subscribed = wait.has_key();
+                let mut check_shutdown = |cx: &Context<'_>| {
+                    let waker = cx.waker().clone();
+                    match wait.poll(|driver, key| driver.poll_open_stopped(key, waker)) {
+                        Poll::Ready(error) => Err(to_error(error)),
+                        Poll::Pending => Ok(()),
+                    }
+                };
+                // After blocking, give shutdown priority over newly available credit.
+                if subscribed {
+                    check_shutdown(cx)?;
+                }
+                if let Some(future) = opening.as_mut().as_pin_mut() {
+                    match future.poll(cx) {
+                        Poll::Ready(Ok(stream)) => return Poll::Ready(Ok(stream)),
+                        // Wait for the driver to publish the connection's end.
+                        Poll::Ready(Err(_)) => opening.set(None),
+                        Poll::Pending => {}
+                    }
+                }
+                // The first successful poll needs no subscription. Otherwise
+                // the atomic check and registration also catch shutdown during
+                // the first QUIC poll, including an already ended layer.
+                if !subscribed {
+                    check_shutdown(cx)?;
+                }
+                Poll::Pending
+            })
+            .await?
         };
+        let BidirectionalStream { receive, send } = crate::exclusive::take_bidirectional(opened)?;
         // A GOAWAY frame may have arrived while the stream was waited for:
         // the stream is not used ([RFC 9114 §5.2]).
         //

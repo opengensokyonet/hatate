@@ -94,7 +94,7 @@ where
     }
 }
 
-impl<E, L, C> PeerFinalSize for ReceiveAdapter<E, Observations<L>>
+impl<E, L, C, const SHARED: bool> PeerFinalSize for ReceiveAdapter<E, Observations<L>, SHARED>
 where
     L: EstablishedLayerEnded<CloseCause = C> + Clone,
     E: PeerReceive<CloseCause = C> + Clone,
@@ -136,7 +136,8 @@ where
     }
 }
 
-impl<E, L, C> LargestReceivedOffset for ReceiveAdapter<E, Observations<L>>
+impl<E, L, C, const SHARED: bool> LargestReceivedOffset
+    for ReceiveAdapter<E, Observations<L>, SHARED>
 where
     L: EstablishedLayerEnded<CloseCause = C> + Clone,
     E: PeerReceive<CloseCause = C> + Clone,
