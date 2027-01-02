@@ -191,7 +191,7 @@ async function run(indices) {
         await Promise.race([tests[i](wt),deadline]);
         status(i,"ok","通过");
       } catch (err) {
-        log("失败 · " + err);
+        log("失败 · layer=" + (err.name === "WebTransportError" ? "wt" : "app") + " · " + err);
         status(i,"err","失败");
         disconnect();
         for (const n of indices) if (n > i) status(n,"","跳过");

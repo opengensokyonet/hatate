@@ -1,6 +1,6 @@
 //! One CONNECT driver and reader per session, independent stream tasks.
 use super::{
-    Result,
+    LogLayer, Result,
     http::{HttpServer, Shared},
 };
 use bytes::{Buf, Bytes};
@@ -28,6 +28,7 @@ type Running = RunningSession<
 type Business = SharedSession<Shared<HttpServer>>;
 type Incoming = Receive<Shared<HttpServer>>;
 const RESET: u32 = 0x17;
+pub(super) const BIDI_REPLY: &[u8] = b"browser-bidi-reply";
 
 async fn collect(mut stream: Incoming, reset: bool) -> Result<Bytes> {
     let mut data = Vec::new();
@@ -38,7 +39,7 @@ async fn collect(mut stream: Incoming, reset: bool) -> Result<Bytes> {
         let mut chunk = segment.chunk;
         if chunk.remaining() > LIMIT - data.len() {
             stream.stop_sending(StreamErrorCode::new(0x18))?;
-            return Err("stream exceeds 4 MiB".into());
+            return Err(super::at(LogLayer::App)("stream exceeds 4 MiB"));
         }
         data.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
         if reset && data.starts_with(b"RESET:") {
@@ -57,6 +58,12 @@ async fn server_bidi(session: Business) -> Result<()> {
         .await?;
     println!("[wt] server-bidi id={id:?} tx=server-bidi-hello");
     let reply = collect(stream.receive, false).await?;
+    // Only acknowledge the reply with FIN after checking the reverse direction.
+    if reply.as_ref() != BIDI_REPLY {
+        return Err(super::at(LogLayer::App)(
+            "wrong reply on server-initiated stream",
+        ));
+    }
     stream.send.finish()?;
     println!("[wt] server-bidi id={id:?} rx={} fin", reply.len());
     Ok(())
@@ -107,7 +114,7 @@ async fn exchange(session: Business) -> Result<()> {
     loop {
         let space = tasks.len() < 8;
         tokio::select! {
-            Some(end) = tasks.join_next() => super::report("stream", end),
+            Some(end) = tasks.join_next() => super::report("stream", LogLayer::Wt, end),
             stream = session.accept_bidirectional(), if space => {
                 tasks.spawn_local(limited(echo_bidi(stream?)));
             }
@@ -123,13 +130,13 @@ async fn exchange(session: Business) -> Result<()> {
                 let prefix = data[..data.len().min(20)].escape_ascii();
                 match tx.sync_send_unpin(echo, ()) {
                     Ok(_) => println!("[wt] datagram rx={} tx={size} prefix={prefix}", data.len()),
-                    Err(error) => println!("[wt] datagram rx={} dropped {error:?}", data.len()),
+                    Err(error) => super::failure("datagram dropped", LogLayer::Wt, error.into()),
                 }
                 match &data[..] {
                     b"open-bidi" if space => {
                         tasks.spawn_local(limited(server_bidi(session.clone())));
                     }
-                    b"open-bidi" => println!("[wt] open-bidi busy"),
+                    b"open-bidi" => eprintln!("[wt] layer=app open-bidi busy"),
                     b"close-me" => return Ok(()),
                     _ => ()
                 }
@@ -188,6 +195,6 @@ pub async fn run(running: Running) -> Result<()> {
             end
         }
     };
-    println!("[wt] end={end:?}");
+    println!("[wt] layer=wt end={end:?}");
     Ok(())
 }

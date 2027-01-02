@@ -69,7 +69,7 @@ impl KeyLog for KeyLogFile {
         if let Some(open) = file.as_mut()
             && let Err(error) = open.write_all(line.as_bytes()).and_then(|()| open.flush())
         {
-            eprintln!("the key log stops: {error}");
+            eprintln!("layer=tls the key log stops: {error}");
             *file = None;
         }
     }

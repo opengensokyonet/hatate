@@ -107,7 +107,7 @@ The self-test needs OpenSSL's `openssl` and a curl with HTTP/3, `/usr/bin/curl` 
 
 Building the programs needs a C compiler and CMake for aws-lc-rs, as the tests of `hatate_quic_sakuya` do (see Development above).
 
-`scripts/check.sh` does not build this workspace (CI runs Clippy and tests on it separately), so build it and run its self-test after a change to an API it uses. Its lockfile is committed. Keep shared dependency versions, the `sakuya_test_support` revision and the sakuya patches in sync with the root `Cargo.toml`. Update both lockfiles when these dependencies change.
+See the [independent peer and Firefox checks](verification/h3-interop/README.md) for the bidirectional matrix and its pass criteria. `scripts/check.sh` does not build this workspace (CI runs Clippy and tests on it separately, and the on-demand interop workflow runs the external matrix), so build it and run its self-test after a change to an API it uses. Its lockfile is committed. Keep shared dependency versions, the `sakuya_test_support` revision and the sakuya patches in sync with the root `Cargo.toml`. Update both lockfiles when these dependencies change.
 
 ## License
 

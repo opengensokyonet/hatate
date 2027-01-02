@@ -485,8 +485,7 @@ pub(crate) struct ClientStarts {
 }
 
 impl ClientStarts {
-    /// The configurations offering `cipher_suites`, and 0-RTT when a ticket
-    /// allows it, with `key_log`.
+    /// The configurations offering `cipher_suites`, with `key_log`.
     pub(crate) fn new(cipher_suites: Vec<CipherSuite>, key_log: OptionalKeyLog) -> Self {
         Self {
             verifier: LeafKeyVerifier::new(),
@@ -573,6 +572,16 @@ pub(crate) enum Announce {
 }
 
 impl Announce {
+    pub(crate) fn log(self, role: &str) {
+        let wt = match self {
+            Self::Http3 => "off",
+            Self::WebTransport => {
+                "draft-ietf-webtrans-http3-17 :protocol=webtransport-h3 browser-draft-02/07=off"
+            }
+        };
+        eprintln!("{role}: quic=v1 alpn=h3 wt={wt}");
+    }
+
     /// How many bidirectional streams the peer of a client may open at once:
     /// only WebTransport has any that a server opens (RFC 9114 §6.1).
     fn client_bidirectional(self) -> u64 {
@@ -758,7 +767,10 @@ pub(crate) enum OpenBindingError {
 
 /// A UDP binding on `address`: on every address of the host for the
 /// unspecified one, IPv4 too for that of IPv6.
-pub(crate) fn bind(address: SocketAddr) -> Result<UdpBinding<TokioClock>, OpenBindingError> {
+pub(crate) fn bind(
+    address: SocketAddr,
+    config: UdpBindingConfig,
+) -> Result<UdpBinding<TokioClock>, OpenBindingError> {
     let request = match address.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => {
             UdpBindingRequest::host(IpVersions::V4, address.port())
@@ -769,5 +781,5 @@ pub(crate) fn bind(address: SocketAddr) -> Result<UdpBinding<TokioClock>, OpenBi
         ip => UdpBindingRequest::address(ip, address.port()),
     };
     let driver = UdpLinkDriver::new(TokioClock)?;
-    Ok(driver.bind(&request, UdpBindingConfig::client())?)
+    Ok(driver.bind(&request, config)?)
 }

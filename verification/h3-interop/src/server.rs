@@ -30,10 +30,11 @@ type Layer = http3::Layer<ServerComposition>;
 
 /// Runs the server in the environment the runner gives.
 pub fn main() -> ExitCode {
+    Announce::Http3.log("server");
     let environment = match ServerEnvironment::read() {
         Ok(environment) => environment,
         Err(error) => {
-            eprintln!("server: {}", crate::report(&error));
+            eprintln!("server: layer=app {}", crate::report(&error));
             return ExitCode::from(error.exit_code());
         }
     };
@@ -41,7 +42,11 @@ pub fn main() -> ExitCode {
         match run(environment).await {
             Ok(never) => never,
             Err(error) => {
-                eprintln!("server: {}", crate::report(&error));
+                eprintln!(
+                    "server: {} {}",
+                    error.layer().for_error(&error),
+                    crate::report(&error)
+                );
                 ExitCode::FAILURE
             }
         }
@@ -94,7 +99,8 @@ async fn requests(number: u64, http: http3::Connection<Layer>, www: &Rc<Path>) {
             let id = stream.send.id().get();
             if let Err(error) = request::answer(stream, &www).await {
                 eprintln!(
-                    "server: the request on stream {id} of connection {number} failed: {}",
+                    "server: {} the request on stream {id} of connection {number} failed: {}",
+                    error.layer().for_error(&error),
                     crate::report(&error)
                 );
             }
@@ -107,6 +113,6 @@ async fn requests(number: u64, http: http3::Connection<Layer>, www: &Rc<Path>) {
 
 fn answered(number: u64, ended: Result<(), tokio::task::JoinError>) {
     if let Err(error) = ended {
-        eprintln!("server: the task of a request of connection {number} failed: {error}");
+        eprintln!("server: layer=app the task of a request of connection {number} failed: {error}");
     }
 }

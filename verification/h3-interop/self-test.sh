@@ -13,6 +13,7 @@
 #
 # Needs openssl, and a curl with HTTP/3 (CURL, /usr/bin/curl by default).
 set -u
+umask 077
 
 [ $# -ge 1 ] || { sed -n '2,15s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 programs=$(cd "$1" && pwd) || exit 2
@@ -104,6 +105,11 @@ check "the server refuses an unknown test case" \
   status_of env TESTCASE=x7Kq2 "$programs/hatate-interop-server" 2>"$logs/server-unknown"
 check "the client refuses an unknown test case" \
   status_of env TESTCASE=x7Kq2 "$programs/hatate-interop-client" 2>"$logs/client-unknown"
+expected=1
+check "server fails without a certificate" status_of env TESTCASE=http3 \
+  HATATE_INTEROP_CERTS="$certs/absent" "$programs/hatate-interop-server" 2>"$logs/no-cert"
+check "missing certificate is a TLS failure" \
+  grep -q '^server: layer=tls cannot load the certificate:' "$logs/no-cert"
 for case in chacha20 retry resumption zerortt; do
   serve "$case"
   check "$case: 1 KiB, 1 MiB and 10 MiB" transfer "$case"
@@ -118,10 +124,14 @@ check "zerortt: the 0-RTT is not rejected" \
   equal "$(grep -c 'was rejected' "$logs/client-zerortt")" 0
 serve http3
 check "http3: 1 KiB, 1 MiB and 10 MiB" transfer http3
+for side in client server; do
+  check "http3: $side reports the plain HTTP/3 profile" \
+    grep -Fxq "$side: quic=v1 alpn=h3 wt=off" "$logs/$side-http3"
+done
 check "http3: no Retry, which the check of retry would see" \
   equal "$(grep -c '"retry_source_connection_id"' "$logs"/qlog-client-http3/*)" 0
 check "http3: the client tells why the connection ended" \
-  grep -q '^client: connection 1 ended: closed locally: ' "$logs/client-http3"
+  grep -q '^client: connection 1 ended: layer=h3 closed locally: ' "$logs/client-http3"
 check "http3: both sides log the same keys" \
   cmp <(sort "$logs/keys-http3") <(sort "$logs/keys-client-http3")
 check "http3: the keys of the 1-RTT packets are logged" \
@@ -129,7 +139,7 @@ check "http3: the keys of the 1-RTT packets are logged" \
 expected=1
 check "a file that is not there: exit code" status_of fetch client-missing http3 "1K none"
 check "a file that is not there: the status is told" \
-  grep -qx 'client: /none failed: the answer has the status 404' "$logs/client-missing"
+  grep -qx 'client: layer=app /none failed: the answer has the status 404' "$logs/client-missing"
 check "a file that is not there: the other one is fetched" fetched client-missing 1K
 check "a file that is not there: nothing is saved for it" [ ! -e "$out/client-missing/none" ]
 check "HEAD" fetch client-head http3 "1K 10M" HATATE_INTEROP_METHOD=HEAD
@@ -160,7 +170,7 @@ check "a server that falls silent: exit code" status_of stalled
 check "a server that falls silent: the client tells how far it got" \
   grep -Eqx 'client: /bytes/1000000000000 is not done: [0-9]+ bytes' "$logs/client-stalled"
 check "a server that falls silent: the client tells why the connection ended" \
-  grep -qx 'client: connection 1 ended: idle timeout' "$logs/client-stalled"
+  grep -qx 'client: connection 1 ended: layer=transport idle timeout' "$logs/client-stalled"
 
 echo "== curl"
 serve http3 curl
@@ -206,6 +216,8 @@ check "fields over the limit of 16 KiB: no answer" equal \
   "$(get fields-over --header "x-large: $large" --header "x-large: $large" "$origin/headers")" "000 0"
 check "fields over the limit of 16 KiB: the stream is reset with H3_MESSAGE_ERROR" \
   grep -q 'reset by server (error 0x10e' "$logs/curl-fields-over"
+check "fields over the limit of 16 KiB: server reports HTTP/3 failure" \
+  grep -q '^server: layer=h3 the request on stream .* failed:' "$log"
 check "fields over the limit of 16 KiB: the server goes on" \
   equal "$(get after "$origin/1K")" "200 3"
 check "GET /trailers: status" equal "$(get trailers "$origin/trailers")" "200 3"
@@ -282,6 +294,10 @@ check "two servers are not supported" status_of env TESTCASE=transfer-datagram-r
   "$programs/hatate-wt-interop-client" 2>"$logs/client-wt-two-servers"
 wt_serve handshake wt-handshake PROTOCOLS="proto-c proto-b proto-a"
 check "handshake" wt_client handshake wt-handshake session PROTOCOLS="proto-x proto-a proto-b"
+for side in client server; do
+  check "handshake: $side reports draft-17 without a browser fallback" \
+    grep -Fxq "$side: quic=v1 alpn=h3 wt=draft-ietf-webtrans-http3-17 :protocol=webtransport-h3 browser-draft-02/07=off" "$logs/$side-wt-handshake"
+done
 # announced NAME: for each side of a connection, how many of the extensions of
 # WebTransport its transport parameters have
 announced() {
@@ -299,9 +315,9 @@ expected=1
 check "handshake without a common protocol: exit code" \
   status_of wt_client handshake wt-no-protocol session PROTOCOLS=proto-x
 check "handshake without a common protocol: the client tells" \
-  grep -q 'selects no application protocol' "$logs/client-wt-no-protocol"
+  grep -q '^client: layer=wt .*selects no application protocol' "$logs/client-wt-no-protocol"
 check "handshake without a common protocol: the server gets WT_ALPN_ERROR" \
-  grep -q '^server: a request of connection 2 failed: .*0x817b3dd' "$log"
+  grep -q '^server: layer=wt a request of connection 2 failed: .*0x817b3dd' "$log"
 check "an endpoint that is not there: exit code" \
   status_of wt_client handshake wt-no-endpoint none PROTOCOLS=proto-a
 check "an endpoint that is not there: the status is told" \
@@ -317,17 +333,21 @@ check "transfer-datagram-receive: 200 files" wt_receive datagram "$datagrams"
 grep 'asked for again' "$logs/client-wt-datagram-receive" | sed 's/^/        /'
 check "transfer-*-receive: the client closes every session" \
   equal "$(grep -c '^server: the session with session is done$' "$log")" 3
+check "transfer-*-receive: each peer close includes a success capsule" \
+  equal "$(grep -c '^layer=wt peer-close=capsule code=0$' "$log")" 3
 expected=1
 check "a file that is not there: exit code" status_of wt_client \
   transfer-bidirectional-receive wt-no-file "session/1K session/none"
 check "a file that is not there: the client names it" \
-  grep -qx 'none did not come' "$logs/client-wt-no-file"
+  grep -qx 'layer=app none did not come' "$logs/client-wt-no-file"
 check "the server goes on after it" wt_receive bidirectional 1M
 for carrier in unidirectional bidirectional datagram; do
   files=$streams
   [ "$carrier" = datagram ] && files=$datagrams
   wt_serve "transfer-$carrier-send" "wt-$carrier-send" REQUESTS="$(paths "$files")"
   check "transfer-$carrier-send: $(wc -w <<<"$files") files" wt_send "$carrier" "$files"
+  check "transfer-$carrier-send: client receives the success capsule" \
+    grep -Fxq 'layer=wt peer-close=capsule code=0' "$logs/client-wt-$carrier-send"
   check "transfer-$carrier-send: the server fails nothing" \
     equal "$(grep -c failed "$log")" 0
 done

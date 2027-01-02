@@ -105,7 +105,7 @@ impl Drop for Temp {
     fn drop(&mut self) {
         if let Err(error) = fs::remove_dir_all(&self.0) {
             eprintln!(
-                "cannot remove temporary key directory {:?}: {error}",
+                "layer=tls cannot remove temporary key directory {:?}: {error}",
                 self.0
             );
         }

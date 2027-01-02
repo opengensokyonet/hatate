@@ -82,12 +82,31 @@ pub(super) enum TransferError {
     /// A file to send cannot be read.
     #[snafu(display("cannot read {name}"))]
     ReadFile { name: FileName, source: io::Error },
+    /// The reply cannot fit in a UDP datagram.
+    #[snafu(display("{name} is too large for a datagram"))]
+    DatagramFileTooLarge { name: FileName },
     /// A file cannot be saved.
     #[snafu(display("cannot save {name}"))]
     SaveFile { name: FileName, source: io::Error },
     /// The task of a stream failed.
     #[snafu(display("the task of a stream failed"))]
     Task { source: JoinError },
+}
+
+impl TransferError {
+    pub(super) fn layer(&self) -> crate::LogLayer {
+        match self {
+            Self::Open { .. }
+            | Self::Accept { .. }
+            | Self::NoMoreDatagrams
+            | Self::ReadStream { .. }
+            | Self::WriteStream { .. }
+            | Self::FinishStream { .. }
+            | Self::ReceiveDatagram { .. }
+            | Self::SendDatagram { .. } => crate::LogLayer::Wt,
+            _ => crate::LogLayer::App,
+        }
+    }
 }
 
 // ---- asking for files ----
@@ -182,7 +201,11 @@ async fn fetch_unidirectional<S: Connection>(
                 let taken = take_push(receive, &wanted, &directory).await;
                 // the others may not come then
                 if let Err(error) = &taken {
-                    eprintln!("a stream of the peer failed: {}", crate::report(error));
+                    eprintln!(
+                        "{} a stream of the peer failed: {}",
+                        error.layer().for_error(error),
+                        crate::report(error)
+                    );
                 }
                 taken
             });
@@ -207,8 +230,8 @@ async fn take_push<S: Connection>(
             break push?;
         }
         match read_chunk(&mut receive).await? {
-            Some(chunk) if head.len() < LONGEST_HEAD => head.extend_from_slice(&chunk),
-            _ => {
+            Some(chunk) => head.extend_from_slice(&chunk),
+            None => {
                 return NoPushSnafu {
                     got: excerpt(&head),
                 }
@@ -332,14 +355,24 @@ pub(super) async fn serve<S: Connection>(session: SharedSession<S>, directory: R
     let datagrams = async {
         let mut arrived = session.datagram_receiver().clone();
         let mut sender = session.datagram_sender().clone();
-        while let Ok(Some(request)) = arrived.receive_item_unpin().await {
+        loop {
+            let request = match arrived.receive_item_unpin().await {
+                Ok(Some(request)) => request,
+                Ok(None) => break,
+                Err(error) => {
+                    eprintln!(
+                        "{} cannot receive datagrams: {}",
+                        crate::LogLayer::Wt.for_error(&error),
+                        crate::report(&error)
+                    );
+                    break;
+                }
+            };
             let mut answer = || {
                 let name = parse_get(&request.value)?;
-                let file = fs::read(name.below(&directory))
+                let file = File::open(name.below(&directory))
                     .context(ReadFileSnafu { name: name.clone() })?;
-                let mut answer = BytesMut::from(push(&name));
-                answer.extend_from_slice(&file);
-                send_datagram(&mut sender, answer.freeze())
+                send_datagram(&mut sender, datagram_reply(&name, file)?)
             };
             tell(Ok(answer()));
         }
@@ -349,8 +382,28 @@ pub(super) async fn serve<S: Connection>(session: SharedSession<S>, directory: R
 
 fn tell(answered: Result<Result<(), TransferError>, JoinError>) {
     if let Err(error) = answered.context(TaskSnafu).flatten() {
-        eprintln!("a request for a file failed: {}", crate::report(&error));
+        eprintln!(
+            "{} a request for a file failed: {}",
+            error.layer().for_error(&error),
+            crate::report(&error)
+        );
     }
+}
+
+/// Even a GET for a large stream fixture must not load it all into memory.
+/// Stop one byte past the local test profile's datagram ceiling. The sender
+/// still checks the actual peer limit including framing.
+fn datagram_reply(name: &FileName, file: impl io::Read) -> Result<Bytes, TransferError> {
+    let limit = usize::from(sakuya_connection_datagram::RECOMMENDED_MAX_DATAGRAM_FRAME_SIZE);
+    let mut answer = push(name).to_vec();
+    file.take((limit.saturating_sub(answer.len()) + 1) as u64)
+        .read_to_end(&mut answer)
+        .context(ReadFileSnafu { name: name.clone() })?;
+    ensure!(
+        answer.len() <= limit,
+        DatagramFileTooLargeSnafu { name: name.clone() }
+    );
+    Ok(answer.into())
 }
 
 /// Writes `head` and the file `name` of `directory`, and ends the stream. The
@@ -388,6 +441,12 @@ fn push(name: &FileName) -> Bytes {
 }
 
 fn parse_get(message: &[u8]) -> Result<FileName, TransferError> {
+    ensure!(
+        message.len() <= LONGEST_HEAD,
+        NoGetSnafu {
+            got: excerpt(message)
+        }
+    );
     let name = message
         .strip_prefix(b"GET ")
         .and_then(|name| core::str::from_utf8(name).ok())
@@ -400,7 +459,22 @@ fn parse_get(message: &[u8]) -> Result<FileName, TransferError> {
 /// The name in the `PUSH` that `message` begins with, and where the file starts.
 /// `None` when the line has not ended.
 fn split_push(message: &[u8]) -> Option<Result<(FileName, usize), TransferError>> {
-    let end = message.iter().position(|&byte| byte == b'\n')?;
+    let end = match message
+        .iter()
+        .take(LONGEST_HEAD)
+        .position(|&byte| byte == b'\n')
+    {
+        Some(end) => end,
+        None if message.len() < LONGEST_HEAD => return None,
+        None => {
+            return Some(
+                NoPushSnafu {
+                    got: excerpt(message),
+                }
+                .fail(),
+            );
+        }
+    };
     let line = &message[..end];
     Some(
         line.strip_prefix(b"PUSH ")
@@ -499,6 +573,37 @@ mod tests {
         wanted.done(&names[0]);
         assert_eq!(wanted.missing(), names[1..]);
         assert!(!wanted.begin(&names[0]));
+    }
+
+    #[test]
+    fn oversized_datagram_files_are_rejected_without_reading_to_eof() {
+        let name = FileName::new("a").unwrap();
+        assert_eq!(
+            datagram_reply(&name, &b"value"[..]).unwrap(),
+            b"PUSH a\nvalue"[..]
+        );
+        let mut file = io::repeat(42).take(1 << 20);
+        assert!(
+            matches!(datagram_reply(&name, &mut file), Err(TransferError::DatagramFileTooLarge { name: actual }) if actual == name)
+        );
+        assert_eq!(file.limit(), (1 << 20) - (65536 - 7));
+    }
+
+    #[test]
+    fn only_the_push_header_counts_towards_the_limit() {
+        let mut message = b"PUSH a\n".to_vec();
+        message.resize(LONGEST_HEAD + 1, b'a');
+        assert_eq!(split_push(&message).unwrap().unwrap().1, 7);
+        message[6] = b'a';
+        message[LONGEST_HEAD] = b'\n';
+        assert!(matches!(
+            split_push(&message),
+            Some(Err(TransferError::NoPush { .. }))
+        ));
+        assert!(matches!(
+            parse_get(format!("GET {}", "a".repeat(LONGEST_HEAD - 3)).as_bytes()),
+            Err(TransferError::NoGet { .. })
+        ));
     }
 
     #[test]

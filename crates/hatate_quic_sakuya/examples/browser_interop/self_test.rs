@@ -1,6 +1,6 @@
 //! Exercise the same listener and request handlers as the browser console.
 use super::{
-    Result, draft02,
+    LogLayer, Result, draft02,
     http::{Handle, HttpClient, Shared, allow},
     quic::{ClientComposition, Established},
 };
@@ -57,12 +57,14 @@ pub async fn check(
         for path in ["/", "/health", "/echo"] {
             ordinary(&http, authority.clone(), path).await?;
         }
-        session(&http, authority, dialect).await?;
+        session(&http, authority, dialect)
+            .await
+            .map_err(super::at(LogLayer::Wt))?;
         println!("[self-test] PASS HTTP/3 + WebTransport {dialect:?}");
         Ok(())
     };
     tokio::select! {
-        end=driver=>Err(format!("HTTP/3 ended early: {end:?}").into()),
+        end = driver => Err(super::at(LogLayer::http_end(&end))(format!("HTTP/3 ended early: {end:?}"))),
         result=test=>result
     }
 }
@@ -116,7 +118,7 @@ async fn ordinary(
     } else {
         body.starts_with(b"hatate OK")
     }) {
-        return Err(format!("wrong body on {path}").into());
+        return Err(super::at(LogLayer::App)(format!("wrong body on {path}")));
     }
     Ok(())
 }
@@ -185,7 +187,9 @@ async fn session(http: &Handle<HttpClient>, authority: Authority, dialect: Diale
         if close.application_error_code() != 0x42
             || close.application_error_message() != "server-requested-close"
         {
-            return Err(format!("unexpected close {close:?}").into());
+            return Err(super::at(LogLayer::App)(format!(
+                "unexpected close {close:?}"
+            )));
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     };
@@ -219,7 +223,7 @@ async fn expect(mut stream: Receive<Client>, data: &[u8]) -> Result<()> {
         body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
     }
     if body != data {
-        return Err("stream payload mismatch".into());
+        return Err(super::at(LogLayer::App)("stream payload mismatch"));
     }
     Ok(())
 }
@@ -263,11 +267,14 @@ async fn streams(session: &SharedSession<Client>) -> Result<()> {
         tx.sync_send_unpin(payload.clone(), ())?;
         let reply = rx.receive_item_unpin().await?.ok_or("missing datagram")?;
         if reply.value != [&b"echo:"[..], &payload[..]].concat() {
-            return Err("wrong echo datagram".into());
+            return Err(super::at(LogLayer::App)("wrong echo datagram"));
         }
     }
     let mut server = session.accept_bidirectional().await?;
-    server.send.write_all_unpin(&b"received"[..], ()).await?;
+    server
+        .send
+        .write_all_unpin(super::wt::BIDI_REPLY, ())
+        .await?;
     server.send.finish()?;
     // A FIN on the greeting confirms that the server read our entire reply.
     expect(server.receive, b"server-bidi-hello").await?;

@@ -26,10 +26,11 @@ use crate::{
 
 /// Runs the server in the environment the runner gives.
 pub fn main() -> ExitCode {
+    Announce::WebTransport.log("server");
     let environment = match ServerEnvironment::read() {
         Ok(environment) => environment,
         Err(error) => {
-            eprintln!("server: {}", crate::report(&error));
+            eprintln!("server: layer=app {}", crate::report(&error));
             return ExitCode::from(error.exit_code());
         }
     };
@@ -37,7 +38,11 @@ pub fn main() -> ExitCode {
         match run(environment).await {
             Ok(never) => never,
             Err(error) => {
-                eprintln!("server: {}", crate::report(&error));
+                eprintln!(
+                    "server: {} {}",
+                    error.layer().for_error(&error),
+                    crate::report(&error)
+                );
                 ExitCode::FAILURE
             }
         }
@@ -56,6 +61,19 @@ enum RequestError {
     /// The session failed.
     #[snafu(display("the session failed"))]
     Session { source: SessionError },
+}
+
+impl RequestError {
+    fn layer(&self) -> crate::LogLayer {
+        match self {
+            Self::Answer {
+                source: AnswerError::DeclareRequested { .. },
+            } => crate::LogLayer::Wt,
+            Self::Answer { .. } => crate::LogLayer::H3,
+            Self::SaveProtocol { .. } => crate::LogLayer::App,
+            Self::Session { source } => source.layer(),
+        }
+    }
 }
 
 async fn run(environment: ServerEnvironment) -> Result<!, ServeError> {
@@ -78,7 +96,7 @@ async fn run(environment: ServerEnvironment) -> Result<!, ServeError> {
                 Ok(started) => started,
                 Err(error) => {
                     eprintln!(
-                        "server: cannot start HTTP/3 on connection {number}: {}",
+                        "server: layer=h3 cannot start HTTP/3 on connection {number}: {}",
                         crate::report(&error)
                     );
                     return;
@@ -111,7 +129,8 @@ async fn requests(
         answers.spawn_local(async move {
             if let Err(error) = answer(number, &http, stream, &environment).await {
                 eprintln!(
-                    "server: a request of connection {number} failed: {}",
+                    "server: {} a request of connection {number} failed: {}",
+                    error.layer().for_error(&error),
                     crate::report(&error)
                 );
             }
@@ -124,7 +143,7 @@ async fn requests(
 
 fn tell(number: u64, ended: Result<(), JoinError>) {
     if let Err(error) = ended {
-        eprintln!("server: the task of a request of connection {number} failed: {error}");
+        eprintln!("server: layer=app the task of a request of connection {number} failed: {error}");
     }
 }
 
@@ -139,7 +158,7 @@ async fn answer(
         Request::Session(request) => request,
         Request::Other(stream, status) => {
             eprintln!(
-                "server: a request of connection {number} is for no session, and gets {}",
+                "server: layer=wt a request of connection {number} is for no session, and gets {}",
                 status.get()
             );
             return Ok(request::refuse(stream, status).await?);
@@ -148,7 +167,7 @@ async fn answer(
     let endpoint = request.endpoint.clone();
     let www = endpoint.below(&shared.www);
     if !www.is_dir() {
-        eprintln!("server: connection {number} asks for {endpoint}, which is not there");
+        eprintln!("server: layer=app connection {number} asks for {endpoint}, which is not there");
         return Ok(request.not_found().await?);
     }
     // the first of the client's that this side has

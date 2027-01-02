@@ -21,6 +21,9 @@
 
 pub mod client;
 mod composition;
+// Both verification programs use the same close-code registries and labels.
+#[path = "../../../crates/hatate_quic_sakuya/examples/browser_interop/diagnostic.rs"]
+mod diagnostic;
 mod dial;
 pub mod environment;
 mod http3;
@@ -36,8 +39,12 @@ pub mod web_transport;
 use core::{future::Future, time::Duration};
 use std::process::ExitCode;
 
+use diagnostic::LogLayer;
 use kasen_handshake::handshake::{HandshakeError, RunHandshakeError};
-use sakuya_connection::{prelude::CloseConnection, v1::close::LocalCloseCause};
+use sakuya_connection::{
+    prelude::CloseConnection,
+    v1::close::{ApplicationClose, LocalCloseCause, TransportClose},
+};
 use sakuya_connection_handshake::connection_io::HandshakeConnectionError;
 use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
 
@@ -68,29 +75,43 @@ type HandshakeFailure<R, F, E, H, A, L> =
 fn handshake_failure<R, F, E, H, A, L>(error: &HandshakeFailure<R, F, E, H, A, L>) -> Option<String>
 where
     HandshakeFailure<R, F, E, H, A, L>: std::error::Error,
+    H: TransportClose,
+    A: ApplicationClose,
 {
-    if let RunHandshakeError::Handshake {
-        source:
-            HandshakeError::Transport {
-                source: HandshakeConnectionError::Closed { source },
-            },
-    } = error
-        && !matches!(source.reason(), CloseReason::Local(cause)
-            if matches!(**cause, LocalCloseCause::Handshake(_)))
-    {
-        return None;
-    }
-    Some(report(error))
+    let layer = match error {
+        RunHandshakeError::Handshake {
+            source:
+                HandshakeError::Transport {
+                    source: HandshakeConnectionError::Closed { source },
+                },
+        } => {
+            if !matches!(source.reason(), CloseReason::Local(cause)
+                if matches!(**cause, LocalCloseCause::Handshake(_)))
+            {
+                return None;
+            }
+            LogLayer::quic_end(source.reason())
+        }
+        RunHandshakeError::Handshake {
+            source: HandshakeError::Transport { .. } | HandshakeError::ProtocolViolation { .. },
+        } => LogLayer::Transport,
+        _ => LogLayer::Tls,
+    };
+    Some(format!("{layer} {}", report(error)))
 }
 
 /// Why the ended connection of `handle` closed, for standard error.
-async fn closed<H>(handle: &H) -> String
+async fn closed<H, E, T: TransportClose, R>(handle: &H) -> String
 where
-    H: CloseConnection<CloseCause: std::error::Error>,
+    H: CloseConnection<CloseCause = LocalCloseCause<E, T, composition::Http3Close, R>>,
+    H::CloseCause: std::error::Error,
 {
     match tokio::time::timeout(REASON_WAIT, handle.closed()).await {
-        Ok(reason) => describe_close(&reason),
-        Err(_) => "for a reason it does not tell".to_owned(),
+        Ok(reason) => {
+            let layer = LogLayer::quic_end(&reason);
+            format!("{layer} {}", describe_close(&reason))
+        }
+        Err(_) => "layer=transport for a reason it does not tell".to_owned(),
     }
 }
 
@@ -128,7 +149,7 @@ fn run_local(program: impl Future<Output = ExitCode>) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("the runtime cannot start: {error}");
+            eprintln!("layer=app the runtime cannot start: {error}");
             return ExitCode::FAILURE;
         }
     };

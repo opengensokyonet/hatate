@@ -1,4 +1,4 @@
-use super::{Result, certificate::Identity, http, self_test, self_test::Dialect};
+use super::{LogLayer, Result, at, certificate::Identity, http, self_test, self_test::Dialect};
 use kasen_handshake::{
     cipher_suite::CipherSuite,
     clock::Clock,
@@ -332,7 +332,7 @@ pub async fn run(options: super::Options, identity: Identity) -> Result<()> {
         let (_, binding) = endpoint
             .add_accepting_binding(network.bind(options.quic), BindingDeclarations::default())?;
         background.spawn_local(async move {
-            let _ = binding.await;
+            super::diagnostic::binding_end("server", binding.await);
         });
         options.quic
     } else {
@@ -341,7 +341,7 @@ pub async fn run(options: super::Options, identity: Identity) -> Result<()> {
         let (_, binding) =
             endpoint.add_accepting_binding(socket, BindingDeclarations::default())?;
         background.spawn_local(async move {
-            let _ = binding.await;
+            super::diagnostic::binding_end("server", binding.await);
         });
         addr
     };
@@ -362,7 +362,9 @@ pub async fn run(options: super::Options, identity: Identity) -> Result<()> {
     let mut connections = JoinSet::<Result<()>>::new();
     let mut jobs = std::pin::pin!(async {
         if let Some(listener) = listener {
-            super::console(listener, address, &identity).await
+            super::console(listener, address, &identity)
+                .await
+                .map_err(at(LogLayer::App))
         } else {
             for dialect in [
                 Dialect::Draft17,
@@ -390,14 +392,14 @@ pub async fn run(options: super::Options, identity: Identity) -> Result<()> {
                 end?;
                 break Err("endpoint worker stopped".into());
             }
-            Some(end) = connections.join_next() => super::report("quic", end),
+            Some(end) = connections.join_next() => super::report("quic", LogLayer::Transport, end),
             // Apply backpressure at 32 active connections. The endpoint owns
             // the bounded Initial queue, including its Retry policy.
             next = initials.next(load), if count < 32 => {
                 let attempt = match next {
                     Some(Ok(attempt)) => attempt,
                     Some(Err(error)) => {
-                        println!("[initial] {error:?}");
+                        eprintln!("[initial] layer=transport error={error:?}");
                         continue;
                     }
                     None => break Err("endpoint ended".into()),
@@ -409,7 +411,7 @@ pub async fn run(options: super::Options, identity: Identity) -> Result<()> {
     shutdown.send_replace(true);
     let _ = timeout(Duration::from_secs(2), async {
         while let Some(end) = connections.join_next().await {
-            super::report("quic", end);
+            super::report("quic", LogLayer::Transport, end);
         }
     })
     .await;
@@ -437,14 +439,18 @@ async fn serve(
     )?;
     let SharedStart { connection, driver } = driving::share(
         input.start::<Server>(config)?,
-        server_tls(&identity)?,
+        server_tls(&identity).map_err(at(LogLayer::Tls))?,
         |d| Arc::new(Mutex::new(d)),
     );
     let connection = ConnectionHandle::new(connection).unwrap();
     let serve = async {
-        let layer = timeout(Duration::from_secs(10), connection.established()).await??;
+        let layer = timeout(Duration::from_secs(10), connection.established())
+            .await?
+            .map_err(|error| at(LogLayer::quic_end(error.reason()))(error))?;
         println!("[tls] established alpn=h3");
-        http::serve(layer, stop, port).await
+        http::serve(layer, stop, port)
+            .await
+            .map_err(at(LogLayer::H3))
     };
     tokio::pin!(driver);
     tokio::select! {
@@ -454,7 +460,8 @@ async fn serve(
             result
         }
         _ = &mut driver => {
-            println!("[quic] end {:?}", connection.closed().await);
+            let reason = connection.closed().await;
+            println!("[quic] {} end={reason:?}", LogLayer::quic_end(&reason));
             Ok(())
         }
     }
@@ -482,7 +489,7 @@ async fn client(
             BindingDeclarations::default(),
         )?;
         background.spawn_local(async move {
-            let _ = driver.await;
+            super::diagnostic::binding_end("client", driver.await);
         });
         binding.connect_link(addr).await?
     } else {
@@ -491,7 +498,7 @@ async fn client(
             BindingDeclarations::default(),
         )?;
         background.spawn_local(async move {
-            let _ = driver.await;
+            super::diagnostic::binding_end("client", driver.await);
         });
         binding.connect_link(addr).await?
     };
@@ -509,8 +516,11 @@ async fn client(
     let clock = tls::tls_clock();
     clock.set(SystemClock.now());
     let mut tls = tls::client_configuration(&clock, 1);
-    tls.verifier.anchors().replace([identity.cert.as_ref()])?;
-    tls.target = ServerTarget::from_host_name("localhost")?;
+    tls.verifier
+        .anchors()
+        .replace([identity.cert.as_ref()])
+        .map_err(at(LogLayer::Tls))?;
+    tls.target = ServerTarget::from_host_name("localhost").map_err(at(LogLayer::Tls))?;
     let start = outgoing
         .configure::<Client>(config, tls.target.clone())
         .start()?;
@@ -518,7 +528,51 @@ async fn client(
         driving::share(start, tls, |d| Arc::new(Mutex::new(d)));
     let connection = ConnectionHandle::new(connection).unwrap();
     tokio::select! {
-        result = async { self_test::check(connection.established().await?, addr, dialect).await } => result,
-        _ = driver => Err(format!("client ended: {:?}", connection.closed().await).into()),
+        result = async {
+            let layer = connection.established().await.map_err(|error| at(LogLayer::quic_end(error.reason()))(error))?;
+            self_test::check(layer, addr, dialect).await.map_err(at(LogLayer::H3))
+        } => result,
+        _ = driver => {
+            let reason = connection.closed().await;
+            Err(at(LogLayer::quic_end(&reason))(format!("client ended: {reason:?}")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sakuya_stream_v1::connection::CloseReason;
+    use v1::close::LocalCloseCause;
+
+    #[test]
+    fn connection_close_distinguishes_tls_transport_and_http() {
+        use kasen_handshake::handshake::{HandshakeError, ProtocolViolationError};
+        type Reason = CloseReason<LocalCloseCause<(), HandshakeError<!, !>, Http3Close, ()>>;
+        assert_eq!(
+            LogLayer::quic_end(&Reason::IdleTimeout),
+            LogLayer::Transport
+        );
+        assert_eq!(
+            LogLayer::quic_end(&Reason::Local(Arc::new(
+                LocalCloseCause::HandshakeAbandoned
+            ))),
+            LogLayer::Tls
+        );
+        let violation = HandshakeError::ProtocolViolation {
+            source: ProtocolViolationError::PostHandshakeCertificateRequest,
+        };
+        assert_eq!(
+            LogLayer::quic_end(&Reason::Local(Arc::new(LocalCloseCause::Handshake(
+                violation
+            )))),
+            LogLayer::Transport
+        );
+        assert_eq!(
+            LogLayer::quic_end(&Reason::Local(Arc::new(LocalCloseCause::Application(
+                ErrorCode::H3_NO_ERROR.into()
+            )))),
+            LogLayer::H3
+        );
     }
 }

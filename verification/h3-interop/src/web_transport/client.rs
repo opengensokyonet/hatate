@@ -23,7 +23,7 @@ use super::{
     session::{self, Job, SessionError},
 };
 use crate::{
-    HANDSHAKE, REASON_WAIT,
+    HANDSHAKE, LogLayer, REASON_WAIT,
     composition::{Announce, ClientStarts, OptionalKeyLog, cipher_suites},
     dial::{
         self, CloseDialerError, ConnectError, Dialer, EstablishError, OpenDialerError, SharedQuic,
@@ -34,10 +34,11 @@ use crate::{
 
 /// Runs the client in the environment the runner gives.
 pub fn main() -> ExitCode {
+    Announce::WebTransport.log("client");
     let environment = match ClientEnvironment::read() {
         Ok(environment) => environment,
         Err(error) => {
-            eprintln!("client: {}", crate::report(&error));
+            eprintln!("client: layer=app {}", crate::report(&error));
             return ExitCode::from(error.exit_code());
         }
     };
@@ -45,7 +46,11 @@ pub fn main() -> ExitCode {
         match run(environment).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("client: {}", crate::report(&error));
+                eprintln!(
+                    "client: {} {}",
+                    error.layer().for_error(&error),
+                    crate::report(&error)
+                );
                 ExitCode::FAILURE
             }
         }
@@ -88,6 +93,23 @@ enum ClientError {
     CloseDialer { source: CloseDialerError },
 }
 
+impl ClientError {
+    fn layer(&self) -> LogLayer {
+        match self {
+            Self::OpenKeyLog { .. } => LogLayer::Tls,
+            Self::OpenDialer { .. } | Self::Connect { .. } | Self::CloseDialer { .. } => {
+                LogLayer::Transport
+            }
+            Self::Establish { source } => source.layer(),
+            Self::StartHttp { .. } => LogLayer::H3,
+            Self::OpenSession { source } => source.layer(),
+            Self::SessionTimedOut => LogLayer::Wt,
+            Self::SaveProtocol { .. } => LogLayer::App,
+            Self::Session { source } => source.layer(),
+        }
+    }
+}
+
 async fn run(environment: ClientEnvironment) -> Result<(), ClientError> {
     let ClientEnvironment {
         shared,
@@ -115,7 +137,7 @@ async fn connection(
     requests: Requests,
 ) -> Result<(), ClientError> {
     let handle = dialer
-        .connect(1, url.server.clone())
+        .connect(1, url.server.clone(), false)
         .await
         .context(ConnectSnafu)?;
     let outcome = async {
@@ -138,8 +160,10 @@ async fn connection(
             )
         };
         // some servers close the connection alone once they have their files
-        if outcome.as_ref().is_err_and(left) && closed_without_error(&handle).await {
-            eprintln!("client: the server closed the connection, and the session with it");
+        if outcome.as_ref().is_err_and(left)
+            && let Some(layer) = clean_peer_close(&handle).await
+        {
+            eprintln!("client: {layer} peer closed the connection without a WT close");
             outcome = Ok(());
         }
         // it fails for a connection that ended, which its driver tells of
@@ -151,21 +175,24 @@ async fn connection(
     outcome
 }
 
-/// Whether the server closed the connection of `handle`, and not for an error.
-async fn closed_without_error(handle: &QuicHandle<SharedQuic>) -> bool {
-    let closed = tokio::time::timeout(REASON_WAIT, handle.closed()).await;
-    matches!(closed, Ok(CloseReason::Peer(close)) if without_error(&close))
+/// The layer that closed the connection, if the server closed it without an error.
+async fn clean_peer_close(handle: &QuicHandle<SharedQuic>) -> Option<LogLayer> {
+    match tokio::time::timeout(REASON_WAIT, handle.closed()).await {
+        Ok(CloseReason::Peer(close)) => clean_close_layer(&close),
+        _ => None,
+    }
 }
 
-fn without_error(close: &ImmediateClose) -> bool {
-    match close {
+fn clean_close_layer(close: &ImmediateClose) -> Option<LogLayer> {
+    let clean = match close {
         ImmediateClose::Transport(close) => close.code == TransportErrorCode::NO_ERROR,
         // 0 is what WebTransport servers without a code for it use: it is no
         // code of HTTP/3, and such a code counts as H3_NO_ERROR (RFC 9114 §8)
         ImmediateClose::Application(close) => {
             [VarInt::from(0_u32), ErrorCode::H3_NO_ERROR.into()].contains(&close.code.get())
         }
-    }
+    };
+    clean.then(|| LogLayer::peer_close(close))
 }
 
 async fn session(
@@ -224,7 +251,7 @@ mod tests {
     #[test]
     fn a_close_without_an_error_is_told_from_others() {
         let application = |code: u32| {
-            without_error(
+            clean_close_layer(
                 &ApplicationImmediateClose {
                     code: VarInt::from(code).into(),
                     reason_phrase: Bytes::new(),
@@ -232,11 +259,11 @@ mod tests {
                 .into(),
             )
         };
-        assert!(application(0));
-        assert!(application(0x100));
-        assert!(!application(0x101));
+        assert_eq!(application(0), Some(LogLayer::App));
+        assert_eq!(application(0x100), Some(LogLayer::H3));
+        assert_eq!(application(0x101), None);
         let transport = |code| {
-            without_error(
+            clean_close_layer(
                 &TransportImmediateClose {
                     code,
                     frame_type: None,
@@ -245,7 +272,10 @@ mod tests {
                 .into(),
             )
         };
-        assert!(transport(TransportErrorCode::NO_ERROR));
-        assert!(!transport(TransportErrorCode::INTERNAL_ERROR));
+        assert_eq!(
+            transport(TransportErrorCode::NO_ERROR),
+            Some(LogLayer::Transport)
+        );
+        assert_eq!(transport(TransportErrorCode::INTERNAL_ERROR), None);
     }
 }

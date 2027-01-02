@@ -59,7 +59,7 @@ where
 
 /// How a connection ended, for standard error.
 pub(crate) fn describe(end: &ConnectionEnd) -> String {
-    match end {
+    let description = match end {
         ConnectionEnd::LayerEnded { end } => end.to_string(),
         ConnectionEnd::Failed { error } => {
             format!("it failed with {}: {}", error.code(), crate::report(error))
@@ -67,7 +67,8 @@ pub(crate) fn describe(end: &ConnectionEnd) -> String {
         ConnectionEnd::Closed { code } => format!("closed here with {code}"),
         ConnectionEnd::DriverDropped => "its driver was dropped".to_owned(),
         ConnectionEnd::Panicked => "it panicked".to_owned(),
-    }
+    };
+    format!("{} {description}", crate::LogLayer::http_end(end))
 }
 
 /// `value`, which a dynamic table may take.

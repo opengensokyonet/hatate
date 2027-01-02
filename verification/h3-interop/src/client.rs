@@ -44,10 +44,11 @@ const NAMED: usize = 10;
 
 /// Runs the client in the environment the runner gives.
 pub fn main() -> ExitCode {
+    Announce::Http3.log("client");
     let environment = match ClientEnvironment::read() {
         Ok(environment) => environment,
         Err(error) => {
-            eprintln!("client: {}", crate::report(&error));
+            eprintln!("client: layer=app {}", crate::report(&error));
             return ExitCode::from(error.exit_code());
         }
     };
@@ -55,7 +56,11 @@ pub fn main() -> ExitCode {
         match run(environment).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("client: {}", crate::report(&error));
+                eprintln!(
+                    "client: {} {}",
+                    error.layer().for_error(&error),
+                    crate::report(&error)
+                );
                 ExitCode::FAILURE
             }
         }
@@ -105,6 +110,25 @@ enum ConnectionError {
     NoTicket,
 }
 
+impl ClientError {
+    fn layer(&self) -> crate::LogLayer {
+        use crate::LogLayer;
+        match self {
+            Self::OpenKeyLog { .. } => LogLayer::Tls,
+            Self::OpenDialer { .. } | Self::CloseDialer { .. } => LogLayer::Transport,
+            Self::Connection { source, .. } => match source {
+                ConnectionError::NoTicket => LogLayer::Tls,
+                ConnectionError::Connect { .. } => LogLayer::Transport,
+                ConnectionError::Establish { source } => source.layer(),
+                // Individual requests report their own causes.
+                ConnectionError::Requests { .. } | ConnectionError::RequestsTimedOut => {
+                    LogLayer::App
+                }
+            },
+        }
+    }
+}
+
 /// What the connections of a run have in common.
 struct Session {
     dialer: Dialer,
@@ -128,7 +152,9 @@ async fn run(environment: ClientEnvironment) -> Result<(), ClientError> {
     let mut session = Session {
         // invariant: the environment has a request
         dialer: Dialer::open(&requests[0], starts, Announce::Http3, common.qlog_dir)?,
-        early: common.test_case == TestCase::ZeroRtt,
+        // Only replay-safe methods may be sent again after rejection.
+        early: common.test_case == TestCase::ZeroRtt
+            && matches!(method, RequestMethod::Get | RequestMethod::Head),
         method,
         downloads,
     };
@@ -193,7 +219,10 @@ impl Session {
         urls: &[Url],
         resumed: bool,
     ) -> Result<(), ConnectionError> {
-        let handle = self.dialer.connect(number, urls[0].server.clone()).await?;
+        let handle = self
+            .dialer
+            .connect(number, urls[0].server.clone(), self.early)
+            .await?;
         let outcome = self.requests(number, &handle, urls, resumed).await;
         dial::close(&handle);
         outcome
@@ -271,7 +300,11 @@ impl Session {
                     true
                 }
                 Err(error) => {
-                    eprintln!("client: {path} failed: {}", crate::report(&error));
+                    eprintln!(
+                        "client: {} {path} failed: {}",
+                        error.layer().for_error(&error),
+                        crate::report(&error)
+                    );
                     false
                 }
             }

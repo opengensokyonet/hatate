@@ -97,6 +97,16 @@ pub(super) enum OpenSessionError {
     NoProtocol,
 }
 
+impl OpenSessionError {
+    pub(super) fn layer(&self) -> crate::LogLayer {
+        match self {
+            Self::NoSettings { .. } | Self::Open { .. } | Self::Write { .. } => crate::LogLayer::H3,
+            Self::InvalidEndpoint { .. } => crate::LogLayer::App,
+            _ => crate::LogLayer::Wt,
+        }
+    }
+}
+
 /// Asks for a session with `endpoint` of `authority`, offering `protocols`, and
 /// waits until it is established. Gives the protocol the server selects, which
 /// has to be there if `protocol_required`.

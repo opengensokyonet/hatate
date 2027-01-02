@@ -107,10 +107,22 @@ pub(crate) enum ConnectError {
 pub(crate) enum EstablishError {
     /// The connection closed before it was established.
     #[snafu(display("it closed before it was established"))]
-    NotEstablished { source: AnyError },
+    NotEstablished {
+        layer: crate::LogLayer,
+        source: AnyError,
+    },
     /// The handshake takes too long.
     #[snafu(display("it is not established within {HANDSHAKE:?}"))]
     HandshakeTimedOut,
+}
+
+impl EstablishError {
+    pub(crate) fn layer(&self) -> crate::LogLayer {
+        match self {
+            Self::NotEstablished { layer, .. } => *layer,
+            Self::HandshakeTimedOut => crate::LogLayer::Transport,
+        }
+    }
 }
 
 /// What did not end well after the work was done.
@@ -155,12 +167,13 @@ impl Dialer {
         let endpoint =
             Endpoint::<Udp>::new(endpoint_config(), RoutingConfig::default(), queues.receiver)
                 .context(MakeEndpointSnafu)?;
-        let binding = bind(local).context(BindSnafu { address: local })?;
+        let binding = bind(local, sakuya_udp_tokio::UdpBindingConfig::client())
+            .context(BindSnafu { address: local })?;
         let (binding, driver) = endpoint
             .add_connect_only_binding(binding, BindingDeclarations::default())
             .context(AddBindingSnafu)?;
         let driver = tokio::task::spawn_local(async move {
-            let _ = driver.await;
+            crate::diagnostic::binding_end("client", driver.await);
         });
         Ok(Self {
             endpoint,
@@ -183,8 +196,10 @@ impl Dialer {
         &mut self,
         number: usize,
         target: ServerTarget,
+        early_data: bool,
     ) -> Result<ConnectionHandle<SharedQuic>, ConnectError> {
-        let configuration = self.starts.start(&target);
+        let mut configuration = self.starts.start(&target);
+        configuration.settings.early_data = early_data;
         let link = tokio::time::timeout(STEP, self.binding.connect_link(self.server))
             .await
             .ok()
@@ -248,8 +263,10 @@ pub(crate) async fn established(
         .await
         .ok()
         .context(HandshakeTimedOutSnafu)?
-        .map_err(AnyError::from)
-        .context(NotEstablishedSnafu)?;
+        .map_err(|source| EstablishError::NotEstablished {
+            layer: crate::LogLayer::quic_end(source.reason()),
+            source: source.into(),
+        })?;
     // the handshake completed before
     let resumes = match handle.handshake_completed().await {
         Ok(facts) if matches!(facts.identity, ServerIdentity::Resumed(_)) => {
@@ -295,14 +312,14 @@ async fn tasks_end(tasks: &mut JoinSet<bool>) -> bool {
             well &= match ended {
                 Ok(well) => well,
                 Err(error) => {
-                    eprintln!("client: the task of a connection failed: {error}");
+                    eprintln!("client: layer=app the task of a connection failed: {error}");
                     false
                 }
             };
         }
     };
     if tokio::time::timeout(CLOSING, all).await.is_err() {
-        eprintln!("client: the connections do not end within {CLOSING:?}");
+        eprintln!("client: layer=transport the connections do not end within {CLOSING:?}");
         tasks.shutdown().await;
         return false;
     }

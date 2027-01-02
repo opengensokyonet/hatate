@@ -81,6 +81,15 @@ pub(crate) enum ServeError {
     EndpointStopped,
 }
 
+impl ServeError {
+    pub(crate) fn layer(&self) -> crate::LogLayer {
+        match self {
+            Self::LoadCertificate { .. } | Self::OpenKeyLog { .. } => crate::LogLayer::Tls,
+            _ => crate::LogLayer::Transport,
+        }
+    }
+}
+
 /// How the server listens.
 pub(crate) struct Listen {
     /// Where. The system chooses the port for 0.
@@ -134,15 +143,15 @@ pub(crate) async fn serve<F: Future<Output = ()> + 'static>(
     let endpoint =
         Endpoint::<Udp>::new(endpoint_config(), RoutingConfig::default(), queues.receiver)
             .context(MakeEndpointSnafu)?;
-    let binding = bind(address).context(BindSnafu { address })?;
+    let binding = bind(address, sakuya_udp_tokio::UdpBindingConfig::server())
+        .context(BindSnafu { address })?;
     let listening = SocketAddr::new(address.ip(), binding.local_address().port());
     let (_binding, driver) = endpoint
         .add_accepting_binding(binding, BindingDeclarations::default())
         .context(AddBindingSnafu)?;
     // these three end with the endpoint, which lives as long as the program
     spawn_local(async move {
-        let _ = driver.await;
-        eprintln!("server: the binding stopped");
+        crate::diagnostic::binding_end("server", driver.await);
     });
     let versions = serve_versions(
         queues.versions,
@@ -172,14 +181,14 @@ pub(crate) async fn serve<F: Future<Output = ()> + 'static>(
     while let Some(attempt) = initials.next(load).await {
         while let Some(ended) = connections.try_join_next() {
             if let Err(error) = ended {
-                eprintln!("server: the task of a connection failed: {error}");
+                eprintln!("server: layer=app the task of a connection failed: {error}");
             }
         }
         let input = match attempt {
             Ok(input) => input,
             Err(error) => {
                 eprintln!(
-                    "server: a connection is not admitted: {}",
+                    "server: layer=transport a connection is not admitted: {}",
                     crate::report(&error)
                 );
                 continue;
@@ -227,7 +236,7 @@ async fn connection<F: Future<Output = ()>>(
         Ok(Ok(input)) => input,
         Ok(Err(error)) => {
             eprintln!(
-                "server: connection {number} has no Initial: {}",
+                "server: layer=transport connection {number} has no Initial: {}",
                 crate::report(&error)
             );
             if let InitialInputError::InvalidRetryToken { response } = error.source
@@ -235,14 +244,16 @@ async fn connection<F: Future<Output = ()>>(
             {
                 let error = error.extract();
                 eprintln!(
-                    "server: connection {number} is not refused: {}",
+                    "server: layer=transport connection {number} is not refused: {}",
                     crate::report(&error)
                 );
             }
             return;
         }
         Err(_) => {
-            eprintln!("server: connection {number} has no Initial within {INITIAL_WAIT:?}");
+            eprintln!(
+                "server: layer=transport connection {number} has no Initial within {INITIAL_WAIT:?}"
+            );
             return;
         }
     };
@@ -252,7 +263,7 @@ async fn connection<F: Future<Output = ()>>(
         Ok(started) => started,
         Err(error) => {
             eprintln!(
-                "server: connection {number} cannot start: {}",
+                "server: layer=transport connection {number} cannot start: {}",
                 crate::report(&error)
             );
             return;
@@ -274,7 +285,7 @@ async fn connection<F: Future<Output = ()>>(
                 }
             }
             Err(_) => eprintln!(
-                "server: the handshake of connection {number} is not done within {HANDSHAKE:?}"
+                "server: layer=transport the handshake of connection {number} is not done within {HANDSHAKE:?}"
             ),
         }
     };
@@ -289,7 +300,8 @@ async fn connection<F: Future<Output = ()>>(
         match handle.established().await {
             Ok(layer) => (site.application)(number, layer).await,
             Err(error) => eprintln!(
-                "server: connection {number} is not established: {}",
+                "server: {} connection {number} is not established: {}",
+                crate::LogLayer::quic_end(error.reason()),
                 crate::report(&error)
             ),
         }

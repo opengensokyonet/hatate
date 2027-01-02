@@ -1,5 +1,5 @@
 use super::{
-    Result, draft02,
+    LogLayer, Result, at, draft02,
     quic::{ClientComposition, Established, ServerComposition},
     wt,
 };
@@ -54,7 +54,7 @@ macro_rules! http3 {
                 web_transport: hatate_connection_web_transport::Config,
             ) -> Result<Shared<Self>> {
                 Ok(Arc::new(Mutex::new(ConnectionCore::<Self>::with_settings(
-                    LayerAdapter::try_with_datagrams(layer)?,
+                    LayerAdapter::try_with_datagrams(layer).map_err(at(LogLayer::H3))?,
                     $role,
                     ConnectionConfig::default(),
                     hatate_connection::protocol::PartLocals(nitori_hetero::list![
@@ -86,7 +86,7 @@ pub async fn serve(
     loop {
         tokio::select! {
             end = &mut driver => {
-                println!("[h3] end={end:?}");
+                println!("[h3] {} end={end:?}", LogLayer::http_end(&end));
                 break;
             }
             _ = stop.changed() => {
@@ -94,7 +94,7 @@ pub async fn serve(
                 let _ = timeout(Duration::from_secs(1), driver).await;
                 break;
             }
-            Some(result) = tasks.join_next() => super::report("request", result),
+            Some(result) = tasks.join_next() => super::report("request", LogLayer::H3, result),
             next = http.accept_request(), if tasks.len() < 16 => {
                 tasks.spawn_local(request(http.clone(), next?, port));
             }
@@ -218,28 +218,42 @@ async fn request(http: Handle<HttpServer>, mut stream: Request, port: u16) -> Re
             } else if path == b"/wt" && matches!(protocol, b"webtransport" | b"webtransport-h3") {
                 http.peer_settings(|_| ()).await?;
                 let mut ok = response(200)?;
-                let session = if protocol == b"webtransport" {
+                let mut draft02_header = false;
+                let (session, dialect) = if protocol == b"webtransport" {
                     if head.fields.iter().any(|f| {
                         f.name.as_bytes() == b"sec-webtransport-http3-draft02"
                             && f.value.as_bytes() == b"1"
                     }) {
                         header(&mut ok, "sec-webtransport-http3-draft", "draft02")?;
+                        draft02_header = true;
                     }
-                    Session::declare_draft02(stream)?
+                    (
+                        Session::declare_draft02(stream).map_err(at(LogLayer::Wt))?,
+                        "draft-02/07",
+                    )
                 } else {
-                    Session::declare(stream)?
+                    (
+                        Session::declare(stream).map_err(at(LogLayer::Wt))?,
+                        "draft-ietf-webtrans-http3-17",
+                    )
                 };
-                let Handshake::Established(running) = session.write_response(ok).await? else {
-                    return Err("CONNECT rejected".into());
+                let Handshake::Established(running) =
+                    session.write_response(ok).await.map_err(at(LogLayer::Wt))?
+                else {
+                    return Err(at(LogLayer::Wt)("CONNECT rejected"));
                 };
-                return wt::run(running.run_local()).await;
+                println!(
+                    "[wt] selected={dialect} :protocol={} draft02_response={draft02_header}",
+                    protocol.escape_ascii()
+                );
+                return wt::run(running.run_local()).await.map_err(at(LogLayer::Wt));
             }
         }
         _ => (),
     }
     let mut head = response(status)?;
     header(&mut head, "content-type", media)?;
-    println!("[h3] status={status} bytes={}", body.len());
+    println!("[h3] layer=app status={status} bytes={}", body.len());
     HeadersFrame(head)
         .encode_into(stream.send.part_mut::<Http>())
         .await?;

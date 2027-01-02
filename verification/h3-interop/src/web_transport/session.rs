@@ -94,6 +94,17 @@ pub(super) enum SessionError {
     CloseTimedOut,
 }
 
+impl SessionError {
+    pub(super) fn layer(&self) -> crate::LogLayer {
+        match self {
+            Self::Transfer { source } => source.layer(),
+            Self::ConnectionEnded { source } => crate::LogLayer::http_end(&source.end),
+            Self::FilesTimedOut { .. } => crate::LogLayer::App,
+            _ => crate::LogLayer::Wt,
+        }
+    }
+}
+
 /// Does `job` on `session`, up to the end of the session.
 pub(super) async fn run<S: Connection, R: RequestStreamRole + 'static>(
     session: RunningSession<S, R, hatate_connection_web_transport::LocalSession<S, R>>,
@@ -109,6 +120,14 @@ pub(super) async fn run<S: Connection, R: RequestStreamRole + 'static>(
         Job::Serve(directory) => {
             let serving = join3(driver, transfer::serve(session, directory), async {
                 let close = peer_close(&mut reader).await?;
+                let kind = match &close {
+                    ReceivedClose::Fin => "fin",
+                    ReceivedClose::Capsule { .. } => "capsule",
+                };
+                eprintln!(
+                    "layer=wt peer-close={kind} code={}",
+                    close.application_error_code()
+                );
                 ensure!(
                     close.application_error_code() == 0,
                     ClosedWithSnafu {
@@ -138,7 +157,7 @@ pub(super) async fn run<S: Connection, R: RequestStreamRole + 'static>(
                 .await;
                 let missing = wanted.missing();
                 for name in missing.iter().take(NAMED) {
-                    eprintln!("{name} did not come");
+                    eprintln!("layer=app {name} did not come");
                 }
                 let outcome = match fetched {
                     Ok(fetched) => fetched.context(TransferSnafu),
@@ -182,7 +201,7 @@ async fn until_closed<S: Connection, R: RequestStreamRole + 'static>(
         && tokio::time::timeout(limit, driver).await.is_err()
     {
         // the files are there all the same
-        eprintln!("the peer did not close its side of the session within {limit:?}");
+        eprintln!("layer=wt the peer did not close its side of the session within {limit:?}");
     }
     outcome
 }

@@ -72,6 +72,18 @@ pub(super) enum FetchError {
     Length { received: u64, sent: u64 },
 }
 
+impl FetchError {
+    pub(super) fn layer(&self) -> crate::LogLayer {
+        match self {
+            Self::Status { .. }
+            | Self::Save { .. }
+            | Self::Different { .. }
+            | Self::Length { .. } => crate::LogLayer::App,
+            _ => crate::LogLayer::H3,
+        }
+    }
+}
+
 /// How far a request is.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Progress {

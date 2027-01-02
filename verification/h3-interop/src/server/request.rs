@@ -64,6 +64,13 @@ pub(super) enum AnswerError {
 }
 
 impl AnswerError {
+    pub(super) fn layer(&self) -> crate::LogLayer {
+        match self {
+            Self::ReadFile { .. } | Self::FileEnded { .. } => crate::LogLayer::App,
+            _ => crate::LogLayer::H3,
+        }
+    }
+
     /// The code to abandon the stream with.
     fn code(&self) -> ErrorCode {
         match self {
@@ -293,7 +300,7 @@ impl Answer {
                 Self::not_found()
             }
             Err(error) => {
-                eprintln!("server: cannot open {}: {error}", path.display());
+                eprintln!("server: layer=app cannot open {}: {error}", path.display());
                 Self::text(status(500), "the file cannot be opened\n")
             }
         }
