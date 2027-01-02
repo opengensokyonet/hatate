@@ -36,9 +36,7 @@
 //! [draft §9.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-9.2
 #![no_std]
 #![feature(impl_trait_in_assoc_type)]
-#![forbid(unsafe_code)]
 #![warn(
-    missing_docs,
     clippy::std_instead_of_core,
     clippy::std_instead_of_alloc,
     clippy::alloc_instead_of_core

@@ -1,3 +1,4 @@
+//! QPACK encoder instructions with segmented literals and wire and decoded size limits.
 #![feature(impl_trait_in_assoc_type)]
 mod common;
 mod support;

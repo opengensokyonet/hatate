@@ -37,3 +37,6 @@ hatate_connection = { workspace = true, features = ["test-util"] }
 hatate_qpack.workspace = true
 iku_pseudo_headers_extended_connect.workspace = true
 iku_structured_fields.workspace = true
+
+[lints]
+workspace = true

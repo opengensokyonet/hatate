@@ -1,3 +1,4 @@
+//! Reading and writing QPACK decoder instructions at wire and stream boundaries.
 #![feature(impl_trait_in_assoc_type)]
 mod common;
 

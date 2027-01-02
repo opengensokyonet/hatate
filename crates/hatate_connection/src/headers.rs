@@ -190,17 +190,94 @@ impl<R> PseudoHeaders<R> {
             Self::Trailers => HeadersKind::Trailers,
         }
     }
+
+    /// Borrows the request data and copies the response status and indexing policy.
+    pub(crate) fn as_ref(&self) -> PseudoHeaders<&R> {
+        match self {
+            Self::Request(request) => PseudoHeaders::Request(request),
+            Self::Response(response) => PseudoHeaders::Response(*response),
+            Self::Trailers => PseudoHeaders::Trailers,
+        }
+    }
+
+    /// Takes the request pseudo-headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WrongPseudoHeadersError`] for a response or trailers.
+    pub fn into_request(self) -> Result<R, WrongPseudoHeadersError> {
+        match self {
+            Self::Request(request) => Ok(request),
+            other => Err(WrongPseudoHeadersError {
+                expected: HeadersKind::Request,
+                found: other.kind(),
+            }),
+        }
+    }
+
+    /// Takes the response status and its indexing policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WrongPseudoHeadersError`] for a request or trailers.
+    pub fn into_response(self) -> Result<ResponsePseudoHeaders, WrongPseudoHeadersError> {
+        match self {
+            Self::Response(response) => Ok(response),
+            other => Err(WrongPseudoHeadersError {
+                expected: HeadersKind::Response,
+                found: other.kind(),
+            }),
+        }
+    }
 }
 
-/// Headers of one kind cannot be the head of another: a response head from
-/// headers of a request, say.
+/// The pseudo-headers have a different kind from the one required.
+///
+/// The two kinds always differ. Use [`Self::expected()`] and [`Self::found()`]
+/// to inspect them.
+///
+/// ```compile_fail,E0616
+/// use hatate_connection::WrongPseudoHeadersError;
+/// fn change_expected(mut error: WrongPseudoHeadersError) {
+///     error.expected = error.found();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use hatate_connection::WrongPseudoHeadersError;
+/// fn change_found(mut error: WrongPseudoHeadersError) {
+///     error.found = error.expected();
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(display("the headers are those of {found:?}, not of {expected:?}"))]
 pub struct WrongPseudoHeadersError {
-    /// What the conversion makes the head of.
-    pub expected: HeadersKind,
-    /// What the headers are.
-    pub found: HeadersKind,
+    expected: HeadersKind,
+    found: HeadersKind,
+}
+
+impl WrongPseudoHeadersError {
+    /// Returns the mismatch, or `None` if the kinds agree.
+    #[must_use]
+    pub const fn new(expected: HeadersKind, found: HeadersKind) -> Option<Self> {
+        if expected as usize == found as usize {
+            None
+        } else {
+            Some(Self { expected, found })
+        }
+    }
+
+    /// The kind required by the operation.
+    #[must_use]
+    pub const fn expected(&self) -> HeadersKind {
+        self.expected
+    }
+
+    /// The kind of the supplied pseudo-headers.
+    #[must_use]
+    pub const fn found(&self) -> HeadersKind {
+        self.found
+    }
 }
 
 /// Headers cannot be made into the head of a request.
@@ -298,13 +375,7 @@ impl TryFrom<Headers> for RequestHead {
     /// [`RequestHeadFromHeadersError`].
     fn try_from(headers: Headers) -> Result<Self, Self::Error> {
         let Headers { pseudo, fields } = headers;
-        let PseudoHeaders::Request(request) = pseudo else {
-            return Err(WrongPseudoHeadersError {
-                expected: HeadersKind::Request,
-                found: pseudo.kind(),
-            }
-            .into());
-        };
+        let request = pseudo.into_request()?;
         let host = if authority_of(&request).is_none() {
             fallback(
                 HostField::from_indexed_fields(&fields)
@@ -342,16 +413,10 @@ impl TryFrom<Headers> for ResponseHead {
     /// [`WrongPseudoHeadersError`] for headers that are not those of a
     /// response.
     fn try_from(headers: Headers) -> Result<Self, Self::Error> {
-        match headers.pseudo {
-            PseudoHeaders::Response(control) => Ok(Self {
-                control,
-                fields: headers.fields,
-            }),
-            other => Err(WrongPseudoHeadersError {
-                expected: HeadersKind::Response,
-                found: other.kind(),
-            }),
-        }
+        Ok(Self {
+            control: headers.pseudo.into_response()?,
+            fields: headers.fields,
+        })
     }
 }
 

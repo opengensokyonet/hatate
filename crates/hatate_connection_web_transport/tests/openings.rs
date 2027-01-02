@@ -1,3 +1,4 @@
+//! Opening WebTransport streams and writing their headers under backpressure.
 mod common;
 use common::{
     EstablishedPair, complete, connect, default_pair, poll, read_response, request_streams,

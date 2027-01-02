@@ -1,3 +1,4 @@
+//! WebTransport stream error codes and session IDs on reset streams.
 mod common;
 
 use common::{EstablishedPair, complete, default_pair, establish, poll, settle};

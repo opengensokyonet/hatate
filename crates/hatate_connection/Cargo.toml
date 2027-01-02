@@ -37,3 +37,14 @@ snafu.workspace = true
 hatate_connection = { path = ".", features = ["test-util"] }
 nitori_call = { workspace = true, features = ["std"] }
 nitori_io = { workspace = true, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

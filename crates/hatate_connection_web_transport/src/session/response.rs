@@ -40,14 +40,8 @@ impl BuildHeaders for ResponseHeaders {
     type Error = hatate_connection::WrongPseudoHeadersError;
 
     fn begin(pseudo: Self::Start) -> Result<Self, Self::Error> {
-        let hatate_connection::PseudoHeaders::Response(control) = pseudo else {
-            return Err(hatate_connection::WrongPseudoHeadersError {
-                expected: hatate_connection::HeadersKind::Response,
-                found: pseudo.kind(),
-            });
-        };
         Ok(Self(ResponseHead {
-            control,
+            control: pseudo.into_response()?,
             fields: FieldSection::new(),
         }))
     }

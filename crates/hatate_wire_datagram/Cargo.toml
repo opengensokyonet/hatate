@@ -26,3 +26,6 @@ hatate_wire_qpack.workspace = true
 nitori_call.workspace = true
 nitori_codec.workspace = true
 nitori_io = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

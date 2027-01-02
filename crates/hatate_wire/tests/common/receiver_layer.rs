@@ -43,6 +43,7 @@ fn with_inner<'a, R>(
     host: Pin<&mut BorrowedReceiver<'_, Fixed<'a>>>,
     with: impl FnOnce(Pin<&mut BorrowedReceiver<'_, PacedSlice<'a>>>) -> R,
 ) -> R {
+    #[allow(unsafe_code)]
     // SAFETY: only the `inner` slice, which is Unpin, is borrowed out of the
     // pinned receiver; the receiver itself is never moved.
     let this = unsafe { host.get_pin_mut().get_unchecked_mut() };

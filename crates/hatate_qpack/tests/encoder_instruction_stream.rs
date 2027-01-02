@@ -1,3 +1,4 @@
+//! QPACK encoder stream boundaries, interruption and recovery of the underlying I/O.
 #![feature(impl_trait_in_assoc_type)]
 mod common;
 

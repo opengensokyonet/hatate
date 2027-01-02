@@ -1,3 +1,4 @@
+//! Reading SETTINGS and GOAWAY frames from a control stream.
 #![feature(impl_trait_in_assoc_type)]
 mod common;
 

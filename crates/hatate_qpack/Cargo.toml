@@ -23,3 +23,6 @@ snafu.workspace = true
 
 [dev-dependencies]
 nitori_call = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

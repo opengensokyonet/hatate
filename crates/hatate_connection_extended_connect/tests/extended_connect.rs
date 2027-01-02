@@ -1,3 +1,4 @@
+//! Extended CONNECT negotiation and conversion between headers and request heads.
 #[path = "extended_connect/advertisement.rs"]
 mod advertisement;
 #[path = "extended_connect/hooks.rs"]

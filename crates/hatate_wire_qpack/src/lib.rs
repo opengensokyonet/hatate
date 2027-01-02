@@ -10,10 +10,8 @@
 //!
 //! [RFC 9204 §8]: https://www.rfc-editor.org/rfc/rfc9204.html#section-8
 #![no_std]
-#![forbid(unsafe_code)]
 #![feature(impl_trait_in_assoc_type)]
 #![warn(
-    missing_docs,
     clippy::std_instead_of_core,
     clippy::std_instead_of_alloc,
     clippy::alloc_instead_of_core

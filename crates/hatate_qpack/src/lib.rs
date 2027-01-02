@@ -65,9 +65,7 @@
 //! derived from a table capacity by `for_table_capacity`. An instruction that is
 //! begun and not finished leaves the stream interrupted and abandoned.
 #![no_std]
-#![forbid(unsafe_code)]
 #![feature(impl_trait_in_assoc_type)]
-#![warn(missing_docs)]
 
 extern crate alloc;
 

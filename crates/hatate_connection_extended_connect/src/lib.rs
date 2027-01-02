@@ -38,8 +38,6 @@
 //! `ExtendedConnectNotEnabled` means the complete frame omitted the setting or
 //! disabled it. The same open stream can be used for a later attempt.
 #![no_std]
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 use hatate_wire_extended_connect::EnableConnectProtocol;
 use nitori_driver::{id::Numbered, nitori_hetero::sum::Sum0};

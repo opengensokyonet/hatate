@@ -20,8 +20,7 @@ use hatate_wire::Role;
 
 use super::{ConnectionSpecificFieldName, WriteRequestStreamError};
 use crate::{
-    Headers, HeadersKind, PseudoHeaders, RequestPseudoHeaders, ResponsePseudoHeaders,
-    WrongPseudoHeadersError,
+    Headers, HeadersKind, RequestPseudoHeaders, ResponsePseudoHeaders, WrongPseudoHeadersError,
     head::{check_content_length, check_request_headers},
     protocol::WireRequest,
     request_record::{
@@ -90,18 +89,26 @@ pub(super) fn headers<N: AsBuf, V: AsBuf, W, L, E>(
             Err(WriteRequestStreamError::HeadersInTunnel)
         }
         Stage::NoTrailers | Stage::Content | Stage::ContentOrTunnel { .. } => {
-            expect_kind(headers, HeadersKind::Trailers)?;
+            if let Some(source) =
+                WrongPseudoHeadersError::new(HeadersKind::Trailers, headers.pseudo.kind())
+            {
+                return Err(WriteRequestStreamError::MisplacedPseudoHeaders { source });
+            }
             fields(&headers.fields, false)?;
             Ok(Stage::Trailers)
         }
-        Stage::Head => match (role, &headers.pseudo) {
-            (Role::Client, PseudoHeaders::Request(pseudo)) => request_head(pseudo, headers),
-            (Role::Server, PseudoHeaders::Response(status)) => {
-                response_head(*status, headers, request.method())
+        Stage::Head => {
+            let pseudo = headers.pseudo.as_ref();
+            let misplaced = |source| WriteRequestStreamError::MisplacedPseudoHeaders { source };
+            match role {
+                Role::Client => request_head(pseudo.into_request().map_err(misplaced)?, headers),
+                Role::Server => response_head(
+                    pseudo.into_response().map_err(misplaced)?,
+                    headers,
+                    request.method(),
+                ),
             }
-            (Role::Client, _) => Err(misplaced(headers, HeadersKind::Request)),
-            (Role::Server, _) => Err(misplaced(headers, HeadersKind::Response)),
-        },
+        }
     }
 }
 
@@ -187,29 +194,6 @@ pub(super) fn request_facts<L: Field>(
         RequestPseudoHeaders::Connect { .. } => MethodClass::Connect,
         RequestPseudoHeaders::Asterisk { .. } => MethodClass::Other,
     })
-}
-
-fn misplaced<F, W, L, E>(
-    headers: &Headers<F, WireRequest>,
-    expected: HeadersKind,
-) -> WriteRequestStreamError<W, L, E> {
-    WriteRequestStreamError::MisplacedPseudoHeaders {
-        source: WrongPseudoHeadersError {
-            expected,
-            found: headers.pseudo.kind(),
-        },
-    }
-}
-
-fn expect_kind<F, W, L, E>(
-    headers: &Headers<F, WireRequest>,
-    expected: HeadersKind,
-) -> Result<(), WriteRequestStreamError<W, L, E>> {
-    if headers.pseudo.kind() == expected {
-        Ok(())
-    } else {
-        Err(misplaced(headers, expected))
-    }
 }
 
 /// Whether `fields` hold no field that HTTP/3 does not carry: no

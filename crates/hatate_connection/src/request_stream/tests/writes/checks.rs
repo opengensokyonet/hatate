@@ -290,7 +290,7 @@ fn pseudo_header_fields_must_be_those_of_the_position() {
             matches!(
                 error,
                 WriteRequestStreamError::MisplacedPseudoHeaders { source }
-                    if source.expected == expected && source.found == found
+                    if source.expected() == expected && source.found() == found
             )
         }
     };

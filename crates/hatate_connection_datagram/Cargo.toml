@@ -31,3 +31,6 @@ iku_uri.workspace = true
 hatate_wire_extended_connect.workspace = true
 nitori_codec.workspace = true
 nitori_io = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

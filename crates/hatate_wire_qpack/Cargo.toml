@@ -19,3 +19,6 @@ nitori_io.workspace = true
 pin-project-lite.workspace = true
 sakuya_var_int.workspace = true
 snafu.workspace = true
+
+[lints]
+workspace = true

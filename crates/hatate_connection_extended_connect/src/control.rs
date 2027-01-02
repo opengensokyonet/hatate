@@ -2,9 +2,8 @@
 
 use crate::Part;
 use hatate_connection::{
-    HeadersKind, PseudoHeaders, RequestHeadFromHeadersError,
-    RequestPseudoHeaders as HttpRequestPseudoHeaders, WrongPseudoHeadersError,
-    protocol::fields_for_http3,
+    PseudoHeaders, RequestHeadFromHeadersError, RequestPseudoHeaders as HttpRequestPseudoHeaders,
+    WrongPseudoHeadersError, protocol::fields_for_http3,
 };
 use iku_pseudo_headers_extended_connect::ExtendedConnect as ExtendedConnectPseudoHeaders;
 use iku_semantics::{
@@ -72,14 +71,7 @@ impl IndexedHeadTypes for Part {
 /// inconsistent.
 pub fn into_request(headers: Headers) -> Result<RequestHead, RequestHeadFromHeadersError> {
     let Headers { pseudo, fields } = headers;
-    let PseudoHeaders::Request(request) = pseudo else {
-        return Err(WrongPseudoHeadersError {
-            expected: HeadersKind::Request,
-            found: pseudo.kind(),
-        }
-        .into());
-    };
-    match request {
+    match pseudo.into_request()? {
         Sum2::V0(request) => {
             let head = hatate_connection::RequestHead::try_from(hatate_connection::Headers {
                 pseudo: PseudoHeaders::Request(request),
@@ -165,13 +157,10 @@ pub fn headers_from_request(head: &RequestHead) -> Headers {
 /// Returns [`WrongPseudoHeadersError`] if the headers are of another kind.
 pub fn into_response(headers: Headers) -> Result<ResponseHead, WrongPseudoHeadersError> {
     let Headers { pseudo, fields } = headers;
-    match pseudo {
-        PseudoHeaders::Response(control) => Ok(ResponseHead { control, fields }),
-        other => Err(WrongPseudoHeadersError {
-            expected: HeadersKind::Response,
-            found: other.kind(),
-        }),
-    }
+    Ok(ResponseHead {
+        control: pseudo.into_response()?,
+        fields,
+    })
 }
 
 /// Generates HTTP/3 headers from a semantic response head.

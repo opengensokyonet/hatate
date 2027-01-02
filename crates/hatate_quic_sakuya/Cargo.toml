@@ -57,3 +57,6 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "ti
 [target.'cfg(unix)'.dev-dependencies]
 # Reuse the UDP stack's locked nix. Tokio signal would add signal-hook-registry.
 nix = { version = "0.32", default-features = false, features = ["signal"] }
+
+[lints]
+workspace = true

@@ -1,3 +1,4 @@
+//! QPACK integer encodings and static table indices at their wire boundaries.
 mod support;
 
 use bytes::BytesMut;

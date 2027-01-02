@@ -1,3 +1,4 @@
+//! QPACK field section encoding, decoding and error handling.
 mod support;
 
 use bytes::{Buf, Bytes, BytesMut};

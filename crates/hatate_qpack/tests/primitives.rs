@@ -1,3 +1,4 @@
+//! Prefixed integer and Huffman coding with bounded buffers.
 use bytes::{Buf, BytesMut};
 use hatate_qpack::{
     huffman,

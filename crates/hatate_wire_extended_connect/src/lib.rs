@@ -8,9 +8,7 @@
 //! [RFC 9220]: https://www.rfc-editor.org/rfc/rfc9220.html
 //! [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
 #![no_std]
-#![forbid(unsafe_code)]
 #![warn(
-    missing_docs,
     clippy::std_instead_of_core,
     clippy::std_instead_of_alloc,
     clippy::alloc_instead_of_core

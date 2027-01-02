@@ -169,10 +169,8 @@
 //! [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
 //! [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
 #![no_std]
-#![forbid(unsafe_code)]
 #![feature(impl_trait_in_assoc_type)]
 #![warn(
-    missing_docs,
     clippy::std_instead_of_core,
     clippy::std_instead_of_alloc,
     clippy::alloc_instead_of_core

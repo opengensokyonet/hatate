@@ -476,11 +476,14 @@ mod silent {
     use nitori_io::{Combine, Read, Value};
     use sakuya_var_int::{VarInt, VarIntField};
 
+    /// Selects a part that claims no frame types.
     #[derive(Numbered)]
     pub struct Empty;
+    /// A protocol part whose frame claims depend on `F`.
     #[derive(Numbered)]
     pub struct Marker<F = Empty>(core::marker::PhantomData<F>);
 
+    /// A part that claims a control frame without claiming a stream.
     pub type FrameOnly = Marker<super::frame_only::ControlOnly>;
     pub use crate::__marker_part_entry as FrameOnly;
 
@@ -558,6 +561,7 @@ mod silent {
         }
     }
 
+    /// Registers the marker in a connection composition without adding a driver part.
     #[macro_export]
     macro_rules! __marker_part_entry {
         ([$($next:tt)+] [$($state:tt)*]) => {

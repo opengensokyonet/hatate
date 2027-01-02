@@ -1,3 +1,4 @@
+//! Stream commitment and acknowledgements across handoff and session shutdown.
 mod common;
 use common::{EstablishedPair, complete, poll};
 use hatate_connection_web_transport::Commitment;

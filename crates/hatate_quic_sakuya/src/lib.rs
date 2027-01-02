@@ -105,9 +105,7 @@
 //! [RFC 8470 §5.2]: https://www.rfc-editor.org/rfc/rfc8470.html#section-5.2
 //! [RFC 9001 §5.7]: https://www.rfc-editor.org/rfc/rfc9001.html#section-5.7
 //! [RFC 9114 §7.2.4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4.2
-#![forbid(unsafe_code)]
 #![feature(impl_trait_in_assoc_type)]
-#![warn(missing_docs)]
 
 mod codes;
 mod datagrams;

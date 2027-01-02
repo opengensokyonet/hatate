@@ -603,6 +603,7 @@ async fn session(connected: Connected) {
     .await;
 }
 
+/// Runs the test on a local Tokio runtime, optionally starting with time paused.
 pub fn run(paused: bool, test: impl Future<Output = ()>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

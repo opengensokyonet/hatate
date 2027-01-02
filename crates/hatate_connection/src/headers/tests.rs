@@ -187,6 +187,24 @@ fn trailers_have_no_pseudo_header_fields() {
 }
 
 #[test]
+fn only_different_header_kinds_make_a_mismatch() {
+    use HeadersKind::{Request, Response, Trailers};
+    let kinds = [Request, Response, Trailers];
+    for expected in kinds {
+        for found in kinds {
+            match WrongPseudoHeadersError::new(expected, found) {
+                None => assert_eq!(expected, found),
+                Some(error) => {
+                    assert_ne!(expected, found);
+                    assert_eq!(error.expected(), expected);
+                    assert_eq!(error.found(), found);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn headers_of_another_kind_are_no_head_and_the_error_names_both() {
     let request = round_trip(GET);
     let response =
@@ -194,36 +212,27 @@ fn headers_of_another_kind_are_no_head_and_the_error_names_both() {
     let trailers = trailer_headers(fields(&[("x-t", "v")]));
 
     for (headers, found) in [
-        (response.clone(), HeadersKind::Response),
+        (response, HeadersKind::Response),
         (trailers.clone(), HeadersKind::Trailers),
     ] {
-        let error = RequestHead::try_from(headers).unwrap_err();
-        let expected = WrongPseudoHeadersError {
-            expected: HeadersKind::Request,
-            found,
+        let Err(RequestHeadFromHeadersError::WrongPseudoHeaders { source }) =
+            RequestHead::try_from(headers)
+        else {
+            panic!("expected a pseudo-header mismatch");
         };
-        assert_eq!(
-            error,
-            RequestHeadFromHeadersError::WrongPseudoHeaders { source: expected }
-        );
+        assert_eq!(source.expected(), HeadersKind::Request);
+        assert_eq!(source.found(), found);
     }
-    for (headers, found) in [
-        (request, HeadersKind::Request),
-        (trailers, HeadersKind::Trailers),
-    ] {
-        assert_eq!(
-            ResponseHead::try_from(headers).unwrap_err(),
-            WrongPseudoHeadersError {
-                expected: HeadersKind::Response,
-                found,
-            }
-        );
-    }
-    let message = alloc::string::ToString::to_string(&WrongPseudoHeadersError {
-        expected: HeadersKind::Response,
-        found: HeadersKind::Request,
-    });
-    assert_eq!(message, "the headers are those of Request, not of Response");
+    let error = ResponseHead::try_from(request).unwrap_err();
+    assert_eq!(error.expected(), HeadersKind::Response);
+    assert_eq!(error.found(), HeadersKind::Request);
+    assert_eq!(
+        alloc::string::ToString::to_string(&error),
+        "the headers are those of Request, not of Response"
+    );
+    let error = ResponseHead::try_from(trailers).unwrap_err();
+    assert_eq!(error.expected(), HeadersKind::Response);
+    assert_eq!(error.found(), HeadersKind::Trailers);
 }
 
 #[test]
