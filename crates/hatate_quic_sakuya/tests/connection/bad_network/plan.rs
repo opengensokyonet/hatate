@@ -1,4 +1,4 @@
-//! What a run does, which follows from its seed.
+//! Fixed path changes and seeded workloads.
 use std::{net::SocketAddr, num::NonZeroU32, num::NonZeroU64, sync::LazyLock, time::Duration};
 
 use bytes::Bytes;
@@ -14,6 +14,8 @@ use crate::{connect_with, endpoints::Limits, get};
 /// What a request does. The lengths are those of the content, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// A paced POST with request trailers.
+    Post,
     /// The client sends `up` bytes and reads `down`.
     Exchange { up: usize, down: usize },
     /// The server stops a request of `up` bytes after `read` with H3_NO_ERROR,
@@ -38,11 +40,14 @@ pub enum Action {
     /// each of `unidirectional` streams, of which it resets some and the
     /// server stops some, and gets them back on each of `bidirectional` ones;
     /// then the server sends one unidirectional stream more than the client.
-    Session {
-        unidirectional: u8,
-        bidirectional: u8,
-        length: usize,
-    },
+    Session(SessionLoad),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLoad {
+    pub unidirectional: u8,
+    pub bidirectional: u8,
+    pub length: usize,
 }
 
 /// A request of the client.
@@ -53,9 +58,18 @@ pub struct Request {
     pub action: Action,
 }
 
+/// A fixed path change after the connection has exchanged HTTP/3 settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scenario {
+    Shrink,
+    BlackholeAndRebind,
+    WebTransport,
+}
+
 /// A run.
 #[derive(Clone, Debug)]
 pub struct Plan {
+    pub scenario: Option<Scenario>,
     pub seed: u64,
     pub impairments: Impairments,
     pub bottleneck: Bottleneck,
@@ -175,6 +189,73 @@ impl Dice {
 }
 
 impl Plan {
+    pub fn fixed(scenario: Scenario) -> Self {
+        let limits = Limits {
+            data: 32_768,
+            stream_data: 16_384,
+            connection_ids: 8,
+            ..Limits::default()
+        };
+        let actions = match scenario {
+            Scenario::WebTransport => vec![Action::Session(SessionLoad {
+                unidirectional: 3,
+                bidirectional: 2,
+                length: 48_000,
+            })],
+            _ => vec![
+                Action::Post,
+                Action::Exchange {
+                    up: 0,
+                    down: 48_000,
+                },
+            ],
+        };
+        Self {
+            scenario: Some(scenario),
+            seed: 0,
+            impairments: Impairments::both(DirectionImpairments {
+                delay: Duration::from_millis(10),
+                ..Default::default()
+            }),
+            bottleneck: Bottleneck {
+                rate: None,
+                queue: Duration::ZERO,
+                jitter: Duration::ZERO,
+                corrupt: 0,
+            },
+            moves: Vec::new(),
+            client: limits,
+            server: limits,
+            encoder_tables: [4096; 2],
+            goaway: None,
+            server_closes: false,
+            requests: actions
+                .into_iter()
+                .map(|action| Request {
+                    after: Duration::ZERO,
+                    action,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn web_transport(&self) -> hatate_connection_web_transport::Config {
+        use hatate_wire_web_transport::{
+            WtInitialMaxData, WtInitialMaxStreamsBidi, WtInitialMaxStreamsUni,
+        };
+        use sakuya_var_int::VarInt;
+        let mut config = hatate_connection_web_transport::Config::enabled();
+        if self.scenario == Some(Scenario::WebTransport) {
+            // Each direction must return stream and byte credit over CONNECT.
+            config.settings.initial_max_streams_uni =
+                Some(WtInitialMaxStreamsUni::new(VarInt::from_u32(2)).unwrap());
+            config.settings.initial_max_streams_bidi =
+                Some(WtInitialMaxStreamsBidi::new(VarInt::from_u32(1)).unwrap());
+            config.settings.initial_max_data = Some(WtInitialMaxData::new(VarInt::from_u32(8192)));
+        }
+        config
+    }
+
     pub fn new(seed: u64) -> Self {
         let mut dice = Dice {
             random: SplitMix64::new(seed),
@@ -214,15 +295,16 @@ impl Plan {
             let position = dice.part_of(requests.len());
             let request = Request {
                 after: dice.millis(0, 4_000),
-                action: Action::Session {
+                action: Action::Session(SessionLoad {
                     unidirectional: u8::try_from(dice.between(0, 6)).unwrap(),
                     bidirectional: u8::try_from(dice.between(0, 6)).unwrap(),
                     length: dice.length(),
-                },
+                }),
             };
             requests.insert(position, request);
         }
         Self {
+            scenario: None,
             seed,
             impairments,
             bottleneck,
@@ -241,7 +323,8 @@ impl Plan {
     pub fn head(&self, index: usize) -> Headers {
         let mut head = match self.requests[index].action {
             Action::Datagrams { .. } => connect_with("connect-udp"),
-            Action::Session { .. } => connect_with("webtransport-h3"),
+            Action::Session(_) => connect_with("webtransport-h3"),
+            Action::Post => crate::standard_request(iku_semantics::method::Method::POST),
             _ => get(),
         };
         // names that the encoder puts into its table, with values that some
@@ -287,4 +370,18 @@ pub fn content(number: usize, length: usize) -> Bytes {
     assert!(length <= LONGEST);
     let start = number * 7 % (1 << 16);
     NOISE.slice(start..start + length)
+}
+
+pub const POST_LENGTH: usize = 64_800;
+
+pub fn trailers() -> Headers {
+    let mut fields = iku_semantics::field::FieldSection::new();
+    fields.append(FieldLine::with_default_indexing(
+        FieldName::from_static("x-upload").unwrap(),
+        FieldValue::new(Bytes::from_static(b"complete")).unwrap(),
+    ));
+    Headers {
+        pseudo: hatate_connection::PseudoHeaders::Trailers,
+        fields,
+    }
 }

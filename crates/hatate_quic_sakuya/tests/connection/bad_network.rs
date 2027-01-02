@@ -2,8 +2,8 @@
 //! datagrams, has a small rate, and gives the client other addresses, with
 //! requests of all kinds at once.
 //!
-//! A seed determines all of it ([`Plan`]). Whatever the network does, every
-//! content arrives as it was sent, and every request and the connection end in
+//! Fixed scenarios change a live path. A seed determines the other runs.
+//! Every byte read must match what was sent. Requests and connections end in
 //! a way allowed by what the two sides did to them. In the end the client can
 //! open as many requests as at the start and use the credit of the connection
 //! again, both connections and what serves them have ended, and no task has
@@ -39,7 +39,7 @@ use hatate_connection::{
 use hatate_connection_datagram::{HttpDatagramControl as _, SendHttpDatagramError};
 use hatate_connection_extended_connect::Headers;
 use hatate_connection_web_transport::{
-    ReadResponseError, ResponseHeaders, RunningSession, Session, SessionEnd, SessionEvent,
+    ReadResponseError, ResponseHeaders, Session, SessionEnd, SessionEvent,
 };
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 use hatate_wire_web_transport::StreamErrorCode;
@@ -63,7 +63,7 @@ use tokio::{
 mod plan;
 mod wire;
 
-use plan::{Action, Plan, content, heartbeat};
+use plan::{Action, Plan, Scenario, SessionLoad, content, heartbeat};
 use wire::{Wire, server_address};
 
 use crate::{
@@ -131,7 +131,11 @@ impl Ending {
 /// Reads `$content` from a request stream of `$layer`, until its end or `$stop`
 /// bytes.
 macro_rules! read_content {
-    ($layer:ty, $receive:expr, $content:expr, $stop:expr) => {{
+    ($layer:ty, $receive:expr, $content:expr, $stop:expr) => {
+        read_content!($layer, $receive, $content, $stop, None)
+    };
+    ($layer:ty, $receive:expr, $content:expr, $stop:expr, $tail:expr) => {{
+        let mut tail: Option<Headers> = $tail;
         let content: &Bytes = &$content;
         let stop: usize = $stop;
         let mut read = 0;
@@ -152,7 +156,13 @@ macro_rules! read_content {
                 .await
             {
                 Ok(Some(RequestStreamFrame::Data(payload))) => payload,
+                Ok(Some(RequestStreamFrame::Headers(head))) if tail.is_some() => {
+                    assert_eq!(read, content.len());
+                    assert_eq!(Some(head.unwrap()), tail.take());
+                    continue;
+                }
                 Ok(Some(_)) => break Ending::Failed("another frame".into()),
+                Ok(None) if tail.is_some() => break Ending::Failed("missing trailers".into()),
                 Ok(None) if read == content.len() => break Ending::Whole,
                 Ok(None) => break Ending::Failed(format!("an end after {read} bytes")),
                 Err(error) => break failed(error),
@@ -251,6 +261,10 @@ struct Progress {
     /// The requests that the server took.
     taken: RefCell<BTreeSet<usize>>,
     serving: Cell<usize>,
+    /// Hold both ordinary requests at the server until their headers arrive.
+    concurrent: Option<tokio::sync::Barrier>,
+    established: tokio::sync::Notify,
+    changed: tokio::sync::Notify,
     /// The HTTP datagrams that the client sent in requests for an echo.
     sent: Cell<usize>,
     /// Those of them that came back.
@@ -357,7 +371,7 @@ fn count_panics() {
     });
 }
 
-fn run_seed<F: Future<Output = Report>>(seed: u64, load: impl Fn(Rc<Plan>) -> F) -> Report {
+fn run_plan<F: Future<Output = Report>>(plan: Plan, load: impl Fn(Rc<Plan>) -> F) -> Report {
     count_panics();
     PANICS.set(0);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -365,7 +379,7 @@ fn run_seed<F: Future<Output = Report>>(seed: u64, load: impl Fn(Rc<Plan>) -> F)
         .start_paused(true)
         .build()
         .unwrap();
-    let report = LocalSet::new().block_on(&runtime, load(Rc::new(Plan::new(seed))));
+    let report = LocalSet::new().block_on(&runtime, load(Rc::new(plan)));
     drop(runtime);
     assert_eq!(PANICS.get(), 0, "tasks panicked");
     report
@@ -377,7 +391,7 @@ fn run_seeds<F: Future<Output = Report>>(load: impl Fn(Rc<Plan>) -> F) {
     let mut failed = Vec::new();
     let [mut runs, mut timed_out, mut sent, mut back] = [0; 4];
     for seed in first..first + count.unwrap_or(12) {
-        let run = AssertUnwindSafe(|| run_seed(seed, &load));
+        let run = AssertUnwindSafe(|| run_plan(Plan::new(seed), &load));
         match catch_unwind(run) {
             Ok(report) => {
                 println!("seed {seed}: {report:?}");
@@ -412,4 +426,29 @@ fn requests_of_all_kinds_on_connections_that_own_their_streams() {
 #[test]
 fn requests_of_all_kinds_on_connections_with_locked_streams() {
     run_seeds(locked::load);
+}
+
+fn check_path(scenario: Scenario) {
+    for report in [
+        run_plan(Plan::fixed(scenario), owned::load),
+        run_plan(Plan::fixed(scenario), locked::load),
+    ] {
+        assert!(!report.timed_out, "{report:?}");
+        assert_eq!(report.turned_away, 0);
+    }
+}
+
+#[test]
+fn concurrent_get_and_post_survive_a_silent_path_mtu_reduction() {
+    check_path(Scenario::Shrink);
+}
+
+#[test]
+fn requests_resume_at_a_new_address_after_a_blackhole() {
+    check_path(Scenario::BlackholeAndRebind);
+}
+
+#[test]
+fn web_transport_survives_loss_reordering_duplication_mtu_change_and_migration() {
+    check_path(Scenario::WebTransport);
 }

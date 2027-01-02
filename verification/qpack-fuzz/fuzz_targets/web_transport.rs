@@ -2,8 +2,8 @@
 //! CONNECT stream, cut and joined in any way, its response, and data streams of
 //! this session and of others, before and after the session is established. One
 //! real endpoint runs the session in either role, and an application that
-//! opens streams, reads capsules in part, drops waits and capsules, and ends
-//! the session.
+//! opens streams, reads capsules in part, drops waits, capsules, and the
+//! reader, and ends the session.
 //!
 //! An independent reading of the capsules says what the application is told and
 //! how the session ends, and a model of the data streams which of them are
@@ -178,10 +178,11 @@ impl Peer {
         }
         assert_eq!(endpoint.end, None);
         let outcome = self.common.outcome.get();
+        let reader_dropped = self.common.reader_dropped.get();
+        let mut ended = outcome.is_some();
         if self.established {
             let reading = model::read(&self.common.content.borrow(), self.common.end.get());
-            let abandoned = outcome == Some(Outcome::Abandoned);
-            if !self.local && !abandoned {
+            if !self.local && !reader_dropped {
                 assert_eq!(*self.common.events.borrow(), reading.events);
                 let expected = reading.ending.map(|ending| match ending {
                     Ending::Closed { .. } => Outcome::Closed,
@@ -189,8 +190,14 @@ impl Peer {
                     Ending::Reset => Outcome::ReadFailed,
                 });
                 assert_eq!(outcome, expected, "{reading:?}");
+            } else if !self.local {
+                assert!(reading.events.starts_with(&self.common.events.borrow()));
             }
-            let over = self.local || abandoned || reading.closed || reading.ending.is_some();
+            let over = self.local || reading.closed || reading.ending.is_some();
+            ended |= reader_dropped && (self.local || reading.ending.is_some());
+            if !ended {
+                assert!(self.common.driving.get(), "driver stays alive while open");
+            }
             let at_once = self.phase == Phase::Before;
             self.advance(
                 if over {
@@ -201,7 +208,7 @@ impl Peer {
                 over && at_once,
             );
             if !self.local {
-                self.check_connect(abandoned, &reading);
+                self.check_connect(&reading);
             }
         } else {
             assert_eq!(outcome, self.refusal);
@@ -219,7 +226,7 @@ impl Peer {
                 false,
             );
         }
-        if outcome.is_some() {
+        if ended {
             // After a close of this endpoint the driver, and nothing else, waits
             // for the peer to end the stream (draft §6).
             let waits = self.common.closed.get() && self.common.end.get().is_none();
@@ -236,12 +243,17 @@ impl Peer {
     }
 
     /// How the endpoint ends the CONNECT stream.
-    fn check_connect(&self, abandoned: bool, reading: &model::Reading) {
+    fn check_connect(&self, reading: &model::Reading) {
         let connect = self.connect.as_ref().expect("there is a session");
         connect.receive.read_available();
         let (own, stopped) = match reading.ending {
-            _ if abandoned => (Some(WT_SESSION_GONE), Some(WT_SESSION_GONE)),
-            None => return,
+            None => {
+                assert_eq!(connect.receive.reset_code(), None);
+                if self.common.end.get().is_none() {
+                    assert_eq!(connect.send.stopped(), None);
+                }
+                return;
+            }
             // It ended its side when it read the close.
             Some(Ending::Reset) if reading.closed => {
                 assert!(connect.receive.finished());
@@ -385,6 +397,7 @@ fuzz_target!(|data: &[u8]| {
         responses: RefCell::default(),
         events: RefCell::default(),
         outcome: Cell::new(None),
+        reader_dropped: Cell::new(false),
         driving: Cell::new(false),
         closed: Cell::new(false),
         writer: RefCell::new(None),

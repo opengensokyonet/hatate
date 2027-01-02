@@ -196,9 +196,13 @@ fn allow<T>(value: T) -> WithIndexing<T> {
 }
 
 fn get() -> Headers {
+    standard_request(Method::GET)
+}
+
+fn standard_request(method: Method) -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(Sum2::V0(RequestPseudoHeaders::Standard {
-            method: allow(Method::GET),
+            method: allow(method),
             scheme: allow(Scheme::HTTPS),
             authority: Some(allow(Authority::new(b"example.com").unwrap())),
             path: allow(PathAndQuery::ROOT),

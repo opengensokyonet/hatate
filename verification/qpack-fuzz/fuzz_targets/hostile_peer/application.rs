@@ -346,7 +346,7 @@ where
             }
             Ok(Some(_)) => {}
             Ok(None) => {
-                let _ = send.take::<Http>().drop(value);
+                let _ = send.take::<Http>().value.finish();
                 return;
             }
             Err(_) => return,

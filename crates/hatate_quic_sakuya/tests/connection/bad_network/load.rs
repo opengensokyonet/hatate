@@ -121,8 +121,25 @@ async fn answer(
     );
     let step = |step| progress.server.borrow_mut()[index] = step;
     step("taken");
+    if let Some(barrier) = &progress.concurrent {
+        barrier.wait().await;
+    }
     let none = Bytes::new();
     match plan.requests[index].action {
+        Action::Post => {
+            let end = read_content!(
+                ServerLayer,
+                receive,
+                content(index, plan::POST_LENGTH),
+                usize::MAX,
+                Some(plan::trailers())
+            );
+            assert_eq!(end, Ending::Whole);
+            assert_eq!(
+                write_message!(ServerLayer, send, ok(), content(index, 8192)),
+                Ending::Whole
+            );
+        }
         Action::Exchange { up, down } => {
             let read =
                 async { read_content!(ServerLayer, receive, content(index, up), usize::MAX) };
@@ -170,76 +187,16 @@ async fn answer(
                 .reset(ErrorCode::H3_INTERNAL_ERROR);
         }
         Action::Datagrams { .. } => echo_datagrams(&http, receive, send).await,
-        Action::Session {
-            unidirectional,
-            bidirectional,
-            length,
-        } => {
-            // the session takes what the client announced, which may arrive
-            // later
-            http.peer_settings(|_| ()).await.unwrap();
-            let session = Session::declare(BidirectionalStream { receive, send }).unwrap();
-            let hatate_connection_web_transport::Handshake::Established(core) =
-                session.write_response(ok()).await.unwrap()
-            else {
-                panic!("the session was established");
-            };
-            let mut running = core.run_local();
-            let driver = spawn_local(running.driver);
-            let session = &running.session;
-            step("reading the streams of the session");
-            // all at once: those not read hold the credit of the connection
-            let mut streams = JoinSet::new();
-            for _ in 0..unidirectional {
-                let session = session.clone();
-                streams.spawn_local(async move {
-                    let mut stream = session.accept_unidirectional().await.unwrap();
-                    let one = NonZeroUsize::MIN;
-                    let mut start = stream.read_chunk_unpin(one).await.unwrap().unwrap();
-                    let use_of = StreamUse::from(start.chunk.get_u8());
-                    if use_of == StreamUse::Stopped {
-                        stream.stop_sending(STOPPED).unwrap();
-                        return;
-                    }
-                    let (bytes, end) = read_to_end(stream).await;
-                    let expected = content(index, length);
-                    if use_of == StreamUse::Reset {
-                        assert_eq!(end.unwrap_err().application_code(), Some(RESET));
-                        assert!(expected.starts_with(&bytes), "{} bytes differ", bytes.len());
-                    } else {
-                        end.unwrap();
-                        assert!(expected == bytes, "{} bytes differ", bytes.len());
-                    }
-                });
-            }
-            for _ in 0..bidirectional {
-                let session = session.clone();
-                streams.spawn_local(async move {
-                    let BidirectionalStream { receive, mut send } =
-                        session.accept_bidirectional().await.unwrap();
-                    let (bytes, end) = read_to_end(receive).await;
-                    end.unwrap();
-                    send.write_all_unpin(&bytes[..], ()).await.unwrap();
-                    send.finish().unwrap();
-                });
-            }
-            while let Some(stream) = streams.join_next().await {
-                joined(stream);
-            }
-            step("opening the streams of the session");
-            // at least one, which says that the others were read
-            for _ in 0..=unidirectional {
-                let mut stream = session.open_unidirectional().await.unwrap();
-                let bytes = content(index, length);
-                stream.write_all_unpin(&bytes[..], ()).await.unwrap();
-                stream.finish().unwrap();
-            }
-            step("waiting for the end of the session");
-            assert!(matches!(
-                running.reader.next_event().await,
-                Ok(SessionEvent::Closed(_))
-            ));
-            assert_eq!(joined(driver.await), SessionEnd::PeerClosed);
+        Action::Session(session) => {
+            serve_session(
+                &http,
+                BidirectionalStream { receive, send },
+                session,
+                index,
+                &progress,
+                plan.scenario == Some(Scenario::WebTransport),
+            )
+            .await;
         }
     }
     step("done");
@@ -270,12 +227,12 @@ async fn serve(http: Server, plan: Rc<Plan>, progress: Rc<Progress>) {
 }
 
 /// Sends the lowest GOAWAY that the requests taken allow.
-fn send_goaway(http: &Server) {
-    let turns_away = |stream: &u32| {
-        let id = GoawayId::new(VarInt::from_u32(*stream));
-        http.send_goaway(id).is_ok()
-    };
-    assert!((0..1_000).step_by(4).any(|stream| turns_away(&stream)));
+fn send_goaway(http: &Server) -> GoawayId {
+    (0..1_000)
+        .step_by(4)
+        .map(|stream| GoawayId::new(VarInt::from_u32(stream)))
+        .find(|&id| http.send_goaway(id).is_ok())
+        .expect("a stream ID above all accepted requests")
 }
 
 /// Makes the request `index`; false if the server's GOAWAY turned it away.
@@ -285,7 +242,7 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
     sleep(request.after).await;
     if matches!(
         request.action,
-        Action::Datagrams { .. } | Action::Session { .. }
+        Action::Datagrams { .. } | Action::Session(_)
     ) {
         // an extended CONNECT request waits for the server to announce it
         http.peer_settings(|_| ()).await.unwrap();
@@ -304,6 +261,30 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
     let none = Bytes::new();
     let away = Ending::Peer(ErrorCode::H3_REQUEST_REJECTED);
     let (up, up_allowed, down, down_allowed) = match request.action {
+        Action::Post => {
+            let mut writer = send.take::<Http>().value;
+            HeadersFrame(head).encode_into(&mut writer).await.unwrap();
+            // Each flight has a full packet and a short tail that can
+            // still be acknowledged when the larger packet disappears.
+            let mut body = content(index, plan::POST_LENGTH);
+            while !body.is_empty() {
+                let part = body.split_to(1800.min(body.len()));
+                Data(part).encode_into(&mut writer).await.unwrap();
+                sleep(Duration::from_millis(100)).await;
+            }
+            HeadersFrame(plan::trailers())
+                .encode_into(&mut writer)
+                .await
+                .unwrap();
+            writer.finish().unwrap();
+            let down = read_answer!(receive, content(index, 8192), usize::MAX);
+            (
+                Ending::Whole,
+                vec![Ending::Whole],
+                down,
+                vec![Ending::Whole],
+            )
+        }
         Action::Exchange { up, down } => {
             let write = async { write_message!(ClientLayer, send, head, content(index, up)) };
             let read = async { read_answer!(receive, content(index, down), usize::MAX) };
@@ -415,11 +396,7 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
             }
             (written, vec![Ending::Whole], down, vec![Ending::Enough])
         }
-        Action::Session {
-            unidirectional,
-            bidirectional,
-            length,
-        } => {
+        Action::Session(load) => {
             let written = match HeadersFrame(head)
                 .encode_into(send.part_mut::<hatate_connection::Http>())
                 .await
@@ -440,8 +417,14 @@ async fn ask(http: Client, plan: Rc<Plan>, index: usize, progress: Rc<Progress>)
                             panic!("the session was established");
                         };
                         step("using the session");
-                        let expected = content(index, length);
-                        use_session(running.run_local(), unidirectional, bidirectional, expected).await;
+                        use_session(
+                            running.run_local(),
+                            load,
+                            content(index, load.length),
+                            &progress,
+                            plan.scenario == Some(Scenario::WebTransport),
+                        )
+                        .await;
                         (
                             written,
                             vec![Ending::Whole],
@@ -568,7 +551,8 @@ async fn all_credit_is_back(http: &Client, plan: &Plan) {
 
 /// Carries out `plan`.
 pub async fn load(plan: Rc<Plan>) -> Report {
-    let wire = Wire::new(plan.seed, plan.impairments.clone(), plan.bottleneck);
+    let wire = Wire::new(&plan);
+    let binding = wire.client();
     let connected: Connected = start(
         &Sessions::new(),
         Service {
@@ -585,7 +569,7 @@ pub async fn load(plan: Rc<Plan>) -> Report {
         },
         async |client, server| {
             let (binding, driver) = client
-                .add_connect_only_binding(wire.client(), BindingDeclarations::default())
+                .add_connect_only_binding(binding.clone(), BindingDeclarations::default())
                 .unwrap();
             spawn_local(driver);
             binding.connect_link(server).await.unwrap()
@@ -601,7 +585,7 @@ pub async fn load(plan: Rc<Plan>) -> Report {
         ..
     } = connected;
     let [client_table, server_table] = plan.encoder_tables.map(VarInt::from_u32);
-    let (http, client_http) = Http3Client::start_configured(
+    let (http, client_http) = Http3Client::start_web_transport(
         quic_layer(&client.layer),
         ConnectionConfig {
             qpack: QpackConfig {
@@ -611,8 +595,9 @@ pub async fn load(plan: Rc<Plan>) -> Report {
             ..ConnectionConfig::default()
         },
         hatate_connection_datagram::Config::enabled(),
+        plan.web_transport(),
     );
-    let (serving_http, server_http) = Http3Server::start_configured(
+    let (serving_http, server_http) = Http3Server::start_web_transport(
         quic_layer(&server.layer),
         ConnectionConfig {
             qpack: QpackConfig {
@@ -622,9 +607,17 @@ pub async fn load(plan: Rc<Plan>) -> Report {
             ..ConnectionConfig::default()
         },
         hatate_connection_datagram::Config::enabled(),
+        plan.web_transport(),
     );
 
-    let progress = Rc::new(Progress::default());
+    let progress = Rc::new(Progress {
+        concurrent: matches!(
+            plan.scenario,
+            Some(Scenario::Shrink | Scenario::BlackholeAndRebind)
+        )
+        .then(|| tokio::sync::Barrier::new(2)),
+        ..Progress::default()
+    });
     let count = plan.requests.len();
     *progress.client.borrow_mut() = vec!["waiting"; count];
     *progress.server.borrow_mut() = vec!["not seen"; count];
@@ -633,12 +626,21 @@ pub async fn load(plan: Rc<Plan>) -> Report {
     let (done, until) = watch::channel(false);
     let heart = timeout(SHORTLY, beat(&http, until)).await;
     let heart = heart.expect("the first request is answered");
+    let confirmed = if let Some(scenario) = plan.scenario {
+        Some((scenario, Wire::confirmed_path(&binding).await))
+    } else {
+        None
+    };
+    drop(binding);
     let mut asked = JoinSet::new();
     for index in 0..count {
         let ask = ask(http.clone(), plan.clone(), index, progress.clone());
         asked.spawn_local(async move { (index, ask.await) });
     }
     let moving = async {
+        if let Some((scenario, link)) = &confirmed {
+            wire.change(*scenario, link, &progress).await;
+        }
         for (after, to) in &plan.moves {
             sleep(*after).await;
             wire.move_client(*to);
@@ -672,6 +674,11 @@ pub async fn load(plan: Rc<Plan>) -> Report {
         }
     }
     serving(&progress, 1).await;
+    if let Some(scenario) = plan.scenario {
+        wire.check(scenario);
+        assert_eq!(progress.taken.borrow().len(), count);
+        assert!(progress.server.borrow().iter().all(|step| *step == "done"));
+    }
     if plan.goaway.is_none() {
         all_credit_is_back(&http, &plan).await;
     }
@@ -679,6 +686,23 @@ pub async fn load(plan: Rc<Plan>) -> Report {
     joined(timeout(SHORTLY, heart).await.expect("the heartbeat ends"));
     serving(&progress, 0).await;
 
+    if plan.scenario.is_some() {
+        assert_eq!(progress.serving.get(), 0);
+        let goaway = send_goaway(&serving_http);
+        timeout(SHORTLY, async {
+            while http.peer_goaway().is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("GOAWAY arrives");
+        assert_eq!(http.peer_goaway(), Some(goaway));
+        assert_eq!(
+            timeout(SHORTLY, http.open_request()).await.unwrap().err(),
+            Some(OpenRequestError::Goaway { goaway })
+        );
+        assert!(http.end().is_none() && serving_http.end().is_none());
+    }
     let ends = if plan.server_closes {
         serving_http.close(ErrorCode::H3_NO_ERROR).unwrap();
         [server_http, client_http]

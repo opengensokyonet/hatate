@@ -47,8 +47,6 @@ pub enum Outcome {
     Closed,
     Malformed(Fault),
     ReadFailed,
-    /// The application dropped a capsule.
-    Abandoned,
     /// The application ended the session.
     Local,
 }
@@ -104,6 +102,9 @@ pub struct Common {
     pub responses: RefCell<Responses>,
     pub events: RefCell<Vec<Event>>,
     pub outcome: Cell<Option<Outcome>>,
+    /// The application dropped the session reader, leaving the driver to skip
+    /// further capsules.
+    pub reader_dropped: Cell<bool>,
     /// The driver of the session runs.
     pub driving: Cell<bool>,
     /// The application closed or finished the session.
@@ -271,8 +272,9 @@ async fn settled<R: RequestStreamRole>(
         driver.await;
         shared.driving.set(false);
     });
-    let outcome = read_capsules(reader, &common).await;
-    common.outcome.set(Some(outcome));
+    if let Some(outcome) = read_capsules(reader, &common).await {
+        common.outcome.set(Some(outcome));
+    }
 }
 
 async fn read_capsules<R: RequestStreamRole>(
@@ -282,7 +284,7 @@ async fn read_capsules<R: RequestStreamRole>(
         hatate_connection_web_transport::LocalSession<Connection, R>,
     >,
     common: &Common,
-) -> Outcome {
+) -> Option<Outcome> {
     let mut capsules = 0;
     loop {
         let step = common.script();
@@ -306,10 +308,10 @@ async fn read_capsules<R: RequestStreamRole>(
                     code: close.application_error_code(),
                     message: close.application_error_message().to_owned(),
                 });
-                return Outcome::Closed;
+                return Some(Outcome::Closed);
             }
             Err(error) => {
-                return match error {
+                return Some(match error {
                     NextEventError::Inactive { .. } => Outcome::Local,
                     NextEventError::Read { .. } => Outcome::ReadFailed,
                     error => Outcome::Malformed(match error {
@@ -322,7 +324,7 @@ async fn read_capsules<R: RequestStreamRole>(
                         NextEventError::StreamDataBlockedProhibited => Fault::StreamDataBlocked,
                         error => panic!("{error:?}"),
                     }),
-                };
+                });
             }
         };
         common.events.borrow_mut().push(Event::Capsule {
@@ -370,12 +372,13 @@ async fn read_capsules<R: RequestStreamRole>(
                     over = true;
                     break;
                 }
-                Err(ReadCapsuleValueError::Read { .. }) => return Outcome::ReadFailed,
+                Err(ReadCapsuleValueError::Read { .. }) => return Some(Outcome::ReadFailed),
             }
         }
         if common.script() & 7 == 7 && !over {
             drop(capsule);
-            return Outcome::Abandoned;
+            common.reader_dropped.set(true);
+            return None;
         }
         drop(capsule);
     }
