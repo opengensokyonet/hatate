@@ -2,7 +2,7 @@
 
 HTTP/3 frames, settings and unidirectional stream types (RFC 9114).
 
-**Early preview `0.1.0-alpha.1`** · Use Rust `nightly-2026-12-22`. The API may change.
+**Early preview `0.1.0-alpha.1`** · Use Rust `nightly-2027-01-02`. The API may change.
 
 ## Installation
 

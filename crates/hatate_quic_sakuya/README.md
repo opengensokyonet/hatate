@@ -2,7 +2,7 @@
 
 QUIC adapter for running hatate HTTP/3 over an established sakuya connection.
 
-**Early preview `0.1.0-alpha.1`** · Use Rust `nightly-2026-12-22`. The API may change.
+**Early preview `0.1.0-alpha.1`** · Use Rust `nightly-2027-01-02`. The API may change.
 
 ## Installation
 

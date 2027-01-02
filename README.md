@@ -1,6 +1,6 @@
 # hatate
 
-hatate implements HTTP/3 for Open Gensokyo Network, administratively supported by Starspun Works. It currently provides the QPACK field compression, the HTTP/3 wire format, an HTTP/3 connection over a QUIC interface, and the extensions for HTTP Datagrams, Extended CONNECT and WebTransport. For the early preview on crates.io, use version `0.1.0-alpha.1` of the packages listed below with Rust `nightly-2026-12-22`. The APIs are experimental and may change.
+hatate implements HTTP/3 for Open Gensokyo Network, administratively supported by Starspun Works. It currently provides the QPACK field compression, the HTTP/3 wire format, an HTTP/3 connection over a QUIC interface, and the extensions for HTTP Datagrams, Extended CONNECT and WebTransport. For the early preview on crates.io, use version `0.1.0-alpha.1` of the packages listed below with Rust `nightly-2027-01-02`. The APIs are experimental and may change.
 
 ## Layout
 
@@ -62,7 +62,7 @@ Append `-- --self-test-memory` to run over an in-memory QUIC network without a b
 
 ## Development
 
-Install [rustup](https://rustup.rs/) and Python 3. The repository pins `nightly-2026-12-22` with rustfmt, Clippy and the `x86_64-unknown-none` target in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Nightly language features are required: `impl_trait_in_assoc_type` in most packages, and also `associated_type_defaults` in `hatate_connection`. The `no_std` packages are checked on `x86_64-unknown-none`.
+Install [rustup](https://rustup.rs/) and Python 3. The repository pins `nightly-2027-01-02` with rustfmt, Clippy and the `x86_64-unknown-none` target in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Nightly language features are required: `impl_trait_in_assoc_type` in most packages, and also `associated_type_defaults` in `hatate_connection`. The `no_std` packages are checked on `x86_64-unknown-none`.
 
 Cargo resolves `nitori_snafu` (imported as `snafu`), nitori, iku, kasen and the published sakuya packages from crates.io. The tests, browser example and interoperability programs also use `sakuya_test_support` from a pinned Git revision of [sakuya](https://github.com/opengensokyonet/sakuya). Cargo fetches it automatically. The root and interoperability workspaces use `[patch]` to share the same crates.io versions of the sakuya libraries with the test helper.
 

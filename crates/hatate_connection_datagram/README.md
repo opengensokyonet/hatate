@@ -2,7 +2,7 @@
 
 HTTP Datagrams on the request streams of an HTTP/3 connection (RFC 9297).
 
-**Early preview `0.1.0-alpha.1`** · Use Rust `nightly-2026-12-22`. The API may change.
+**Early preview `0.1.0-alpha.1`** · Use Rust `nightly-2027-01-02`. The API may change.
 
 ## Installation
 

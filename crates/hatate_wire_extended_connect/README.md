@@ -2,7 +2,7 @@
 
 The SETTINGS_ENABLE_CONNECT_PROTOCOL setting for Extended CONNECT over HTTP/3 (RFC 9220).
 
-**Early preview `0.1.0-alpha.1`** · Use Rust `nightly-2026-12-22`. The API may change.
+**Early preview `0.1.0-alpha.1`** · Use Rust `nightly-2027-01-02`. The API may change.
 
 ## Installation
 
