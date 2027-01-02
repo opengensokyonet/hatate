@@ -193,6 +193,21 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
         }
     }
 
+    /// The connection must finish reliable prefixes even after the session
+    /// disappears. Keep only that work and effects awaiting the outer loan.
+    pub(crate) fn retire_into(&mut self, background: &mut Self) {
+        if let Some(driver) = self.driver.take() {
+            background.wakes.discard(driver);
+        }
+        if let Some(id) = self.shared_send.take() {
+            background.shared_unidirectional(id);
+        }
+        if self.headings.transfer_to(&mut background.headings) {
+            background.wake_driver();
+        }
+        self.give_up_to(&mut background.given_up);
+    }
+
     /// Rejects a stream that the application did not take.
     pub(crate) fn reject(&mut self, stream: Arrived<Y>, code: ErrorCode) {
         self.reject_with(stream, code, StreamResets::Reliable);
@@ -235,6 +250,8 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
             end.wake(&mut self.wakes);
             if !refused && self.headings.get_mut(id).is_none() {
                 self.given_up.write(end.quic, head);
+            } else {
+                self.given_up.release_write(end.quic);
             }
         }
         if let Some(mut flow) = self.flow.take() {

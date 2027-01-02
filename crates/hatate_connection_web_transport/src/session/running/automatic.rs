@@ -71,13 +71,12 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
         self.enabled
             && self.delivery.with_session(|loan| {
                 loan.is_ok_and(|l| {
-                    l.owner.keeps(self.reader.id())
-                        && l.owner
-                            .streams
-                            .live
-                            .flow
-                            .as_ref()
-                            .is_some_and(|f| f.pending())
+                    l.owner
+                        .streams
+                        .active
+                        .get(&self.reader.id())
+                        .and_then(|s| s.live.flow.as_ref())
+                        .is_some_and(|f| f.pending())
                 })
             })
     }
@@ -87,9 +86,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
         if self.enabled && matches!(self.life, Life::Live) {
             self.delivery.with_session(|loan| {
                 if let Ok(l) = loan
-                    && l.owner.keeps(self.reader.id())
+                    && let Some(book) = l.owner.streams.active.get_mut(&self.reader.id())
                 {
-                    let live = &mut l.owner.streams.live;
+                    let live = &mut book.live;
                     if let Some(flow) = &mut live.flow
                         && flow.pending()
                     {
@@ -111,9 +110,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
     ) -> Result<(), crate::FlowControlError> {
         self.delivery.with_session(|loan| {
             if let Ok(l) = loan
-                && l.owner.keeps(self.reader.id())
+                && let Some(book) = l.owner.streams.active.get_mut(&self.reader.id())
             {
-                let live = &mut l.owner.streams.live;
+                let live = &mut book.live;
                 if let Some(flow) = &mut live.flow
                     && flow.receive(update)?
                 {
@@ -126,8 +125,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
     fn next_update(&mut self) -> Option<Update> {
         let result = self.delivery.with_session(|loan| {
             if let Ok(l) = loan
-                && l.owner.keeps(self.reader.id())
-                && let Some(flow) = &mut l.owner.streams.live.flow
+                && let Some(book) = l.owner.streams.active.get_mut(&self.reader.id())
+                && let Some(flow) = &mut book.live.flow
             {
                 return flow.next();
             }
@@ -160,9 +159,9 @@ impl<
             }
             work.delivery.with_session(|loan| {
                 if let Ok(l) = loan
-                    && l.owner.keeps(work.reader.id())
+                    && let Some(book) = l.owner.streams.active.get_mut(&work.reader.id())
                 {
-                    let live = &mut l.owner.streams.live;
+                    let live = &mut book.live;
                     if let Some(flow) = &mut live.flow
                         && let Some(old) = flow.resident.replace(waker.take().unwrap())
                     {

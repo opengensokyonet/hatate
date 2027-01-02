@@ -625,6 +625,7 @@ pub struct Incoming<T: ConnectionComposition> {
     // Only a composition buffering early arrivals needs to distinguish a
     // gap from a stream it will never hand over. Allocate on the first open.
     arrivals: Option<Box<arrivals::Arrivals>>,
+    refused_from: Option<StreamId>,
     queue: VecDeque<DispatchedRequest<T>>,
 
     /// The highest stream of a request that was queued, if one was: the
@@ -649,6 +650,7 @@ impl<T: ConnectionComposition> Incoming<T> {
             dispatched: None,
             held: BTreeMap::new(),
             arrivals: None,
+            refused_from: None,
         }
     }
 
@@ -664,18 +666,24 @@ impl<T: ConnectionComposition> Incoming<T> {
         }
     }
 
+    pub(crate) fn refuse_from(&mut self, first: StreamId) {
+        self.refused_from = Some(first);
+    }
+
     /// Whether this client-initiated bidirectional stream can still be
     /// handed to the server application. Only used by tracking parts.
     #[doc(hidden)]
     pub fn may_arrive(&self, stream: StreamId) -> bool {
-        self.arrivals.as_ref().is_none_or(|p| p.may_arrive(stream))
+        self.refused_from.is_none_or(|first| stream < first)
+            && self.arrivals.as_ref().is_none_or(|p| p.may_arrive(stream))
     }
 
     /// A stream already open at QUIC that has not yet been ruled out
     /// or taken over by the application.
     #[doc(hidden)]
     pub fn pending(&self, stream: StreamId) -> bool {
-        self.arrivals.as_ref().is_some_and(|p| p.pending(stream))
+        self.refused_from.is_none_or(|first| stream < first)
+            && self.arrivals.as_ref().is_some_and(|p| p.pending(stream))
     }
 
     /// Keeps the shares of the ends of a request that the application took.

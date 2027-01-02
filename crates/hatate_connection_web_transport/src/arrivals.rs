@@ -1,5 +1,5 @@
 //! The connection separates streams awaiting a declaration from streams
-//! already identified with its single active WebTransport session.
+//! already identified with their WebTransport sessions.
 use crate::flow::{Accounts, Flow, Limits, Signal};
 use alloc::collections::{BTreeMap, VecDeque};
 use core::task::{Poll, Waker};
@@ -31,7 +31,10 @@ use hatate_wire_web_transport::{
 };
 use sakuya_var_int::VarInt;
 
-use crate::{Part, SessionState, streams::StreamResets};
+use crate::{
+    Part, SessionState,
+    streams::{ActiveStreams, StreamResets, given_up::GivenUp},
+};
 
 #[cfg(test)]
 mod tests;
@@ -201,137 +204,345 @@ struct Rejected<Y: WtLayer<R>, R> {
     id: StreamId,
     accounts: Accounts<Y, R>,
 }
-pub(crate) struct SessionStreams<Y: WtLayer<R>, R> {
-    // Requests held by the application that have yet to reach a final response,
-    // with the sides of them that did not close.
+/// Connection-wide queues and work that can outlive a session.
+pub(crate) struct Arrivals<Y: WtLayer<R>, R> {
     delivered: BTreeMap<StreamId, OpenSides>,
     early: VecDeque<Arrived<Y>>,
-    pub(crate) live: crate::streams::ActiveStreams<Y, R>,
-    // Only for the claimed session. Unclaimed arrivals have no negotiated version.
-    resets: StreamResets,
-    limit: usize,
-    prefer_declared: bool,
-    pub(crate) local: Limits,
     rejected: VecDeque<Rejected<Y, R>>,
+    policy: crate::EarlyStreams,
+    // Claimed streams still waiting for a final response. An established
+    // session never counts against the connection's early allowance.
+    pending: usize,
+    pub(crate) local: Limits,
+    pub(crate) background: ActiveStreams<Y, R>,
+    pub(crate) active: BTreeMap<StreamId, SessionStreams<Y, R>>,
+}
+
+pub(crate) struct SessionStreams<Y: WtLayer<R>, R> {
+    pub(crate) live: ActiveStreams<Y, R>,
+    resets: StreamResets,
     pub(crate) uni: IncomingQueue<ReadyRead<Y, R>>,
     pub(crate) bi: IncomingQueue<BidirectionalStream<ReadyRead<Y, R>, SharedWrite<Y, R>>>,
 }
 
-impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
-    /// `wakes` gives each part of this its place for the wakers it is done
-    /// with.
-    pub(crate) fn new(early: crate::EarlyStreams, wakes: impl Fn() -> Wakes) -> Self {
+impl<Y: WtLayer<R>, R> Arrivals<Y, R> {
+    pub(crate) fn new(policy: crate::EarlyStreams, wakes: impl Fn() -> Wakes) -> Self {
         Self {
             local: Limits::default(),
             rejected: VecDeque::new(),
-            delivered: Default::default(),
+            delivered: BTreeMap::new(),
             early: VecDeque::new(),
-            limit: early.limit,
-            prefer_declared: early.prefer_declared,
-            live: crate::streams::ActiveStreams::new(&wakes),
-            resets: StreamResets::Reliable,
-            uni: IncomingQueue::new(wakes()),
-            bi: IncomingQueue::new(wakes()),
+            policy,
+            pending: 0,
+            background: ActiveStreams::new(wakes),
+            active: BTreeMap::new(),
         }
     }
-    /// Moves the wakers that the parts of this are done with into `wakes`.
+
     pub(crate) fn give_wakes(&mut self, wakes: &mut Wakes) {
-        wakes.collect(self.uni.tasks.wakes_mut());
-        wakes.collect(self.bi.tasks.wakes_mut());
-        self.live.give_wakes(wakes);
+        self.background.give_wakes(wakes);
+        for streams in self.active.values_mut() {
+            streams.give_wakes(wakes);
+        }
     }
+
+    pub(crate) fn give_up_to(&mut self, later: &mut GivenUp<Y, R>) {
+        self.background.give_up_to(later);
+        for streams in self.active.values_mut() {
+            streams.live.give_up_to(later);
+        }
+    }
+
+    pub(crate) fn poll_connection(&mut self, cx: &mut core::task::Context<'_>) -> Option<StreamId> {
+        self.background.poll_connection(cx).or_else(|| {
+            self.active
+                .values_mut()
+                .find_map(|streams| streams.live.poll_connection(cx))
+        })
+    }
+
     fn take_rejected(&mut self, id: StreamId) -> Option<Accounts<Y, R>> {
         let i = self.rejected.iter().position(|r| r.id == id)?;
         Some(self.rejected.remove(i)?.accounts)
     }
-    pub(crate) fn configure(&mut self, id: StreamId, peer: Limits, signal: &mut Signal) {
+
+    pub(crate) fn claim(
+        &mut self,
+        id: StreamId,
+        resets: StreamResets,
+        peer: Limits,
+        signal: &mut Signal,
+    ) {
         let prior = self.take_rejected(id);
-        if self.local.enabled() && peer.enabled() {
-            self.live.flow = Some(Flow::new(
+        let mut streams = SessionStreams::new(resets, || self.background.wakes.sibling());
+        if self.local.negotiated_with(peer) {
+            streams.live.flow = Some(Flow::new(
                 self.local,
                 peer,
                 signal.enable(),
                 prior.unwrap_or_default(),
             ));
-            self.live.wake_driver();
         } else if let Some(a) = prior {
-            a.release(&mut self.live.given_up);
-            self.live.note_later()
+            a.release(&mut self.background.given_up);
+            self.background.note_later();
         }
+        self.active.insert(id, streams);
+        // The new session has not yet registered the connection driver's
+        // waker. Schedule its first poll even if it has no early streams.
+        self.background.wake_driver();
+        self.drain_early(id, true);
     }
+
     pub(crate) fn poll_rejected(&mut self, outer: &alloc::sync::Arc<Waker>) {
-        let before = self.live.given_up.len();
+        let before = self.background.given_up.len();
         for record in &mut self.rejected {
-            record.accounts.early(outer, &mut self.live.given_up);
+            record.accounts.early(outer, &mut self.background.given_up);
         }
-        if self.live.given_up.len() != before {
-            self.live.note_later()
+        if self.background.given_up.len() != before {
+            self.background.note_later()
         }
     }
-    fn refuse(&mut self, s: Arrived<Y>, claimed: bool) {
-        if claimed {
-            self.route(s, false, true);
-            return;
-        }
+
+    // Refusals before declaration are charged only to this CONNECT ID.
+    fn refuse(&mut self, s: Arrived<Y>) {
         if !self.local.enabled() {
-            self.live.reject(s, WT_BUFFERED_STREAM_REJECTED);
+            self.background.reject(s, WT_BUFFERED_STREAM_REJECTED);
             return;
         }
         let id = s.session();
-        if !self.rejected.iter().any(|r| r.id == id) {
-            if self.rejected.len() == 16 {
-                self.rejected
-                    .pop_front()
-                    .unwrap()
-                    .accounts
-                    .release(&mut self.live.given_up);
-            }
-            self.rejected.push_back(Rejected {
-                id,
-                accounts: Accounts::default(),
+        let index = self
+            .rejected
+            .iter()
+            .position(|r| r.id == id)
+            .unwrap_or_else(|| {
+                if self.rejected.len() == 16 {
+                    self.rejected
+                        .pop_front()
+                        .unwrap()
+                        .accounts
+                        .release(&mut self.background.given_up);
+                }
+                self.rejected.push_back(Rejected {
+                    id,
+                    accounts: Accounts::default(),
+                });
+                self.rejected.len() - 1
             });
-        }
-        self.route(s, false, true)
+        let stream = s.id();
+        let (read, send) = share::<Y, R>(s);
+        account(
+            &mut self.rejected[index].accounts,
+            stream,
+            &read,
+            &send,
+            true,
+        );
+        self.background.wake_driver();
+        reject(&mut self.background, read, send, StreamResets::Reliable);
     }
-    fn route(&mut self, s: Arrived<Y>, ready: bool, refuse: bool) {
-        let session = s.session();
-        let id = s.id();
-        let (raw, send) = match s {
-            Arrived::Uni(s) => (s, None),
-            Arrived::Bi(s) => (s.receive, Some(s.send.into_shared())),
-        };
-        let read = StreamParts {
+
+    pub(crate) fn incoming(&mut self, s: Arrived<Y>, state: SessionState, eligible: bool) {
+        let id = s.session();
+        match state {
+            SessionState::Established => {
+                return self.active.get_mut(&id).unwrap().route(s, true, false);
+            }
+            SessionState::Rejected if !eligible => {
+                return self.background.reject(s, WT_SESSION_GONE);
+            }
+            _ => {}
+        }
+        if self.early.len() + self.pending >= self.policy.limit {
+            if self.policy.prefer_declared
+                && state == SessionState::Declared
+                && let Some(older) = self.early.pop_front()
+            {
+                self.refuse(older);
+            } else if state == SessionState::Declared {
+                return self.active.get_mut(&id).unwrap().route(s, false, true);
+            } else {
+                return self.refuse(s);
+            }
+        }
+        if state == SessionState::Declared {
+            self.pending += 1;
+            self.active.get_mut(&id).unwrap().route(s, false, false);
+        } else {
+            self.early.push_back(s)
+        }
+    }
+
+    // Rotate once, preserving eviction order among unrelated arrivals.
+    fn drain_early(&mut self, id: StreamId, claim: bool) {
+        for _ in 0..self.early.len() {
+            let s = self.early.pop_front().unwrap();
+            if s.session() != id {
+                self.early.push_back(s);
+            } else if claim {
+                self.pending += 1;
+                self.active.get_mut(&id).unwrap().route(s, false, false);
+            } else {
+                self.background.reject(s, WT_SESSION_GONE);
+            }
+        }
+    }
+
+    pub(crate) fn establish(&mut self, id: StreamId) {
+        let streams = self.active.get_mut(&id).expect("declared session");
+        self.pending -= streams.queued();
+        streams.establish();
+    }
+
+    pub(crate) fn end(&mut self, id: StreamId, pending: bool) {
+        self.inactive(id);
+        if let Some(mut streams) = self.active.remove(&id) {
+            if pending {
+                self.pending -= streams.queued();
+            }
+            streams.end_active();
+            streams.give_wakes(&mut self.background.wakes);
+            streams.live.retire_into(&mut self.background);
+        }
+    }
+
+    pub(crate) fn delivered(&mut self, id: StreamId) {
+        self.delivered.insert(id, OpenSides::BOTH);
+    }
+
+    /// `side` of the request stream `id` closed.
+    pub(crate) fn side_closed(&mut self, id: StreamId, side: StreamSide) {
+        if let Some(open) = self.delivered.get_mut(&id) {
+            open.close(side);
+        }
+    }
+
+    /// The sides of the request stream `id` that are open, before its final
+    /// response.
+    pub(crate) fn open_sides(&self, id: StreamId) -> OpenSides {
+        self.delivered.get(&id).copied().unwrap_or(OpenSides::BOTH)
+    }
+
+    // GOAWAY cannot name a dispatched CONNECT. Only unclaimed entries
+    // can be in this range, irrespective of the data streams' own IDs.
+    pub(crate) fn refused_from(&mut self, first: StreamId) {
+        for _ in 0..self.early.len() {
+            let s = self.early.pop_front().unwrap();
+            if s.session() >= first {
+                self.background.reject(s, WT_SESSION_GONE);
+            } else {
+                self.early.push_back(s);
+            }
+        }
+        for _ in 0..self.rejected.len() {
+            let record = self.rejected.pop_front().unwrap();
+            if record.id >= first {
+                record.accounts.release(&mut self.background.given_up);
+                self.background.note_later();
+            } else {
+                self.rejected.push_back(record);
+            }
+        }
+    }
+
+    pub(crate) fn inactive(&mut self, id: StreamId) {
+        self.delivered.remove(&id);
+        if let Some(a) = self.take_rejected(id) {
+            a.release(&mut self.background.given_up);
+            self.background.note_later();
+        }
+        self.drain_early(id, false);
+    }
+
+    pub(crate) fn may_declare(&self, id: StreamId) -> bool {
+        self.delivered.contains_key(&id)
+    }
+}
+
+impl<Y: WtLayer<R>, R> Drop for Arrivals<Y, R> {
+    fn drop(&mut self) {
+        for s in self.early.drain(..) {
+            self.background.reject(s, WT_SESSION_GONE);
+        }
+        for streams in self.active.values_mut() {
+            streams.end_active();
+        }
+    }
+}
+
+fn share<Y: WtLayer<R>, R>(s: Arrived<Y>) -> (ReadyRead<Y, R>, Option<SharedWrite<Y, R>>) {
+    let (raw, send) = match s {
+        Arrived::Uni(s) => (s, None),
+        Arrived::Bi(s) => (s.receive, Some(s.send.into_shared())),
+    };
+    (
+        StreamParts {
             header: raw.header,
             io: raw.io.into_shared(),
-        };
-        let early = self.rejected.iter_mut().find(|r| r.id == session);
-        let resets = if early.is_some() {
-            StreamResets::Reliable
-        } else {
-            self.resets
-        };
-        if let Some(a) = early
-            .map(|r| &mut r.accounts)
-            .or_else(|| self.live.flow.as_mut().map(|f| &mut f.accounts))
-        {
-            a.receiving(
-                id,
-                read.io.clone(),
-                read.header.known_len() as u64,
-                Some(usize::from(send.is_some())),
-                refuse,
-            );
-            if let Some(io) = &send {
-                a.sending(id, io.clone(), 0, false)
-            }
+        },
+        send,
+    )
+}
+
+fn account<Y: WtLayer<R>, R>(
+    accounts: &mut Accounts<Y, R>,
+    id: StreamId,
+    read: &ReadyRead<Y, R>,
+    send: &Option<SharedWrite<Y, R>>,
+    refuse: bool,
+) {
+    accounts.receiving(
+        id,
+        read.io.clone(),
+        read.header.known_len() as u64,
+        Some(usize::from(send.is_some())),
+        refuse,
+    );
+    if let Some(io) = send {
+        accounts.sending(id, io.clone(), 0, false)
+    }
+}
+
+fn reject<Y: WtLayer<R>, R>(
+    live: &mut ActiveStreams<Y, R>,
+    read: ReadyRead<Y, R>,
+    send: Option<SharedWrite<Y, R>>,
+    resets: StreamResets,
+) {
+    live.given_up.header(read.header);
+    live.given_up
+        .refuse(read.io, send, WT_BUFFERED_STREAM_REJECTED, resets);
+    live.note_later();
+}
+
+impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
+    fn new(resets: StreamResets, wakes: impl Fn() -> Wakes) -> Self {
+        Self {
+            live: ActiveStreams::new(&wakes),
+            resets,
+            uni: IncomingQueue::new(wakes()),
+            bi: IncomingQueue::new(wakes()),
+        }
+    }
+
+    fn give_wakes(&mut self, wakes: &mut Wakes) {
+        wakes.collect(self.uni.tasks.wakes_mut());
+        wakes.collect(self.bi.tasks.wakes_mut());
+        self.live.give_wakes(wakes);
+    }
+
+    fn queued(&self) -> usize {
+        self.uni.queue.len() + self.bi.queue.len()
+    }
+
+    fn route(&mut self, s: Arrived<Y>, ready: bool, refuse: bool) {
+        let id = s.id();
+        let (read, send) = share::<Y, R>(s);
+        if let Some(flow) = &mut self.live.flow {
+            account(&mut flow.accounts, id, &read, &send, refuse);
             self.live.wake_driver();
         }
         if refuse {
-            self.live.given_up.header(read.header);
-            self.live
-                .given_up
-                .refuse(read.io, send, WT_BUFFERED_STREAM_REJECTED, resets);
-            self.live.note_later();
+            reject(&mut self.live, read, send, self.resets);
         } else if let Some(send) = send {
             let item = BidirectionalStream {
                 receive: read,
@@ -348,64 +559,7 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
             self.uni.queue.push_back(read)
         }
     }
-    /// Unclaimed arrivals and those of a declared but unestablished
-    /// session share one limit. After establishment the accepting task
-    /// consumes the two ready queues independently of that limit.
-    pub(crate) fn incoming(
-        &mut self,
-        s: Arrived<Y>,
-        state: SessionState,
-        eligible: bool,
-        pending: bool,
-    ) {
-        match state {
-            SessionState::Established => return self.route(s, true, false),
-            SessionState::Rejected if !eligible => return self.live.reject(s, WT_SESSION_GONE),
-            _ => {}
-        }
-        let associated = if pending {
-            self.uni.queue.len() + self.bi.queue.len()
-        } else {
-            0
-        };
-        if self.early.len() + associated >= self.limit {
-            if self.prefer_declared
-                && state == SessionState::Declared
-                && let Some(older) = self.early.pop_front()
-            {
-                self.refuse(older, false);
-            } else if state == SessionState::Declared {
-                return self.refuse(s, true);
-            } else {
-                return self.refuse(s, false);
-            }
-        }
-        if state == SessionState::Declared {
-            self.route(s, false, false)
-        } else {
-            self.early.push_back(s)
-        }
-    }
-    // Rotate the original entries exactly once. Keep all other sessions'
-    // arrivals in their original order so eviction still removes the oldest.
-    fn drain_early(&mut self, id: StreamId, claim: bool) {
-        for _ in 0..self.early.len() {
-            let Some(s) = self.early.pop_front() else {
-                break;
-            };
-            if s.session() != id {
-                self.early.push_back(s);
-            } else if claim {
-                self.route(s, false, false);
-            } else {
-                self.live.reject(s, WT_SESSION_GONE);
-            }
-        }
-    }
-    pub(crate) fn claim(&mut self, id: StreamId, resets: StreamResets) {
-        self.resets = resets;
-        self.drain_early(id, true);
-    }
+
     pub(crate) fn establish(&mut self) {
         self.live.established();
         if !self.uni.queue.is_empty() {
@@ -413,14 +567,6 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
         }
         if !self.bi.queue.is_empty() {
             self.bi.tasks.wake();
-        }
-    }
-    /// A terminal event for a different request must not cancel the
-    /// current session or any of its pending operations.
-    pub(crate) fn end(&mut self, id: StreamId, live: bool) {
-        self.inactive(id);
-        if live {
-            self.end_active();
         }
     }
     fn end_active(&mut self) {
@@ -442,46 +588,5 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
         self.live.end();
         self.uni.tasks.wake();
         self.bi.tasks.wake();
-    }
-}
-
-impl<Y: WtLayer<R>, R> Drop for SessionStreams<Y, R> {
-    fn drop(&mut self) {
-        for s in self.early.drain(..) {
-            self.live.reject(s, WT_SESSION_GONE);
-        }
-        self.end_active();
-    }
-}
-
-impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
-    pub(crate) fn delivered(&mut self, id: StreamId) {
-        self.delivered.insert(id, OpenSides::BOTH);
-    }
-
-    /// `side` of the request stream `id` closed.
-    pub(crate) fn side_closed(&mut self, id: StreamId, side: StreamSide) {
-        if let Some(open) = self.delivered.get_mut(&id) {
-            open.close(side);
-        }
-    }
-
-    /// The sides of the request stream `id` that are open, before its final
-    /// response.
-    pub(crate) fn open_sides(&self, id: StreamId) -> OpenSides {
-        self.delivered.get(&id).copied().unwrap_or(OpenSides::BOTH)
-    }
-
-    pub(crate) fn inactive(&mut self, id: StreamId) {
-        self.delivered.remove(&id);
-        if let Some(a) = self.take_rejected(id) {
-            a.release(&mut self.live.given_up);
-            self.live.note_later();
-        }
-        self.drain_early(id, false);
-    }
-
-    pub(crate) fn may_declare(&self, id: StreamId) -> bool {
-        self.delivered.contains_key(&id)
     }
 }

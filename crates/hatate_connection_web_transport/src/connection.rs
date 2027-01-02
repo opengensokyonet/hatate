@@ -79,3 +79,72 @@ pub(crate) fn lend_sessions<S: WebTransportConnection, R>(
         op,
     )
 }
+
+/// Why the local session limit could not be changed. The previous limit
+/// and all existing sessions remain in effect on a live connection.
+#[derive(Clone, Debug, PartialEq, Eq, snafu::Snafu)]
+#[snafu(module)]
+pub enum SetMaxSessionsError {
+    /// The connection ended before the change.
+    #[snafu(display("the connection ended before the session limit could be set"))]
+    ConnectionEnded {
+        /// The connection's final state.
+        source: hatate_connection::error::ConnectionEndedError,
+    },
+    /// Wait for the complete peer SETTINGS frame before enabling pooling.
+    #[snafu(display("peer settings are pending"))]
+    SettingsPending,
+    /// At least one endpoint omitted all nonzero initial limits.
+    #[snafu(display("multiple sessions require negotiated WebTransport flow control"))]
+    FlowControlDisabled,
+    /// Finish enough sessions before lowering the limit.
+    #[snafu(display("the requested limit is below the number of reserved sessions"))]
+    InUse,
+}
+
+/// Set this endpoint's concurrent WebTransport session limit (default one).
+///
+/// A limit above one requires both endpoints to have advertised at least
+/// one nonzero initial flow-control limit on this connection. Call after
+/// [`ConnectionHandle::peer_settings`] and before starting additional CONNECT
+/// requests. The draft-02/07 compatibility entry point remains exclusive.
+///
+/// Draft-17 §§5.1–5.2 define no SETTINGS parameter for this local quota.
+/// Each endpoint counts its own declarations until rejection or termination.
+/// Clients must serialize admission through sending the request head and
+/// declaring the session when racing for the last slot. The server can
+/// independently reject excess requests with H3_REQUEST_REJECTED.
+///
+/// # Errors
+///
+/// Returns [`SetMaxSessionsError`] if the connection ended, flow control
+/// is pending or disabled for a limit above one, or the new limit would
+/// exclude an already reserved session.
+pub fn set_max_sessions<S: WebTransportConnection>(
+    connection: &ConnectionHandle<S>,
+    max_sessions: core::num::NonZeroUsize,
+) -> Result<(), SetMaxSessionsError> {
+    // Once received, SETTINGS are immutable for this connection.
+    let peer = connection.with_peer_settings(crate::flow::Limits::peer);
+    lend_sessions(connection, |loan| {
+        let sessions = match loan {
+            ConnectionLoan::Live(sessions) => sessions,
+            ConnectionLoan::Ended(ended) => {
+                return Err(SetMaxSessionsError::ConnectionEnded {
+                    source: hatate_connection::error::ConnectionEndedError { end: ended.end },
+                });
+            }
+        };
+        if max_sessions.get() > 1 {
+            let peer = peer.ok_or(SetMaxSessionsError::SettingsPending)?;
+            if !sessions.streams.local.negotiated_with(peer) {
+                return Err(SetMaxSessionsError::FlowControlDisabled);
+            }
+        }
+        if max_sessions.get() < sessions.count() {
+            return Err(SetMaxSessionsError::InUse);
+        }
+        sessions.max_sessions = max_sessions;
+        Ok(())
+    })
+}

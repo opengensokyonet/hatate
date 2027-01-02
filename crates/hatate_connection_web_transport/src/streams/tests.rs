@@ -48,12 +48,12 @@ fn refused_partial_header_returns_the_slot_even_when_final_size_was_ready_first(
         };
         let limits = Limits([1, 0, 4]);
         s.streams.local = limits;
-        s.streams
-            .configure(session.session, limits, &mut Signal::default());
         s.declare(
             session.session,
             RequestAbortHandle::for_test(),
             session.resets,
+            limits,
+            &mut Signal::default(),
         )
         .unwrap();
     });

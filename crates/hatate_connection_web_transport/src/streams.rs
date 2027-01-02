@@ -446,7 +446,12 @@ impl<S: WebTransportConnection> SessionAddress<S> {
                 SessionState::Established => true,
                 SessionState::Rejected => return Err(StreamsEndedError),
             };
-            Ok(op(&mut sessions.streams, active))
+            let streams = sessions
+                .streams
+                .active
+                .get_mut(&self.session)
+                .ok_or(StreamsEndedError)?;
+            Ok(op(streams, active))
         })
     }
     /// Wait for the next unidirectional stream from the peer. An early

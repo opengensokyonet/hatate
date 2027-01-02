@@ -146,6 +146,11 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     ) {
     }
 
+    /// A server committed a GOAWAY boundary. No request on or above
+    /// `first` can be handed to the application. Release any early input
+    /// for that range, including streams that have not arrived yet.
+    fn refused_from(_driver: &mut crate::ConnectionOp<'_, T>, _first: StreamId) {}
+
     /// The connection ended: the tasks of the application that wait on the
     /// part are woken to find it.
     fn connection_ended(_driver: &mut crate::ConnectionOp<'_, T>) {}
@@ -224,6 +229,11 @@ macro_rules! track_request_streams {
                 $head::final_response(driver, stream, side, status, content_field);
                 $($ty::final_response(driver, stream, side, status, content_field);)*
                 $r::final_response(driver, stream, side, status, content_field);
+            }
+            fn refused_from(driver: &mut crate::ConnectionOp<'_,T>, first: StreamId) {
+                $head::refused_from(driver, first);
+                $($ty::refused_from(driver, first);)*
+                $r::refused_from(driver, first);
             }
             fn connection_ended(driver: &mut crate::ConnectionOp<'_,T>) {
                 $head::connection_ended(driver);

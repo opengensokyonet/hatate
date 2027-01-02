@@ -84,6 +84,17 @@ impl Signal {
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Limits(pub(crate) [u64; 3]);
 impl Limits {
+    pub(crate) fn peer<L: hatate_wire::settings::set::SettingList>(
+        settings: &hatate_wire::settings::set::Settings<L>,
+    ) -> Self {
+        Self::settings(&crate::Settings {
+            wt_enabled: None,
+            initial_max_streams_uni: settings.find(),
+            initial_max_streams_bidi: settings.find(),
+            initial_max_data: settings.find(),
+        })
+    }
+
     pub(crate) fn settings(s: &crate::Settings) -> Self {
         Self([
             s.initial_max_streams_uni
@@ -93,6 +104,10 @@ impl Limits {
             s.initial_max_data.map_or(0, |n| n.value().get().get()),
         ])
     }
+    pub(crate) fn negotiated_with(self, peer: Self) -> bool {
+        self.enabled() && peer.enabled()
+    }
+
     pub(crate) fn enabled(self) -> bool {
         self.0 != [0; 3]
     }

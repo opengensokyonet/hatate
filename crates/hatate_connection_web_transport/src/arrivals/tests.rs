@@ -8,12 +8,11 @@ use super::*;
 use crate::EarlyStreams;
 
 const STREAMS: usize = 100;
-const SESSION: StreamId = StreamId::new(VarInt::ZERO);
 
 /// A session with streams that wait for the application.
 fn session() -> SessionStreams<MemoryLayer, SyncShare> {
     let (peer, own) = memory_layers();
-    let mut streams = SessionStreams::new(EarlyStreams::default(), Default::default);
+    let mut streams = SessionStreams::new(StreamResets::Reliable, Default::default);
     streams.establish();
     for _ in 0..STREAMS {
         let _ = peer.open_unidirectional();
@@ -22,7 +21,7 @@ fn session() -> SessionStreams<MemoryLayer, SyncShare> {
             header: StreamHeader::new(StreamStart::Unidirectional, id),
             io: own.accept_unidirectional().unwrap(),
         });
-        streams.incoming(stream, SessionState::Established, true, false);
+        streams.route(stream, true, false);
     }
     assert_eq!(streams.uni.queue.len(), STREAMS);
     streams
@@ -43,14 +42,14 @@ fn a_queue_keeps_little_room_once_its_streams_are_taken() {
 #[test]
 fn a_session_that_ended_keeps_no_room_for_streams_that_nobody_took() {
     let mut streams = session();
-    streams.end(SESSION, true);
+    streams.end_active();
     assert_eq!(streams.uni.queue.capacity(), 0);
 }
 
 #[test]
 fn the_seventeenth_refused_session_releases_the_oldest_handles() {
     let (peer, own) = memory_layers();
-    let mut streams = SessionStreams::<MemoryLayer, SyncShare>::new(
+    let mut streams = Arrivals::<MemoryLayer, SyncShare>::new(
         EarlyStreams {
             limit: 0,
             prefer_declared: false,
@@ -69,10 +68,9 @@ fn the_seventeenth_refused_session_releases_the_oldest_handles() {
             }),
             SessionState::Rejected,
             true,
-            false,
         );
         let mut later = Default::default();
-        streams.live.give_up_to(&mut later);
+        streams.give_up_to(&mut later);
         drop(later);
     }
     assert_eq!(streams.rejected.len(), 16);
@@ -81,7 +79,7 @@ fn the_seventeenth_refused_session_releases_the_oldest_handles() {
     assert_eq!(senders[1].receiving_handles(), 1);
     streams.inactive(StreamId::new(VarInt::from_u32(4)));
     let mut later = Default::default();
-    streams.live.give_up_to(&mut later);
+    streams.give_up_to(&mut later);
     drop(later);
     assert_eq!(senders[1].receiving_handles(), 0);
 }

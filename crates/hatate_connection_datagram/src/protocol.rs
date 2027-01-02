@@ -108,9 +108,7 @@ impl<Y: DatagramLayer> ProtocolDatagrams<'_, Y> {
     /// `drain`. The stream goes on, and a request without datagram semantics
     /// stays as it is.
     pub fn close_datagrams_for_protocol(&mut self, drain: bool) {
-        let _ = self
-            .queues
-            .with_store(|store, effects| store.close(self.stream, drain, effects));
+        self.queues.close_for_protocol(self.stream, drain);
     }
 
     /// Wakes the receivers, when the protocol delivers datagrams from now on

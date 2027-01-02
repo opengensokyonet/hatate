@@ -57,8 +57,16 @@
 //! The server advertises support ([draft §3.1]), which a client requires of
 //! it, and the client identifies its draft version ([draft §7.1]), which a
 //! server does not require of it ([draft §3.1]). WebTransport flow control
-//! is optional ([draft §5.1]). See [`Settings`]. Even with flow control
-//! a server rejects a second simultaneous session with H3_REQUEST_REJECTED.
+//! is optional ([draft §5.1]). See [`Settings`]. The default limit is one session.
+//! After peer SETTINGS, call [`set_max_sessions`] on each endpoint to permit
+//! concurrent sessions. A server rejects excess CONNECT streams with
+//! H3_REQUEST_REJECTED. Each declaration reserves one place, including
+//! while the handshake is pending.
+//!
+//! GOAWAY signals graceful shutdown for all sessions (draft §4.7). Observe
+//! [`hatate_connection::ConnectionHandle::peer_goaway`] and begin closing
+//! each session. Existing sessions may still open streams and send datagrams.
+//! Initiate new CONNECT requests on a new connection.
 //!
 //! # Handshake
 //!
@@ -212,6 +220,7 @@ use nitori_driver::id::Numbered;
 
 #[doc(hidden)]
 pub use connection::{SessionNeeds, WebTransportConnection};
+pub use connection::{SetMaxSessionsError, set_max_sessions};
 use session::SessionState;
 pub use session::{
     CapsuleValue, ClientRequirement, CloseSessionError, ClosingSession, ConnectStream,
@@ -227,8 +236,8 @@ pub use session::{
 pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};
 
 /// The connection part of WebTransport over HTTP/3: SETTINGS_WT_ENABLED,
-/// and the session of the connection. It brings a driver part, which keeps
-/// the session. It adds no request form, and follows extended CONNECT.
+/// and the sessions of the connection. Its driver part tracks each CONNECT.
+/// It adds no request form and follows extended CONNECT.
 ///
 /// External callers cannot forge [`WebTransportAuthority`] to borrow
 /// `driver_declarations::WebTransportSessions` mutably
@@ -497,7 +506,8 @@ impl Config {
 pub struct EarlyStreams {
     /// Count unidirectional and bidirectional streams together.
     /// Zero rejects all streams received before establishment. Prefer at
-    /// least the sum of both initial stream counts. Refusals count too.
+    /// least the sum of both initial stream counts across all concurrent
+    /// handshakes. Refusals count towards session flow control too.
     /// Before declaration, refusals are tracked for up to 16 CONNECT IDs,
     /// evicting the oldest and losing the credit for those streams.
     pub limit: usize,

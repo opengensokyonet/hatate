@@ -91,9 +91,21 @@ fn verify_released(reason: Target) {
     let other = early(c, 24);
     settle(c, s);
     assert_eq!(late.stopped(), Some(WT_SESSION_GONE));
-    assert_eq!(other.stopped(), None);
+    // GOAWAY(4) also rules out the buffered IDs 12 and 16 and the later ID 24.
+    // The other cases retire only ID 4.
+    let expected = if matches!(reason, Target::TurnedAway) {
+        assert_eq!(
+            target.receive.reset_code(),
+            Some(hatate_wire::error_code::ErrorCode::H3_REQUEST_REJECTED)
+        );
+        assert_eq!(observe.stopped(), None);
+        Some(WT_SESSION_GONE)
+    } else {
+        None
+    };
+    assert_eq!(other.stopped(), expected);
     for u in others {
-        assert_eq!(u.stopped(), None);
+        assert_eq!(u.stopped(), expected);
     }
     if matches!(reason, Target::Data) {
         let _accepted = complete(

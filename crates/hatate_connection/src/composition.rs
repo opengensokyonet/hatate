@@ -475,8 +475,17 @@ impl<T: ConnectionComposition> ConnectionOp<'_, T> {
                 None
             };
             local.request_goaway(id, role, dispatched)?;
+            if role == Role::Server && Self::TRACKS {
+                incoming.refuse_from(StreamId::new(id.get()));
+            }
             Ok(())
         }) {
+            if result.is_ok() && self.role() == Role::Server && Self::TRACKS {
+                <T::Protocol as TrackRequestStreams<T>>::refused_from(
+                    self,
+                    StreamId::new(id.get()),
+                );
+            }
             return result;
         }
         let end = self.end().cloned().expect("ended after try_enter failed");

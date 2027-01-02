@@ -58,6 +58,8 @@ pub struct StreamDatagrams<Y: DatagramLayer> {
     /// Only servers keep counts. The advertised stream count bounds the
     /// ordinals, and delivery or refusal removes the entry permanently.
     lost_before_accept: BTreeMap<StreamId, u64>,
+    /// Payloads retired by GOAWAY or protocol close, released outside the loan.
+    retired: Vec<Value<Bytes, Y::DatagramMetadata>>,
     sent_h3_datagram: bool,
     /// A sender submits a datagram through this layer while it still holds
     /// the connection operation that checked its sending side.
@@ -94,6 +96,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             }),
             delivered: None,
             lost_before_accept: BTreeMap::new(),
+            retired: Vec::new(),
             sent_h3_datagram,
             layer,
             effects: Effects {
@@ -167,6 +170,27 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         self.store.refuse(stream);
     }
 
+    pub(crate) fn refused_from(&mut self, first: StreamId) {
+        drop(self.lost_before_accept.split_off(&first));
+        self.store.refuse_from(first, &mut self.retired);
+        if !self.retired.is_empty() {
+            self.effects.wakes.note_later();
+        }
+    }
+
+    pub(crate) fn close_for_protocol(&mut self, stream: StreamId, drain: bool) {
+        if self.store.close(stream, false, &mut self.effects).is_ok() && drain {
+            self.store.retire_queue(stream, &mut self.retired);
+            if !self.retired.is_empty() {
+                self.effects.wakes.note_later();
+            }
+        }
+    }
+
+    pub(crate) fn release_retired(&mut self, later: &mut Vec<Value<Bytes, Y::DatagramMetadata>>) {
+        later.extend(core::mem::take(&mut self.retired));
+    }
+
     pub(crate) fn request_head_settled(&mut self, stream: StreamId, head: RequestHead) {
         self.store.head_settled(stream, head, &mut self.effects);
     }
@@ -181,7 +205,8 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
     }
 
     /// Moves the wakers this is done with into `wakes`.
-    pub(crate) fn give_wakes(&mut self, wakes: &mut Wakes) {
+    #[doc(hidden)]
+    pub fn give_wakes(&mut self, wakes: &mut Wakes) {
         wakes.collect(&mut self.effects.wakes);
     }
 

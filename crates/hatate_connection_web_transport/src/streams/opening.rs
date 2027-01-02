@@ -139,18 +139,21 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             let ConnectionLoan::Live(sessions) = loan else {
                 return None;
             };
-            let live = sessions.state(self.session) != SessionState::Rejected;
-            let book = &mut sessions.streams;
-            if let Some(mut heading) = rest.take() {
-                if !live {
+            let Some(book) = sessions.streams.active.get_mut(&self.session) else {
+                if let Some(mut heading) = rest.take() {
                     heading.reset(WT_SESSION_GONE);
+                    sessions
+                        .streams
+                        .background
+                        .keep_heading(writer.stream_id(), heading);
                 }
+                return None;
+            };
+            if let Some(heading) = rest.take() {
                 book.live.keep_heading(writer.stream_id(), heading);
             }
-            live.then(|| {
-                let send = self.send(book, writer.clone(), size, refused, !whole && !refused);
-                keep(book, send)
-            })
+            let send = self.send(book, writer.clone(), size, refused, !whole && !refused);
+            Some(keep(book, send))
         });
         if kept.is_none() && whole {
             Ending::Reset(WT_SESSION_GONE, self.resets.prefix(size)).end(&mut writer);
@@ -321,11 +324,12 @@ where
             let ConnectionLoan::Live(sessions) = loan else {
                 return Err(StreamsEndedError.into());
             };
-            if sessions.state(self.session) == SessionState::Rejected {
-                return Err(StreamsEndedError.into());
-            }
-            if sessions
+            let book = sessions
                 .streams
+                .active
+                .get(&self.session)
+                .ok_or(StreamsEndedError)?;
+            if book
                 .live
                 .flow
                 .as_ref()

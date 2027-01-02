@@ -96,7 +96,7 @@ where
     /// datagrams to a queue of the request and to disable the fallback of the
     /// connection are no use of them. The copies have to be dropped before.
     ///
-    /// The connection has at most one session at a time ([draft §5.1]); it
+    /// The connection defaults to one session (see [`crate::set_max_sessions`]). It
     /// keeps a session until a final response rejects it, the session is
     /// terminated, or it is dropped. A server declares a session only once
     /// the client's SETTINGS arrived ([draft §3.1]), which the application
@@ -106,7 +106,7 @@ where
     /// then sent: what the declaration checks of the server and of the
     /// connection, it checks before it writes the head of the request,
     /// as a client does not attempt a session with a server that falls
-    /// short, or while it has another ([draft §3.1], [draft §5.1]). It
+    /// short, or while at its limit ([draft §3.1], [draft §5.1]). It
     /// reads the server's SETTINGS with [`ConnectionHandle::peer_settings`];
     /// the transport parameters are the layer's to tell.
     ///
@@ -154,12 +154,12 @@ where
     /// answer the request.
     ///
     /// If the peer lacks a required setting or transport parameter
-    /// ([draft §3.1]), or the connection already has a session
+    /// ([draft §3.1]), or the connection cannot admit another session
     /// ([draft §5.1]), the result depends on the role. A client gets
     /// both ends back unchanged and the application resets the stream
     /// of the request it already sent. A server resets the stream and
     /// stops the client from sending on it, with H3_MESSAGE_ERROR for
-    /// missing requirements or H3_REQUEST_REJECTED for a second session.
+    /// missing requirements or H3_REQUEST_REJECTED for an excess session.
     ///
     /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
     /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
@@ -326,25 +326,15 @@ where
                             .map_err(Refusal::LayerEnded)?,
                 }
                 .check(R::ROLE, resets)?;
-                if !sessions.occupied() {
-                    let limits = crate::Settings {
-                        wt_enabled: None,
-                        initial_max_streams_uni: peer.find(),
-                        initial_max_streams_bidi: peer.find(),
-                        initial_max_data: peer.find(),
-                    };
-                    sessions.streams.configure(
-                        stream,
-                        crate::flow::Limits::settings(&limits),
-                        signal,
-                    );
-                }
                 let end = sessions
-                    .declare(stream, abort, resets)
+                    .declare(
+                        stream,
+                        abort,
+                        resets,
+                        crate::flow::Limits::peer(peer),
+                        signal,
+                    )
                     .map_err(|AnotherSession| Refusal::AnotherSession(R::ROLE))?;
-                if end.is_none() {
-                    sessions.check_flow(true);
-                }
                 datagrams.take_over();
                 if end.is_some() {
                     datagrams.close_datagrams_for_protocol(true);
@@ -459,7 +449,7 @@ where
                 error::ClientRequirementNotMetSnafu { requirement }.build()
             }
             Refusal::AnotherSession(Role::Server) => {
-                // Keep the same admission policy when flow control is enabled.
+                // Use the same refusal at a local limit (draft §5.2).
                 //
                 // [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
                 self.abort(ErrorCode::H3_REQUEST_REJECTED);

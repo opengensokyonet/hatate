@@ -231,6 +231,13 @@ where
     T::Protocol: FindPartKept<T, crate::Part>,
 {
     const TRACKS: bool = true;
+    type Later = alloc::vec::Vec<
+        Value<bytes::Bytes, <LayerOf<T::Choices> as DatagramLayer>::DatagramMetadata>,
+    >;
+
+    fn refused_from(driver: &mut hatate_connection::ConnectionOp<'_, T>, first: StreamId) {
+        with_datagrams(driver, |datagrams| datagrams.refused_from(first));
+    }
 
     fn delivered(
         driver: &mut hatate_connection::ConnectionOp<'_, T>,
@@ -276,10 +283,12 @@ where
         with_datagrams(driver, |datagrams| datagrams.give_wakes(wakes));
     }
 
-    fn collect_later(driver: &mut hatate_connection::ConnectionOp<'_, T>, (): &mut ()) {
-        for (stream, side) in
-            with_datagrams(driver, StreamDatagrams::take_aborts).unwrap_or_default()
-        {
+    fn collect_later(driver: &mut hatate_connection::ConnectionOp<'_, T>, later: &mut Self::Later) {
+        let aborts = with_datagrams(driver, |datagrams| {
+            datagrams.release_retired(later);
+            datagrams.take_aborts()
+        });
+        for (stream, side) in aborts.unwrap_or_default() {
             driver.abort_request_end(stream, side, RequestAbort::DatagramWithoutSemantics);
         }
     }

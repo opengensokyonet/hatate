@@ -40,7 +40,7 @@ use crate::{
 /// Identity of the WebTransport driver part.
 pub struct WebTransportDriverPartTag;
 
-/// The driver part of WebTransport: the session of the connection on the
+/// The driver part of WebTransport: sessions on the
 /// connection node.
 pub struct WebTransportDriverPart<T>(PhantomData<fn() -> T>);
 
@@ -214,6 +214,13 @@ where
         }
     }
 
+    fn refused_from(driver: &mut hatate_connection::ConnectionOp<'_, T>, first: StreamId) {
+        driver.lend_checked::<SessionNeeds<T>, _>(
+            nitori_driver::driver::AuthorizedProof::new(crate::WebTransportAuthority::grant()),
+            |sessions| sessions.streams.refused_from(first),
+        );
+    }
+
     /// Datagrams that came for a session before it was established are not
     /// received once the connection ended.
     fn connection_ended(driver: &mut hatate_connection::ConnectionOp<'_, T>) {
@@ -222,7 +229,8 @@ where
                 crate::WebTransportAuthority::grant(),
             ),
             |list_pat![sessions, datagrams, _peer, _local]| {
-                if let Some(stream) = sessions.declared() {
+                sessions.flush_datagrams(datagrams);
+                for stream in sessions.declared() {
                     datagrams.request(stream).close_datagrams_for_protocol(true);
                 }
             },
@@ -230,34 +238,45 @@ where
     }
 
     fn collect_wakes(driver: &mut hatate_connection::ConnectionOp<'_, T>, wakes: &mut Wakes) {
-        driver.lend_checked::<SessionNeeds<T>, _>(
-            nitori_driver::driver::AuthorizedProof::new(crate::WebTransportAuthority::grant()),
-            |sessions| sessions.streams.give_wakes(wakes),
-        );
-    }
-
-    fn collect_later(driver: &mut hatate_connection::ConnectionOp<'_, T>, later: &mut Self::Later) {
         driver.lend_checked::<ProtocolNeeds<T, SessionsOf<T>>, _>(
             hatate_connection_datagram::protocol_proof::<T, SessionsOf<T>>(
                 crate::WebTransportAuthority::grant(),
             ),
             |list_pat![sessions, datagrams, _, _]| {
-                if let Some(close) = sessions.close_datagrams.take() {
-                    datagrams
-                        .request(close.stream)
-                        .close_datagrams_for_protocol(close.discard);
+                sessions.streams.give_wakes(wakes);
+                if !sessions.close_datagrams.is_empty() {
+                    sessions.flush_datagrams(datagrams);
+                    // The datagram part may have collected its wakes already.
+                    // Do not leave a receiver asleep until another operation.
+                    datagrams.give_wakes(wakes);
                 }
             },
         );
+    }
+
+    fn collect_later(driver: &mut hatate_connection::ConnectionOp<'_, T>, later: &mut Self::Later) {
         let aborts = driver.lend_checked::<SessionNeeds<T>, _>(
             nitori_driver::driver::AuthorizedProof::new(crate::WebTransportAuthority::grant()),
             |sessions| {
-                sessions.streams.live.give_up_to(later);
+                sessions.streams.give_up_to(later);
                 sessions.take_flow_control_aborts()
             },
         );
         for (stream, side) in aborts.unwrap_or_default() {
             driver.abort_request_end(stream, side, RequestAbort::WtFlowControl);
+        }
+    }
+}
+
+impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
+    fn flush_datagrams(
+        &mut self,
+        datagrams: &mut hatate_connection_datagram::driver_declarations::StreamDatagrams<Y>,
+    ) {
+        for close in core::mem::take(&mut self.close_datagrams) {
+            datagrams
+                .request(close.stream)
+                .close_datagrams_for_protocol(close.discard);
         }
     }
 }
@@ -352,7 +371,7 @@ pub async fn drive_streams<
         };
         host.with(|mut view| {
             let list_pat![sessions, closing] = view.needs();
-            if let Some(stream) = sessions.streams.live.poll_connection(cx) {
+            if let Some(stream) = sessions.streams.poll_connection(cx) {
                 closing.fail(ConnectionError::SharedStream {
                     stream,
                     side: StreamSide::Send,

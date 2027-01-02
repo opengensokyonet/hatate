@@ -240,16 +240,15 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         /// The two ends of the stream.
         request: Request<S, R>,
     },
-    /// The connection already has a session. The one-session policy also
-    /// applies when session flow control was negotiated ([draft §5.1]).
+    /// The connection has reached its session limit ([draft §5.1]).
     ///
     /// The request was sent already, which a client does not do while it
-    /// has another session: it checks before it writes the head of the
+    /// is at its limit: it checks before it writes the head of the
     /// request ([`Session::declare`](crate::Session::declare)). The application resets the stream it
     /// gets back, with H3_REQUEST_CANCELLED for one.
     ///
     /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
-    #[snafu(display("the connection has another WebTransport session"))]
+    #[snafu(display("the connection reached its WebTransport session limit"))]
     AnotherSession {
         /// The two ends of the stream.
         request: Request<S, R>,
@@ -266,12 +265,12 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         /// [`ClientRequirement`].
         requirement: ClientRequirement,
     },
-    /// A server's connection keeps another session: the server reset the
+    /// The server reached its session limit: the server reset the
     /// excessive CONNECT stream and stopped the client from sending on it,
     /// with H3_REQUEST_REJECTED ([draft §5.1]).
     ///
     /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
-    #[snafu(display("the connection has another WebTransport session"))]
+    #[snafu(display("the connection reached its WebTransport session limit"))]
     ExcessiveSession,
 }
 

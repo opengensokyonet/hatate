@@ -218,6 +218,16 @@ impl<M> DatagramStore<M> {
         Ok(())
     }
 
+    /// A protocol closed the stream and discarded its pending input.
+    /// Move payload ownership out along with the operation's other effects.
+    pub(crate) fn retire_queue(&mut self, stream: StreamId, later: &mut Vec<Value<Bytes, M>>) {
+        if let Ok(Some(opened)) = self.opened(stream) {
+            while let Some(item) = opened.queue.pop_front() {
+                later.push(item);
+            }
+        }
+    }
+
     /// Takes no more datagrams of `stream`, and drops those that wait if
     /// `drain`.
     pub(crate) fn stop_receiving(
@@ -329,6 +339,11 @@ impl<M> DatagramStore<M> {
     /// given.
     pub(crate) fn refuse(&mut self, stream: StreamId) {
         self.unclaimed.discard(stream);
+    }
+
+    pub(crate) fn refuse_from(&mut self, first: StreamId, later: &mut Vec<Value<Bytes, M>>) {
+        self.unclaimed
+            .extract_if(|id| id >= first, |item, _| later.push(item));
     }
 
     /// A datagram came for `stream`, whose Quarter Stream ID is taken off.

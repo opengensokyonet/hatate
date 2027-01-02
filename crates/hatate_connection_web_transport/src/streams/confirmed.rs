@@ -165,6 +165,21 @@ impl<T: Duty> Duties<T> {
         self.parked.values_mut().map(|entry| &mut entry.duty)
     }
 
+    /// Re-register outstanding work in a different queue. Old notifications
+    /// can only reach the old queue. Poll every moved duty once to replace
+    /// its mark even if no further transport event arrives.
+    pub(super) fn transfer_to(&mut self, target: &mut Self) -> bool {
+        if self.parked.is_empty() && self.fresh.is_empty() {
+            return false;
+        }
+        let Self { fresh, parked, .. } = core::mem::take(self);
+        target.fresh.extend(fresh);
+        target
+            .fresh
+            .extend(parked.into_iter().map(|(id, entry)| (id, entry.duty)));
+        true
+    }
+
     /// Takes everything out.
     fn take(&mut self) -> impl Iterator<Item = T> + use<T> {
         // Retire the notification queue before what the caller does can wake

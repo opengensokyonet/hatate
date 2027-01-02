@@ -79,7 +79,8 @@ impl Wakes {
     }
 
     /// For another component of the same connection.
-    pub(crate) fn sibling(&self) -> Self {
+    #[doc(hidden)]
+    pub fn sibling(&self) -> Self {
         Self::marking(self.connection.clone())
     }
 

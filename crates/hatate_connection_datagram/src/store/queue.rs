@@ -154,12 +154,20 @@ impl<M> Queue<Unclaimed<M>> {
     }
 
     /// Goes through the entries once, and leaves the others in their order.
-    fn extract(&mut self, stream: StreamId, mut take: impl FnMut(Value<Bytes, M>, usize)) {
+    fn extract(&mut self, stream: StreamId, take: impl FnMut(Value<Bytes, M>, usize)) {
         if !self.has(stream) {
             return;
         }
+        self.extract_if(|id| id == stream, take);
+    }
+
+    pub(super) fn extract_if(
+        &mut self,
+        matches: impl Fn(StreamId) -> bool,
+        mut take: impl FnMut(Value<Bytes, M>, usize),
+    ) {
         for queued in core::mem::take(&mut self.entries) {
-            if queued.entry.stream == stream {
+            if matches(queued.entry.stream) {
                 self.bytes -= queued.charge;
                 take(queued.entry.item, queued.charge);
             } else {

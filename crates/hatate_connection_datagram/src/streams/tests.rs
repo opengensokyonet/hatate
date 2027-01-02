@@ -708,3 +708,20 @@ fn a_reader_without_its_component_takes_no_queue_once_the_last_receiver_has_gone
     assert!(datagrams.take_abort(id, StreamSide::Receive));
     assert!(datagrams.take_abort(id, StreamSide::Send));
 }
+
+#[test]
+fn goaway_removes_only_refused_payloads_and_loss_records() {
+    let mut datagrams = kept(QueueBounds::default(), bounds(2, 2));
+    for quarter in [3, 1, 2] {
+        receive(&mut datagrams, quarter, b"x");
+    }
+    assert_eq!(datagrams.counted(), 1);
+    assert_eq!(datagrams.unclaimed(), (vec![stream(1), stream(2)], 2));
+    datagrams.refused_from(stream(2));
+    assert_eq!(datagrams.counted(), 0);
+    assert_eq!(datagrams.unclaimed(), (vec![stream(1)], 1));
+    let mut later = Vec::new();
+    datagrams.release_retired(&mut later);
+    assert_eq!(later.len(), 1);
+    assert_eq!(&later[0].value[..], b"x");
+}
