@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Extended CONNECT (RFC 9220) on HTTP/3: the SETTINGS_ENABLE_CONNECT_PROTOCOL setting"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "The SETTINGS_ENABLE_CONNECT_PROTOCOL setting for Extended CONNECT over HTTP/3 (RFC 9220)"
 
 [features]
 default = ["std"]

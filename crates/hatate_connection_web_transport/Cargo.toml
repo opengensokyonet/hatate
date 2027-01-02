@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "WebTransport over HTTP/3 (draft-ietf-webtrans-http3-17) on an HTTP/3 connection: the connection part and the session"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "WebTransport sessions, streams and datagrams over HTTP/3 (draft-ietf-webtrans-http3-17)"
 
 [features]
 default = ["std"]

@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Extended CONNECT negotiation and request forms for an HTTP/3 connection"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "Extended CONNECT negotiation and request handling for HTTP/3 (RFC 9220)"
 
 [features]
 default = ["std"]

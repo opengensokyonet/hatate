@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "QPACK field line representations for HTTP/3"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "QPACK field sections and instruction streams for HTTP/3 (RFC 9204)"
 
 [features]
 default = ["std"]

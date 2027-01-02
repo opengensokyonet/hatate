@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "HTTP/3 frames, settings and unidirectional stream types, composed of parts"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "HTTP/3 frames, settings and unidirectional stream types (RFC 9114)"
 
 [features]
 default = ["std"]

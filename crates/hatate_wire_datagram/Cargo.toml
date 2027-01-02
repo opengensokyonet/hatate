@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "HTTP Datagrams (RFC 9297) on HTTP/3: the SETTINGS_H3_DATAGRAM setting and the datagram payload"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "HTTP/3 datagram payloads and the SETTINGS_H3_DATAGRAM setting (RFC 9297)"
 
 [features]
 default = ["std"]

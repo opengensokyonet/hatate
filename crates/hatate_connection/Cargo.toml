@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "An HTTP/3 connection as a nitori driver over an interface to QUIC: its streams, and handles for requests and responses"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "HTTP/3 connection driver and request and response handles over a QUIC interface (RFC 9114)"
 
 [features]
 default = ["std"]

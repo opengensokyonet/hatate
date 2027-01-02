@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "QPACK's entries in the HTTP/3 registries: settings, stream types and error codes, and the critical QPACK streams"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "QPACK settings, stream types, error codes and critical streams for HTTP/3 (RFC 9204)"
 
 [features]
 default = ["std"]

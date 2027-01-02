@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "HTTP Datagrams (RFC 9297) on the request streams of an HTTP/3 connection"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "HTTP Datagrams on the request streams of an HTTP/3 connection (RFC 9297)"
 
 [features]
 default = ["std"]

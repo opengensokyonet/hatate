@@ -1,6 +1,6 @@
 # hatate
 
-hatate implements HTTP/3 for Open Gensokyo Network, administratively supported by Starspun Works. It currently provides the QPACK field compression, the HTTP/3 wire format, an HTTP/3 connection over a QUIC interface, and the extensions for HTTP Datagrams, Extended CONNECT and WebTransport. The current APIs are experimental and are not stable production APIs, and the packages are not published.
+hatate implements HTTP/3 for Open Gensokyo Network, administratively supported by Starspun Works. It currently provides the QPACK field compression, the HTTP/3 wire format, an HTTP/3 connection over a QUIC interface, and the extensions for HTTP Datagrams, Extended CONNECT and WebTransport. For the early preview on crates.io, use version `0.1.0-alpha.1` of the packages listed below with Rust `nightly-2026-12-22`. The APIs are experimental and may change.
 
 ## Layout
 
@@ -52,7 +52,7 @@ Use `LayerAdapter::try_with_datagrams` for a sakuya layer with datagrams. It che
 
 The [browser example](crates/hatate_quic_sakuya/examples/browser_interop.rs) serves both draft-17 and the draft-02/07 browser handshake. It advertises the two browser settings separately and checks the CONNECT protocol before declaring a session. For `webtransport-h3`, `Session::declare` requires `reset_stream_at`. For `webtransport`, the server explicitly calls `Session::declare_draft02` and uses plain resets, which can discard the stream header. A browser-only server without `reset_stream_at` leaves draft-17 `WT_ENABLED` unset. Both versions require HTTP datagrams and nonzero local and peer QUIC datagram limits. Extended CONNECT accepts one case-sensitive token for `:protocol`, so a value such as `webtransport-h3/1` is invalid.
 
-With the development prerequisites below and OpenSSL 3, run from the repository root and open the printed loopback HTTP URL to run the six browser checks.
+The browser example is available in the repository and excluded from the crates.io package. With the development prerequisites below and OpenSSL 3, run from the repository root and open the printed loopback HTTP URL to run the six browser checks.
 
 ```sh
 cargo run --locked -p hatate_quic_sakuya --example browser_interop
@@ -62,9 +62,11 @@ Append `-- --self-test-memory` to run over an in-memory QUIC network without a b
 
 ## Development
 
-Install [rustup](https://rustup.rs/) and Python 3. The repository pins `nightly-2026-12-22` with rustfmt, Clippy and the `x86_64-unknown-none` target in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Nightly language features are required: `impl_trait_in_assoc_type` in most packages, and also `associated_type_defaults` in `hatate_connection`. Packages remain unpublished (`publish = false`). The `no_std` packages are checked on `x86_64-unknown-none`.
+Install [rustup](https://rustup.rs/) and Python 3. The repository pins `nightly-2026-12-22` with rustfmt, Clippy and the `x86_64-unknown-none` target in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Nightly language features are required: `impl_trait_in_assoc_type` in most packages, and also `associated_type_defaults` in `hatate_connection`. The `no_std` packages are checked on `x86_64-unknown-none`.
 
-SNAFU is pinned to commit `e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The nitori, iku and sakuya packages, and kasen for the tests of `hatate_quic_sakuya`, are also Git dependencies pinned to commits. Cargo fetches these sources automatically; no sibling checkout is needed. The tests of `hatate_quic_sakuya` also use `nitori_crypto_aws_lc`, which builds aws-lc-rs from C sources and needs a C compiler and CMake, and on Windows x86-64 also NASM, or `AWS_LC_SYS_PREBUILT_NASM=1` in the environment to use the object files that come with aws-lc-sys.
+Cargo resolves `nitori_snafu` (imported as `snafu`), nitori, iku, kasen and the published sakuya packages from crates.io. The tests, browser example and interoperability programs also use `sakuya_test_support` from a pinned Git revision of [sakuya](https://github.com/opengensokyonet/sakuya). Cargo fetches it automatically. The root and interoperability workspaces use `[patch]` to share the same crates.io versions of the sakuya libraries with the test helper.
+
+The tests of `hatate_quic_sakuya` also use `nitori_crypto_aws_lc`, which builds aws-lc-rs from C sources and needs a C compiler and CMake, and on Windows x86-64 also NASM, or `AWS_LC_SYS_PREBUILT_NASM=1` in the environment to use the object files that come with aws-lc-sys.
 
 From the repository root:
 
@@ -72,9 +74,9 @@ From the repository root:
 scripts/check.sh
 ```
 
-It checks that the Git dependencies are locked at the sources `Cargo.toml` declares, formatting, Clippy on the workspace with default and all features, the tests of the workspace with default and all features, its doctests, the documentation with warnings denied, and, for every package whose `lib.rs` declares `no_std`, a build and Clippy without default features on `x86_64-unknown-none`. It runs every item even after a failure and exits 1 at the end if any failed. Cargo reads the usual environment variables, for example `CARGO_NET_OFFLINE=true`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `CARGO_TARGET_DIR`.
+It checks the locked Git revision of `sakuya_test_support` against `Cargo.toml` and checks formatting. It runs Clippy and workspace tests with default features and again with all features, runs doctests and builds the documentation with warnings denied. For each package whose `lib.rs` declares `no_std`, it also builds the package and runs Clippy without default features on `x86_64-unknown-none`. It runs every item even after a failure and exits 1 at the end if any failed. Cargo reads the usual environment variables, for example `CARGO_NET_OFFLINE=true`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `CARGO_TARGET_DIR`.
 
-For local development, an ignored `.cargo/config.toml` may patch the Git dependencies to local checkouts under `[patch."https://github.com/opengensokyonet/snafu"]` and the corresponding sections for nitori, iku, sakuya and kasen. Keep that configuration and the resulting path-source lockfile changes out of commits; the committed lockfile records the public Git sources.
+For local development, use `[patch.crates-io]` in an ignored `.cargo/config.toml` to try local checkouts of registry dependencies. Keep local overrides and the resulting lockfile changes out of commits.
 
 ## Fuzzing
 
@@ -105,7 +107,7 @@ The self-test needs OpenSSL's `openssl` and a curl with HTTP/3, `/usr/bin/curl` 
 
 Building the programs needs a C compiler and CMake for aws-lc-rs, as the tests of `hatate_quic_sakuya` do (see Development above).
 
-Neither `scripts/check.sh` nor CI builds this workspace, so build it and run its self-test after a change to an API it uses. Its lockfile is committed. A change of the pins of the Git dependencies in the root `Cargo.toml` also needs the same pins in `verification/h3-interop/Cargo.toml`, and its `Cargo.lock` updated.
+`scripts/check.sh` does not build this workspace (CI runs Clippy and tests on it separately), so build it and run its self-test after a change to an API it uses. Its lockfile is committed. Keep shared dependency versions, the `sakuya_test_support` revision and the sakuya patches in sync with the root `Cargo.toml`. Update both lockfiles when these dependencies change.
 
 ## License
 
